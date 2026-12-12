@@ -23,6 +23,26 @@ pub const BODY_ZONES: [(&str, &str); 8] = [
     ("Right foot", "RightFoot"),
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trigger {
+    #[default]
+    Touch,
+    Release,
+    Both,
+}
+
+impl Trigger {
+    pub fn key(self) -> &'static str {
+        match self { Self::Touch => "touch", Self::Release => "release", Self::Both => "both" }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        match value { "touch" => Some(Self::Touch), "release" => Some(Self::Release), "both" => Some(Self::Both), _ => None }
+    }
+    pub fn accepts(self, high: bool) -> bool {
+        self == Self::Both || high == (self == Self::Touch)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneRoute {
     pub enabled: bool,
@@ -35,6 +55,8 @@ pub struct ContactSettings {
     pub port: u16,
     pub cooldown_ms: u16,
     pub threshold_pct: u8,
+    pub hold_ms: u16,
+    pub trigger: Trigger,
     pub zones: [ZoneRoute; BODY_ZONES.len()],
 }
 
@@ -45,6 +67,8 @@ impl Default for ContactSettings {
             port: 9001,
             cooldown_ms: 2500,
             threshold_pct: 65,
+            hold_ms: 0,
+            trigger: Trigger::Touch,
             zones: BODY_ZONES.map(|(_, slug)| ZoneRoute {
                 enabled: false,
                 address: format!("{PREFIX}Nyades/Contact/{slug}"),
@@ -114,6 +138,7 @@ impl Drop for Pending {
 #[derive(Clone, Debug)]
 pub struct ContactDelivery {
     zone: usize,
+    pub title: &'static str,
     expires: Instant,
     epoch: Arc<AtomicU64>,
     generation: u64,
@@ -135,6 +160,8 @@ impl ContactDelivery {
 #[derive(Debug, Default)]
 struct Gate {
     armed: [bool; BODY_ZONES.len()],
+    started: [Option<Instant>; BODY_ZONES.len()],
+    fired: [bool; BODY_ZONES.len()],
     last: Option<Instant>,
     pending: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
@@ -143,6 +170,8 @@ struct Gate {
 impl Gate {
     fn reset(&mut self) {
         self.armed.fill(false);
+        self.started.fill(None);
+        self.fired.fill(false);
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -157,35 +186,76 @@ impl Gate {
             .zones
             .iter()
             .position(|r| r.enabled && r.address == path)?;
+        if cfg.ambiguous(zone) { return None; }
         let armed = self.armed.get_mut(zone)?;
         let threshold = f32::from(cfg.threshold_pct.clamp(25, 90)) / 100.0;
         if level <= threshold * 0.5 {
             *armed = true;
+            let start = self.started.get_mut(zone)?.take()?;
+            *self.fired.get_mut(zone)? = false;
+            if now.saturating_duration_since(start) >= Duration::from_millis(u64::from(cfg.hold_ms))
+                && cfg.trigger.accepts(false)
+            {
+                return self.reserve(zone, "VRChat release", cfg, now).ok();
+            }
             return None;
         }
         if level < threshold || !std::mem::replace(armed, false) {
             return None;
         }
-        let cooldown = Duration::from_millis(u64::from(cfg.cooldown_ms.clamp(1000, 15_000)));
-        if self
-            .last
-            .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
-            || self
-                .pending
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
+        *self.started.get_mut(zone)? = Some(now);
+        *self.fired.get_mut(zone)? = false;
+        self.mature(zone, cfg, now)
+    }
+
+    fn mature(&mut self, zone: usize, cfg: &ContactSettings, now: Instant) -> Option<ContactDelivery> {
+        let start = (*self.started.get(zone)?)?;
+        let fired = self.fired.get_mut(zone)?;
+        if *fired || !cfg.trigger.accepts(true)
+            || now.saturating_duration_since(start) < Duration::from_millis(u64::from(cfg.hold_ms)) {
             return None;
         }
+        // A suppressed event is consumed, never replayed after its cooldown.
+        *fired = true;
+        self.reserve(zone, "VRChat touch", cfg, now).ok()
+    }
+
+    fn reserve(&mut self, zone: usize, title: &'static str, cfg: &ContactSettings, now: Instant)
+        -> Result<ContactDelivery, &'static str> {
+        if zone >= BODY_ZONES.len() { return Err("Choose a touch zone first."); }
+        let cooldown = Duration::from_millis(u64::from(cfg.cooldown_ms.clamp(1000, 15_000)));
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) < cooldown) {
+            return Err("Wait for the watch cooldown, then try again.");
+        }
+        if self.pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err("A watch notification is still pending.");
+        }
         self.last = Some(now);
-        Some(ContactDelivery {
+        Ok(ContactDelivery {
             zone,
+            title,
             expires: now + TTL,
             epoch: Arc::clone(&self.epoch),
             generation: self.epoch.load(Ordering::Acquire),
             _pending: Arc::new(Pending(Arc::clone(&self.pending))),
         })
     }
+}
+
+/// Isolated model only. The caller receives a description, never an outbound command.
+pub fn simulate(cfg: &ContactSettings, zone: usize) -> Option<&'static str> {
+    let mut model = cfg.clone();
+    model.zones.get_mut(zone)?.enabled = true;
+    let path = &model.zones.get(zone)?.address;
+    if model.ambiguous(zone) { return None; }
+    let mut gate = Gate::default();
+    let now = Instant::now();
+    let end = now + Duration::from_millis(u64::from(cfg.hold_ms));
+    let _ = gate.track(path, 0.0, &model, now);
+    gate.track(path, 1.0, &model, now)
+        .or_else(|| gate.mature(zone, &model, end))
+        .or_else(|| gate.track(path, 0.0, &model, end))
+        .map(|e| e.title)
 }
 
 #[derive(Debug, PartialEq)]
@@ -285,6 +355,12 @@ impl ContactInput {
         }
     }
 
+    pub fn manual_test(&mut self, cfg: &ContactSettings, zone: usize, now: Instant, ready: bool)
+        -> Result<ContactDelivery, &'static str> {
+        if !ready { return Err("Connect an idle Watch D3 first."); }
+        self.gate.reserve(zone, "VRChat touch test", cfg, now)
+    }
+
     #[cfg(test)]
     fn bound_addr(&self) -> Option<SocketAddr> {
         self.sock.as_ref()?.local_addr().ok()
@@ -372,6 +448,11 @@ impl ContactInput {
             }
         }
         if ready {
+            if !self.discard_pending {
+                for zone in 0..BODY_ZONES.len() {
+                    if let Some(event) = self.gate.mature(zone, cfg, now) { deliver(event); }
+                }
+            }
             ContactStatus::Listening
         } else {
             ContactStatus::WatchOffline
@@ -411,6 +492,49 @@ mod tests {
         cfg.zones[1].enabled = true;
         cfg
     }
+    #[test]
+    fn release_only_uses_two_real_edges_and_survives_migration() {
+        let saved=crate::config::Settings::parse("contact_trigger=release\ncontact_hold_ms=80\n");
+        assert!(saved.serialize().contains("contact_trigger=release\n"));
+        assert!(saved.serialize().contains("contact_hold_ms=80\n"));
+        let mut cfg=saved.contact;
+        cfg.zones[0].enabled = true;
+        let a=&cfg.zones[0].address;
+        let mut gate=Gate::default();
+        let now=Instant::now();
+        assert!(gate.track(a,1.,&cfg,now).is_none());
+        assert!(gate.track(a,0.,&cfg,now).is_none());
+        assert!(gate.track(a,1.,&cfg,now).is_none());
+        assert!(gate.track(a,0.,&cfg,now+Duration::from_millis(50)).is_none());
+        assert!(gate.track(a,1.,&cfg,now+Duration::from_millis(100)).is_none());
+        assert!(gate.track(a,0.,&cfg,now+Duration::from_millis(190)).is_some());
+        assert!(gate.track(a,0.,&cfg,now+Duration::from_secs(8)).is_none());
+    }
+
+    #[test]
+    fn a_single_boolean_change_matures_without_repeated_input() -> std::io::Result<()> {
+        let mut cfg=crate::config::Settings::parse("contact_hold_ms=100\n").contact;
+        cfg.active=true;
+        cfg.zones[0].enabled=true;
+        cfg.port=0;
+        let mut rx=ContactInput::default();
+        let now=Instant::now();
+        let mut sent=vec![];
+        rx.poll(&cfg,true,now,|d|sent.push(d));
+        let peer=rx.bound_addr().ok_or(std::io::Error::other("not bound"))?;
+        let tx=UdpSocket::bind("127.0.0.1:0")?;
+        let (off,on)=sample_packets();
+        tx.send_to(&off,peer)?;
+        tx.send_to(&on,peer)?;
+        rx.poll(&cfg,true,now,|d|sent.push(d));
+        assert!(sent.is_empty());
+        rx.poll(&cfg,true,now+Duration::from_millis(100),|d|sent.push(d));
+        assert_eq!(sent.len(),1);
+        rx.poll(&cfg,true,now+Duration::from_secs(6),|d|sent.push(d));
+        assert_eq!(sent.len(),1);
+        Ok(())
+    }
+
     #[test]
     fn loopback_touch_notifies_once_and_drops_unsupported_datagrams() -> std::io::Result<()> {
         let mut rx = ContactInput::default();
@@ -572,6 +696,29 @@ mod config_and_sink_tests {
         raw.extend(0xF5FF_FFFF_0000_0000u64.to_be_bytes());
         let mut limit = MESSAGE_MAX;
         assert!(decode(&raw, 0, &mut limit, &mut Vec::new()).is_none());
+    }
+
+    #[test]
+    fn manual_tests_share_cooldown_and_epoch_with_real_contacts() {
+        let mut input=ContactInput::default();
+        let mut c=ContactSettings::default();
+        c.active=true;
+        c.zones[1].enabled=true;
+        let t=Instant::now();
+        assert!(input.manual_test(&c,0,t,false).is_err());
+        let d=input.manual_test(&c,0,t,true);
+        assert!(d.is_ok());
+        assert!(input.manual_test(&c,2,t+Duration::from_secs(8),true).is_err()); // pending
+        input.gate.reset();
+        assert!(!d.as_ref().is_ok_and(|d| d.valid_at(t)));
+        drop(d);
+        let path=&c.zones[1].address;
+        assert!(input.gate.track(path,0.,&c,t).is_none());
+        assert!(input.gate.track(path,1.,&c,t).is_none());
+        assert!(input.manual_test(&c,0,t,true).is_err());
+        assert!(input.manual_test(&c,0,t+Duration::from_millis(2500),true).is_ok());
+        assert_eq!(simulate(&c,0),Some("VRChat touch"));
+        assert!(!c.zones[0].enabled);
     }
 
     #[test]

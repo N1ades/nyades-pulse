@@ -428,6 +428,7 @@ impl Settings {
         let c = &self.contact;
         let _ = writeln!(s, "contact_active={}\ncontact_port={}\ncontact_cooldown_ms={}\ncontact_threshold_pct={}",
             u8::from(c.active), c.port, c.cooldown_ms, c.threshold_pct);
+        let _ = writeln!(s, "contact_hold_ms={}\ncontact_trigger={}", c.hold_ms, c.trigger.key());
         for (i, zone) in c.zones.iter().enumerate() {
             let _ = writeln!(s, "contact_zone={i}|{}|{}", u8::from(zone.enabled), zone.address);
         }
@@ -478,6 +479,8 @@ impl Settings {
             "contact_port" => if let Ok(port) = v.parse::<u16>() && port > 0 { self.contact.port = port; },
             "contact_cooldown_ms" => if let Ok(ms) = v.parse::<u16>() { self.contact.cooldown_ms = ms.clamp(1000, 15_000); },
             "contact_threshold_pct" => if let Ok(n) = v.parse::<u8>() { self.contact.threshold_pct = n.clamp(25, 90); },
+            "contact_hold_ms" => if let Ok(ms) = v.parse::<u16>() { self.contact.hold_ms = ms.min(2000); },
+            "contact_trigger" => if let Some(edge) = crate::contact::Trigger::parse(v) { self.contact.trigger = edge; },
             "contact_zone" => {
                 if let Some((index, tail)) = v.split_once('|')
                     && let Ok(i) = index.parse::<usize>()
