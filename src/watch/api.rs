@@ -35,8 +35,14 @@ pub enum TransferState {
     },
 }
 
-/// Minimum seconds between starts. This is not a sensor frequency.
+/// Quick choices in seconds. Other positive durations are allowed.
 pub const PERIODIC_INTERVALS: [u64; 4] = [60, 300, 900, 3600];
+
+/// Use the actual monotonic timer's range, not a sensor limit or a UI preset.
+pub fn valid_interval(seconds: u64) -> bool {
+    seconds != 0 && std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(seconds)).is_some()
+}
 
 /// A schedule belongs to one open session. It is never restored on reconnect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
