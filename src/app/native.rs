@@ -1,34 +1,22 @@
-//! DWM Desktop Acrylic, redirected premultiplied GDI surface and opaque
-//! fallback. No desktop capture, injected input or global window alpha.
+//! Desktop composition underlay, GPU content swap chain and opaque GDI fallback.
+mod compositor;
 use super::*;
 use std::collections::VecDeque;
 
-// DWM owns the real backdrop; the process never samples a desktop DC.
-// REDIRECTIONBITMAP_ALPHA arrived in Windows 11 24H2 (26100).
-// SYSTEMBACKDROP_TYPE = TRANSIENTWINDOW requests Desktop Acrylic.
-// Requiring BOTH prevents a crisp transparent window on unsupported hosts.
-const SYSTEM_BACKDROP: u32 = 38;
-const REDIRECTION_ALPHA: u32 = 39;
+const NO_REDIRECTION: u32 = 0x0020_0000;
+#[cfg(test)]
 #[link(name = "dwmapi")]
 unsafe extern "system" {
     fn DwmGetWindowAttribute(hwnd: H, attr: u32, dst: *mut u32, len: u32) -> i32;
     fn DwmIsCompositionEnabled(flag: *mut i32) -> i32;
 }
-fn material(hwnd: H) -> bool {
-    let set = |a, v: u32| unsafe { DwmSetWindowAttribute(hwnd, a, (&raw const v).cast(), 4) == 0 };
-    let mut comp = 0;
-    let mut got = 0;
-    let ok = unsafe { DwmIsCompositionEnabled(&mut comp) } == 0
-        && comp != 0
-        && set(REDIRECTION_ALPHA, 1)
-        && set(SYSTEM_BACKDROP, 3)
-        && unsafe { DwmGetWindowAttribute(hwnd, SYSTEM_BACKDROP, &mut got, 4) } == 0
-        && got == 3;
-    if !ok {
-        let _ = set(SYSTEM_BACKDROP, 1);
-        let _ = set(REDIRECTION_ALPHA, 0);
+// Re-enable a normal redirection bitmap only for the opaque fallback.
+fn opaque(hwnd: H) {
+    unsafe {
+        let ex = GetWindowLongW(hwnd, -20) as u32;
+        let _ = SetWindowLongW(hwnd, -20, (ex & !NO_REDIRECTION) as i32);
+        let _ = SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0037);
     }
-    ok
 }
 
 const POPUP: u32 = 0x80000000;
@@ -359,7 +347,8 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
 pub(super) struct Surface {
     pub(super) hwnd: H,
     dib: Dib,
-    pub(super) layered: bool, // true only when the DWM Acrylic contract succeeds
+    pub(super) layered: bool,
+    scene: Option<compositor::Scene>,
     pub(super) dirty: bool,
     down: bool,
     high: Option<u16>,
@@ -392,7 +381,7 @@ impl Surface {
         let hwnd = unsafe {
             let _ = RegisterClassW(&raw const wc);
             CreateWindowExW(
-                if preview { 0x08000080 } else { 0x40000 },
+                NO_REDIRECTION | if preview { 0x08000080 } else { 0x40000 },
                 cls.as_ptr(),
                 title.as_ptr(),
                 POPUP,
@@ -410,10 +399,18 @@ impl Surface {
             return Err(format!("Window create: {}", unsafe { GetLastError() }));
         }
         EVENTS.with(|q| q.borrow_mut().clear());
+        let scene = match compositor::Scene::new(hwnd, w as u32, h as u32) {
+            Ok(m) => Some(m),
+            Err(_) => {
+                opaque(hwnd);
+                None
+            }
+        };
         Ok(Self {
             hwnd,
             dib,
-            layered: material(hwnd),
+            layered: scene.is_some(),
+            scene,
             dirty: true,
             down: false,
             high: None,
@@ -448,15 +445,35 @@ impl Surface {
             ));
         }
     }
+    fn submit(&mut self, cv: &Canvas) -> Result<(), String> {
+        if let Some(scene) = self.scene.as_mut() {
+            self.dib.write(cv.pixels(), true)?;
+            if scene
+                .aperture(cv.aperture())
+                .and_then(|_| scene.submit(&self.dib))
+                .is_ok()
+            {
+                return Ok(());
+            }
+            // Lost device: never expose sharp windows under the UI.
+            self.scene = None;
+            self.layered = false;
+            opaque(self.hwnd);
+        }
+        self.dib.write(cv.pixels(), false)?;
+        if self.dib.put(self.hwnd) {
+            Ok(())
+        } else {
+            Err("Window presentation failed".into())
+        }
+    }
+
     pub(super) fn present(&mut self, cv: &Canvas) -> Result<(), String> {
         let (w, h) = cv.size();
         if w != self.dib.w || h != self.dib.h {
             self.dib = Dib::new(w, h)?;
         }
-        self.dib.write(cv.pixels(), self.layered)?;
-        if !self.dib.put(self.hwnd) {
-            return Err("Window presentation failed".into());
-        }
+        self.submit(cv)?;
         if !self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, 5);
@@ -529,7 +546,7 @@ impl Surface {
             match event {
                 Event::Repaint => {}
                 Event::Material => {
-                    self.layered = material(self.hwnd);
+                    self.dirty = true;
                 }
                 Event::Close => return None,
                 Event::Blur => {
@@ -590,6 +607,7 @@ impl Surface {
 }
 impl Drop for Surface {
     fn drop(&mut self) {
+        self.scene = None;
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
@@ -602,9 +620,10 @@ pub(super) fn prove(cv: &Canvas) -> Result<(Vec<u32>, Vec<u32>), String> {
     let (w, h) = cv.size();
     let before = unsafe { GetForegroundWindow() };
     let mut surface = Surface::new(w, h, &WorkArea::default(), true)?;
-    surface.dib.write(cv.pixels(), true)?;
-    if !surface.dib.put(surface.hwnd) {
-        return Err(format!("DIB presentation: {}", unsafe { GetLastError() }));
+    surface.submit(cv)?;
+    // The alpha audit measures the content texture, not an OS screenshot.
+    if !surface.layered {
+        surface.dib.write(cv.pixels(), true)?;
     }
     if unsafe { IsWindowVisible(surface.hwnd) != 0 || GetForegroundWindow() == surface.hwnd }
         || surface.size() != (w, h)

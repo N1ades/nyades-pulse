@@ -160,9 +160,7 @@ unsafe extern "system" {
     fn ShowWindowAsync(hwnd: H, cmd: i32) -> i32;
     fn DestroyWindow(hwnd: H) -> i32;
     fn ReleaseCapture() -> i32;
-    #[cfg(test)]
     fn GetWindowLongW(hwnd: H, idx: i32) -> i32;
-    #[cfg(test)]
     fn SetWindowLongW(hwnd: H, idx: i32, val: i32) -> i32;
     fn SetWindowPos(hwnd: H, after: H, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn LoadImageW(inst: H, name: *const u16, ty: u32, cx: i32, cy: i32, flags: u32) -> H;
@@ -176,6 +174,7 @@ unsafe extern "system" {
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn Shell_NotifyIconW(action: u32, data: *const NotifyIconDataW) -> i32;
+    fn ShellExecuteW(parent:H,verb:*const u16,file:*const u16,args:*const u16,dir:*const u16,show:i32)->H;
 }
 
 #[link(name = "dwmapi")]
@@ -471,6 +470,12 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         cv.begin(pw as u32,ph as u32,scale,ui.settings.theme.palette()[0]);
         let settle_key=ui.settle_key();
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
+        // Escape is read before the worker snapshot. Don't turn a stale
+        // cancellation into Disconnect if the D3 has just connected.
+        let key_act=if matches!(key_act,UiAction::Watch(WatchCmd::Disconnect))
+            && !matches!(&snap.watch.link,crate::watch::LinkState::Connecting(_)|crate::watch::LinkState::Pairing(_)){
+            UiAction::None
+        }else{key_act};
         let act = if matches!(ui_act, UiAction::None) { key_act } else { ui_act };
 
         if inp.mx>=0.&&inp.my>=0.&&inp.mx<LOGICAL_W&&inp.my<LOGICAL_H {surface.cursor(ui.hover_input,ui.hover_button);}
@@ -546,6 +551,12 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
         UiAction::ResetStats => {
             rt.reset_stats();
             ui.set_info("Session HR stats cleared.");
+        }
+        UiAction::OpenBluetooth => {
+            // Fixed local URI, exclusively on the user's explicit Open Bluetooth action.
+            let none=std::ptr::null();
+            let result=unsafe{ShellExecuteW(hwnd,wide("open").as_ptr(),wide("ms-settings:bluetooth").as_ptr(),none,none,1)};
+            if result<=32 { ui.set_err("Open Windows Settings > Bluetooth & devices > Add device."); }
         }
         UiAction::OpenFolder => {
             if let Ok(dir) = config::data_dir() {

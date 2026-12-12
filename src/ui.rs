@@ -5,6 +5,7 @@
 mod focus;
 mod liquid;
 mod home;
+mod connection;
 mod touch;
 mod rules_view;
 use crate::canvas::{Canvas, Font, Rect};
@@ -105,6 +106,7 @@ pub enum UiAction {
     ToggleStartup,
     ResetStats,
     OpenFolder,
+    OpenBluetooth,
     PickStudioImage,
     PickStudioVideo,
     PickStudioSticker,
@@ -203,6 +205,7 @@ pub struct UiState {
     pub startup: bool,
     pub overlay: Overlay,
     audio: crate::audio::Panel,
+    connection:connection::Flow,
     pub active_edit: Option<EditField>,
     pub edit_buf: String,
     pub hover_input: bool,
@@ -383,6 +386,7 @@ impl UiState {
             startup,
             overlay: Overlay::None,
             audio: crate::audio::Panel::default(),
+            connection:Default::default(),
             active_edit: None,
             edit_buf: String::new(),
             hover_input: false,
@@ -508,6 +512,8 @@ impl UiState {
                 } else if self.overlay != Overlay::None {
                     self.focus.cancel();
                     self.overlay = Overlay::None;
+                } else if self.connection.phase.busy() && matches!(self.page,Page::Pulse|Page::Device|Page::Alerts) {
+                    return self.connection.cancel();
                 } else {
                     return UiAction::Hide;
                 }
@@ -708,6 +714,7 @@ impl UiState {
     }
 
     pub fn render_and_update(&mut self, cv: &mut Canvas, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        self.observe_connection(&snap.watch.link);
         let owner=(self.page,self.overlay);
         cv.controls.clear();
         let mut inp=self.focus.start(inp);
@@ -730,6 +737,7 @@ impl UiState {
         if blocked { self.confirm=None; self.test_capture=None; }
         let main_inp = InputState {
             clicked: inp.clicked && !blocked,
+            wheel: if blocked {0.}else{inp.wheel},
             pressed: inp.pressed && !blocked,
             down: inp.down && !blocked,
             ..inp
@@ -901,26 +909,39 @@ impl UiState {
         let c1 = Rect::new(lx, w.y, col_w, 174.0);
         cv.surface(c1, p.panel, p.line);
         cv.text(Font::Semibold, 12.0, c1.x + 18.0, c1.y + 15.0, p.muted, "WATCH D3 LINK");
-        draw_status_pill(cv, p, Rect::new(c1.x + c1.w - 142.0, c1.y + 10.0, 124.0, 26.0), if cw.is_some() { p.ok } else { p.muted }, if cw.is_some() { "Connected" } else { "Offline" });
+        let busy=self.connection.phase.busy();
+        draw_status_pill(cv, p, Rect::new(c1.x + c1.w - 142.0, c1.y + 10.0, 124.0, 26.0), if cw.is_some() { p.ok } else { p.muted }, if cw.is_some() { "Connected" } else if busy {"Connecting"} else { "Offline" });
         let meta = cw.map_or_else(
-            || snap.watch.link.status_text().to_owned(),
+            || self.connection.phase.title().to_owned(),
             |c| format!("{} · {} · {}", c.info.model, c.info.firmware, c.wear.label()),
         );
         cv.text_clip(Font::Regular, 13.5, Rect::new(c1.x + 18.0, c1.y + 44.0, c1.w - 36.0, 24.0), p.fg, &meta, false);
 
         let hw = (c1.w - 46.0) * 0.5;
-        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 78.0, hw, 36.0), if cw.is_some() { "Disconnect" } else { "Connect" }, cw.is_none(), cw.is_some(), inp) {
-            return UiAction::Watch(if cw.is_some() { WatchCmd::Disconnect } else { WatchCmd::Connect });
+        let main=Rect::new(c1.x + 18.0, c1.y + 78.0, hw, 36.0);
+        if self.connection.cancelling {
+            liquid::muted_button(cv,p,main,"Cancelling…");
+        }else if draw_btn(cv,p,main,if cw.is_some() { "Disconnect" } else {self.connection.phase.primary()},cw.is_none(),cw.is_some(),inp) {
+            if cw.is_some(){ return UiAction::Watch(WatchCmd::Disconnect); }
+            if !busy {self.go(Page::Pulse);}
+            return self.connection.primary();
         }
-        if draw_btn(cv, p, Rect::new(c1.x + 28.0 + hw, c1.y + 78.0, hw, 36.0), "Pair Watch", false, false, inp) {
-            return UiAction::Watch(WatchCmd::PairWatch);
+        if draw_btn(cv,p,Rect::new(c1.x + 28.0 + hw,c1.y + 78.0,hw,36.0),"Watch connection",false,false,inp){
+            self.go(Page::Device);
+            return UiAction::None;
         }
-        let finding = cw.is_some_and(|c| c.finding);
-        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 124.0, hw, 36.0), if finding { "Stop Ring" } else { "Find Watch" }, finding, false, inp) {
-            return UiAction::Watch(WatchCmd::FindWatch(!finding));
-        }
-        if draw_btn(cv, p, Rect::new(c1.x + 28.0 + hw, c1.y + 124.0, hw, 36.0), "Refresh All", false, false, inp) {
-            return UiAction::Watch(WatchCmd::RefreshAll);
+        if let Some(device)=cw {
+            if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 124.0, hw, 36.0), if device.finding { "Stop Ring" } else { "Find Watch" }, device.finding, false, inp) {
+                return UiAction::Watch(WatchCmd::FindWatch(!device.finding));
+            }
+            if draw_btn(cv, p, Rect::new(c1.x + 28.0 + hw, c1.y + 124.0, hw, 36.0), "Refresh All", false, false, inp) {
+                return UiAction::Watch(WatchCmd::RefreshAll);
+            }
+        }else if busy{
+            if draw_btn(cv,p,Rect::new(c1.x + 18.0,c1.y + 124.0,c1.w-36.,36.),"View progress on Pulse",false,false,inp) {
+                self.go(Page::Pulse);
+                return UiAction::None;
+            }
         }
 
         // Left Bottom: Send Notification (10 Watch D3 Native App Icons)
@@ -2442,7 +2463,7 @@ fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, dang
     let rect=if pressed&&!p.still {r.inflate(-0.75)}else{r};
     let radius=r.h*0.5;
     cv.rounded(rect,radius,fill,255);
-    if primary && !p.solid && r.h>=40. {cv.edge_light(rect,106);}
+    if primary && !p.solid && r.h>=40. {cv.shoulder(rect,false);}
     if fill!=stroke {cv.ring(rect,radius,1.,stroke);}
     cv.text_clip(Font::Semibold,if r.h>=34.{14.}else{13.},rect,theme::legible(fg,&[fill]),label,true);
     inp.clicked && hov
@@ -2562,6 +2583,13 @@ pub fn render_audit_bmps() -> Result<(), String> {
         (Page::Pulse, StudioTab::Bg, "pulse"),
         (Page::Pulse, StudioTab::Bg, "idle"),
         (Page::Pulse, StudioTab::Bg, "error"),
+        (Page::Pulse, StudioTab::Bg, "radio"),
+        (Page::Pulse, StudioTab::Bg, "windows"),
+        (Page::Pulse, StudioTab::Bg, "request"),
+        (Page::Pulse, StudioTab::Bg, "no-prompt"),
+        (Page::Pulse, StudioTab::Bg, "no-device"),
+        (Page::Pulse, StudioTab::Bg, "timeout"),
+        (Page::Pulse, StudioTab::Bg, "pair-failed"),
         (Page::Pulse, StudioTab::Bg, "tools"),
         (Page::Device, StudioTab::Bg, "device"),
         (Page::Output, StudioTab::Bg, "output"),
@@ -2594,6 +2622,22 @@ pub fn render_audit_bmps() -> Result<(), String> {
                 mapping:Mapping::Source,threshold:100.,address:"/lights/pulse".into(),..Rule::example(1)});
         }
         if label=="idle" {snap=AppSnapshot::default();}
+        let stage=match label {
+            "radio"=>Some(LinkState::Connecting("Opening RFCOMM.".into())),
+            "windows"=>Some(LinkState::Pairing("Windows Bluetooth: awaiting pairing.".into())),
+            "request"|"no-prompt"=>Some(LinkState::Pairing("Windows connected. Confirm on Watch D3 within 60 seconds.".into())),
+            "timeout"=>Some(LinkState::Disconnected("Pair failed: Watch D3 did not confirm within 60 seconds. Windows pairing was kept.".into())),
+            "pair-failed"=>Some(LinkState::Disconnected("Windows pairing failed: Authentication failed (9).".into())),
+            "no-device"=>Some(LinkState::Disconnected("Windows pairing failed: No selected D3. Add it in Windows Bluetooth first.".into())),
+            _=>None,
+        };
+        if let Some(link)=stage {
+            snap=AppSnapshot::default();
+            snap.watch.link=link;
+            st.observe_connection(&snap.watch.link);
+            st.connection.help=label=="no-prompt";
+            st.settings.theme.background_opacity=20;
+        }
         if label=="error" || label=="device" || label=="tools" {
             snap=AppSnapshot::default();
             snap.watch.link=LinkState::Disconnected("Watch idle (BT auth mismatch (WSA 10013, example))".to_owned());
@@ -2901,6 +2945,32 @@ mod contact_entrypoint_tests {
         }));
         let release=InputState{down:false,pressed:false,clicked:true,..press};
         assert!(matches!(ui.render_and_update(&mut cv,&snap,release),UiAction::None));
+        Ok(())
+    }
+
+    #[test]
+    fn connecting_has_cancel_and_no_stale_retry_from_release() -> Result<(), String> {
+        let mut cv=Canvas::new()?;
+        let mut ui=UiState::new(Settings::default(),false);
+        let mut render=|ui:&mut UiState,link:LinkState,x:f32,y:f32,down:bool,clicked:bool|{
+            let snap=fixture_snapshot(link);
+            ui.sync(&snap);
+            cv.begin(980,700,1.,ui.settings.theme.palette()[0]);
+            ui.render_and_update(&mut cv,&snap,InputState{mx:x,my:y,pressed:down,down,clicked,wheel:0.,now:Instant::now()})
+        };
+        let pending=LinkState::Connecting("Opening Bluetooth".into());
+        let _=render(&mut ui,pending.clone(),-1.,-1.,false,false);
+        let _=render(&mut ui,pending.clone(),490.,465.,true,false);
+        assert!(matches!(render(&mut ui,LinkState::default(),490.,465.,false,true),UiAction::None));
+        let _=render(&mut ui,pending.clone(),-1.,-1.,false,false);
+        let _=render(&mut ui,pending.clone(),490.,465.,true,false);
+        assert!(matches!(render(&mut ui,pending.clone(),490.,465.,false,true),UiAction::Watch(WatchCmd::Disconnect)));
+        assert!(matches!(ui.on_key(Key::Escape,None),UiAction::None));
+        let _=render(&mut ui,LinkState::default(),-1.,-1.,false,false);
+        let _=render(&mut ui,pending,-1.,-1.,false,false);
+        ui.overlay=Overlay::Tools;
+        assert!(matches!(ui.on_key(Key::Escape,None),UiAction::None));
+        assert!(matches!(ui.on_key(Key::Escape,None),UiAction::Watch(WatchCmd::Disconnect)));
         Ok(())
     }
 

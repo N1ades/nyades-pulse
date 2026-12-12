@@ -1,7 +1,6 @@
-//! Static, low-contrast surface ink. Windows supplies the blurred light
-//! behind it; there is no painted wallpaper or captured desktop.
-//! Work is scanline based and independent of a tab's position and hue.
-use super::{Canvas, Rect};
+//! Draw just the material's ink. Windows.UI.Composition supplies the
+//! independent, hardware-composed light behind it. Nothing is captured.
+use super::{Canvas, Rect, blend_px};
 use crate::theme::{blend, is_dark};
 
 #[derive(Default)]
@@ -9,20 +8,33 @@ pub(super) struct Cache {
     dark: bool,
     tint: u32,
     alpha: u8,
+    aperture: Option<Rect>,
 }
 impl Canvas {
     pub fn backdrop(&mut self, bg: u32, panel: u32, tint: u32, opacity: u8, side: bool) {
         let dark = is_dark(bg);
-        let alpha = ((u32::from(opacity.clamp(20, 100)) * 255 + 50) / 100) << 24;
+        let alpha = ((u32::from(opacity.clamp(20, 100)) * 255 + 50) / 100) as u8;
         self.optics = Cache {
             dark,
             tint,
-            alpha: (alpha >> 24) as u8,
+            alpha,
+            aperture: None,
         };
-        self.pixels.fill(alpha | bg);
-        self.protect(Rect::new(13., 14., 951., 90.));
+        self.pixels.fill((u32::from(alpha) << 24) | bg);
+        // Keep the window controls stable without a boxed title bar.
+        if alpha < 185 {
+            let width = self.w as usize;
+            for (i, line) in self.pixels.chunks_exact_mut(width).enumerate() {
+                let t = ((i as f32 / self.scale - 103.) / 94.).clamp(0., 1.);
+                if t >= 1. {
+                    break;
+                }
+                let f = 1. - t * t * (3. - 2. * t);
+                let a = alpha + ((185 - alpha) as f32 * f).round() as u8;
+                line.fill((u32::from(a) << 24) | bg);
+            }
+        }
         if side {
-            // Reserve enough tint for label contrast even above a light backdrop.
             let (_, h) = self.logical_size();
             self.rounded(
                 Rect::new(16., 114., 254., h - 158.),
@@ -33,120 +45,166 @@ impl Canvas {
         }
     }
 
-    /// A feathered tint is only needed under type at low opacity. Keep open
-    /// parts of the window at the exact requested value. A single shared
-    /// scanline profile avoids re-running optical math per pixel.
+    /// Feather coverage around the text, not around the outline of a panel.
+    /// No solid rectangle or chromatic wallpaper behind an idle watch.
     pub fn protect(&mut self, r: Rect) {
-        let start = (self.optics.alpha as u32) << 24;
-        if self.optics.alpha >= 182 {
+        let a = self.optics.alpha;
+        if a >= 185 {
             return;
         }
         let sc = self.scale;
-        let outer = 68. * sc;
-        let x1 = r.x * sc;
-        let y1 = r.y * sc;
-        let x2 = (r.x + r.w) * sc;
-        let y2 = (r.y + r.h) * sc;
-        let x0 = (x1 - outer).floor().max(0.) as usize;
-        let y0 = (y1 - outer).floor().max(0.) as usize;
-        let xr = (x2 + outer).ceil().min(self.w as f32).max(0.) as usize;
-        let yb = (y2 + outer).ceil().min(self.h as f32).max(0.) as usize;
-        if xr <= x0 || yb <= y0 {
+        let cx = (r.x + r.w * 0.5) * sc;
+        let cy = (r.y + r.h * 0.5) * sc;
+        let rx = (r.w * 0.55).max(228.) * sc;
+        let ry = (r.h * 0.84).max(125.) * sc;
+        let top = (cy - ry * 1.93).floor().max(0.) as usize;
+        let end = (cy + ry * 1.93).ceil().min(self.h as f32) as usize;
+        let left = (cx - rx * 1.93).floor().max(0.) as usize;
+        let right = (cx + rx * 1.93).ceil().min(self.w as f32) as usize;
+        if left >= right || top >= end {
             return;
         }
-        let ramp = |u: f32| {
-            let f = (1. - u / outer).clamp(0., 1.);
-            (f * f * (3. - 2. * f) * 255.).round() as u32
-        };
-        let xs: Vec<u32> = (x0..xr)
-            .map(|x| ramp((x1 - x as f32).max(x as f32 - x2)))
+        let dx: Vec<f32> = (left..right)
+            .map(|x| ((x as f32 - cx) / rx).powi(2))
             .collect();
-        for y in y0..yb {
-            let fy = ramp((y1 - y as f32).max(y as f32 - y2));
-            if fy == 0 {
-                continue;
-            }
-            let base = y * self.w as usize + x0;
-            let k = (182 - u32::from(self.optics.alpha)) * fy;
-            for (px, x) in self.pixels[base..base + xr - x0].iter_mut().zip(&xs) {
-                let a = start + (((x * k + 32512) / 65025) << 24);
-                *px = (*px).max(a | (*px & 0xffffff));
+        let stride = self.w as usize;
+        let range = f32::from(185 - a);
+        let offset = u32::from(a);
+        for y in top..end {
+            let dy = ((y as f32 - cy) / ry).powi(2);
+            let start = y * stride;
+            for (pixel, &x) in self.pixels[start + left..start + right].iter_mut().zip(&dx) {
+                let f = ((3.65 - x - dy) / 2.65).clamp(0., 1.);
+                let alpha = offset + (range * f * f * (3. - 2. * f) + 0.5) as u32;
+                *pixel = (*pixel).max((alpha << 24) | (*pixel & 0xFFFFFF));
             }
         }
+    }
+
+    pub(crate) fn aperture(&self) -> Option<Rect> {
+        self.optics.aperture
     }
 
     pub fn toolbar(&mut self, r: Rect) {
         let dark = self.optics.dark;
-        let rad = r.h * 0.5;
         let mut shadow = r;
-        shadow.y += 2.;
+        shadow.y += 2.2;
         self.rect_layer(
             shadow.inflate(1.),
-            rad + 1.,
+            r.h * 0.5 + 1.,
             2.,
             0,
-            if dark { 20 } else { 10 },
+            if dark { 23 } else { 14 },
         );
-        let c = if dark { 0x343436 } else { 0xf9f9fb };
-        self.rounded(r, rad, c, if dark { 151 } else { 180 });
-        self.edge_light(r, if dark { 92 } else { 175 });
-    }
-
-    /// The reflection is a fractional line on the shoulder facing the light,
-    /// not two thick contrasting outlines. Nothing underneath gets sampled.
-    pub fn edge_light(&mut self, r: Rect, strength: u8) {
-        let rad = r.h * 0.5;
-        let sc = self.scale;
-        let top = r.y * sc;
-        let left = r.x * sc;
-        let right = (r.x + r.w) * sc;
-        let stride = self.w as usize;
-        let steps = (rad * sc).ceil().max(1.) as usize;
-        for i in 0..steps {
-            let sy = top.floor() as i32 + i as i32;
-            if sy < 0 || sy >= self.h as i32 {
-                continue;
-            }
-            let radius = rad * sc;
-            let dy = radius - (sy as f32 + 0.5 - top);
-            let inset = radius - (radius * radius - dy * dy).max(0.).sqrt();
-            let dist = (i as f32 / steps as f32).clamp(0., 1.);
-            let weight = (1. - dist) * (1. - dist) * strength as f32;
-            let a = (left + inset).round().clamp(0., self.w as f32) as usize;
-            let b = (right - inset).round().clamp(0., self.w as f32) as usize;
-            if b <= a {
-                continue;
-            }
-            let row = (sy as usize) * stride;
-            if i == 0 {
-                for (j, px) in self.pixels[row + a..row + b].iter_mut().enumerate() {
-                    let t = j as f32 / (b - a) as f32;
-                    *px = super::blend_px(*px, 0xffffff, (weight * (0.95 - 0.64 * t)) as u8);
-                }
-            } else {
-                let Some(px) = self.pixels.get_mut(row + a) else {
-                    continue;
-                };
-                *px = super::blend_px(*px, 0xffffff, weight as u8);
-                if let Some(px) = self.pixels.get_mut(row + b - 1) {
-                    *px = super::blend_px(*px, 0xffffff, (weight * 0.45) as u8);
-                }
-            }
-        }
+        self.rounded(
+            r,
+            r.h * 0.5,
+            if dark { 0x292a2e } else { 0xf6f7fa },
+            if dark { 91 } else { 124 },
+        );
+        self.shoulder(r, false);
     }
 
     pub fn lens(&mut self, r: Rect, nav: bool) {
         let dark = self.optics.dark;
         let ink = if dark { 0xffffff } else { 0x101018 };
-        let tint = blend(ink, self.optics.tint, if nav { 0.10 } else { 0.46 });
+        if !nav {
+            self.rounded(
+                r,
+                r.h * 0.5,
+                blend(ink, self.optics.tint, 0.46),
+                if dark { 35 } else { 22 },
+            );
+            return;
+        }
+        // Physical geometry follows the same selection as the ink. A stronger
+        // host sample is clipped to this exact capsule by the compositor.
+        if self.optics.alpha < 255 {
+            let s = self.scale;
+            self.optics.aperture = Some(Rect::new(r.x * s, r.y * s, r.w * s, r.h * s));
+        }
         self.rounded(
             r,
             r.h * 0.5,
-            tint,
-            if dark { if nav { 43 } else { 35 } } else { 22 },
+            blend(ink, self.optics.tint, 0.12),
+            if dark { 36 } else { 27 },
         );
-        if nav {
-            self.edge_light(r, if dark { 110 } else { 185 });
+        self.shoulder(r, true);
+    }
+    /// Capsule signed distance and surface normal, in logical units. Two
+    /// asymmetric highlights roll around the ends; neither crosses the labels.
+    pub(crate) fn shoulder(&mut self, r: Rect, selected: bool) {
+        let s = self.scale;
+        let radius = r.h * 0.5;
+        let mid = r.y + radius;
+        let left = r.x + radius;
+        let right = r.x + r.w - radius;
+        let dark = self.optics.dark;
+        let stride = self.w as usize;
+        let y0 = (r.y * s).floor().max(0.) as usize;
+        let y1 = ((r.y + r.h) * s).ceil().min(self.h as f32) as usize;
+        let x0 = (r.x * s).floor().max(0.) as usize;
+        let x1 = ((r.x + r.w) * s).ceil().min(self.w as f32) as usize;
+        let polished = if selected { 1. } else { 0.70 };
+        let edge = if selected { 3.9 } else { 2.6 };
+        for y in y0..y1 {
+            let dy = (y as f32 + 0.5) / s - mid;
+            for x in x0..x1 {
+                let xx = (x as f32 + 0.5) / s;
+                let dx = xx - xx.clamp(left, right);
+                if dx == 0. && dy.abs() < radius - edge {
+                    continue;
+                }
+                let dist = (dx * dx + dy * dy).sqrt();
+                let d = radius - dist;
+                if d < -0.3 || d >= edge {
+                    continue;
+                }
+                let n = (-0.73 * dx - 0.69 * dy) / dist.max(1.);
+                let axis = ((xx - r.x) / r.w).clamp(0., 1.);
+                let key = n.max(0.) * (1. - axis * 0.68);
+                let fill = (-n).max(0.) * (0.14 + axis * 0.68);
+                let face = (1. - (d - 0.58).abs() / 0.95).max(0.);
+                let rim = (1. - (d - 2.).abs() / 2.).max(0.);
+                let light = (key + fill) * polished;
+                let px = &mut self.pixels[y * stride + x];
+                let shadow = (1. - light) * if dark { 55. } else { 99. };
+                *px = blend_px(*px, 0, (shadow * face) as u8);
+                let peak = if dark { 196. } else { 242. };
+                let gain = (peak * face + 47. * rim * rim) * light;
+                *px = blend_px(*px, 0xffffff, gain.min(230.) as u8);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lens_tracks_selection_in_physical_pixels_and_solid_frames_drop_it() -> Result<(), String> {
+        let mut c = Canvas::new()?;
+        for s in [1., 1.25, 1.5] {
+            let w = (980. * s) as u32;
+            let h = (700. * s) as u32;
+            c.begin(w, h, s, 0x141416);
+            c.backdrop(0x141416, 0x202023, 0x69dbda, 20, false);
+            c.protect(Rect::new(170., 350., 640., 187.));
+            let pixel =
+                |x: f32, y: f32| c.pixels[((y * s) as usize * w as usize) + (x * s) as usize] >> 24;
+            assert_eq!(pixel(42., 680.), 51);
+            assert!(pixel(176., 411.) >= 182);
+            assert!(pixel(810., 411.) >= 182);
+            assert_eq!(pixel(420., 22.), 185);
+            let tab = Rect::new(374., 20., 112., 40.);
+            c.lens(tab, true);
+            assert_eq!(
+                c.aperture(),
+                Some(Rect::new(374. * s, 20. * s, 112. * s, 40. * s))
+            );
+            c.begin(w, h, s, 0x141416);
+            assert_eq!(c.aperture(), None);
+        }
+        Ok(())
     }
 }

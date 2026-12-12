@@ -1,0 +1,223 @@
+//! Only the transport knows when a request has actually left the PC.
+//! An OS pairing ceremony and an app confirmation are different actions.
+use super::*;
+use crate::watch::WatchPrompt;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum Phase {
+    #[default]
+    Idle,
+    Opening,
+    Windows,
+    Confirmation,
+    Timeout,
+    RadioError,
+    PairRequired,
+    WindowsError,
+    Missing,
+    Connected,
+}
+
+impl Phase {
+    fn from(link: &LinkState) -> Self {
+        if let LinkState::Disconnected(reason) = link
+            && (reason.contains("No selected D3.")
+                || reason
+                    .to_ascii_lowercase()
+                    .contains("in windows bluetooth first.")
+                || reason.contains("the selected D3 is unavailable.")
+                || reason.contains("No paired Huawei Watch found."))
+        {
+            return Self::Missing;
+        }
+        match link.prompt() {
+            Some(WatchPrompt::AwaitConfirmation) => Self::Confirmation,
+            Some(WatchPrompt::AwaitWindowsPair) => Self::Windows,
+            Some(WatchPrompt::ConfirmationTimeout) => Self::Timeout,
+            Some(WatchPrompt::TransportFailed) => Self::RadioError,
+            Some(WatchPrompt::PairRequired) => Self::PairRequired,
+            Some(WatchPrompt::WindowsPairFailed) => Self::WindowsError,
+            None => match link {
+                LinkState::Connecting(_) | LinkState::Pairing(_) => Self::Opening,
+                LinkState::Connected(_) => Self::Connected,
+                LinkState::Disconnected(_) => Self::Idle,
+            },
+        }
+    }
+    pub(super) fn busy(self) -> bool {
+        matches!(self, Self::Opening | Self::Windows | Self::Confirmation)
+    }
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Missing => "Add your D3 in Windows",
+            Self::Idle => "Watch D3 is offline",
+            Self::Opening => "Connecting to Watch D3",
+            Self::Windows => "Pairing with Windows",
+            Self::Confirmation => "Confirm on Watch D3",
+            Self::Timeout => "No reply from Watch D3",
+            Self::RadioError => "Couldn’t reach Watch D3",
+            Self::PairRequired => "Pair Watch D3 with Pulse",
+            Self::WindowsError => "Windows couldn’t pair",
+            Self::Connected => "Watch D3 connected",
+        }
+    }
+    pub(super) fn tip(self) -> &'static str {
+        match self {
+            Self::Missing => {
+                "Choose Add device, then Bluetooth and Watch D3. Return here when paired."
+            }
+            Self::Idle => "Keep your watch nearby with Bluetooth on.",
+            Self::Opening => "Checking the connection. No action needed yet.",
+            Self::Windows => {
+                "Check Windows for a Bluetooth prompt. Pulse hasn’t sent a watch request yet."
+            }
+            Self::Confirmation => {
+                "Pulse sent a request. Unlock your D3 and tap the checkmark within 60 seconds."
+            }
+            Self::Timeout => {
+                "No reply in 60 seconds. Pulse kept your Windows pairing. Unlock your D3 and retry."
+            }
+            Self::RadioError => {
+                "Check that Bluetooth is on and bring your watch closer. Then reconnect."
+            }
+            Self::PairRequired => {
+                "Unlock your watch, then choose Pair watch to allow Pulse to connect."
+            }
+            Self::WindowsError => {
+                "No Pulse request was sent. Unlock the D3 and check Bluetooth on both devices."
+            }
+            Self::Connected => "Pulse receives watch data over Bluetooth.",
+        }
+    }
+    pub(super) fn primary(self) -> &'static str {
+        match self {
+            Self::Windows | Self::Opening | Self::Confirmation => "Cancel",
+            Self::Missing => "Open Bluetooth",
+            Self::Timeout => "Retry confirmation",
+            Self::RadioError => "Reconnect",
+            Self::PairRequired => "Pair watch",
+            Self::WindowsError => "Pair watch",
+            Self::Idle | Self::Connected => "Connect watch",
+        }
+    }
+    pub(super) fn pairs(self) -> bool {
+        matches!(
+            self,
+            Self::PairRequired | Self::WindowsError | Self::Timeout
+        )
+    }
+    pub(super) fn help(self) -> &'static str {
+        match self {
+            Self::Windows => {
+                "If Windows shows nothing, cancel, check Bluetooth on your PC and D3, then retry pairing."
+            }
+            Self::Confirmation => {
+                "Wake your D3. If nothing appears, cancel and choose Tools > Watch connection > Pair watch."
+            }
+            _ => {
+                "Pulse is still connecting. If it stalls, cancel, wake the D3 and try connecting again."
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Flow {
+    pub(super) phase: Phase,
+    pub(super) help: bool,
+    pub(super) cancelling: bool,
+}
+impl Flow {
+    pub(super) fn observe(&mut self, link: &LinkState) -> bool {
+        let next = Phase::from(link);
+        if self.phase == next {
+            return false;
+        }
+        self.phase = next;
+        self.help = false;
+        self.cancelling &= next.busy();
+        true
+    }
+    pub(super) fn cancel(&mut self) -> UiAction {
+        if self.cancelling || !self.phase.busy() {
+            return UiAction::None;
+        }
+        self.cancelling = true;
+        self.help = false;
+        UiAction::Watch(WatchCmd::Disconnect)
+    }
+    pub(super) fn primary(&mut self) -> UiAction {
+        if self.phase.busy() {
+            self.cancel()
+        } else if self.phase == Phase::Missing {
+            UiAction::OpenBluetooth
+        } else if self.phase.pairs() {
+            UiAction::Watch(WatchCmd::PairWatch)
+        } else {
+            UiAction::Watch(WatchCmd::Connect)
+        }
+    }
+}
+
+impl UiState {
+    pub(super) fn observe_connection(&mut self, link: &LinkState) {
+        if self.connection.observe(link)
+            && matches!(self.page, Page::Pulse | Page::Device | Page::Alerts)
+            && self.overlay == Overlay::None
+            && self.active_edit.is_none()
+        {
+            // In particular, a press on Cancel must never become a retry if
+            // the device times out before mouse-up or a key is dispatched.
+            self.focus.cancel();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unavailable_watch_points_to_windows_instead_of_pairing_in_a_loop() {
+        let mut f = Flow::default();
+        for message in [
+            "Windows pairing failed: no Watch D3. Add it in Windows Bluetooth first.",
+            "Windows pairing failed: No selected D3. Add it in Windows Bluetooth first.",
+            "No paired Huawei Watch found. Pair Watch D3 in Windows first.",
+            "Windows pairing failed: add Watch D3 in Windows Bluetooth first.",
+        ] {
+            f.observe(&LinkState::Disconnected(message.into()));
+            assert!(matches!(f.primary(), UiAction::OpenBluetooth));
+            assert!(f.phase.tip().contains("Add device"));
+        }
+    }
+    #[test]
+    fn only_a_sent_request_asks_for_the_checkmark_and_its_retry_is_explicit() {
+        use Phase::*;
+        let mut f = Flow::default();
+        for (link,phase) in [
+            (LinkState::Connecting("Opening RFCOMM.".into()),Opening),
+            (LinkState::Pairing("Checking saved session.".into()),Opening),
+            (LinkState::Pairing("Windows Bluetooth: awaiting pairing.".into()),Windows),
+            (LinkState::Pairing("Windows connected. Confirm on Watch D3 within 60 seconds.".into()),Confirmation),
+            (LinkState::Disconnected("Pair failed: Watch D3 did not confirm within 60 seconds. Windows pairing was kept.".into()),Timeout),
+            (LinkState::Disconnected("Pair failed: Windows pairing failed: authentication failed (9).".into()),WindowsError),
+            (LinkState::Disconnected("Watch idle (RFCOMM connect failed (WSA 10051))".into()),RadioError),
+            (LinkState::Disconnected("Watch idle (Pair watch to authorize Pulse on your D3.)".into()),PairRequired),
+            (LinkState::Disconnected("Cancelled.".into()),Idle)
+        ] {
+            f.observe(&link);
+            assert_eq!(f.phase,phase);
+            assert_eq!(phase.tip().contains("checkmark"),phase==Confirmation);
+            assert!(!phase.tip().contains("WSA"));
+            if phase.busy(){
+                assert!(matches!(f.primary(),UiAction::Watch(WatchCmd::Disconnect)));
+                assert!(matches!(f.primary(),UiAction::None));
+                f.observe(&LinkState::default());
+            }else if matches!(phase,PairRequired|Timeout|WindowsError){
+                assert!(matches!(f.primary(),UiAction::Watch(WatchCmd::PairWatch)));
+            }else{
+                assert!(matches!(f.primary(),UiAction::Watch(WatchCmd::Connect)));
+            }
+        }
+    }
+}

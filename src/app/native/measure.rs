@@ -28,14 +28,11 @@ fn desktop_material_accepts_the_native_contract_or_is_fully_opaque() -> Result<(
     let s = Surface::new(220, 108, &WorkArea::default(), true)?;
     assert_eq!(unsafe { GetWindowLongW(s.hwnd, -20) } & 0x80000, 0);
     println!("material={}", s.layered);
-    if s.layered {
-        let mut mode = 0;
-        assert_eq!(
-            unsafe { DwmGetWindowAttribute(s.hwnd, 38, &mut mode, 4) },
-            0
-        );
-        assert_eq!(mode, 3);
-    }
+    assert_eq!(s.layered, s.scene.is_some());
+    assert_eq!(
+        unsafe { GetWindowLongW(s.hwnd, -20) } as u32 & NO_REDIRECTION != 0,
+        s.layered
+    );
     let mut dib = Dib::new(1, 1)?;
     dib.write(&[0x44ff7744], false)?;
     assert_eq!(dib.pixels()[0], 0xffff7744);
@@ -136,7 +133,11 @@ fn desktop_bench() -> Result<(), String> {
         wheel: 0.,
         now: Instant::now(),
     };
-    let _ = writeln!(out, "Acrylic requested and accepted = {}", s.layered);
+    let _ = writeln!(
+        out,
+        "Native host brush + DXGI swapchain accepted = {}",
+        s.layered
+    );
     let mut frame = |s: &mut Surface,
                      ui: &mut UiState,
                      mut input: InputState,
@@ -194,8 +195,17 @@ fn desktop_bench() -> Result<(), String> {
         warmed.len()
     );
     summary("idle_work", &mut warmed, &mut out);
-    for mode in ["hover", "Pulse-Touch", "hue", "opaque-Pulse-Touch"] {
+    for mode in [
+        "hover",
+        "Pulse-Touch",
+        "hue",
+        "clear-Pulse-Touch",
+        "opaque-Pulse-Touch",
+    ] {
         let mut timings = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        if mode.starts_with("clear") {
+            ui.settings.theme.background_opacity = 20;
+        }
         if mode.starts_with("opaque") {
             ui.settings.theme.reduce_transparency = true;
         }

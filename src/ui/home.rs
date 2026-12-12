@@ -23,9 +23,25 @@ fn text_action(cv: &mut Canvas, p: Paint, r: Rect, label: &str, inp: InputState)
     cv.text_clip(Font::Semibold, 14., r, ink, label, true);
     over && inp.clicked
 }
-fn status_is_auth(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    text.contains("auth mismatch") || text.contains("pair failed") || text.contains("not paired")
+fn is_watch_status(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "no paired huawei",
+        "watch idle",
+        "pair failed",
+        "windows pairing",
+        "bt auth",
+        "rfcomm",
+        "wsa ",
+        "connecting to",
+        "watch d3 did not",
+        "pair watch to",
+        "waiting for paired",
+        "windows connected.",
+        "bluetooth:",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
 }
 
 // A compact illustration made of the actual watch's recognisable elements:
@@ -89,10 +105,8 @@ impl UiState {
         // Transport error strings belong in Watch connection. Don't hide
         // live feedback on other pages or messages the user explicitly triggered.
         if self.page == Page::Pulse
-            && matches!(snap.watch.link, LinkState::Disconnected(_))
-            && (status_is_auth(msg)
-                || msg.starts_with("Watch idle")
-                || msg == snap.watch.link.status_text())
+            && snap.watch.link.connected().is_none()
+            && (is_watch_status(msg) || msg == snap.watch.link.status_text())
         {
             return None;
         }
@@ -247,55 +261,91 @@ impl UiState {
             if snap.hr.live && snap.watch.link.connected().is_some() && snap.hr.bpm > 0 {
                 cv.protect(Rect::new(57., 124., 853., 472.));
             } else {
-                cv.protect(Rect::new(mid - 184., 349., 368., 145.));
+                let half = if self.connection.phase.busy()
+                    || self.connection.phase != connection::Phase::Idle
+                {
+                    320.
+                } else {
+                    184.
+                };
+                cv.protect(Rect::new(
+                    mid - half,
+                    350.,
+                    half * 2.,
+                    if self.connection.help {
+                        228.
+                    } else if self.connection.phase != connection::Phase::Idle {
+                        187.
+                    } else {
+                        124.
+                    },
+                ));
             }
         }
         let dark = theme::is_dark(p.bg);
         let title = if dark { 0xffffff } else { 0x161618 };
         let detail = if dark { 0xe0e0e5 } else { 0x303036 };
         if snap.watch.link.connected().is_none() {
-            let checking = status_is_auth(snap.watch.link.status_text());
-            let (headline, note, cta) = match &snap.watch.link {
-                LinkState::Connecting(_) => {
-                    ("Connecting to Watch D3", "Keep your watch nearby.", None)
-                }
-                LinkState::Pairing(_) => (
-                    "Pairing Watch D3",
-                    "Check your watch for a pairing request.",
-                    None,
-                ),
-                _ if checking => (
-                    "Watch D3 is offline",
-                    "Bluetooth couldn’t verify the watch.",
-                    Some("Check connection"),
-                ),
-                _ => (
-                    "Watch D3 is offline",
-                    "Keep your watch nearby with Bluetooth on.",
-                    Some("Connect watch"),
-                ),
-            };
+            let phase = self.connection.phase;
             watch_mark(cv, p, mid, 264.);
-            center(cv, Font::Semibold, 32., 357., title, headline);
-            center(cv, Font::Regular, 16., 406., detail, note);
-            if let Some(label) = cta
-                && draw_btn(
+            if self.connection.cancelling {
+                center(cv, Font::Semibold, 32., 357., title, "Cancelling…");
+                center(
+                    cv,
+                    Font::Regular,
+                    16.,
+                    406.,
+                    detail,
+                    "Pulse is stopping this attempt. Your saved pairing won’t be removed.",
+                );
+                return UiAction::None;
+            }
+            center(cv, Font::Semibold, 32., 357., title, phase.title());
+            center(cv, Font::Regular, 16., 406., detail, phase.tip());
+            if draw_btn(
+                cv,
+                p,
+                Rect::new(mid - 100., 446., 200., 46.),
+                phase.primary(),
+                true,
+                false,
+                inp,
+            ) {
+                return self.connection.primary();
+            }
+            if phase.busy() {
+                let label = if self.connection.help {
+                    "Hide help"
+                } else {
+                    "No prompt on your watch?"
+                };
+                if text_action(cv, p, Rect::new(mid - 126., 499., 252., 37.), label, inp) {
+                    self.connection.help = !self.connection.help;
+                }
+                if self.connection.help {
+                    center(cv, Font::Regular, 15., 551., detail, phase.help());
+                }
+            } else if phase == connection::Phase::Missing {
+                if text_action(
                     cv,
                     p,
-                    Rect::new(mid - 100., 446., 200., 46.),
-                    label,
-                    true,
-                    false,
+                    Rect::new(mid - 111., 499., 222., 37.),
+                    "I added my watch",
+                    inp,
+                ) {
+                    return UiAction::Watch(WatchCmd::Connect);
+                }
+            } else if phase != connection::Phase::Idle
+                && text_action(
+                    cv,
+                    p,
+                    Rect::new(mid - 114., 499., 228., 37.),
+                    "Connection details",
                     inp,
                 )
             {
-                if checking {
-                    self.go(Page::Device);
-                } else {
-                    return UiAction::Watch(WatchCmd::Connect);
-                }
+                self.go(Page::Device);
             }
-            // Nothing is sent here, and touch→OSC can be configured offline.
             return UiAction::None;
         }
         let Some(cw) = snap.watch.link.connected() else {
@@ -461,28 +511,26 @@ impl UiState {
         let y = w.y + 35.;
         let cw = snap.watch.link.connected();
         let reason = snap.watch.link.status_text();
-        let busy = matches!(
-            &snap.watch.link,
-            LinkState::Connecting(_) | LinkState::Pairing(_)
+        let phase = self.connection.phase;
+        cv.text(
+            Font::Semibold,
+            27.,
+            x,
+            y,
+            p.fg,
+            if self.connection.cancelling {
+                "Cancelling…"
+            } else {
+                phase.title()
+            },
         );
-        let auth = status_is_auth(reason);
-        let heading = if busy {
-            "Connecting to Watch D3"
-        } else if cw.is_some() {
-            "Watch D3 connected"
+        let help = if self.connection.cancelling {
+            "Your saved pairing won’t be removed."
         } else {
-            "Watch D3 offline"
-        };
-        cv.text(Font::Semibold, 27., x, y, p.fg, heading);
-        let help = if auth {
-            "Check that Windows and your D3 are paired over Bluetooth, then try reconnecting."
-        } else if cw.is_some() {
-            "Pulse receives watch data over Bluetooth."
-        } else {
-            "Keep your D3 nearby. To set up a new connection, choose Pair watch."
+            phase.tip()
         };
         cv.text(Font::Regular, 16., x, y + 53., p.muted, help);
-        if !busy {
+        if !self.connection.cancelling {
             if let Some(device) = cw {
                 for (i, (label, action)) in [
                     ("Reconnect", UiAction::Watch(WatchCmd::Connect)),
@@ -517,23 +565,55 @@ impl UiState {
                 if draw_btn(
                     cv,
                     p,
-                    Rect::new(x, y + 99., 185., 43.),
-                    "Connect watch",
+                    Rect::new(x, y + 99., 203., 43.),
+                    phase.primary(),
                     true,
                     false,
                     inp,
                 ) {
-                    return UiAction::Watch(WatchCmd::Connect);
+                    if !phase.busy() {
+                        self.go(Page::Pulse);
+                    }
+                    return self.connection.primary();
                 }
-                if draw_btn(
-                    cv,
-                    p,
-                    Rect::new(x + 197., y + 99., 170., 43.),
-                    "Pair watch",
-                    false,
-                    false,
-                    inp,
-                ) {
+                if phase.busy() {
+                    if draw_btn(
+                        cv,
+                        p,
+                        Rect::new(x + 219., y + 99., 239., 43.),
+                        "No prompt on your watch?",
+                        false,
+                        false,
+                        inp,
+                    ) {
+                        self.connection.help = true;
+                        self.go(Page::Pulse);
+                    }
+                } else if phase == connection::Phase::Missing {
+                    if draw_btn(
+                        cv,
+                        p,
+                        Rect::new(x + 219., y + 99., 176., 43.),
+                        "I added my watch",
+                        false,
+                        false,
+                        inp,
+                    ) {
+                        self.go(Page::Pulse);
+                        return UiAction::Watch(WatchCmd::Connect);
+                    }
+                } else if !phase.pairs()
+                    && draw_btn(
+                        cv,
+                        p,
+                        Rect::new(x + 219., y + 99., 176., 43.),
+                        "Pair watch",
+                        false,
+                        false,
+                        inp,
+                    )
+                {
+                    self.go(Page::Pulse);
                     return UiAction::Watch(WatchCmd::PairWatch);
                 }
             }

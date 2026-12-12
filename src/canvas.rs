@@ -103,6 +103,7 @@ impl Canvas {
     }
 
     pub fn begin(&mut self, w: u32, h: u32, scale: f32, bg: u32) {
+        self.optics=Default::default();
         self.w = w.max(1);
         self.h = h.max(1);
         let sc = scale.clamp(0.5, 3.0);
