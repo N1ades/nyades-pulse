@@ -6,6 +6,7 @@ mod focus;
 mod liquid;
 mod home;
 mod connection;
+mod account;
 mod touch;
 mod rules_view;
 use crate::canvas::{Canvas, Font, Rect};
@@ -74,7 +75,7 @@ pub enum EditField {
 
 impl EditField {
     fn strict(self)->bool {
-        matches!(self,Self::ContactAddress(_)|Self::ContactPort|Self::ContactCooldown
+        matches!(self,Self::AccountId|Self::ContactAddress(_)|Self::ContactPort|Self::ContactCooldown
             |Self::ContactThreshold|Self::ContactHold|Self::OscDest|Self::CustomHex|Self::ClockHex
             |Self::RuleAddress|Self::RulePort|Self::RuleCooldown|Self::RuleThreshold|Self::RuleLiteral)
     }
@@ -474,14 +475,13 @@ impl UiState {
             EditField::ContactPort | EditField::ContactCooldown | EditField::ContactThreshold => ch.is_ascii_digit(),
             EditField::ContactAddress(_) => ch.is_ascii(),
             EditField::AlarmTime => ch.is_ascii_digit() || ch == ':',
-            EditField::AccountId => ch.is_ascii_digit(),
             _ => true,
         };
         let max_len = match field {
             EditField::CustomHex | EditField::ClockHex => 7,
             EditField::AlarmTime => 5,
             EditField::AlarmLabel | EditField::ScreenName => 24,
-            EditField::AccountId | EditField::StudioText => 32,
+            EditField::StudioText => 32,
             EditField::NotifTitle | EditField::WeatherCity => 40,
             EditField::OscDest => 48,
             EditField::ContactPort | EditField::ContactCooldown => 5,
@@ -512,6 +512,9 @@ impl UiState {
                 } else if self.overlay != Overlay::None {
                     self.focus.cancel();
                     self.overlay = Overlay::None;
+                } else if self.confirm.as_ref().is_some_and(|(key,_)|key==account::CLEAR){
+                    self.confirm=None;
+                    self.focus.cancel();
                 } else if self.connection.phase.busy() && matches!(self.page,Page::Pulse|Page::Device|Page::Alerts) {
                     return self.connection.cancel();
                 } else {
@@ -591,6 +594,8 @@ impl UiState {
         let val=value.trim();
         if field.strict() && value.len()>140 {return Some("Use at most 140 characters.");}
         match field {
+            EditField::AccountId if !val.is_empty() && (!(6..=32).contains(&val.len()) || !val.bytes().all(|b|b.is_ascii_digit()))=>
+                Some("Use 6 to 32 digits for the Huawei ID. Esc cancels."),
             EditField::CustomHex|EditField::ClockHex=>{
                 let code=val.strip_prefix('#').unwrap_or(val);
                 if code.len()==6 && code.as_bytes().iter().all(u8::is_ascii_hexdigit){None}
@@ -675,7 +680,7 @@ impl UiState {
             EditField::WeatherCity if !val.trim().is_empty() => val.trim().clone_into(&mut self.settings.watch.weather_city),
             EditField::AlarmTime => self.alarm_time = val,
             EditField::AlarmLabel => self.alarm_label = val,
-            EditField::AccountId => self.account_draft = val,
+            EditField::AccountId => val.trim().clone_into(&mut self.account_draft),
             EditField::CustomHex => {
                 if let Overlay::ColorPicker(slot) = self.overlay
                     && let Ok(c) = u32::from_str_radix(val.trim().trim_start_matches('#'), 16)
@@ -2288,27 +2293,8 @@ impl UiState {
         }
 
         self.draw_audio(cv,p,Rect::new(w.x,w.y+top_h+14.0,w.w,94.0),inp,cw.is_some());
-        // Bottom Full-Width Strip: Security & Account ID
-        let c3 = Rect::new(w.x, w.y + top_h + 122.0, w.w, 130.0);
-        cv.surface(c3, p.panel, p.line);
-        let shdr = if snap.watch.account_linked { format!("SECURITY · Account {}", snap.watch.account_hint) } else { "SECURITY · No Huawei Account ID".into() };
-        cv.text(Font::Semibold, 12.0, c3.x + 18.0, c3.y + 14.0, p.muted, &shdr);
-        let ad = self.account_draft.clone();
-        self.input(cv, p, EditField::AccountId, Rect::new(c3.x + 18.0, c3.y + 42.0, c3.w - 314.0, 36.0), &ad, "Huawei numeric Account ID (local only)", inp);
-        if draw_btn(cv, p, Rect::new(c3.x + c3.w - 286.0, c3.y + 42.0, 100.0, 36.0), "Save ID", false, false, inp) {
-            self.commit_edit();
-            let id = std::mem::take(&mut self.account_draft);
-            return UiAction::Watch(WatchCmd::SaveAccountId(id));
-        }
-        let fk = "forget_tok";
-        if draw_btn(cv, p, Rect::new(c3.x + c3.w - 176.0, c3.y + 42.0, 158.0, 36.0), if self.armed(fk, inp.now) { "Confirm Forget?" } else { "Forget Pairing" }, false, true, inp)
-            && self.arm(fk, "Click Forget Pairing again within 4s to clear token.", inp.now)
-        {
-            return UiAction::Watch(WatchCmd::ForgetSession);
-        }
-        cv.text_clip(Font::Regular, 12.0, Rect::new(c3.x + 18.0, c3.y + 92.0, c3.w - 36.0, 22.0), p.muted, "Saved locally in %LOCALAPPDATA%\\NyadesPulse · Account-reset prompts (1A/06) blocked.", false);
-
-        UiAction::None
+        let account=Rect::new(w.x,w.y+top_h+122.,w.w,130.);
+        self.account_panel(cv,p,account,snap.watch.account_linked,inp)
     }
 
     // -----------------------------------------------------------------------
@@ -2383,6 +2369,9 @@ impl UiState {
         cv.rounded(r,10.,p.bg,255);
         cv.ring(r,10.,if active{1.6}else{1.},if invalid{p.err}else if active{p.accent}else if hov{p.edge}else{p.line});
         let mut text=if active { self.edit_buf.clone() } else if val.is_empty(){placeholder.to_owned()}else{val.to_owned()};
+        if field==EditField::AccountId && (active||!val.is_empty()){
+            text="\u{2022}".repeat(text.chars().count());
+        }
         let mut fg=if active || !val.is_empty(){p.fg}else{p.muted};
         if active && self.focus.selected{
             cv.rounded(r.inflate(-4.),6.,p.accent,50);

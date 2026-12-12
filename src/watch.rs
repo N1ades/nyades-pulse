@@ -2,6 +2,8 @@
 //! Uses discriminated unions (`LinkState`, `WearState`, `TransferState`, `WatchCmd`),
 //! verifies `7F == RESULT_OK` on every command, and logs non-secret wire traces to `watch.log`.
 
+mod account;
+use account::{AccountEdit,format_account_hint,persist_account_id};
 use crate::config::{self, WatchFlags};
 use crate::crypto::{self, aes_cbc_decrypt, aes_gcm_decrypt, aes_gcm_encrypt, hkdf_sha256, hmac_sha256, sha256};
 use crate::proto::{
@@ -220,6 +222,7 @@ pub enum WatchCmd {
     InstallApp(String),
     DeleteApp(String),
     SaveAccountId(String),
+    ClearAccountId,
     ForgetSession,
 }
 
@@ -388,31 +391,6 @@ fn load_account_id() -> String {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_default()
-}
-
-fn save_account_id(id: &str) -> Result<(), String> {
-    let clean = id.trim();
-    let dir = config::data_dir()?;
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let p = dir.join("huawei_account.txt");
-    if clean.is_empty() {
-        let _ = fs::remove_file(p);
-        return Ok(());
-    }
-    if !clean.bytes().all(|b| b.is_ascii_digit()) || clean.len() < 6 {
-        return Err("Huawei Account ID must be numeric (6+ digits)".into());
-    }
-    fs::write(p, clean).map_err(|e| e.to_string())
-}
-
-fn format_account_hint(id: &str) -> (bool, String) {
-    if id.len() >= 6 {
-        let head = id.get(..3).unwrap_or("");
-        let tail = id.get(id.len() - 2..).unwrap_or("");
-        (true, format!("{head}…{tail} ({}d)", id.len()))
-    } else {
-        (false, "Not set".into())
-    }
 }
 
 fn log_wire(msg: &str) {
@@ -2240,17 +2218,20 @@ fn worker_loop(
                         }
                     }
                 }
-                WatchCmd::SaveAccountId(id) => match save_account_id(&id) {
-                    Ok(()) => {
-                        let a = load_account_id();
-                        let (ok, hint) = format_account_hint(&a);
-                        ctx.snap.account_linked = ok;
-                        ctx.snap.account_hint = hint;
-                        ctx.push();
-                        ctx.notice("Huawei account ID saved locally.");
+                WatchCmd::SaveAccountId(_) | WatchCmd::ClearAccountId => {
+                    let edit=if let WatchCmd::SaveAccountId(ref id)=cmd {
+                        AccountEdit::Save(id)
+                    }else{AccountEdit::Clear};
+                    match config::data_dir().and_then(|dir|persist_account_id(&dir,edit)) {
+                        Ok(saved)=>{
+                            ctx.snap.account_linked=saved;
+                            ctx.snap.account_hint=if saved{"Saved"}else{"Not set"}.to_owned();
+                            ctx.push();
+                            ctx.notice(if saved{"Huawei ID saved on this PC."}else{"Huawei ID cleared from this PC."});
+                        }
+                        Err(e)=>ctx.notice(e),
                     }
-                    Err(e) => ctx.notice(e),
-                },
+                }
                 WatchCmd::ForgetSession => {
                     if let Some(s) = active.take() { s.rfcomm.close_now(); }
                     store.tokens.clear();
