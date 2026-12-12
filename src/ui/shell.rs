@@ -413,9 +413,7 @@ impl UiState {
             cv.glass[18] = if p.solid {1.}else{0.};
             cv.rg_blocked = self.overlay != Overlay::None;
             cv.rg_down = inp.down && !cv.rg_blocked;
-            cv.glass[22] = if page == Page::Contacts {
-                touch::ROW_TOP + self.touch_zone as f32 * touch::ROW_STEP
-            } else if page == Page::Rules && self.editor.selected < 8 {
+            cv.glass[22] = if page == Page::Rules && self.editor.selected < 8 {
                 rules_view::ROW_TOP + self.editor.selected as f32 * rules_view::ROW_STEP
             } else {
                 0.
@@ -424,27 +422,7 @@ impl UiState {
         underlay(cv, p, snap, page == Page::Pulse);
         // A selected row has a genuine leading cap that passes under the glass.
         // Its text and toggle stay in the ink pass and are never displaced.
-        if page == Page::Contacts {
-            cv.rounded(
-                Rect::new(
-                    if cfg!(feature = "rust-glass-ui") {
-                        24.
-                    } else {
-                        -16.
-                    },
-                    touch::ROW_TOP + self.touch_zone as f32 * touch::ROW_STEP,
-                    if cfg!(feature = "rust-glass-ui") {
-                        487.
-                    } else {
-                        527.
-                    },
-                    30.,
-                ),
-                15.,
-                p.accent,
-                255,
-            );
-        } else if page == Page::Rules && self.editor.selected < 8 {
+        if page == Page::Rules && self.editor.selected < 8 {
             let y = rules_view::ROW_TOP + self.editor.selected as f32 * rules_view::ROW_STEP;
             if cfg!(feature = "rust-glass-ui") {
                 cv.rounded(Rect::new(24., y, 252., 36.), 9., p.accent, 255);
@@ -466,8 +444,7 @@ impl UiState {
                 cv.content.fill(p.bg|0xff000000);
             }
             if cv.glass[22]>0. {
-                let (w,h,r)=if page==Page::Contacts {(487.,30.,15.)}else{(252.,36.,9.)};
-                cv.ring(Rect::new(24.,cv.glass[22],w,h),r,1.25,p.accent);
+                cv.ring(Rect::new(24.,cv.glass[22],252.,36.),9.,1.25,p.accent);
             }
             cv.ring(Rect::new(left(25.),self.lens_pos-16.5,198.,33.),10.,1.4,p.accent);
         }
@@ -1014,8 +991,8 @@ mod tests {
             u.settings.theme.reduce_transparency=solid;
             render(&mut u, &mut cv, scale, &snap, neutral());
             let hit = InputState {
-                mx: 190.1,
-                my: 463.6,
+                mx: 638.4,
+                my: 449.6,
                 ..neutral()
             };
             for frame in [
@@ -1074,8 +1051,8 @@ mod tests {
         assert_eq!(cv.pixels()[(141 * 3 / 2) * 1830 + 200 * 3 / 2] >> 24, 255);
         assert!(!u.settings.theme.reduce_transparency);
         let hit = InputState {
-            mx: 478.,
-            my: 130.,
+            mx: 924.,
+            my: 93.,
             ..neutral()
         };
         for frame in [
@@ -1290,19 +1267,22 @@ mod tests {
                 );
                 render(u, &mut cv, scale, &snap, InputState { clicked: true, ..p })
             };
-            for i in 0..8 {
-                tap(&mut u, 100., 131. + i as f32 * 32.);
+            for (i,x,y) in [
+                (0,228.,160.), (1,228.,232.), (3,228.,304.), (4,352.,352.),
+                (5,104.,352.), (6,296.,568.), (7,160.,568.), (2,380.,93.)
+            ] {
+                tap(&mut u, x, y);
                 assert_eq!(u.touch_zone, i);
                 assert!(!u.settings.contact.active);
                 assert!(u.settings.contact.zones.iter().all(|z| !z.enabled));
-                tap(&mut u, 671., 395.);
+                tap(&mut u, 650., 292.);
                 assert!(u.touch_demo.is_some());
-                assert!(matches!(tap(&mut u,680.,535.),UiAction::TestTouch(k) if k==i));
+                assert!(matches!(tap(&mut u,855.,292.),UiAction::TestTouch(k) if k==i));
             }
-            tap(&mut u, 478., 416.);
+            tap(&mut u, 924., 402.);
             assert!(u.settings.contact.active);
             u.begin_edit(EditField::ContactPort, "bad");
-            tap(&mut u, 478., 416.);
+            tap(&mut u, 924., 402.);
             assert!(!u.settings.contact.active);
             assert!(u.active_edit.is_some());
         }
@@ -1389,7 +1369,7 @@ mod tests {
         assert_eq!(u.page, Page::Device);
     }
     #[test]
-    fn selected_receiver_and_rule_ink_reach_the_glass_only_in_the_current_row() {
+    fn the_touch_map_has_no_list_selection_and_rule_ink_stays_in_its_row() {
         let snap = crate::study::Study::new(Default::default()).snapshot();
         let mut cv = Canvas::new().unwrap();
         for (page, y) in [(Page::Contacts, 130), (Page::Rules, 232)] {
@@ -1400,13 +1380,13 @@ mod tests {
             let surface = Paint::from(u.settings.theme);
             assert_eq!(
                 col(229, y),
-                if cfg!(feature = "rust-glass-ui") {
+                if page == Page::Contacts || cfg!(feature = "rust-glass-ui") {
                     surface.bg
                 } else {
                     surface.accent
                 }
             );
-            assert_eq!(col(278, y), surface.accent);
+            assert_eq!(col(278, y), if page == Page::Contacts {surface.bg} else {surface.accent});
             assert_eq!(col(278, y + 35), surface.bg);
             assert_eq!(col(229, y + 35), surface.bg);
         }

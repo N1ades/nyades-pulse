@@ -244,14 +244,208 @@ fn production_missing_or_wrong_id_routes_to_a_masked_editor_not_pairing() -> Res
 }
 
 #[test]
+fn touch_map_edits_the_avatars_side_and_preserves_every_receiver() -> Result<(), String> {
+    for (scale, fallback) in [(1., false), (1.25, false), (1.5, false), (1., true)] {
+        let mut f = Surface::new(scale, Settings::default())?;
+        f.fallback = fallback;
+        f.nav(Page::Contacts, 141.);
+        // Front-facing avatar: the avatar's left is on the viewer's right.
+        for (i, x, y) in [
+            (1, 261., 236.),
+            (0, 266., 158.),
+            (3, 256., 305.),
+            (4, 351., 348.),
+            (5, 140., 343.),
+            (6, 312., 569.),
+            (7, 197., 568.),
+            (2, 380., 93.),
+        ] {
+            let before = f.ui.settings.contact.clone();
+            assert!(matches!(f.local(x, y), UiAction::None));
+            assert_eq!(f.ui.touch_zone, i);
+            assert_eq!(f.ui.settings.contact, before);
+            f.local(924., 94.);
+            assert!(f.ui.settings.contact.zones[i].enabled);
+            f.local(673., 155.);
+            assert_eq!(f.ui.active_edit, Some(EditField::ContactAddress(i)));
+            f.ui.on_key(Key::Paste, Some(&format!("/avatar/parameters/Test{i}")));
+            f.ui.on_key(Key::Enter, None);
+        }
+        for (i, x, y) in [
+            (4, 145., 348.),
+            (5, 356., 343.),
+            (6, 184., 569.),
+            (7, 299., 568.),
+            (2, 275., 236.),
+            (1, 298., 93.),
+        ] {
+            f.local(x, y);
+            assert_eq!(f.ui.touch_zone, i);
+        }
+        assert!(matches!(f.local(893., 624.), UiAction::Save));
+        let restored = Settings::parse(&f.ui.settings.serialize());
+        assert!(!restored.contact.active);
+        for (i, zone) in restored.contact.zones.iter().enumerate() {
+            assert!(zone.enabled);
+            assert_eq!(zone.address, format!("/avatar/parameters/Test{i}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyboard_can_select_and_preview_a_touch_without_enabling_it() -> Result<(), String> {
+    let mut f = Surface::new(1.25, Settings::default())?;
+    f.nav(Page::Contacts, 141.);
+    let before = f.ui.settings.contact.clone();
+    let hand =
+        f.ui.focus
+            .hit(351., 348.)
+            .ok_or("Missing left hand button")?;
+    assert_eq!(f.ui.focus.hit(407., 348.), Some(hand));
+    for target in [hand, touch::SIM] {
+        for _ in 0..50 {
+            f.ui.on_key(Key::Tab, None);
+            f.settle();
+            if f.ui.focus.focused(target) {
+                break;
+            }
+        }
+        assert!(f.ui.focus.focused(target));
+        if target == hand {
+            let other =
+                f.ui.focus
+                    .hit(140., 348.)
+                    .ok_or("Missing right hand button")?;
+            f.ui.on_key(Key::BackTab, None);
+            f.settle();
+            assert!(f.ui.focus.focused(other));
+            f.ui.on_key(Key::Tab, None);
+            f.settle();
+            assert!(f.ui.focus.focused(hand));
+        }
+        f.ui.on_key(Key::Space, None);
+        f.settle();
+        assert_eq!(f.ui.touch_zone, 4);
+        assert_eq!(f.ui.settings.contact, before);
+    }
+    assert!(f.ui.touch_demo.is_some());
+    Ok(())
+}
+
+#[test]
+fn touch_map_keeps_selection_and_shared_settings_independent() -> Result<(), String> {
+    let mut f = Surface::new(1.25, Settings::default())?;
+    f.nav(Page::Contacts, 141.);
+    f.frame(RAIL + 140., 343., true, false);
+    f.frame(RAIL + 351., 348., false, true);
+    assert_eq!(f.ui.touch_zone, 0);
+    f.local(407., 348.); // Padding at the end of the left hand label
+    f.local(298., 93.); // Already facing front
+    assert_eq!(f.ui.touch_zone, 4);
+    f.local(924., 94.);
+    f.local(920., 402.);
+    f.local(900., 464.);
+    for (x, y, field, value) in [
+        (161., 628., EditField::ContactPort, "9012"),
+        (555., 539., EditField::ContactThreshold, "72"),
+        (716., 539., EditField::ContactHold, "300"),
+        (895., 539., EditField::ContactCooldown, "3500"),
+    ] {
+        f.local(x, y);
+        assert_eq!(f.ui.active_edit, Some(field));
+        f.ui.on_key(Key::Paste, Some(value));
+        f.ui.on_key(Key::Enter, None);
+    }
+    assert!(matches!(f.local(893., 624.), UiAction::Save));
+    let c = Settings::parse(&f.ui.settings.serialize()).contact;
+    assert!(c.active && c.zones[4].enabled && !c.zones[5].enabled);
+    assert_eq!(c.trigger, crate::contact::Trigger::Both);
+    assert_eq!(
+        (c.port, c.threshold_pct, c.hold_ms, c.cooldown_ms),
+        (9012, 72, 300, 3500)
+    );
+    Ok(())
+}
+
+#[test]
+fn turning_the_avatar_keeps_the_zone_grid_aligned() -> Result<(), String> {
+    let mut f = Surface::new(1.25, Settings::default())?;
+    f.nav(Page::Contacts, 141.);
+    for view in [298., 380., 298.] {
+        f.local(view, 93.);
+        f.settle();
+        for (x, y) in [
+            (228., 160.),
+            (228., 232.),
+            (228., 304.),
+            (104., 352.),
+            (352., 352.),
+            (160., 568.),
+            (296., 568.),
+        ] {
+            let rect = f.ui.focus.hit(x, y).ok_or("Missing zone button")?;
+            assert_eq!(rect, Rect::new(x - 59., y - 18., 118., 36.));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn each_zone_is_one_button_from_edge_to_edge() -> Result<(), String> {
+    for (scale, fallback) in [(1., false), (1.25, false), (1.5, false), (1., true)] {
+        let mut f = Surface::new(scale, Settings::default())?;
+        f.fallback = fallback;
+        f.nav(Page::Contacts, 141.);
+        let before = f.ui.settings.contact.clone();
+        for (zone, x, y) in [
+            (0, 228., 160.),
+            (1, 228., 232.),
+            (3, 228., 304.),
+            (5, 104., 352.),
+            (4, 352., 352.),
+            (7, 160., 568.),
+            (6, 296., 568.),
+            (2, 228., 232.),
+        ] {
+            if zone == 2 {
+                f.local(380., 93.);
+            }
+            let r = f.ui.focus.hit(x, y).ok_or("No button at the landmark")?;
+            assert!(r.w >= 88. && r.h >= 34.);
+            for edge in [r.x + 3., r.x + r.w * 0.5, r.x + r.w - 3.] {
+                f.local(266., 158.);
+                if zone == 0 {
+                    f.local(261., 236.);
+                }
+                assert_eq!(f.ui.focus.hit(edge, y), Some(r));
+                assert!(matches!(f.local(edge, y), UiAction::None));
+                assert_eq!(f.ui.touch_zone, zone);
+                assert_eq!(f.ui.settings.contact, before);
+            }
+        }
+        // Old side labels must no longer accept clicks.
+        assert!(f.ui.focus.hit(386., 236.).is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn production_touch_simulation_and_watch_action_never_cross() -> Result<(), String> {
     let mut f = Surface::new(1.5, Settings::default())?;
     f.nav(Page::Contacts, 141.);
-    assert!(matches!(f.local(650., 394.), UiAction::None));
+    assert!(matches!(f.local(650., 292.), UiAction::None));
     assert!(f.ui.touch_demo.is_some());
+    assert!(f.ui.touch_map.ripple.is_some() && f.ui.animating());
+    f.ui.touch_map.ripple = Some(Instant::now() - Duration::from_secs(1));
+    f.settle();
+    assert!(f.ui.touch_map.ripple.is_none());
+    f.ui.settings.theme.reduce_motion = true;
+    assert!(matches!(f.local(650., 292.), UiAction::None));
+    assert!(f.ui.touch_map.ripple.is_none() && !f.ui.animating());
     assert!(!f.ui.settings.contact.active);
     assert!(matches!(
-        f.frame(RAIL + 650., 533., true, false),
+        f.frame(RAIL + 855., 292., true, false),
         UiAction::None
     ));
     f.snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
@@ -262,13 +456,13 @@ fn production_touch_simulation_and_watch_action_never_cross() -> Result<(), Stri
         ..Default::default()
     }));
     assert!(matches!(
-        f.frame(RAIL + 650., 533., false, true),
+        f.frame(RAIL + 855., 292., false, true),
         UiAction::None
     ));
-    assert!(matches!(f.local(650., 394.), UiAction::None));
-    assert!(matches!(f.local(650., 533.), UiAction::TestTouch(0)));
+    assert!(matches!(f.local(650., 292.), UiAction::None));
+    assert!(matches!(f.local(855., 292.), UiAction::TestTouch(0)));
     f.snap.feedback.cooldown_ms = 2500;
-    assert!(matches!(f.local(650., 533.), UiAction::None));
+    assert!(matches!(f.local(855., 292.), UiAction::None));
     Ok(())
 }
 

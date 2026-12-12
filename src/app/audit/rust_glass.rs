@@ -177,8 +177,8 @@ pub(super) fn run() -> Result<(), String> {
         ui.page = Page::Contacts;
         let before = ui.settings.contact.zones[0].enabled;
         let m = InputState {
-            mx: 478.,
-            my: 130.,
+            mx: 922.,
+            my: 93.,
             ..inp
         };
         for n in 0..=10 {
@@ -209,6 +209,36 @@ pub(super) fn run() -> Result<(), String> {
         settle(&mut win, &cv)?;
         snap(&format!("released-{factor}"), &mut cv, &mut win, true)?;
         ui.settings.contact.zones[0].enabled = before;
+        if scale == 1.5 {
+            let mut map = UiState::new(study_settings(), false);
+            map.page = Page::Contacts;
+            map.settings.theme.background_opacity = 95;
+            let mut sample = s.clone();
+            sample.feedback.status = crate::contact::ContactStatus::Listening;
+            render(&mut cv, &mut map, &sample, inp, scale, true);
+            for (name, zone, taps) in [
+                ("touch-front-enabled", 4usize, &[(922., 93.), (351., 348.), (922., 93.), (922., 402.)][..]),
+                ("touch-back-enabled", 2, &[(380., 93.), (922., 93.)][..]),
+            ] {
+                for &(mx, my) in taps {
+                    for down in [true, false] {
+                        let tap = InputState { mx, my, pressed: down, down, clicked: !down, ..inp };
+                        render(&mut cv, &mut map, &sample, tap, scale, true);
+                    }
+                }
+                let contact = &map.settings.contact;
+                if !contact.active || !contact.zones[zone].enabled || !contact.zones[0].enabled {
+                    return Err(format!("{name}: receiver or master switch did not activate"));
+                }
+                sample.feedback.observed = Some((zone, 0.84, inp.now));
+                for (id, theme) in [(0, "dark"), (1, "light")] {
+                    map.settings.theme.index = id;
+                    render(&mut cv, &mut map, &sample, inp, scale, true);
+                    settle(&mut win, &cv)?;
+                    snap(&format!("{name}-{theme}"), &mut cv, &mut win, false)?;
+                }
+            }
+        }
         ui.settings.theme = study_settings().theme;
         for n in 0..60 {
             let (page, name) = pages[n % 10];

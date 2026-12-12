@@ -289,11 +289,7 @@ impl App for PaintFrame<'_> {
             ctx.background()
                 .image(area, 0., id, rect(0., 0., 1., 1.), Color::WHITE);
         } else if self.p[22] > 0. {
-            let item = if self.p[21] == 2. {
-                rect(264., self.p[22], 487., 30.)
-            } else {
-                rect(264., self.p[22], 252., 36.)
-            };
+            let item = rect(264., self.p[22], 252., 36.);
             let c = ctx.theme.accent;
             ctx.background().fill(item, 9., c);
         }
@@ -357,7 +353,7 @@ impl Engine {
         let native = &mut s.h;
         let solid = u[18] > 0.5 || u[4] <= 0.;
         let motion = u[23] > 0.5 && u[5] > 0.5 && !solid;
-        let clip = u[21] == 1. && u[4] >= 0.36;
+        let clip = (u[21] == 1. || u[21] == 2.) && u[4] >= 0.36;
         let backdrop = Color::hex(back[0]);
         let changed = if clip {
             if s.image.is_some() && s.saved == back {
@@ -373,7 +369,7 @@ impl Engine {
                 true
             }
         } else {
-            // Keep at most one graph for re-entry. Plain documents are a
+            // Keep at most one chart or avatar for re-entry. Other pages are a
             // fill and selection, never an ever-growing list of images.
             native.ctx.clear_color != backdrop
         };

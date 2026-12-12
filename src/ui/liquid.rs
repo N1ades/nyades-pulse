@@ -101,9 +101,6 @@ pub(super) fn toggle(
         on,
         color: if on { fill } else { p.accent },
     }) {
-        if cv.glass[21]==2. && sw.x<510. && (sw.y+9.5-cv.glass[22]-15.).abs()<2. {
-            cv.ring(sw,9.5,1.2,p.on_accent);
-        }
         return hover && inp.clicked;
     }
     cv.rounded(sw, 9.5, fill, 255);

@@ -227,6 +227,7 @@ pub struct UiState {
     lens_at:Instant,
     lens_pos:f32,
     touch_zone:usize,
+    touch_map:touch::BodyMap,
     test_capture:Option<(usize,String)>,
     touch_demo:Option<String>,
     editor:rules_view::Editor,
@@ -408,6 +409,7 @@ impl UiState {
             lens_at:Instant::now(),
             lens_pos:-1.,
             touch_zone:0,
+            touch_map:Default::default(),
             test_capture:None,
             touch_demo:None,
             editor:Default::default(),
@@ -606,7 +608,9 @@ impl UiState {
     }
     pub(crate) fn animating(&self)->bool {
         let target=self.nav_target();
-        !self.settings.theme.reduce_motion && !self.focus.by_keyboard && self.lens_pos>=0. && (self.lens_pos-target).abs()>0.002
+        let ripple=self.page==Page::Contacts && self.overlay==Overlay::None && self.touch_map.ripple.is_some();
+        let nav=!self.focus.by_keyboard && self.lens_pos>=0. && (self.lens_pos-target).abs()>0.002;
+        !self.settings.theme.reduce_motion && (ripple || nav)
     }
     pub(crate) fn settle_key(&self)->bool { self.focus.activate }
     pub fn window_blur(&mut self){
@@ -2409,9 +2413,12 @@ impl UiState {
         let active=self.active_edit==Some(field);
         if active{self.focus.edit_rect=Some(r);}
         let invalid=active && self.edit_error(field,&self.edit_buf).is_some();
-        let paper=if theme::is_dark(p.bg){p.bg}else{p.panel};
+        let inset=self.page==Page::Contacts && self.overlay==Overlay::None && !p.solid && cv.glass[4]>=0.36;
+        let paper=if inset {p.raised} else if theme::is_dark(p.bg){p.bg}else{p.panel};
         cv.rounded(r,8.,paper,255);
-        cv.ring(r,8.,if active{1.6}else{1.},if invalid{p.err}else if active{p.accent}else if hov{p.edge}else{theme::blend(paper,p.fg,0.275)});
+        if !inset || active || hov {
+            cv.ring(r,8.,if active{1.6}else{1.},if invalid{p.err}else if active{p.accent}else if hov{p.edge}else{theme::blend(paper,p.fg,0.275)});
+        }
         let mut text=if active { self.edit_buf.clone() } else if val.is_empty(){placeholder.to_owned()}else{val.to_owned()};
         if field==EditField::AccountId && (active||!val.is_empty()){
             text="\u{2022}".repeat(text.chars().count());
@@ -2877,7 +2884,7 @@ mod contact_entrypoint_tests {
         let mut cv=Canvas::new()?;
         cv.begin(980,700,1.,ui.settings.theme.palette()[0]);
         let mut snap=fixture_snapshot(LinkState::default());
-        let press=InputState{mx:670.,my:532.,down:true,pressed:true,clicked:false,wheel:0.,now:Instant::now()};
+        let press=InputState{mx:855.,my:292.,down:true,pressed:true,clicked:false,wheel:0.,now:Instant::now()};
         let _=ui.render_and_update(&mut cv,&snap,press);
         snap.watch.link=LinkState::Connected(Box::new(crate::watch::ConnectedWatch{
             info:crate::proto::ProductInfo{model:"RIV-B10".into(),..Default::default()},..Default::default()
@@ -2957,16 +2964,16 @@ fn minimal_home_and_primary_routes()->Result<(),String>{
         assert_eq!(ui.page, Page::Contacts);
         assert!(!ui.settings.contact.active);
         assert!(ui.settings.contact.zones.iter().all(|r| !r.enabled));
-        let _ = click(&mut ui,&snap, InputState { mx: 478.0, my: 418.0, ..input });
+        let _ = click(&mut ui,&snap, InputState { mx: 924.0, my: 402.0, ..input });
         assert!(ui.settings.contact.active);
-        let _ = click(&mut ui,&snap, InputState { mx: 480.0, my: 131.0, ..input });
+        let _ = click(&mut ui,&snap, InputState { mx: 924.0, my: 93.0, ..input });
         assert!(ui.settings.contact.zones[0].enabled);
         assert!(!ui.settings.contact.zones[1].enabled);
         ui.active_edit = Some(EditField::ContactAddress(0));
         "/avatar/parameters/OnlyThis$Head".clone_into(&mut ui.edit_buf);
         ui.commit_edit();
         assert_eq!(ui.settings.contact.zones[0].address, "/avatar/parameters/OnlyThis$Head");
-        let button = InputState { mx: 670.0, my: 532.0, ..input };
+        let button = InputState { mx: 855.0, my: 292.0, ..input };
         assert!(matches!(click(&mut ui,&snap, button), UiAction::None));
         snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
             info: crate::proto::ProductInfo { model: "RIV-B10".into(), ..Default::default() },

@@ -317,7 +317,10 @@ impl Canvas {
         self.rect_layer(r,radius,0.,rgb,alpha);
     }
     pub fn ring(&mut self,r:Rect,radius:f32,width:f32,rgb:u32){
-        self.rect_layer(r,radius,width,rgb,255);
+        self.ring_alpha(r,radius,width,rgb,255);
+    }
+    pub fn ring_alpha(&mut self,r:Rect,radius:f32,width:f32,rgb:u32,alpha:u8){
+        self.rect_layer(r,radius,width,rgb,alpha);
     }
 
     pub fn border(&mut self, r: Rect, rgb: u32) {
@@ -347,7 +350,7 @@ impl Canvas {
         }
         self.blit_plane(r,src_w,src_h,bgra);
     }
-    fn blit_plane(&mut self,r:Rect,src_w:u32,src_h:u32,bgra:&[u8]){
+    pub(crate) fn blit_plane(&mut self,r:Rect,src_w:u32,src_h:u32,bgra:&[u8]){
         if r.w <= 0.0 || r.h <= 0.0 || src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize) * (src_h as usize) * 4 {
             return;
         }

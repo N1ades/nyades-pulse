@@ -1,15 +1,184 @@
-//! One list controls the event sources. The right-edge inspector edits and tests
-//! the selected address. The watch policy never changes with selection.
+//! The avatar owns selection. Changing the view or inspecting a receiver
+//! never enables it, changes the watch policy or sends a notification.
+mod figure;
 use super::liquid::{muted_button, segment, toggle};
 use super::*;
 use crate::contact::{Trigger, simulate};
 use Font::{Regular as R, Semibold as B};
-pub(super) const ALERT_SWITCH: Rect = Rect::new(330., 399., 171., 34.);
-pub(super) const SIM: Rect = Rect::new(570., 377., 151., 34.);
-pub(super) const TEST: Rect = Rect::new(570., 518., 151., 34.);
-pub(super) const ROW_TOP: f32 = 115.;
-pub(super) const ROW_STEP: f32 = 32.;
+
+const MAP_WIDTH: f32 = 388.;
+const DIVIDER: f32 = 34. + MAP_WIDTH + 30.;
+const SETTINGS_X: f32 = DIVIDER + 30.;
+const SETTINGS_WIDTH: f32 = 950. - SETTINGS_X;
+const ACTION_WIDTH: f32 = (SETTINGS_WIDTH - 14.) * 0.5;
+pub(super) const ALERT_SWITCH: Rect = Rect::new(SETTINGS_X, 385., SETTINGS_WIDTH, 34.);
+pub(super) const ZONE_SWITCH: Rect = Rect::new(822., 76., 128., 34.);
+pub(super) const SIM: Rect = Rect::new(SETTINGS_X, 274., ACTION_WIDTH, 36.);
+pub(super) const TEST: Rect = Rect::new(950. - ACTION_WIDTH, 274., ACTION_WIDTH, 36.);
+const VIEW: Rect = Rect::new(34. + MAP_WIDTH - 166., 76., 166., 34.);
+
+#[derive(Default)]
+pub(super) struct BodyMap {
+    back: bool,
+    figure: figure::Figure,
+    pub(super) ripple: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct ZoneButton {
+    zone: usize,
+    rect: Rect,
+}
+
+impl ZoneButton {
+    fn layout(back: bool) -> [Self; 7] {
+        // Keep the grid fixed when turning the asymmetric avatar around.
+        let button = |zone, offset: f32, y: f32| Self {
+            zone,
+            rect: Rect::new(figure::CENTER + offset - 59., y - 18., 118., 36.),
+        };
+        let (hands, feet) = if back {
+            ([4, 5], [6, 7])
+        } else {
+            ([5, 4], [7, 6])
+        };
+        [
+            button(0, 0., 160.),
+            button(if back { 2 } else { 1 }, 0., 232.),
+            button(3, 0., 304.),
+            button(hands[0], -124., 352.),
+            button(hands[1], 124., 352.),
+            button(feet[0], -68., 568.),
+            button(feet[1], 68., 568.),
+        ]
+    }
+
+    fn paint(
+        self,
+        cv: &mut Canvas,
+        p: Paint,
+        selected: bool,
+        enabled: bool,
+        live: bool,
+        inp: InputState,
+    ) -> bool {
+        let Self { zone, rect } = self;
+        let name = BODY_ZONES[zone].0;
+        #[cfg(feature = "rust-glass-ui")]
+        if cv.split && cv.glass[4] < 0.36 {
+            cv.cut_ink(rect);
+        }
+        let clicked = draw_btn(cv, p, rect, name, selected, false, inp);
+        if enabled {
+            // Draw the mark in the leading padding. No symbol font or
+            // separate hit target, and the name stays centred.
+            let x = rect.x + (rect.w - cv.measure(B, 14., name)) * 0.25 + 2.;
+            let y = rect.y + rect.h * 0.5;
+            let ink = if !selected {
+                p.accent
+            } else if cv.origin > 0. && cv.glass[4] < 0.36 {
+                p.fg
+            } else {
+                p.on_accent
+            };
+            cv.polyline(
+                &[(x - 4.5, y), (x - 1.4, y + 3.2), (x + 4.8, y - 3.4)],
+                2.,
+                ink,
+                false,
+            );
+        }
+        if live {
+            let rim = rect.inflate(2.5);
+            cv.ring(rim, rim.h * 0.5, 1.8, p.ok);
+        }
+        clicked
+    }
+}
+
 impl UiState {
+    fn select_zone(&mut self, zone: usize) {
+        if self.touch_zone != zone {
+            self.touch_zone = zone;
+            self.touch_demo = None;
+            self.test_capture = None;
+        }
+    }
+
+    fn zone_map(&mut self, cv: &mut Canvas, p: Paint, snap: &AppSnapshot, inp: InputState) {
+        let n = self
+            .settings
+            .contact
+            .zones
+            .iter()
+            .filter(|z| z.enabled)
+            .count();
+        cv.text(B, 17., 34., 81., p.fg, "Avatar");
+        cv.text(
+            R,
+            13.,
+            34.,
+            106.,
+            p.muted,
+            &format!("{n} of 8 zones enabled"),
+        );
+        if let Some(view) = segment(
+            cv,
+            p,
+            VIEW,
+            &["Front", "Back"],
+            usize::from(self.touch_map.back),
+            inp,
+        ) && (view == 1) != self.touch_map.back
+        {
+            self.touch_map.back = view == 1;
+            self.select_zone(if self.touch_map.back { 2 } else { 1 });
+        }
+        let back = self.touch_map.back;
+        self.touch_map.figure.draw(cv, p, back);
+        let buttons = ZoneButton::layout(back);
+        if let Some(start) = self.touch_map.ripple {
+            let t = inp.now.saturating_duration_since(start).as_secs_f32() / 0.6;
+            if p.still || self.touch_demo.is_none() || t >= 1. {
+                self.touch_map.ripple = None;
+            } else if let Some(button) = buttons.iter().find(|b| b.zone == self.touch_zone) {
+                let rim = button.rect.inflate(2. + 8. * t * (2. - t));
+                cv.ring_alpha(rim, rim.h * 0.5, 1.8, p.accent, (220. * (1. - t)) as u8);
+            }
+        }
+        for button in buttons {
+            let enabled = self.settings.contact.zones[button.zone].enabled;
+            let live = enabled
+                && snap.feedback.observed.is_some_and(|(zone, value, at)| {
+                    zone == button.zone
+                        && value * 100. >= f32::from(self.settings.contact.threshold_pct)
+                        && inp.now.saturating_duration_since(at) < Duration::from_secs(8)
+                });
+            if button.paint(cv, p, button.zone == self.touch_zone, enabled, live, inp) {
+                self.select_zone(button.zone);
+            }
+        }
+        cv.fill(Rect::new(34., 603., MAP_WIDTH, 1.), p.fg, 28);
+        cv.text(B, 14., 34., 620., p.fg, "Input port");
+        self.input(
+            cv,
+            p,
+            EditField::ContactPort,
+            Rect::new(112., 611., 70., 32.),
+            &self.settings.contact.port.to_string(),
+            "9001",
+            inp,
+        );
+        cv.text(
+            R,
+            13.,
+            196.,
+            621.,
+            p.muted,
+            "Match VRChat’s local OSC output port.",
+        );
+    }
+
     pub(super) fn page_contacts(
         &mut self,
         cv: &mut Canvas,
@@ -18,192 +187,48 @@ impl UiState {
         snap: &AppSnapshot,
         inp: InputState,
     ) -> UiAction {
-        let x = 34.;
-        let width = 467.;
-        let n = self
-            .settings
-            .contact
-            .zones
-            .iter()
-            .filter(|z| z.enabled)
-            .count();
+        self.zone_map(cv, p, snap, inp);
         let body = super::liquid::rail_paint(p);
-        cv.text(B, 17., x, 81., body.fg, "Touch zones");
-        cv.text(
-            R,
-            13.,
-            x + 120.,
-            84.,
-            body.muted,
-            &format!("{n} of 8 enabled"),
-        );
-        cv.text(R, 13., 340., 84., body.fg, "Input port");
-        self.input(
-            cv,
-            p,
-            EditField::ContactPort,
-            Rect::new(415., 75., 86., 30.),
-            &self.settings.contact.port.to_string(),
-            "9001",
-            inp,
-        );
-        for (i, (name, _)) in BODY_ZONES.iter().enumerate() {
-            let row = Rect::new(24., ROW_TOP + ROW_STEP * i as f32, 487., 30.);
-            let pick = Rect::new(row.x, row.y, 441. - row.x, row.h);
-            let sw = Rect::new(441., row.y, 60., row.h);
-            cv.register(pick);
-            let selected = i == self.touch_zone;
-            let hover = pick.contains(inp.mx, inp.my);
-            if hover && !selected {
-                cv.rounded(row, 8., p.fg, 13);
-            }
-            if selected && !self.expanded {
-                cv.rounded(row, 8., p.accent, 255);
-            }
-            let fg = if selected { p.on_accent } else { body.fg };
-            let cy = row.y + 15.;
-            cv.text(if selected { B } else { R }, 14., x + 8., cy - 7., fg, name);
-            let zone = &mut self.settings.contact.zones[i];
-            if selected {
-                cv.polyline(
-                    &[(406., cy - 4.), (410., cy), (406., cy + 4.)],
-                    1.5,
-                    fg,
-                    false,
-                );
-            }
-            let change = toggle(cv, p, sw, "", zone.enabled, inp);
-            if change {
-                zone.enabled = !zone.enabled;
-            }
-            if change || (hover && inp.clicked && !selected) {
-                self.touch_zone = i;
-                self.touch_demo = None;
-                self.test_capture = None;
-            }
-        }
-        cv.fill(Rect::new(x, 388., width, 1.), p.fg, 32);
-        cv.text(B, 17., x, 407., body.fg, "All enabled zones");
-        let active = self.settings.contact.active;
-        if toggle(cv, p, ALERT_SWITCH, "Watch alerts", active, inp) {
-            self.settings.contact.active = !active;
-        }
-        cv.text(
-            R,
-            13.,
-            x,
-            437.,
-            body.muted,
-            "When should the watch notify you?",
-        );
-        let choices = [Trigger::Touch, Trigger::Release, Trigger::Both];
-        let selected = choices
-            .iter()
-            .position(|v| *v == self.settings.contact.trigger)
-            .unwrap_or_default();
-        if let Some(n) = segment(
-            cv,
-            p,
-            Rect::new(x, 463., width, 33.),
-            &["On touch", "On release", "Both"],
-            selected,
-            inp,
-        ) {
-            self.settings.contact.trigger = choices[n];
-            self.touch_demo = None;
-        }
-        let w = (width - 32.) / 3.;
-        let cfg = &self.settings.contact;
-        let fields = [
-            (
-                "Threshold (%)",
-                EditField::ContactThreshold,
-                cfg.threshold_pct.to_string(),
-                "25–90",
-            ),
-            (
-                "Min. hold (ms)",
-                EditField::ContactHold,
-                cfg.hold_ms.to_string(),
-                "0–2000",
-            ),
-            (
-                "Cooldown (ms)",
-                EditField::ContactCooldown,
-                cfg.cooldown_ms.to_string(),
-                "1000–15000",
-            ),
-        ];
-        for (n, (label, field, value, hint)) in fields.into_iter().enumerate() {
-            let xx = x + n as f32 * (w + 16.);
-            cv.text(Font::Regular, 13.5, xx, 516., p.muted, label);
-            self.input(cv, p, field, Rect::new(xx, 538., w, 32.), &value, hint, inp);
-        }
-
-        cv.text(
-            R,
-            13.,
-            x,
-            587.,
-            body.muted,
-            "A held touch doesn’t repeat. All zones and tests share one cooldown.",
-        );
-        cv.text(
-            R,
-            13.,
-            x,
-            614.,
-            body.muted,
-            "Local input only. Match the port to VRChat’s OSC output.",
-        );
-        // The inspector is anchored to the edge of the document. No card
-        // inside a card and no glass between the field and the keyboard.
-        let x = 570.;
-        let width = 380.;
+        let x = SETTINGS_X;
+        let width = SETTINGS_WIDTH;
         let right = x + width;
         let i = self.touch_zone;
         let name = BODY_ZONES[i].0;
-        let zone = self.settings.contact.zones[i].clone();
-        cv.fill(Rect::new(539., 70., 1., 580.), p.fg, 34);
-        cv.text(B, 21., x, 86., p.fg, name);
-        let mode = if zone.enabled {
-            "Receiver on"
-        } else {
-            "Receiver off"
-        };
-        let tag = right - cv.measure(R, 13., mode);
-        cv.text(R, 13., tag, 91., body.muted, mode);
-        cv.dot(
-            tag - 10.,
-            98.,
-            3.5,
-            if zone.enabled { p.ok } else { p.muted },
-        );
-        cv.text(B, 13., x, 132., body.fg, "VRChat Contact Receiver");
+        cv.fill(Rect::new(DIVIDER, 70., 1., 580.), p.fg, 34);
+        cv.text(B, 22., x, 81., p.fg, name);
+        let zone = &mut self.settings.contact.zones[i];
+        if toggle(cv, p, ZONE_SWITCH, "Enable zone", zone.enabled, inp) {
+            zone.enabled = !zone.enabled;
+            self.touch_demo = None;
+            self.test_capture = None;
+        }
+        let zone = zone.clone();
+        cv.text(B, 13., x, 119., body.fg, "VRChat Contact Receiver");
         self.input(
             cv,
             p,
             EditField::ContactAddress(i),
-            Rect::new(x, 155., width, 34.),
+            Rect::new(x, 140., width, 34.),
             &zone.address,
             "/avatar/parameters/…",
             inp,
         );
-        cv.text(R, 13., x, 225., body.fg, "Input level");
-        cv.text_clip(
+        cv.text(R, 13., x, 193., body.fg, "Input level");
+        let limit = format!("Threshold {}%", self.settings.contact.threshold_pct);
+        cv.text(
             R,
             13.,
-            Rect::new(right - 140., 220., 140., 23.),
-            body.muted,
-            &format!("Threshold  {}%", self.settings.contact.threshold_pct),
-            true,
+            right - cv.measure(R, 13., &limit),
+            193.,
+            p.muted,
+            &limit,
         );
         let recent = snap.feedback.observed.filter(|(z, _, at)| {
             *z == i && inp.now.saturating_duration_since(*at) < Duration::from_secs(8)
         });
         let level = recent.map_or(0., |(_, level, _)| level.clamp(0., 1.));
-        let meter = Rect::new(x, 256., width, 6.);
-        cv.rounded(meter, 3., theme::blend(p.panel, p.fg, 0.53), 255);
+        let meter = Rect::new(x, 218., width, 6.);
+        cv.rounded(meter, 3., theme::blend(p.panel, p.fg, 0.26), 255);
         cv.rounded(
             Rect::new(x, meter.y, level * meter.w, 6.),
             3.,
@@ -231,18 +256,8 @@ impl UiState {
                 p.err,
             ),
             ContactStatus::NoZones => ("Switch on the zones you want to use.".into(), p.muted),
-            _ if !zone.enabled => (
-                "This zone is off. You can still test it here.".into(),
-                p.muted,
-            ),
-            _ if recent.is_some() => (
-                format!(
-                    "Last input: {:.0}%   ·   Touch at {}%",
-                    level * 100.,
-                    self.settings.contact.threshold_pct
-                ),
-                p.fg,
-            ),
+            _ if !zone.enabled => ("Enable this zone to receive touches.".into(), p.muted),
+            _ if recent.is_some() => (format!("Last input  {:.0}%", level * 100.), p.fg),
             ContactStatus::WatchOffline => (
                 "Your watch is offline. Touch rules can still run.".into(),
                 p.warn,
@@ -263,19 +278,19 @@ impl UiState {
         cv.text_clip(
             Font::Regular,
             13.5,
-            Rect::new(x, 271., width, 27.),
+            Rect::new(x, 230., width, 27.),
             color,
             &caption,
             false,
         );
 
-        cv.fill(Rect::new(x, 315., width, 1.), p.fg, 29);
-        cv.text(B, 16., x, 335., body.fg, "Local preview");
         let sim = SIM;
         if draw_btn(cv, p, sim, "Simulate touch", false, false, inp) {
             let cfg = &self.settings.contact;
-            self.touch_demo = Some(match simulate(cfg, i) {
-                Some(title) => format!("{name}  ·  {} ms  ·  {title}", cfg.hold_ms),
+            let preview = simulate(cfg, i);
+            self.touch_map.ripple = (preview.is_some() && !p.still).then_some(inp.now);
+            self.touch_demo = Some(match preview {
+                Some(title) => format!("{title}  ·  {} ms", cfg.hold_ms),
                 None => "Check receiver address".into(),
             });
             self.set_info("Simulated locally. No watch notification or OSC packet was sent.");
@@ -283,27 +298,12 @@ impl UiState {
         cv.text_clip(
             Font::Regular,
             13.,
-            Rect::new(x, sim.y + 40., width, 25.),
+            Rect::new(x, sim.y + 42., sim.w, 25.),
             p.muted,
-            self.touch_demo
-                .as_deref()
-                .unwrap_or("Tests the selected zone even when it’s off."),
-            false,
+            self.touch_demo.as_deref().unwrap_or("Local preview only"),
+            true,
         );
 
-        cv.fill(Rect::new(x, 454., width, 1.), p.fg, 29);
-        cv.text(
-            B,
-            16.,
-            x,
-            474.,
-            body.fg,
-            if cfg!(feature = "study") {
-                "Demo watch"
-            } else {
-                "Watch notification"
-            },
-        );
         let test = TEST;
         let ready = snap
             .watch
@@ -341,27 +341,86 @@ impl UiState {
         }
         let help = if cfg!(feature = "study") {
             if ready.is_none() {
-                "Connect the demo watch first."
+                "Connect the demo D3"
             } else {
-                "Simulated. No notification sent."
+                "Simulated notification"
             }
         } else if ready.is_none() {
-            "Connect an idle D3 for a real test."
+            "Requires an idle D3"
         } else {
-            "Sends one real watch notification."
+            "One watch notification"
         };
 
         cv.text_clip(
             R,
             13.,
-            Rect::new(x, test.y + 39., width, 25.),
-            body.muted,
+            Rect::new(test.x, test.y + 42., test.w, 25.),
+            p.muted,
             help,
-            false,
+            true,
         );
         if send {
             return UiAction::TestTouch(i);
         }
+        cv.fill(Rect::new(x, 371., width, 1.), p.fg, 32);
+        cv.text(B, 17., x, 394., body.fg, "Watch alerts");
+        let active = self.settings.contact.active;
+        if toggle(cv, p, ALERT_SWITCH, "", active, inp) {
+            self.settings.contact.active = !active;
+        }
+        cv.text(R, 13., x, 425., body.muted, "Applies to all enabled zones.");
+        let choices = [Trigger::Touch, Trigger::Release, Trigger::Both];
+        let selected = choices
+            .iter()
+            .position(|v| *v == self.settings.contact.trigger)
+            .unwrap_or_default();
+        if let Some(n) = segment(
+            cv,
+            p,
+            Rect::new(x, 449., width, 33.),
+            &["On touch", "On release", "Both"],
+            selected,
+            inp,
+        ) {
+            self.settings.contact.trigger = choices[n];
+            self.touch_demo = None;
+        }
+        let w = (width - 32.) / 3.;
+        let cfg = &self.settings.contact;
+        let fields = [
+            (
+                "Threshold (%)",
+                EditField::ContactThreshold,
+                cfg.threshold_pct.to_string(),
+                "25–90",
+            ),
+            (
+                "Min. hold (ms)",
+                EditField::ContactHold,
+                cfg.hold_ms.to_string(),
+                "0–2000",
+            ),
+            (
+                "Cooldown (ms)",
+                EditField::ContactCooldown,
+                cfg.cooldown_ms.to_string(),
+                "1000–15000",
+            ),
+        ];
+        for (n, (label, field, value, hint)) in fields.into_iter().enumerate() {
+            let xx = x + n as f32 * (w + 16.);
+            cv.text(Font::Regular, 13.5, xx, 500., p.muted, label);
+            self.input(cv, p, field, Rect::new(xx, 522., w, 32.), &value, hint, inp);
+        }
+
+        cv.text(
+            R,
+            13.,
+            x,
+            569.,
+            body.muted,
+            "A held touch won’t repeat. Tests share the cooldown.",
+        );
         let footer = if cfg!(feature = "study") {
             "For this simulation only."
         } else {

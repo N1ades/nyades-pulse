@@ -122,7 +122,7 @@ impl UiState {
             return;
         }
         if self.page == Page::Contacts {
-            cv.controls[4..].sort_by_key(|r| if (r.y - 506.).abs() < 1. { 0 } else { 1 });
+            cv.controls[4..].sort_by_key(|r| *r != touch::SIM && *r != touch::TEST);
         } else if self.page == Page::Rules {
             cv.controls[4..].sort_by_key(|r| if r.y > 520. && r.x >= 300. { 0 } else { 1 });
         }
