@@ -416,6 +416,11 @@ impl Session {
             let mut pkts = self.pump()?.into_iter();
             while let Some(pkt) = pkts.next() {
                 if pkt.sid == sid && pkt.cid == cid {
+                    // A read can end with both the Start result and a report.
+                    // Establish ownership before routing subsequent packets.
+                    if (sid, cid) == (0x19, 0x01) && self.periodic.phase == PeriodicHr::Starting {
+                        self.periodic_start_reply(Some(&pkt), ctx);
+                    }
                     for rest in pkts {
                         self.on_unsolicited(rest, ctx);
                     }

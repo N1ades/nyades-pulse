@@ -176,6 +176,25 @@ impl Schedule {
         Action::Open
     }
 
+    fn start_reply(
+        &mut self,
+        stream: &mut live::Stream,
+        reply: Option<&Packet>,
+        wanted: Option<Plan>,
+    ) {
+        // wait_for can see the ACK and the first report in the same read.
+        // On return from request_ok, never reopen that completed window.
+        if self.phase != PeriodicHr::Starting {
+            return;
+        }
+        stream.start_result(HrStreamMode::SilentBpm, reply);
+        self.opened(
+            Instant::now(),
+            stream.mode() == HrStreamMode::SilentBpm,
+            wanted,
+        );
+    }
+
     fn opened(&mut self, now: Instant, confirmed: bool, wanted: Option<Plan>) {
         self.phase = if !confirmed {
             PeriodicHr::Paused
@@ -233,6 +252,12 @@ impl Session {
         ctx.live_hr
             .desired()
             .filter(|p| p.session == w.layout_session)
+    }
+
+    pub(super) fn periodic_start_reply(&mut self, reply: Option<&Packet>, ctx: &Ctx<'_>) {
+        let wanted = self.wanted_periodic(ctx);
+        self.periodic
+            .start_reply(&mut self.hr_stream, reply, wanted);
     }
 
     pub(super) fn receive_periodic(&mut self, packet: &Packet, ctx: &Ctx<'_>) {
@@ -339,15 +364,12 @@ impl Session {
             Duration::from_secs(4),
             ctx,
         );
-        self.hr_stream
-            .start_result(HrStreamMode::SilentBpm, reply.as_ref().ok());
-        let confirmed = self.hr_stream.mode() == HrStreamMode::SilentBpm;
-        let current = self.wanted_periodic(ctx);
-        self.periodic.opened(Instant::now(), confirmed, current);
-        if !confirmed {
+        self.periodic_start_reply(reply.as_ref().ok(), ctx);
+        if self.periodic.phase == PeriodicHr::Paused {
             ctx.live_hr.discard(wanted);
             ctx.notice("Interval paused. Start not verified. Reconnect before trying again.");
-        } else if self.periodic.phase == PeriodicHr::Stopping {
+        } else if self.periodic.phase == PeriodicHr::Stopping || self.wanted_periodic(ctx) != wanted
+        {
             self.finish_periodic(ctx);
         }
         self.publish_live_state(ctx);
@@ -480,6 +502,52 @@ mod tests {
         assert_eq!(schedule.phase, Off);
         plan.interval = Duration::from_secs(59);
         assert_eq!(schedule.decide(now, Some(plan), true), Action::Open);
+    }
+
+    #[test]
+    fn periodic_coalesced_start_and_first_report_cannot_reopen_the_window() {
+        for success in [true, false] {
+            let (gate, mut schedule, now) = new_plan();
+            let wanted = gate.desired();
+            let mut stream = live::Stream::default();
+            let reply = Packet::new(0x19, 1, &[0x7f, 1, if success { 0 } else { 42 }]);
+            assert_eq!(schedule.decide(now, wanted, true), Action::Open);
+            assert!(schedule.accept_one(now, wanted).is_none());
+            schedule.start_reply(&mut stream, Some(&reply), wanted);
+            assert_eq!(schedule.accept_one(now, wanted).is_some(), success);
+            schedule.start_reply(&mut stream, Some(&reply), wanted);
+            assert!(schedule.accept_one(now, wanted).is_none());
+            assert_eq!(schedule.phase, if success { Stopping } else { Paused });
+            assert_eq!(stream.begin_stop().is_some(), success);
+            assert!(stream.begin_stop().is_none());
+        }
+    }
+
+    #[test]
+    fn periodic_busy_keeps_the_original_deadline_or_stops_if_cancelled() {
+        for cancel in [false, true] {
+            let (gate, mut s, t) = new_plan();
+            let at = |seconds| t + Duration::from_secs(seconds);
+            let plan = gate.desired();
+            assert_eq!(s.decide(t, plan, true), Action::Open);
+            s.opened(t, true, plan);
+            assert!(s.accept_one(t, plan).is_some());
+            assert_eq!(s.decide(t, plan, true), Action::Release);
+            s.released(at(1), true, plan);
+            assert_eq!(s.decide(at(3), plan, false), Action::Hold);
+            assert_eq!((s.phase, s.seconds()), (Sleeping, 60));
+            if cancel {
+                gate.stop_periodic(3);
+                assert_eq!(s.decide(at(4), gate.desired(), false), Action::Pass);
+                assert_eq!(s.phase, Off);
+            }
+            for n in 5..60 {
+                let action = s.decide(at(n), gate.desired(), true);
+                assert_eq!(action, if cancel { Action::Pass } else { Action::Hold });
+            }
+            let due = s.decide(at(60), gate.desired(), true);
+            assert_eq!(due, if cancel { Action::Pass } else { Action::Open });
+        }
     }
 
     #[test]
