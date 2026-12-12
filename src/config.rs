@@ -558,10 +558,17 @@ impl Settings {
         // Legacy flags may express an existing choice. A dedicated key takes priority;
         // a malformed or conflicting duplicate must never silently turn forwarding on.
         let mut mirror: Option<bool> = None;
+        let mut existing_appearance = false;
         for line in raw.trim_start_matches('\u{feff}').lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let kt = k.trim();
                 let vt = v.trim();
+                if !existing_appearance && matches!(kt, "theme" | "custom" | "background_opacity"
+                    | "background_blur" | "hue_shift" | "reduce_motion" | "reduce_transparency")
+                {
+                    cfg.theme = crate::theme::Theme::legacy();
+                    existing_appearance = true;
+                }
                 if kt == "win_notifs" {
                     mirror = Some(mirror.unwrap_or(true) && vt == "1");
                 } else {

@@ -45,7 +45,10 @@ def render(ref,data,phase):
     i=index(scene,dpi)
     force_solid=solid or state in ("fallback","system-contrast","system-solid")
     assert abs(alpha-(255 if force_solid else a*255/100))<=1
-    assert visible==(not force_solid and a not in (0,100) and (phase=="before" or b>0)), (ref,data)
+    # Prior RCs turned the host off at zero fill. The new host filters
+    # only the backdrop and stays live on a clear surface when requested.
+    allowed=(a!=0) if phase=="before" else (b>0)
+    assert visible==(not force_solid and a!=100 and allowed), (ref,data)
     if not visible:assert not(k or lk or bk or bands)
     if phase=="after" and visible:
         assert abs(k-(1-(1-b/100)**4))<0.00002
@@ -80,7 +83,8 @@ def render(ref,data,phase):
     out=composite(fg,plate)
     if not force_solid and a==0:
         bare=ink[:,:,3]==0 if phase=="after" else cv.dilate(ink[:,:,3],np.ones((3,3),np.uint8))==0
-        assert (fg[:,:,3][bare]==0).all() and (out[bare]==base[bare]).all()
+        assert (fg[bare]==0).all() and (out[bare]==plate[bare]).all()
+        if not visible:assert np.array_equal(plate,base)
     if force_solid or a==100:assert np.all(fg[:,:,3]==255)
     return out,ink,fg,plate
 srgb=np.arange(256,dtype=np.float32)/255

@@ -215,6 +215,7 @@ pub struct UiState {
     pub settings: Settings,
     pub startup: bool,
     pub overlay: Overlay,
+    appearance_undo: Option<theme::Theme>,
     audio: crate::audio::Panel,
     connection:connection::Flow,
     pub active_edit: Option<EditField>,
@@ -402,6 +403,7 @@ impl UiState {
             settings,
             startup,
             overlay: Overlay::None,
+            appearance_undo: None,
             audio: crate::audio::Panel::default(),
             connection:Default::default(),
             active_edit: None,
@@ -756,6 +758,7 @@ impl UiState {
     pub fn render_and_update(&mut self, cv: &mut Canvas, snap: &AppSnapshot, inp: InputState) -> UiAction {
         self.observe_connection(&snap.watch.link);
         let owner=(self.page,self.overlay);
+        if self.overlay != Overlay::ThemeMenu { self.appearance_undo = None; }
         cv.controls.clear();
         let mut inp=self.focus.start(inp);
         if inp.clicked && self.active_edit.is_some() && self.focus.edit_rect.is_none_or(|r|!r.contains(inp.mx,inp.my)) {
@@ -2360,7 +2363,7 @@ impl UiState {
     fn draw_overlay(&mut self, cv: &mut Canvas, p: Paint, anchor: Rect, inp: InputState) {
         let menu_r = match self.overlay {
             Overlay::RuleSource=>Rect::new(305.,153.,404.,462.),
-            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 72.0, 366.0, 518.0),
+            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 72.0, 366.0, 558.0),
             Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
             Overlay::Tools|Overlay::None => return,
         };

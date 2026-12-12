@@ -550,7 +550,17 @@ fn appearance_restart_phases() -> Result<(), String> {
         assert_eq!(fixture.theme.background_blur,60);
         let mut wanted=fixture.clone();
         wanted.theme.background_blur=87;
+        let mut clear=wanted.clone();
+        clear.theme.background_opacity=0;
+        clear.theme.background_blur=69;
         match phase.to_str() {
+            Some("fresh")=>{
+                assert!(!path.exists());
+                let f=Surface::new(1.25, Settings::load())?;
+                assert_eq!(f.ui.settings.theme,theme::Theme::default());
+                assert_eq!(f.ui.settings.theme.background_opacity,9);
+                assert!(!path.exists());
+            }
             Some("save")=>{
                 assert!(!path.exists());
                 let mut f=Surface::new(1.25,fixture)?;
@@ -564,6 +574,33 @@ fn appearance_restart_phases() -> Result<(), String> {
                 let f=Surface::new(1.25,Settings::load())?;
                 assert_eq!(f.ui.settings,wanted);
             }
+            Some("save-clear")=>{
+                let mut f=Surface::new(1.25,Settings::load())?;
+                assert_eq!(f.ui.settings,wanted);
+                assert!(matches!(f.local(810.,35.),UiAction::None));
+                let _=f.local(528.,461.);
+                let _=f.local(742.,511.);
+                assert_eq!(f.ui.settings,clear);
+                f.ui.settings.save()?;
+            }
+            Some("load-clear")=>{
+                let mut f=Surface::new(1.25,Settings::load())?;
+                assert_eq!(f.ui.settings,clear);
+                f.settle();
+                assert_eq!((f.cv.glass[4],f.cv.glass[11]),(0.,0.69));
+                let _=f.local(810.,35.);
+                f.settle();
+                let _=f.ui.on_key(Key::BackTab,None);
+                f.settle();
+                let _=f.ui.on_key(Key::Enter,None);
+                f.settle();
+                assert_eq!(f.ui.settings.theme,theme::Theme::default());
+                f.ui.settings.save()?;
+            }
+            Some("load-reset")=>{
+                clear.theme=theme::Theme::default();
+                assert_eq!(Settings::load(),clear);
+            }
             _=>panic!("Test phase not allowed"),
         }
         return Ok(());
@@ -573,7 +610,7 @@ fn appearance_restart_phases() -> Result<(), String> {
         SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()));
     fs::create_dir_all(&base).map_err(|e|e.to_string())?;
     fs::create_dir(&scratch).map_err(|e|e.to_string())?;
-    for phase in ["save","load"] {
+    for phase in ["fresh","save","load","save-clear","load-clear","load-reset"] {
         let result=Command::new(env::current_exe().unwrap())
             .args(["--exact","ui::production_tests::appearance_restart_phases","--test-threads=1"])
             .env("LOCALAPPDATA",&scratch).env("APPDATA",&scratch).env("USERPROFILE",&scratch)
@@ -671,6 +708,93 @@ fn appearance_system_limits_never_become_profile_values() -> Result<(), String> 
             assert_eq!(f.ui.settings.theme,settings.theme);
         }
         let _=f.ui.on_key(Key::Escape,None);
+    }
+    Ok(())
+}
+
+/// A fresh install and an explicit, reversible appearance reset only change
+/// appearance. Old INIs keep the meaning of absent keys and saved overrides.
+#[test]
+fn appearance_custom_zero_defaults_and_reset_scope() -> Result<(), String> {
+    let desired=theme::Theme {
+        index:6, custom:[0x000500,0x2c2c2c,0xffffff,0xffffff],
+        hue_shift:10, background_opacity:9, background_blur:69,
+        reduce_motion:false, reduce_transparency:false,
+    };
+    assert_eq!(Settings::default().theme,desired);
+    assert_eq!(Settings::parse("").theme,desired);
+    assert_eq!(Settings::parse(&Settings::default().serialize()).theme,desired);
+    let old=Settings::parse("theme=3\nbackground_opacity=70\n");
+    assert_eq!((old.theme.index,old.theme.hue_shift,old.theme.background_blur),(3,0,60));
+    let input=Settings::parse("theme=6\ncustom=061104,1A2521,FCFAF8,71EEC1\nhue_shift=-67\nbackground_opacity=0\nbackground_blur=0\nreduce_motion=1\nreduce_transparency=1\nosc_port=9050\ncontact_hold_ms=130\n");
+    assert_eq!(Settings::parse(&input.serialize()),input);
+    assert_eq!(input.theme.custom,[0x061104,0x1a2521,0xfcfaf8,0x71eec1]);
+    let mut reset=input.clone();
+    reset.theme=desired;
+    for scale in [1.,1.25,1.5] {
+        let mut f=Surface::new(scale,input.clone())?;
+        assert!(matches!(f.local(810.,35.),UiAction::None));
+        assert!(matches!(f.local(592.,596.),UiAction::None));
+        f.settle();
+        assert_eq!(f.ui.overlay,Overlay::ThemeMenu);
+        assert_eq!(f.ui.settings,reset,"reset must not change anything beyond Theme");
+        assert!(matches!(f.local(810.,596.),UiAction::None));
+        f.settle();
+        assert_eq!(f.ui.settings,input,"undo restores custom palette and accessibility");
+        assert!(matches!(f.local(592.,596.),UiAction::None));
+        assert!(matches!(f.local(804.,275.),UiAction::None)); // Reset hue still means 0
+        assert_eq!(f.ui.settings.theme.hue_shift,0);
+        assert_eq!(f.ui.settings.theme.background_opacity,9);
+    }
+    Ok(())
+}
+
+#[test]
+fn appearance_custom_zero_accepts_mouse_keys_and_accessibility() -> Result<(),String>{
+    for scale in [1.,1.25,1.5] {
+        let mut f=Surface::new(scale,Settings::parse("background_opacity=0\nbackground_blur=0\n"))?;
+        assert!(matches!(f.local(810.,35.),UiAction::None));
+        assert!(matches!(f.local(742.,511.),UiAction::None));
+        f.settle();
+        assert_eq!(f.ui.settings.theme.background_blur,69);
+        for (key,value) in [(Key::Home,0),(Key::Right,1),(Key::End,100),(Key::Left,99)] {
+            let _=f.ui.on_key(key,None);
+            f.settle();
+            assert_eq!(f.ui.settings.theme.background_blur,value);
+            // app.rs immediately repaints after an in-frame slider update.
+            f.settle();
+            assert_eq!(f.ui.settings.theme.background_opacity,0);
+            assert_eq!(f.cv.glass[4],0.);
+            assert!((f.cv.glass[11]-f32::from(value)/100.).abs()<1e-4);
+        }
+        let _=f.ui.on_key(Key::BackTab,None);
+        f.settle();
+        let _=f.ui.on_key(Key::Home,None);
+        f.settle();
+        let _=f.ui.on_key(Key::Tab,None);
+        f.settle();
+        let _=f.ui.on_key(Key::Left,None);
+        f.settle();
+        assert_eq!(f.ui.settings.theme.background_blur,98);
+        for mode in [1,2,3,4] {
+            f.fallback=mode==1;
+            f.cv.accessibility.solid=mode==2;
+            f.cv.accessibility.high_contrast=mode==3;
+            f.ui.settings.theme.reduce_transparency=mode==4;
+            f.settle();
+            assert_eq!(f.cv.glass[4],1.);
+            assert!(matches!(f.local(528.,511.),UiAction::None));
+            assert_eq!(f.ui.settings.theme.background_blur,98);
+            assert_eq!(f.ui.settings.theme.background_opacity,0);
+        }
+        f.ui.settings.theme.reduce_transparency=false;
+        f.settle();
+        assert_eq!(f.cv.glass[4],0.);
+        assert_eq!(f.cv.glass[11],0.98);
+        assert!(matches!(f.local(838.,461.),UiAction::None));
+        assert!(matches!(f.local(528.,511.),UiAction::None));
+        assert_eq!(f.ui.settings.theme.background_opacity,100);
+        assert_eq!(f.ui.settings.theme.background_blur,98);
     }
     Ok(())
 }

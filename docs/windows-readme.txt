@@ -17,11 +17,15 @@ Simulate touch previews the selected zone locally. Send D3 test sends
 one watch notification when the connected watch is ready.
 
 Appearance
-Choose Dark for the low-glare black workspace. Start with Background opacity
-70% and Background blur 60%. Decrease opacity for more background detail.
-At 0% there are no surface fills, so text over busy windows may be hard to
-read. At 0% or 100% opacity, blur pauses. System accessibility settings
-can turn off motion and transparency without changing your saved values.
+New profiles use Custom: #000500 background, #2C2C2C panel, white text and tint,
+Hue +10 degrees, Background opacity 9%, Background blur 69%.
+Reset appearance restores this look. Undo reverses it before the next
+edit or closing Appearance. Existing saved settings take priority.
+0% opacity removes all fills. Blur still softens the windows behind Pulse.
+Set blur to 0% as well to see the background unfiltered. Very bright or
+busy backgrounds can make text hard to read at low opacity.
+At 100% opacity, in solid mode or without compositor support, blur pauses.
+Windows accessibility settings override the display, not your saved values.
 Use Tab, the arrow keys, Home and End to adjust a focused slider.
 
 Third-party notices are in licenses/. File checksums are in SHA256SUMS.txt.

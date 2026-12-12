@@ -26,7 +26,12 @@ pub(super) fn run(before:bool)->Result<(),String>{
         let scale=dpi as f32/100.;
         let mut cfg=Settings::parse(&format!("theme={}\nbackground_opacity={}\nbackground_blur={}\nhue_shift={}\nreduce_transparency={}\nreduce_motion={}\n",num(2)?,num(3)?,num(4)?,num(5)?,num(6)?,num(7)?));
         if cfg.theme.index==6{
-            cfg.theme.custom=if t[9]=="collision" {[0x777777,0xeeeeee,0x777777,0xffffff]}else{[0x1d1521,0x2d233a,0xffedf5,0xffb66b]};
+            cfg.theme.custom=match t[9] {
+                "collision"=>[0x777777,0xeeeeee,0x777777,0xffffff],
+                "defaults"|"clear-blur"|"system-solid"|"system-contrast"|"fallback"=>Settings::default().theme.custom,
+                _=>[0x1d1521,0x2d233a,0xffedf5,0xffb66b],
+            };
+            if t[9]=="defaults" { cfg=Settings::default(); }
         }
         let state=t[9];
         let (page,tab)=match t[1]{

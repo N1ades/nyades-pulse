@@ -29,11 +29,11 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            index: 0,
-            custom: PRESETS[0],
-            hue_shift: 0,
-            background_opacity: 70,
-            background_blur: 60,
+            index: 6,
+            custom: [0x00_0500, 0x2c_2c2c, 0xff_ffff, 0xff_ffff],
+            hue_shift: 10,
+            background_opacity: 9,
+            background_blur: 69,
             reduce_motion: false,
             reduce_transparency: false,
         }
@@ -41,6 +41,19 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// Preserve the previous interpretation of incomplete appearance profiles.
+    /// New profiles and the explicit reset use Default, not this migration seed.
+    pub(crate) fn legacy() -> Self {
+        Self {
+            index: 0,
+            custom: PRESETS[0],
+            hue_shift: 0,
+            background_opacity: 70,
+            background_blur: 60,
+            ..Self::default()
+        }
+    }
+
     pub fn palette(self) -> [u32; 4] {
         let [bg, panel, fg, accent] = self.original();
         let dark = is_dark(bg);

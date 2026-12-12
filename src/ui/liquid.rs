@@ -691,7 +691,7 @@ impl UiState {
         let opacity=self.settings.theme.background_opacity;
         let blur=self.settings.theme.background_blur;
         let blur_track=Rect::new(x,y+231.,width,39.);
-        let paused=p.solid || opacity==0 || opacity==100;
+        let paused=p.solid || opacity==100;
         if paused {
             cv.text(Font::Semibold,13.,x+10.,blur_track.y+11.,p.muted,"Background blur");
             let label=format!("Paused   ·   {blur}%");
@@ -707,10 +707,28 @@ impl UiState {
             else if cv.accessibility.solid {"Transparency is turned off in Windows."}
             else if p.solid && !self.settings.theme.reduce_transparency {"Glass unavailable. Your choices are saved."}
             else if p.solid {"Turn off Reduce transparency to adjust blur."}
-            else if opacity==0 {"Raise opacity above 0% to enable blur."}
             else if opacity==100 {"Lower opacity to see blur behind the window."}
             else if self.settings.theme.background_blur==0 {"Window content behind Pulse stays sharp."}
+            else if opacity==0 {"No fill. Only the background is blurred."}
             else {"Blur softens other windows, not Pulse controls."};
         cv.text_clip(Font::Regular,13.,Rect::new(x,y+280.,width,29.),p.muted,hint,false);
+
+        // Separate from Reset hue. Only restore the appearance, never the
+        // entire settings object. Keep an undo option until the next edit.
+        let defaults = theme::Theme::default();
+        if self.settings.theme != defaults { self.appearance_undo = None; }
+        let reset = Rect::new(x,y+317.,166.,36.);
+        let undo = Rect::new(x+width-82.,reset.y,82.,reset.h);
+        if draw_btn(cv,p,reset,"Reset appearance",false,false,inp) {
+            if self.settings.theme != defaults {
+                self.appearance_undo = Some(self.settings.theme);
+                self.settings.theme = defaults;
+            }
+        } else if let Some(previous) = self.appearance_undo
+            && draw_btn(cv,p,undo,"Undo",false,false,inp)
+        {
+            self.settings.theme = previous;
+            self.appearance_undo = None;
+        }
     }
 }

@@ -212,7 +212,7 @@ impl Backdrop {
 #[cfg(feature="rust-glass-ui")]
 pub(super) fn host_parameters(opacity:f32,blur:f32,scale:f32,solid:bool)->(f32,f32){
     let b=blur.clamp(0.,1.);
-    if !(0.<opacity && opacity<1.) || solid || b<=0. {return (0.,0.)}
+    if !(0.0..1.0).contains(&opacity) || solid || !b.is_finite() || b<=0. {return (0.,0.)}
     let amount=1.-(1.-b).powi(4);
     let sigma=(2.+28.*b*b)*scale.clamp(0.5,3.0);
     (amount,sigma.max(2.))
@@ -221,15 +221,16 @@ pub(super) fn host_parameters(opacity:f32,blur:f32,scale:f32,solid:bool)->(f32,f
 #[cfg(all(test,feature="rust-glass-ui"))]
 mod tests {
     use super::*;
-    #[test] fn appearance_blur_is_monotone_and_never_resurrects_clear_or_solid(){
+    #[test] fn appearance_blur_works_without_fill_and_bypasses_opaque_or_solid(){
         for sc in [1.,1.25,1.5]{
             let mut last=(0.,0.);
             for n in 0..=100{
                 let b=n as f32/100.;
                 let now=host_parameters(0.2,b,sc,false);
                 assert!(now.0>=last.0 && now.1>=last.1);
-                for a in [0.01,0.2,0.7,0.99]{assert_eq!(now,host_parameters(a,b,sc,false));}
-                for a in [0.,1.]{assert_eq!(host_parameters(a,b,sc,false),(0.,0.));}
+                for a in [0.,0.01,0.16,0.2,0.7,0.99]{assert_eq!(now,host_parameters(a,b,sc,false));}
+                assert_eq!(host_parameters(1.,b,sc,false),(0.,0.));
+                assert_eq!(host_parameters(0.,b,sc,true),(0.,0.));
                 assert_eq!(host_parameters(0.7,b,sc,true),(0.,0.));
                 last=now;
             }
@@ -241,7 +242,7 @@ mod tests {
 
 // A single adaptive neutral tint in the composition stack. Unlike an
 // outline it does not depend on glyphs, focus, rows, boundaries or blur.
-// A user who selects zero fill still gets the original desktop pixels.
+// Zero fill has no colour layer. The host may still be optically blurred.
 #[cfg(feature="rust-glass-ui")]
 pub(super) struct Tone {
     pub(super) visual: SpriteVisual,

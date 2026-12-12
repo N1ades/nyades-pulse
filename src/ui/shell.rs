@@ -1035,6 +1035,11 @@ mod tests {
         let mut u = UiState::new(Default::default(), false);
         u.page = Page::Contacts;
         render(&mut u, &mut cv, 1.5, &snap, neutral());
+        // Thin controls deliberately use foreground strokes, not GPU mirrors.
+        assert_eq!(cv.glass[4],0.09);
+        assert!(cv.mirrors.is_empty());
+        u.settings.theme.background_opacity=70;
+        render(&mut u, &mut cv, 1.5, &snap, neutral());
         let enabled = cv.controls.len();
         assert!(!cv.mirrors.is_empty());
         cv.rg_fallback = true;
@@ -1071,8 +1076,9 @@ mod tests {
         let mut snap = crate::study::Study::new(Default::default()).snapshot();
         snap.hr.history.truncate(61);
         let mut cv = Canvas::new().unwrap();
-        for scale in [1., 1.25, 1.5] {
+        for (scale,opacity) in [1.,1.25,1.5].into_iter().flat_map(|s|[0,9,70].map(|a|(s,a))) {
             let mut u = UiState::new(Default::default(), false);
+            u.settings.theme.background_opacity=opacity;
             let tap = InputState {
                 mx: (687. * scale) / scale - RAIL,
                 my: 331.,
@@ -1081,13 +1087,19 @@ mod tests {
             render(&mut u, &mut cv, scale, &snap, tap);
             assert_eq!(u.read_index, Some(30));
             assert_eq!(cv.glass[12], 687.);
-            let px = cv.content.clone();
+            // On thin surfaces the actual data is foreground ink. The
+            // underlay is intentionally empty, so inspect the data cache.
+            let px = if opacity<36 {
+                let red=signal(Paint::from(u.settings.theme));
+                assert!(cv.pixels().iter().filter(|v| (**v&0xffffff)==red).count()>100);
+                cv.plot_cache.image.clone()
+            } else {cv.content.clone()};
             render(&mut u, &mut cv, scale, &snap, InputState { mx: 12., ..tap });
-            assert_eq!(px, cv.content);
+            assert_eq!(&px, if opacity<36 {&cv.plot_cache.image}else{&cv.content});
             let mut changed = snap.clone();
             changed.hr.history[30].0 += 8;
             render(&mut u, &mut cv, scale, &changed, tap);
-            assert!(px != cv.content);
+            assert!(&px != if opacity<36 {&cv.plot_cache.image}else{&cv.content});
             render(
                 &mut u,
                 &mut cv,
@@ -1134,8 +1146,14 @@ mod tests {
             u.settings.theme.reduce_transparency=false;
             render(&mut u,&mut cv,scale,&snap,neutral());
             assert_eq!(cv.glass[4],0.);
-            let _=u.on_key(Key::BackTab,None);
-            render(&mut u,&mut cv,scale,&snap,neutral());
+            // Reduce transparency removed the focused target. Reverse-tab
+            // through Reset appearance, Blur and Opacity, in that order.
+            for y in [596.,511.,461.] {
+                let _=u.on_key(Key::BackTab,None);
+                render(&mut u,&mut cv,scale,&snap,neutral());
+                let target=u.focus.hit(589.,y).expect("enabled appearance target");
+                assert!(u.focus.focused(target),"focus y={y}");
+            }
             let _=u.on_key(Key::End,None);
             render(&mut u,&mut cv,scale,&snap,neutral());
             assert_eq!(u.settings.theme.background_opacity,100);
@@ -1175,6 +1193,8 @@ mod tests {
     fn actual_trace_continues_through_the_sidebar() {
         let snap = crate::study::Study::new(Default::default()).snapshot();
         let mut u = UiState::new(Default::default(), false);
+        // Extension under glass is decorative and stops in thin mode.
+        u.settings.theme.background_opacity=70;
         let mut cv = Canvas::new().unwrap();
         for scale in [1., 1.25, 1.5] {
             render(&mut u, &mut cv, scale, &snap, neutral());
@@ -1498,13 +1518,13 @@ mod appearance_checks {
                 tap(&mut u,&mut c,x,461.);
                 tap(&mut u,&mut c,683.,511.);
                 assert_eq!(u.settings.theme.background_opacity,a);
-                assert_eq!(blur(&u.settings),Some(98));
+                assert_eq!(blur(&u.settings),Some(50));
             }
             let _=u.on_key(Key::Escape,None);
             assert_eq!(u.overlay,Overlay::None);
             let mut reopen=UiState::new(Settings::parse(&u.settings.serialize()),false);
             tap(&mut reopen,&mut c,810.,35.);
-            assert_eq!(blur(&reopen.settings),Some(98));
+            assert_eq!(blur(&reopen.settings),Some(50));
             assert_eq!(reopen.settings.theme.background_opacity,100);
         }
     }

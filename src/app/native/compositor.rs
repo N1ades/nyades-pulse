@@ -278,8 +278,8 @@ impl Scene {
             self.size = (w, h);
         }
         let sc = params[2];
-        // A separate effect plane sits beneath the surface. Both transparent
-        // endpoints and Blur=0 switch the filter off. Tone is independent.
+        // Backdrop blur stays below the ink and works even without a fill.
+        // Blur=0 or an opaque surface bypasses the filter. Tone follows fill.
         #[cfg(feature = "rust-glass-ui")]
         let active = {
             self.tone.set(params[4],params[3]>0.5)?;

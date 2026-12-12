@@ -118,9 +118,11 @@ def main():
             for sigma in [2.,20.*dpi/100]:filters.add((i,dpi,round(sigma,3)))
     for row in cases:
         _,route,p,a,b,h,solid,still,d,state,_,scene,__=row
-        if a in (0,100) or not b or solid or state=="fallback":continue
+        if a==100 or not b or solid or state in ("fallback","system-contrast","system-solid"):continue
         sigma=max(2.,(2.+28.*(b/100.)**2)*d/100.)
-        filters.add((index(scene,d),d,round(sigma,3)))
+        # Match the composited sigma reported to five decimals by WinRT.
+        # 69% / 125% lands on exactly 19.16350, a millipixel tie.
+        filters.add((index(scene,d),d,round(round(sigma,5)*1000)/1000))
     (board/"gaussians.tsv").write_text("".join(f"{i}\t{d}\t{v:.3f}\n" for i,d,v in sorted(filters)),"utf-8")
     print("Own surfaces",len(types)*3,"D2D filter cases",len(filters))
 if __name__=="__main__":main()
