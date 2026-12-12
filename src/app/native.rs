@@ -627,3 +627,6 @@ mod tests {
         assert_eq!(key(8, false, false, true), Some(Key::Backspace));
     }
 }
+
+#[cfg(test)]
+mod measure;
