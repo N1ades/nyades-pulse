@@ -452,6 +452,8 @@ impl Settings {
                 u8::from(r.enabled)
             );
         }
+        let _=writeln!(s,"hue_shift={}\nreduce_motion={}\nreduce_transparency={}",self.theme.hue_shift,
+            u8::from(self.theme.reduce_motion),u8::from(self.theme.reduce_transparency));
         self.rules.write(&mut s);
         let c = &self.contact;
         let _ = writeln!(s, "contact_active={}\ncontact_port={}\ncontact_cooldown_ms={}\ncontact_threshold_pct={}",
@@ -524,6 +526,9 @@ impl Settings {
                 }
             }
             "theme" => if let Ok(i) = v.parse::<u8>() { self.theme.index = i.min(6); },
+            "hue_shift" => if let Ok(n)=v.parse::<i16>(){self.theme.hue_shift=n.clamp(-180,180);},
+            "reduce_motion" => self.theme.reduce_motion=v=="1",
+            "reduce_transparency" => self.theme.reduce_transparency=v=="1",
             "custom" => {
                 for (slot, hex) in self.theme.custom.iter_mut().zip(v.split(',')) {
                     if let Ok(c) = u32::from_str_radix(hex.trim().trim_start_matches('#'), 16) {

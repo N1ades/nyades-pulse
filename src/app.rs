@@ -146,6 +146,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
     fn GetDpiForSystem() -> u32;
+    fn SystemParametersInfoW(action:u32, param:u32, value:*mut WorkArea,flags:u32)->i32;
     fn RegisterClassW(c: *const WndClassW) -> u16;
     fn FindWindowW(cls: *const u16, title: *const u16) -> H;
     fn CreateWindowExW(ex: u32, cls: *const u16, title: *const u16, st: u32, x: i32, y: i32, w: i32, h: i32, par: H, menu: H, inst: H, param: usize) -> H;
@@ -418,13 +419,36 @@ impl InputCallback for CharSink {
     }
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct WorkArea { left:i32, top:i32, right:i32, bottom:i32 }
+
+fn fit_scale(dpi:f32, w:i32,h:i32)->f32{
+    let max_w=(w-20).max(1) as f32/LOGICAL_W;
+    let max_h=(h-20).max(1) as f32/LOGICAL_H;
+    (dpi/96.).clamp(1.,2.5).min(max_w).min(max_h).max(0.5)
+}
+
+#[test]
+fn footer_fits_the_desktop_at_high_dpi(){
+    assert_eq!(fit_scale(144.,2560,1390),1.5);
+    assert_eq!(fit_scale(120.,1920,1040),1.25);
+    for (w,h) in [(1920,1020),(1366,720),(1280,650),(1024,572)] {
+        let s=fit_scale(144.,w,h);
+        assert!(LOGICAL_H*s<=h as f32-19. && LOGICAL_W*s<=w as f32-19.);
+    }
+}
+
 fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
     let mut cv = Canvas::new()?;
     let mut ui = UiState::new(rt.settings(), win::startup_enabled());
 
     // Size physical window cleanly by real Windows DPI (Stillmirror standard!)
     let sys_dpi = unsafe { GetDpiForSystem() }.max(96) as f32;
-    let init_scale = (sys_dpi / 96.0).clamp(1.0, 2.5);
+    let mut area=WorkArea::default();
+    let init_scale=if unsafe{SystemParametersInfoW(0x0030,0,&raw mut area,0)}!=0 {
+        fit_scale(sys_dpi,area.right-area.left,area.bottom-area.top)
+    }else{ (sys_dpi / 96.0).clamp(1.0, 2.5) };
     let init_w = (LOGICAL_W * init_scale).round() as usize;
     let init_h = (LOGICAL_H * init_scale).round() as usize;
 
@@ -464,35 +488,49 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         let scale = (pw as f32 / LOGICAL_W).min(ph as f32 / LOGICAL_H).max(0.5);
 
         let (mx, my) = win.get_mouse_pos(MouseMode::Discard).map_or((-1.0, -1.0), |(x, y)| (x / scale, y / scale));
-        let down = win.get_mouse_down(MouseButton::Left);
+        // Snapshot before chars and shortcuts, not after Enter: keyboard commits
+        // must reach the same live settings path as pointer commits.
+        let before = ui.settings.clone();
+        let focused=win.is_active();
+        if !focused {ui.window_blur();}
+        let down = focused && win.get_mouse_down(MouseButton::Left);
         let pressed = down && !prev_down;
-        let clicked = !down && prev_down;
+        let clicked = focused && !down && prev_down;
         prev_down = down;
         let wheel = win.get_scroll_wheel().map_or(0.0, |(_, wy)| wy);
-
+        let ctrl = win.is_key_down(MKey::LeftCtrl) || win.is_key_down(MKey::RightCtrl);
+        let shift = win.is_key_down(MKey::LeftShift) || win.is_key_down(MKey::RightShift);
         for ch in chars.borrow_mut().drain(..) {
-            ui.on_char(ch);
+            if focused && !ctrl { ui.on_char(ch); }
         }
         let mut key_act = UiAction::None;
-        let ctrl = win.is_key_down(MKey::LeftCtrl) || win.is_key_down(MKey::RightCtrl);
-        if ctrl && win.is_key_pressed(MKey::V, KeyRepeat::No) {
+        if focused && ctrl && win.is_key_pressed(MKey::V, KeyRepeat::No) {
             let clip = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok());
             key_act = ui.on_key(Key::Paste, clip.as_deref());
-        } else {
-            for (mk, k) in [(MKey::Backspace, Key::Backspace), (MKey::Enter, Key::Enter), (MKey::Escape, Key::Escape), (MKey::Tab, Key::Tab), (MKey::Key1, Key::AudioSpeaker), (MKey::Key2, Key::AudioMic), (MKey::R, Key::AudioRefresh)] {
-                if win.is_key_pressed(mk, if mk == MKey::Backspace { KeyRepeat::Yes } else { KeyRepeat::No }) {
+        } else if focused && ctrl && win.is_key_pressed(MKey::A,KeyRepeat::No) {
+            key_act=ui.on_key(Key::SelectAll,None);
+        } else if focused {
+            let tab=match (ctrl,shift) {
+                (true,true)=>Key::PreviousPage,(true,false)=>Key::NextPage,
+                (false,true)=>Key::BackTab,(false,false)=>Key::Tab,
+            };
+            for (mk, k) in [(MKey::Backspace, Key::Backspace), (MKey::Enter, Key::Enter),
+                (MKey::Escape, Key::Escape), (MKey::Tab,tab), (MKey::Space,Key::Space),
+                (MKey::Left,Key::Left),(MKey::Right,Key::Right),
+                (MKey::Key1, Key::AudioSpeaker), (MKey::Key2, Key::AudioMic), (MKey::R, Key::AudioRefresh)] {
+                if win.is_key_pressed(mk, if matches!(mk,MKey::Backspace|MKey::Left|MKey::Right) { KeyRepeat::Yes } else { KeyRepeat::No }) {
                     key_act = ui.on_key(k, None);
+                    break;
                 }
             }
         }
 
-        let before = ui.settings.clone();
         cv.begin(pw as u32, ph as u32, scale, ui.settings.theme.palette()[0]);
         let inp = InputState { mx, my, down, pressed, clicked, wheel, now: Instant::now() };
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
         let act = if matches!(ui_act, UiAction::None) { key_act } else { ui_act };
 
-        win.set_cursor_style(if ui.hover_input { CursorStyle::Ibeam } else { CursorStyle::Arrow });
+        win.set_cursor_style(if ui.hover_input { CursorStyle::Ibeam } else if ui.hover_button {CursorStyle::OpenHand} else { CursorStyle::Arrow });
 
         if ui.settings != before {
             rt.update_settings(ui.settings.clone());

@@ -1,8 +1,8 @@
-//! HiDPI-aware 0px-radius `tiny-skia` + `ab_glyph` canvas (Stillmirror standard).
+//! HiDPI native raster canvas, antialiased controls and glyph atlas.
 
 use ab_glyph::{Font as _, FontRef, FontVec, GlyphId, ScaleFont, point};
 use std::collections::HashMap;
-use tiny_skia::{FillRule, Paint, PathBuilder, PixmapMut, Stroke, StrokeDash, Transform};
+use tiny_skia::{Paint, PathBuilder, PixmapMut, Stroke, StrokeDash, Transform};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Font {
@@ -24,6 +24,10 @@ impl Rect {
         Self { x, y, w, h }
     }
 
+    pub fn inflate(self,delta:f32)->Self {
+        Self::new(self.x-delta,self.y-delta,self.w+2.*delta,self.h+2.*delta)
+    }
+
     pub fn contains(self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
@@ -41,6 +45,7 @@ pub struct Canvas {
     h: u32,
     scale: f32,
     pixels: Vec<u32>,
+    pub controls: Vec<Rect>,
     fonts: [FontRef<'static>; 4],
     fallback: Option<FontVec>,
     glyphs: HashMap<(usize, u32, GlyphId), Glyph>,
@@ -78,6 +83,7 @@ impl Canvas {
             h: 1,
             scale: 1.0,
             pixels: vec![0],
+            controls:Vec::new(),
             fonts: [
                 load(FONT_REGULAR)?,
                 load(FONT_SEMIBOLD)?,
@@ -92,7 +98,7 @@ impl Canvas {
     pub fn begin(&mut self, w: u32, h: u32, scale: f32, bg: u32) {
         self.w = w.max(1);
         self.h = h.max(1);
-        let sc = scale.clamp(0.75, 3.0);
+        let sc = scale.clamp(0.5, 3.0);
         if (sc - self.scale).abs() > 0.01 {
             self.scale = sc;
             self.glyphs.clear();
@@ -149,6 +155,60 @@ impl Canvas {
         }
     }
 
+    pub fn register(&mut self, r:Rect) {
+        self.controls.push(r);
+    }
+
+    /// Scanline-rounded, antialiased rectangles with no full-window temporary.
+    /// O(height + filled pixels); the focused ring only touches edge pixels.
+    fn rect_layer(&mut self, r:Rect, radius:f32, width:f32, rgb:u32, alpha:u8) {
+        if r.w<=0. || r.h<=0. || alpha==0{return;}
+        let sc=self.scale;
+        let left=r.x*sc;let right=(r.x+r.w)*sc;
+        let top=r.y*sc;let bottom=(r.y+r.h)*sc;
+        let rad=radius.max(0.).min(r.h.min(r.w)*0.5)*sc;
+        let stroke=(width*sc).max(0.);
+        let y0=top.floor().clamp(0.,self.h as f32) as usize;
+        let y1=bottom.ceil().clamp(0.,self.h as f32) as usize;
+        for y in y0..y1 {
+            let row=y*self.w as usize;
+            let py=y as f32+0.5;
+            let dy=(top+rad-py).max(py-bottom+rad).max(0.);
+            let inset=rad-(rad*rad-dy*dy).max(0.).sqrt();
+            let x0=(left+inset).floor().clamp(0.,self.w as f32) as usize;
+            let x1=(right-inset).ceil().clamp(0.,self.w as f32) as usize;
+            if x1<=x0 {continue;}
+            let edge=(py-top).min(bottom-py);
+            let inner=(rad-stroke).max(0.);
+            let hollow=stroke>0. && edge>stroke;
+            let cut=if hollow{rad.max(stroke)-(inner*inner-dy*dy).max(0.).sqrt()}else{0.};
+            let Some(span)=self.pixels.get_mut(row+x0..row+x1) else{continue};
+            let mut margin=span.len();
+            if !hollow && alpha==255 && span.len()>2 && edge>=0.5 {
+                let last=span.len()-1;
+                if let Some(full)=span.get_mut(1..last) {full.fill(rgb|0xff00_0000);}
+                margin=1;
+            } else if hollow {
+                margin=((cut-inset+1.5).ceil() as usize).min(span.len());
+            }
+            let end=span.len().saturating_sub(margin).max(margin);
+            for dx in (0..margin).chain(end..span.len()) {
+                let Some(pixel)=span.get_mut(dx) else {continue};
+                let x=(x0+dx) as f32+0.5;
+                let offset=(x-left).min(right-x);
+                let mut coverage=(offset-inset+0.5).clamp(0.,1.).min((edge+0.5).clamp(0.,1.));
+                if hollow {coverage=coverage.min((cut-offset+0.5).clamp(0.,1.));}
+                if coverage>0. {*pixel=blend_px(*pixel,rgb,(coverage*f32::from(alpha)).round()as u8);}
+            }
+        }
+    }
+    pub fn rounded(&mut self,r:Rect,radius:f32,rgb:u32,alpha:u8){
+        self.rect_layer(r,radius,0.,rgb,alpha);
+    }
+    pub fn ring(&mut self,r:Rect,radius:f32,width:f32,rgb:u32){
+        self.rect_layer(r,radius,width,rgb,255);
+    }
+
     pub fn border(&mut self, r: Rect, rgb: u32) {
         self.fill(Rect::new(r.x, r.y, r.w, 1.0), rgb, 255);
         self.fill(Rect::new(r.x, r.y + r.h - 1.0, r.w, 1.0), rgb, 255);
@@ -157,8 +217,9 @@ impl Canvas {
     }
 
     pub fn surface(&mut self, r: Rect, fill: u32, stroke: u32) {
-        self.fill(r, fill, 255);
-        self.border(r, stroke);
+        let radius=if r.h>=72. {16.}else{(r.h*0.32).min(11.)};
+        self.rounded(r,radius,fill,255);
+        if r.h<72. && fill!=stroke {self.ring(r,radius,1.,stroke);}
     }
 
     /// Blits an opaque/alpha `BGRA8` image scaled cleanly into logical rect `r`.
@@ -198,16 +259,8 @@ impl Canvas {
         }
     }
 
-    pub fn dot(&mut self, cx: f32, cy: f32, radius: f32, rgb: u32) {
-        let mut pb = PathBuilder::new();
-        pb.push_circle(cx * self.scale, cy * self.scale, radius * self.scale);
-        let Some(path) = pb.finish() else { return };
-        self.skia_draw(|pm| {
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8, 255);
-            paint.anti_alias = true;
-            pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-        });
+    pub fn dot(&mut self, cx:f32, cy:f32, radius:f32, rgb:u32){
+        self.rounded(Rect::new(cx-radius,cy-radius,2.*radius,2.*radius),radius,rgb,255);
     }
 
     pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, rgb: u32) {
