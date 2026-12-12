@@ -695,49 +695,8 @@ pub fn fitness_fields(tlv: &Tlv) -> [Option<u32>; 3] {
     totals
 }
 
-/// Visit every record, not just the last value in a reply. This layout does
-/// not establish a timestamp. The original slice is borrowed for dedup only.
-pub fn visit_health_samples(
-    tlv: &Tlv,
-    mut visit: impl FnMut(usize, &[u8], Option<u8>, Option<u8>),
-) {
-    let Some(outer) = tlv.get(0x81).and_then(Tlv::parse) else { return };
-    for (index, (t, v)) in outer.items.into_iter().enumerate() {
-        if t != 0x84 { continue; }
-        let Some(data) = Tlv::parse(&v).and_then(|e| e.get(0x06).map(<[u8]>::to_vec)) else {
-            continue;
-        };
-        let Some(&b1) = data.first() else {
-            continue;
-        };
-        let mut i = 1usize;
-        let b2 = if (b1 & 0x80) != 0 {
-            let Some(&x) = data.get(i) else { continue };
-            i += 1;
-            x
-        } else {
-            0
-        };
-        for shift in 0..7u8 {
-            if (b1 & (1 << shift)) != 0 {
-                i += if matches!(shift, 5 | 6) { 1 } else { 2 };
-            }
-        }
-        let (mut spo2, mut rhr) = (None, None);
-        for shift in 0..8u8 {
-            if (b2 & (1 << shift)) != 0 {
-                let Some(&val) = data.get(i) else { break };
-                i += 1;
-                if shift == 0 && (70..=100).contains(&val) {
-                    spo2 = Some(val);
-                } else if shift == 1 && (35..=140).contains(&val) {
-                    rhr = Some(val);
-                }
-            }
-        }
-        if spo2.is_some() || rhr.is_some() { visit(index, &v, spo2, rhr); }
-    }
-}
+mod health;
+pub(crate) use health::{hr_reports, visit_health_samples};
 
 pub fn parse_hr_beats(tlv: &Tlv) -> Vec<(u16, Option<u8>)> {
     let Some(outer) = tlv.get(0x82).and_then(Tlv::parse) else {
@@ -756,16 +715,9 @@ pub fn parse_hr_beats(tlv: &Tlv) -> Vec<(u16, Option<u8>)> {
         .collect()
 }
 
-/// Direct watch-filtered BPM. Only the first value feeds the existing
-/// real-time indicator; the history preserves all valid observations.
+#[cfg(test)]
 pub fn hr_readings(tlv: &Tlv) -> Vec<u16> {
-    let Some(outer) = tlv.get(0x81).and_then(Tlv::parse) else { return Vec::new() };
-    outer.items.into_iter()
-        .filter(|(t, _)| *t == 0x82)
-        .filter_map(|(_, v)| Tlv::parse(&v))
-        .filter_map(|b| u16::try_from(b.get_u64(3)?).ok())
-        .filter(|bpm| (30..=230).contains(bpm))
-        .collect()
+    hr_reports(tlv).into_iter().map(|r| r.bpm).collect()
 }
 
 // ---------------------------------------------------------------------------

@@ -233,6 +233,7 @@ impl Browser {
 #[cfg(all(test, not(feature = "study")))]
 mod tests;
 
+pub const ARCHIVE: &str = "Watch history";
 pub const PERIODIC: &str = "Interval request";
 pub const UNSOLICITED: &str = "Received without request in this session";
 

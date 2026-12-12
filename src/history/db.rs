@@ -41,7 +41,7 @@ const INSERT: &str = "
     SELECT ?1,?2,?3,?4,?5,?6,?7,?8
     WHERE ?8 IS NULL OR NOT EXISTS (
         SELECT 1 FROM observation WHERE device=?1 AND archive_key=?8 AND metric=?4
-        AND received_ms>=?9 AND received_ms<=?2
+        AND (?3 IS NOT NULL OR (received_ms>=?9 AND received_ms<=?2))
     )";
 
 pub(super) struct Store {
@@ -149,7 +149,9 @@ impl Store {
 
     pub(super) fn first_new_id(&self) -> Result<i64, String> {
         self.conn
-            .query_row("SELECT COALESCE(MAX(id),0)+1 FROM observation", [], |r| r.get(0))
+            .query_row("SELECT COALESCE(MAX(id),0)+1 FROM observation", [], |r| {
+                r.get(0)
+            })
             .map_err(error)
     }
 
