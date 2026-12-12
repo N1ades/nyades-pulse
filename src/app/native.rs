@@ -365,7 +365,24 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
     0
 }
 
+/// Consult Windows only at creation and when it announces a change.
+/// No registry writes, no preference migration, and no desktop sampling.
+fn accessibility() -> crate::canvas::Accessibility {
+    use crate::canvas::Accessibility;
+    #[cfg(any(test,feature="study"))]
+    { Accessibility::default() }
+    #[cfg(not(any(test,feature="study")))]
+    {
+        use windows::UI::ViewManagement::{AccessibilitySettings,UISettings};
+        let options=UISettings::new().ok();
+        let high_contrast=AccessibilitySettings::new().and_then(|a|a.HighContrast()).unwrap_or(false);
+        let still=options.as_ref().and_then(|o|o.AnimationsEnabled().ok())==Some(false);
+        let solid=options.as_ref().and_then(|o|o.AdvancedEffectsEnabled().ok())==Some(false);
+        Accessibility{solid,still,high_contrast}
+    }
+}
 pub(super) struct Surface {
+    pub(super) constraints:crate::canvas::Accessibility,
     pub(super) hwnd: H,
     dib: Dib,
     pub(super) layered: bool,
@@ -431,6 +448,7 @@ impl Surface {
         Ok(Self {
             hwnd,
             dib,
+            constraints:if preview {Default::default()}else{accessibility()},
             layered: scene.is_some(),
             scene,
             dirty: true,
@@ -586,6 +604,7 @@ impl Surface {
             match event {
                 Event::Repaint => {}
                 Event::Material => {
+                    self.constraints=accessibility();
                     self.dirty = true;
                 }
                 Event::Close => return None,

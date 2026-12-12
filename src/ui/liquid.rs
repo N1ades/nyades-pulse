@@ -2,13 +2,8 @@
 use super::*;
 
 pub(super) fn muted_button(cv: &mut Canvas, p: Paint, r: Rect, label: &str) {
-    cv.rounded(
-        r,
-        if cv.origin > 0. { 8. } else { r.h * 0.49 },
-        p.raised,
-        220,
-    );
-    cv.text_clip(Font::Semibold, 14., r, p.muted, label, true);
+    let muted=if cv.glass[4]<0.4 {p.muted}else{theme::blend(p.muted,p.bg,0.10)};
+    cv.text_clip(Font::Regular,14.,r,muted,label,true);
 }
 
 pub(super) fn selection(
@@ -22,7 +17,7 @@ pub(super) fn selection(
     cv.register(r);
     let hover = r.contains(inp.mx, inp.my);
     let f = if on {
-        theme::blend(p.panel, p.accent, 0.17)
+        theme::blend(p.raised,p.accent,0.12)
     } else if hover {
         theme::blend(p.raised, p.fg, 0.085)
     } else {
@@ -43,7 +38,7 @@ pub(super) fn selection(
         f,
         255,
     );
-    if on && (p.solid || cv.origin > 0.) {
+    if on && (p.solid || cv.glass[4]<0.36) {
         cv.ring(
             part,
             if cv.origin > 0. {
@@ -55,8 +50,22 @@ pub(super) fn selection(
             p.accent,
         );
     }
-    let col = theme::legible(if on { p.accent } else { p.fg }, &[f]);
-    cv.text_clip(Font::Semibold, 14., part, col, label, true);
+    let col = theme::legible(p.fg,&[f]);
+    let px=if r.h<34. || r.w<94. {13.}else{14.};
+    let room=part.w-cv.measure(Font::Semibold,px,label);
+    let mut title=part;
+    if on && part.h>=22. {
+        // A selected theme must not disappear along with the background fill.
+        if room>=34. && part.h>=30. {
+            let (x,y)=(part.x+8.,part.y+part.h/2.);
+            cv.polyline(&[(x,y),(x+2.7,y+2.7),(x+8.,y-3.4)],1.8,col,false);
+            title.x+=10.; title.w-=10.;
+        } else {
+            cv.line(part.x+part.w*0.36,part.y+part.h-3.,part.x+part.w*0.64,
+                    part.y+part.h-3.,1.8,theme::blend(p.accent,col,0.39));
+        }
+    }
+    cv.text_clip(if on{Font::Semibold}else{Font::Regular},px,title,col,label,true);
     hover && inp.clicked
 }
 
@@ -86,7 +95,9 @@ pub(super) fn toggle(
         }
         fill = theme::blend(base, 0, i as f32 / 16.);
     }
-    let label_r = Rect::new(r.x, r.y, r.w - 41., r.h);
+    // text_clip reserves 10 DIP itself. Keep even a compact On/Off
+    // alongside the switch; the original row's hit area never moves.
+    let label_r = Rect::new(r.x, r.y, r.w-width+6., r.h);
     cv.text_clip(
         Font::Semibold,
         14.,
@@ -104,6 +115,9 @@ pub(super) fn toggle(
         return hover && inp.clicked;
     }
     cv.rounded(sw, 9.5, fill, 255);
+    if hover && cfg!(feature="rust-glass-ui") && cv.glass[4]<0.36 {
+        cv.ring(sw,9.5,if inp.down {2.} else {1.6},p.fg);
+    }
     let x = if on { sw.x + sw.w - 9.5 } else { sw.x + 9.5 };
     cv.dot(
         x,
@@ -170,35 +184,10 @@ pub(super) fn segment(
         let hover = item.contains(inp.mx, inp.my) && (!(mirrored||full_hit) || inp.mx < item.x + item.w);
         let chosen = i == current;
         if mirrored {
-            let ink = if theme::is_dark(p.bg) {
-                0xf7f7fa
-            } else {
-                0x1d1e26
-            };
-            cv.text_clip(
-                if chosen {
-                    Font::Semibold
-                } else {
-                    Font::Regular
-                },
-                13.,
-                item,
-                ink,
-                label,
-                true,
-            );
-            if chosen {
-                cv.rounded(
-                    Rect::new(
-                        item.x + item.w * 0.36,
-                        item.y + item.h - 2.8,
-                        item.w * 0.28,
-                        1.8,
-                    ),
-                    0.9,
-                    p.accent,
-                    255,
-                );
+            cv.text_clip(if chosen {Font::Semibold}else{Font::Regular},
+                         13.5,item,p.fg,label,true);
+            if hover && !chosen {
+                cv.rounded(item.inflate(-3.),8.,p.fg,if inp.down {34}else{19});
             }
             if hover && inp.clicked {
                 choice = Some(i);
@@ -238,7 +227,7 @@ pub(super) fn segment(
                 );
             }
         }
-        let color = theme::legible(if chosen { p.accent } else { p.fg }, &[fill]);
+        let color = theme::legible(p.fg, &[fill]);
         cv.text_clip(
             if chosen {
                 Font::Semibold
@@ -582,21 +571,13 @@ impl UiState {
             let r = Rect::new(x + 103. + i as f32 * 56., y + 81., 51., 34.);
             let c = self.settings.theme.custom[i];
             cv.register(r);
-            cv.rounded(r, 11., c, 255);
-            cv.ring(
-                r,
-                11.,
-                1.,
-                if r.contains(inp.mx, inp.my) {
-                    p.accent
-                } else {
-                    p.edge
-                },
-            );
-            if cfg!(feature="rust-glass-ui") && cv.glass[4]<0.36{
-                cv.line(r.x+12.,r.y+r.h-5.,r.x+r.w-12.,r.y+r.h-5.,2.2,c);
-            }
-            cv.text_clip(Font::Semibold, 12.5, r, theme::ink(c), lbl, true);
+            // The swatch and its label have separate roles. The chosen
+            // color no longer determines contrast of the word above it.
+            cv.rounded(r,10.,p.raised,255);
+            if r.contains(inp.mx,inp.my) {cv.ring(r,10.,1.3,p.accent);}
+            let row=Rect::new(r.x,r.y-3.5,r.w,r.h);
+            cv.text_clip(Font::Semibold,12.5,row,p.fg,lbl,true);
+            cv.line(r.x+12.,r.y+r.h-6.,r.x+r.w-12.,r.y+r.h-6.,2.35,c);
             if inp.clicked && r.contains(inp.mx, inp.my) {
                 self.overlay = Overlay::ColorPicker(i);
                 return;
@@ -610,7 +591,7 @@ impl UiState {
             16.,
             x + 98.,
             y + 7.,
-            p.accent,
+            theme::blend(p.accent,p.fg,0.3),
             &format!("{shift:+}°"),
         );
         if draw_btn(
@@ -645,7 +626,14 @@ impl UiState {
         let cx = rail.x + rail.w * (f32::from(shift) + 180.) / 360.;
         cv.dot(cx, rail.y + 17., 11., p.fg);
         cv.dot(cx, rail.y + 17., 8., p.bg);
+        // The narrow gradient is semantic ink. Put the thumb's outline
+        // above it as well; otherwise the strip crosses the knob at 100%.
+        cv.ring(Rect::new(cx-9.5,rail.y+7.5,19.,19.),9.5,2.,p.fg);
+        cv.ring(Rect::new(cx-7.5,rail.y+9.5,15.,15.),7.5,1.8,p.bg);
         cv.dot(cx, rail.y + 17., if thin {2.5}else{6.}, p.accent);
+        if self.focus.focused(rail) && let Some(max)=self.focus.endpoint {
+            self.settings.theme.hue_shift=if max {180}else{-180};
+        }
         if self.focus.focused(rail) && self.focus.nudge != 0 {
             self.settings.theme.hue_shift = (shift + i16::from(self.focus.nudge)).clamp(-180, 180);
         }
@@ -662,24 +650,26 @@ impl UiState {
             p,
             Rect::new(x, y + 91., width, 38.),
             "Reduce transparency",
-            p.solid,
+            self.settings.theme.reduce_transparency,
             inp,
         ) {
-            self.settings.theme.reduce_transparency = !p.solid;
+            // Forced solid is a rendering fallback, not a saved preference.
+            self.settings.theme.reduce_transparency = !self.settings.theme.reduce_transparency;
         }
         if toggle(
             cv,
             p,
             Rect::new(x, y + 130., width, 38.),
-            "Reduce motion",
-            p.still,
+            if cv.accessibility.still || cv.accessibility.high_contrast {"Reduce motion · Windows"}else{"Reduce motion"},
+            self.settings.theme.reduce_motion,
             inp,
         ) {
-            self.settings.theme.reduce_motion = !p.still;
+            self.settings.theme.reduce_motion = !self.settings.theme.reduce_motion;
         }
         let rail = Rect::new(x, y + 181., width, 39.);
         if p.solid {
-            muted_button(cv, p, rail, "Opaque background");
+            let saved=format!("Background opacity  ·  {}% saved",self.settings.theme.background_opacity);
+                muted_button(cv, p, rail, &saved);
         } else {
             let mut value = f32::from(self.settings.theme.background_opacity);
             let text = format!("{value:.0}%");
@@ -698,13 +688,29 @@ impl UiState {
                 self.settings.theme.background_opacity = value.round() as u8;
             }
         }
-        cv.text(
-            Font::Regular,
-            13.,
-            x,
-            y + 231.,
-            p.muted,
-            if p.solid {"Reduce transparency keeps fills opaque."} else if cfg!(feature="rust-glass-ui") {"0% hides fills. Labels and outlines remain."}else{"Only the backdrop fades. Fields stay opaque."},
-        );
+        let opacity=self.settings.theme.background_opacity;
+        let blur=self.settings.theme.background_blur;
+        let blur_track=Rect::new(x,y+231.,width,39.);
+        let paused=p.solid || opacity==0 || opacity==100;
+        if paused {
+            cv.text(Font::Semibold,13.,x+10.,blur_track.y+11.,p.muted,"Background blur");
+            let label=format!("Paused   ·   {blur}%");
+            let w=cv.measure(Font::Semibold,13.,&label);
+            cv.text(Font::Semibold,13.,x+width-10.-w,blur_track.y+11.,p.muted,&label);
+        } else {
+            let mut value=f32::from(blur);
+            if self.slider(cv,p,"blur",blur_track,"Background blur","",&mut value,0.,100.,inp){
+                self.settings.theme.background_blur=value.round() as u8;
+            }
+        }
+        let hint=if cv.accessibility.high_contrast {"Windows high contrast. Effects are paused."}
+            else if cv.accessibility.solid {"Transparency is turned off in Windows."}
+            else if p.solid && !self.settings.theme.reduce_transparency {"Glass unavailable. Your choices are saved."}
+            else if p.solid {"Turn off Reduce transparency to adjust blur."}
+            else if opacity==0 {"Raise opacity above 0% to enable blur."}
+            else if opacity==100 {"Lower opacity to see blur behind the window."}
+            else if self.settings.theme.background_blur==0 {"Window content behind Pulse stays sharp."}
+            else {"Blur softens other windows, not Pulse controls."};
+        cv.text_clip(Font::Regular,13.,Rect::new(x,y+280.,width,29.),p.muted,hint,false);
     }
 }

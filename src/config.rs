@@ -539,6 +539,7 @@ impl Settings {
             );
         }
         let _=writeln!(s,"background_opacity={}",self.theme.background_opacity);
+        let _=writeln!(s,"background_blur={}",self.theme.background_blur);
         let _=writeln!(s,"hue_shift={}\nreduce_motion={}\nreduce_transparency={}",self.theme.hue_shift,
             u8::from(self.theme.reduce_motion),u8::from(self.theme.reduce_transparency));
         self.rules.write(&mut s);
@@ -611,6 +612,7 @@ impl Settings {
                 }
             }
             "theme" => if let Ok(i) = v.parse::<u8>() { self.theme.index = i.min(6); },
+            "background_blur"=>if let Ok(n)=v.parse::<u16>(){self.theme.background_blur=n.min(100) as u8;},
             "background_opacity"=>if let Ok(n)=v.parse::<u8>(){self.theme.background_opacity=n.clamp(if cfg!(feature="rust-glass-ui"){0}else{20},100);},
             "hue_shift" => if let Ok(n)=v.parse::<i16>(){self.theme.hue_shift=n.clamp(-180,180);},
             "reduce_motion" => self.theme.reduce_motion=v=="1",

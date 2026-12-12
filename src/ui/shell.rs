@@ -55,7 +55,7 @@ fn inset(idx: usize, fold: u8) -> f32 {
     144. * ((fold & ((1u8 << idx) - 1)).count_ones() as f32)
 }
 fn heading(i: usize, fold: u8) -> Rect {
-    Rect::new(left(26.), 56. + 189. * i as f32 - inset(i, fold), 196., 28.)
+    Rect::new(left(14.), 56. + 189. * i as f32 - inset(i, fold), 212., 28.)
 }
 pub(super) fn expand(page: Page, fold: u8) -> u8 {
     fold & !(1 << group(index(page)))
@@ -70,9 +70,9 @@ pub(super) fn center_y(page: Page, fold: u8) -> f32 {
 }
 fn item(i: usize, fold: u8) -> Rect {
     Rect::new(
-        left(25.),
+        left(12.),
         NAV_Y[i] - inset(group(i), fold) - 16.5,
-        198.,
+        216.,
         33.,
     )
 }
@@ -82,7 +82,7 @@ fn label(cv: &mut Canvas, r: Rect, p: Paint, s: &str, inp: InputState) -> bool {
     if hover {
         cv.rounded(r, r.h / 2., p.fg, if inp.down { 36 } else { 16 });
     }
-    cv.text_clip(B, 14., r, p.fg, s, true);
+    cv.text_clip(if hover {B}else{R}, 14., r, p.fg, s, true);
     hover && inp.clicked
 }
 fn sy(history: &[(u16, u16)]) -> (u16, u16) {
@@ -382,7 +382,7 @@ impl UiState {
             ch(16),
             ch(8),
             ch(0),
-            1.,
+            f32::from(self.settings.theme.background_blur.min(100))/100.,
             lx,
             ly,
             rad,
@@ -420,14 +420,15 @@ impl UiState {
             };
         }
         underlay(cv, p, snap, page == Page::Pulse);
-        // A selected row has a genuine leading cap that passes under the glass.
-        // Its text and toggle stay in the ink pass and are never displaced.
+        // A matte selection is intentionally subordinate to the commit action.
+        // The narrow accent pip below survives a fully transparent background.
+        let row_ink=theme::blend(p.panel,p.fg,if theme::is_dark(p.bg){0.135}else{0.095});
         if page == Page::Rules && self.editor.selected < 8 {
             let y = rules_view::ROW_TOP + self.editor.selected as f32 * rules_view::ROW_STEP;
             if cfg!(feature = "rust-glass-ui") {
-                cv.rounded(Rect::new(24., y, 252., 36.), 9., p.accent, 255);
+                cv.rounded(Rect::new(24., y, 252., 36.), 9., row_ink, 255);
             } else {
-                cv.rounded(Rect::new(-16., y, 292., 36.), 18., p.accent, 255);
+                cv.rounded(Rect::new(-16., y, 292., 36.), 18., row_ink, 255);
             }
         }
         std::mem::swap(&mut cv.content, &mut cv.pixels);
@@ -443,28 +444,29 @@ impl UiState {
                 std::mem::swap(&mut cv.content,&mut cv.pixels);
                 cv.content.fill(p.bg|0xff000000);
             }
-            if cv.glass[22]>0. {
-                cv.ring(Rect::new(24.,cv.glass[22],252.,36.),9.,1.25,p.accent);
-            }
-            cv.ring(Rect::new(left(25.),self.lens_pos-16.5,198.,33.),10.,1.4,p.accent);
+            cv.line(left(13.),self.lens_pos-7.,left(13.),self.lens_pos+7.,2.8,p.accent);
         }
         #[cfg(feature = "rust-glass-ui")]
         if cv.rg_fallback || cv.glass[4]<0.36 {
-            cv.rounded(Rect::new(left(14.), 14., 220., 672.), 32., p.panel, 255);
+            cv.rounded(Rect::new(left(-20.), 0., 260., 700.), 20., p.panel, 255);
             cv.rounded(
-                Rect::new(left(25.), self.lens_pos - 16.5, 198., 33.),
-                10.,
-                theme::blend(p.panel, p.accent, 0.2),
-                255,
+                Rect::new(left(12.), self.lens_pos - 16.5, 216., 33.),
+                11.,row_ink,255,
             );
             cv.rounded(Rect::new(left(908.), 16., 200., 38.), 19., p.panel, 255);
             if cv.rg_fallback {cv.text(B, 12., left(36.), 575., p.muted, "Solid mode · GPU offline");}
         }
         let ink = theme_ink(p.bg);
-        let x = left(34.);
-        cv.rounded(Rect::new(x, 28., 26., 26.), 7.5, signal(p), 255);
-        liquid::glyph(cv, Page::Pulse, x + 4., 32., 0xffffff);
-        cv.text(B, 16., x + 35., 32., ink, "Nyades Pulse");
+        let x = left(22.);
+        // The header has free-floating title text. Use a single hard
+        // scroll-edge cue; never put the page title in a second glass tag.
+        cv.fill(Rect::new(0.,65.,w,1.),ink,if p.solid {40}else{29});
+        if cv.glass[22]>0. {
+            let cy=cv.glass[22]+if page==Page::Contacts {15.}else{18.};
+            cv.line(29.,cy-6.,29.,cy+6.,2.6,p.accent);
+        }
+        liquid::glyph(cv, Page::Pulse, x+3., 25., signal(p));
+        cv.text(B,17.,x+34.,25.,ink,"Nyades Pulse");
         let folded = self.rail_folded;
         for (k, target) in PAGES.iter().copied().enumerate() {
             let g = group(k);
@@ -476,11 +478,7 @@ impl UiState {
                 if hover {
                     cv.rounded(h, 8., ink, if inp.down { 36 } else { 15 });
                 }
-                let head_color = if theme::is_dark(p.bg) {
-                    0xf4f5f8
-                } else {
-                    0x23252d
-                };
+                let head_color=if hover {ink}else{p.muted};
                 let title = ["Activity", "Watch", "Personalize"][g];
                 cv.text(B, 12.5, x + 2., h.y + 7., head_color, title);
                 let (cx, cy) = (h.x + h.w - 14., h.y + 14.);
@@ -515,16 +513,15 @@ impl UiState {
             cv.register(r);
             if hover && !active {
                 cv.rounded(r, 10., ink, if inp.down { 32 } else { 16 });
+                if cfg!(feature="rust-glass-ui") && cv.glass[4]<0.36 {
+                    cv.ring(r,10.,if inp.down {1.8}else{1.},ink);
+                }
             }
             let icon = if active {
-                ink
-            } else if theme::is_dark(p.bg) {
-                0xe5f2ff
-            } else {
-                0x233d61
-            };
+                theme::blend(p.accent,ink,0.28)
+            } else {theme::blend(p.muted,ink,0.27)};
             if target == Page::Output {
-                let x = left(46.);
+                let x = left(34.);
                 cv.polyline(
                     &[(x - 7., center), (x + 8., center), (x + 2., center - 6.)],
                     1.7,
@@ -533,12 +530,12 @@ impl UiState {
                 );
                 cv.line(x + 8., center, x + 2., center + 6., 1.7, icon);
             } else {
-                liquid::glyph(cv, target, left(37.), center - 9., icon);
+                liquid::glyph(cv, target, left(25.), center - 9., icon);
             }
             cv.text(
                 if active { B } else { R },
-                14.5,
-                left(66.),
+                15.,
+                left(55.),
                 center - 7.5,
                 ink,
                 NAMES[k],
@@ -546,7 +543,7 @@ impl UiState {
             if (target == Page::Contacts && self.settings.contact.active)
                 || (target == Page::Rules && self.settings.rules.live)
             {
-                cv.dot(left(207.), center, 3.0, p.ok);
+                cv.dot(left(209.), center, 3.0, p.ok);
             }
             if hover && inp.clicked && target != page {
                 self.commit_edit();
@@ -566,7 +563,7 @@ impl UiState {
         } else {
             "Offline"
         };
-        cv.fill(Rect::new(left(35.), 608., 178., 1.), ink, 40);
+        cv.fill(Rect::new(left(20.), 608., 199., 1.), ink, 35);
         #[cfg(feature = "study")]
         {
             let sim = Rect::new(left(25.), 617., 198., 56.);
@@ -622,9 +619,9 @@ impl UiState {
                 false,
             );
         }
-        cv.text(B, 22., 32., 24., ink, TITLES[i]);
+        cv.text(B, 23., 32., 22., ink, TITLES[i]);
         if !HINTS[i].is_empty() {
-            cv.text(R, 14., 33., 74., ink, HINTS[i]);
+            cv.text(R, 14., 33., 78., p.muted, HINTS[i]);
         }
         let start = cv.controls.len();
         if live {
@@ -734,19 +731,17 @@ impl UiState {
         let _ = inp;
         let hr = &snap.hr;
         let ink = theme_ink(p.bg);
-        let subtle = if theme::is_dark(p.bg) {
-            0xe0e0e5
-        } else {
-            0x40404a
-        };
+        let subtle = p.muted;
         let left = 36.;
         let selected = self
             .read_index
             .and_then(|i| hr.history.get(i).map(|p| (i, p.0)));
         let val = hr.bpm.to_string();
-        cv.text(B, 76., left - 3., 80., ink, &val);
+        cv.text(B, 76., left - 3., 84., ink, &val);
         let unit = left + cv.measure(B, 76., &val) + 8.;
-        cv.text(B, 20., unit, 125., signal(p), "BPM");
+        // Keep the chart's medical signal red, but do not use its more
+        // saturated color for small type on a translucent background.
+        cv.text(B, 20., unit, 125., theme::blend(signal(p),ink,0.76), "BPM");
         let count = hr.history.len();
         if count > 1 {
             let (low, step) = sy(&hr.history);
@@ -1378,15 +1373,20 @@ mod tests {
             render(&mut u, &mut cv, 1., &snap, neutral());
             let col = |x: usize, y: usize| cv.content[y * 1220 + x] & 0xffffff;
             let surface = Paint::from(u.settings.theme);
+            // The rule row is quiet; only the primary action uses tint.
+            // Keep checking both boundaries and the absence of an avatar bar.
+            let expected = theme::blend(surface.panel,surface.fg,0.135);
+            assert_ne!(expected, surface.bg);
+            assert_ne!(expected, surface.accent);
             assert_eq!(
                 col(229, y),
                 if page == Page::Contacts || cfg!(feature = "rust-glass-ui") {
                     surface.bg
                 } else {
-                    surface.accent
+                    expected
                 }
             );
-            assert_eq!(col(278, y), if page == Page::Contacts {surface.bg} else {surface.accent});
+            assert_eq!(col(278, y), if page == Page::Contacts {surface.bg} else {expected});
             assert_eq!(col(278, y + 35), surface.bg);
             assert_eq!(col(229, y + 35), surface.bg);
         }
@@ -1412,5 +1412,100 @@ mod tests {
             peak = peak.max(dy);
         }
         assert!((peak * 16. - 2.57124).abs() < 0.0001);
+    }
+}
+
+// End-to-end through the shipping controller, using only the in-memory study.
+// Click coordinates stay page-local; the native host subtracts RAIL once.
+#[cfg(all(test,feature="rust-glass-study"))]
+mod appearance_checks {
+    use super::*;
+    fn blur(s:&Settings)->Option<u8>{
+        s.serialize().lines().find_map(|s|s.strip_prefix("background_blur=")?.parse().ok())
+    }
+    #[test]
+    fn appearance_config_migrates_without_changing_user_choices(){
+        for n in [0u8,1,20,70,100] {
+            let old=Settings::parse(&format!("theme=3\nbackground_opacity={n}\nhue_shift=-78\nreduce_motion=1\nreduce_transparency=1"));
+            assert_eq!(blur(&old),Some(60));
+            assert_eq!(old.theme.background_opacity,n);
+            for b in [0u8,1,25,50,60,85,99,100,250] {
+                let s=Settings::parse(&format!("{}background_blur={b}\n",old.serialize()));
+                assert_eq!(blur(&s),Some(b.min(100)));
+                assert_eq!(s.theme.background_opacity,n);
+                assert!(s.theme.reduce_motion&&s.theme.reduce_transparency);
+                assert_eq!((s.theme.index,s.theme.hue_shift),(3,-78));
+                assert_eq!(s,Settings::parse(&s.serialize()));
+            }
+        }
+        assert_eq!(blur(&Settings::parse("background_blur=oops")),Some(60));
+    }
+    fn off()->InputState {
+        InputState{mx:-381.,my:-22.,pressed:false,down:false,clicked:false,wheel:0.,now:Instant::now()}
+    }
+    fn draw(u:&mut UiState,c:&mut Canvas,s:&AppSnapshot,scale:f32,i:InputState) {
+        c.begin((OUTER_W*scale) as u32,(LOGICAL_H*scale) as u32,scale,u.settings.theme.palette()[0]);
+        c.start_workspace(true);
+        u.sync(s);
+        assert!(matches!(u.render_and_update(c,s,i),UiAction::None));
+    }
+    #[test]
+    fn appearance_blur_mouse_tab_keys_endpoints_pause_and_reopen(){
+        for scale in [1.,1.25,1.5] {
+            let cfg=Settings::parse("background_opacity=20\nhue_shift=-78");
+            let s=crate::study::Study::new(cfg.clone()).snapshot();
+            let mut u=UiState::new(cfg,false);
+            let mut c=Canvas::new().unwrap();
+            let frame=|u:&mut UiState,c:&mut Canvas,i|draw(u,c,&s,scale,i);
+            let tap=|u:&mut UiState,c:&mut Canvas,x:f32,y:f32|{
+                frame(u,c,off());
+                let i=InputState{mx:(x*scale).round()/scale,my:(y*scale).round()/scale,..off()};
+                frame(u,c,InputState{pressed:true,down:true,..i});
+                frame(u,c,InputState{clicked:true,..i});
+                frame(u,c,off());
+            };
+            tap(&mut u,&mut c,810.,35.);
+            assert_eq!(u.overlay,Overlay::ThemeMenu);
+            for (x,v) in [(528.,0),(838.,100),(683.,50)]{
+                tap(&mut u,&mut c,x,511.);
+                assert_eq!(blur(&u.settings),Some(v));
+                assert_eq!((u.settings.theme.background_opacity,u.settings.theme.hue_shift),(20,-78));
+            }
+            for (key,v) in [(Key::Home,0),(Key::Right,1),(Key::End,100),(Key::Left,99)] {
+                let _=u.on_key(key,None);
+                frame(&mut u,&mut c,off());
+                assert_eq!(blur(&u.settings),Some(v));
+            }
+            let _=u.on_key(Key::BackTab,None);
+            frame(&mut u,&mut c,off());
+            let _=u.on_key(Key::Left,None);
+            frame(&mut u,&mut c,off());
+            assert_eq!(u.settings.theme.background_opacity,19);
+            assert_eq!(blur(&u.settings),Some(99));
+            let _=u.on_key(Key::Tab,None);
+            frame(&mut u,&mut c,off());
+            let _=u.on_key(Key::Left,None);
+            frame(&mut u,&mut c,off());
+            assert_eq!(blur(&u.settings),Some(98));
+            tap(&mut u,&mut c,814.,368.);
+            assert!(u.settings.theme.reduce_transparency);
+            assert_eq!(c.glass[4],1.);
+            tap(&mut u,&mut c,528.,511.);
+            assert_eq!(blur(&u.settings),Some(98));
+            tap(&mut u,&mut c,814.,368.);
+            assert_eq!(u.settings.theme.background_opacity,19);
+            for (x,a) in [(528.,0),(838.,100)]{
+                tap(&mut u,&mut c,x,461.);
+                tap(&mut u,&mut c,683.,511.);
+                assert_eq!(u.settings.theme.background_opacity,a);
+                assert_eq!(blur(&u.settings),Some(98));
+            }
+            let _=u.on_key(Key::Escape,None);
+            assert_eq!(u.overlay,Overlay::None);
+            let mut reopen=UiState::new(Settings::parse(&u.settings.serialize()),false);
+            tap(&mut reopen,&mut c,810.,35.);
+            assert_eq!(blur(&reopen.settings),Some(98));
+            assert_eq!(reopen.settings.theme.background_opacity,100);
+        }
     }
 }

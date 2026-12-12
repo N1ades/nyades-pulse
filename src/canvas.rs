@@ -41,7 +41,15 @@ struct Glyph {
     alpha: Vec<u8>,
 }
 
+/// A transient rendering constraint. It never becomes a stored theme.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Accessibility {
+    pub(crate) solid:bool,
+    pub(crate) still:bool,
+    pub(crate) high_contrast:bool,
+}
 pub struct Canvas {
+    pub(crate) accessibility:Accessibility,
     w: u32,
     h: u32,
     scale: f32,
@@ -60,6 +68,8 @@ pub struct Canvas {
     #[cfg(feature="rust-glass-ui")] pub(crate) in_popup:bool,
     #[cfg(feature="rust-glass-ui")] pub(crate) rg_down:bool,
     pub controls: Vec<Rect>,
+    #[cfg(feature="rust-glass-study")] pub(crate) audit_labels:bool,
+    #[cfg(feature="rust-glass-study")] pub(crate) audit_text: Vec<(Rect,u32,String)>,
     fonts: [FontRef<'static>; 4],
     fallback: Option<FontVec>,
     glyphs: HashMap<(usize, u32, GlyphId), Glyph>,
@@ -114,6 +124,7 @@ impl Canvas {
             optics:Default::default(),origin:0.,content:Vec::new(),glass:[0.;24],window_active:true,
             #[cfg(feature="rust-glass-ui")] mirrors:Vec::new(),
             #[cfg(feature="rust-glass-ui")] rg_down:false,
+            accessibility:Accessibility::default(),
             #[cfg(feature="rust-glass-ui")] rg_fallback:false,
             #[cfg(feature="rust-glass-ui")] plot_cache:Default::default(),
             #[cfg(feature="rust-glass-ui")] rg_blocked:false,
@@ -121,6 +132,8 @@ impl Canvas {
             #[cfg(feature="rust-glass-ui")] split:false,
             #[cfg(feature="rust-glass-ui")] in_popup:false,
             controls:Vec::new(),
+            #[cfg(feature="rust-glass-study")] audit_labels:false,
+            #[cfg(feature="rust-glass-study")] audit_text:Vec::new(),
             fonts: [
                 load(system_font(0))?,
                 load(system_font(1)).or_else(|_|load(system_font(0)))?,
@@ -133,6 +146,7 @@ impl Canvas {
     }
 
     pub fn begin(&mut self, w: u32, h: u32, scale: f32, bg: u32) {
+        #[cfg(feature="rust-glass-study")] self.audit_text.clear();
         self.optics=Default::default();self.glass=[0.;24];self.origin=0.;
         #[cfg(feature="rust-glass-ui")]{self.mirrors.clear();self.rg_blocked=false;self.rg_down=false;self.split=false;self.in_popup=false;}
         self.w = w.max(1);
@@ -307,9 +321,9 @@ impl Canvas {
             std::mem::swap(&mut self.pixels,&mut self.surfaces);
             // An unfilled control still has a visible edge at near-zero
             // opacity. Do not outline decorative shadows or hover washes.
-            if self.glass[4]<0.36 && r.h>=5. && r.w>=8. && alpha>=150 {
+            if self.glass[4]<0.36 && r.h>=5. && r.h<69. && r.w>=8. && alpha>=150 {
                 let edge=if self.glass[3]>0.5 {0xf6f7ff}else{0x191a25};
-                let a=((1.-self.glass[4]/0.36)*175.).round() as u8;
+                let a=((1.-self.glass[4]/0.36)*116.).round() as u8;
                 self.rect_layer(r,radius,1.,edge,a);
             }
             return;
@@ -332,7 +346,7 @@ impl Canvas {
 
     pub fn surface(&mut self, r: Rect, fill: u32, stroke: u32) {
         if self.origin>0.&&r.h>=72.{
-            self.rounded(r,21.,fill,255);return;
+            self.rounded(r,18.,fill,255);return;
         }
         let radius=if r.h>=72. {16.}else{(r.h*0.32).min(11.)};
         self.rounded(r,radius,fill,255);
@@ -437,7 +451,16 @@ impl Canvas {
         }
     }
 
+    // Select the real font face for small translucent captions. Use
+    // identical metrics for layout and paint, never synthetic emboldening.
+    fn typeface(&self,font:Font,px:f32)->Font {
+        if cfg!(feature="rust-glass-ui") && self.origin>0. && self.glass[4]<0.36
+            && matches!(font,Font::Regular) && px<=13.5 {
+            Font::Semibold
+        } else { font }
+    }
     pub fn measure(&self, font: Font, px: f32, text: &str) -> f32 {
+        let font=self.typeface(font,px);
         let spx = px * self.scale;
         let f_main = self.fonts.get(font as usize).unwrap_or(&self.fonts[0]);
         let f_sym = &self.fonts[3];
@@ -466,6 +489,7 @@ impl Canvas {
     }
 
     pub fn text(&mut self, font: Font, px: f32, x: f32, y: f32, rgb: u32, text: &str) {
+        let font=self.typeface(font,px);
         let spx = px * self.scale;
         let key_px = (spx * 16.0).round() as u32;
         let main = font as usize;
@@ -527,6 +551,10 @@ impl Canvas {
                 }
             }
             cx += adv;
+        }
+        #[cfg(feature="rust-glass-study")] if self.audit_labels && !text.trim().is_empty(){
+            let left=x+self.origin;
+            self.audit_text.push((Rect::new(left,y,cx/self.scale-left,px),rgb,text.to_owned()));
         }
     }
 

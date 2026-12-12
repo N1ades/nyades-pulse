@@ -1333,6 +1333,7 @@ dependencies = [
  "rust-glass",
  "tiny-skia 0.12.0",
  "windows",
+ "windows-collections",
  "windows-core",
 ]
 

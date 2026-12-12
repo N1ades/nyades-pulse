@@ -25,22 +25,7 @@ float4 frag(float4 pos:SV_Position):SV_Target {
     float3 base=lerp(color,fill.rgb,fill.a);
     float opacity=saturate(state.x);
     float4 below=float4(base*opacity,opacity);
-    // Outline glyphs, not their layout bounds: at zero there is no material
-    // left in the blank areas of a window, control, popup, or document.
-    if(opacity<.98&&glyph.a<.999){
-        float4 edge=0.;
-        [unroll]for(int y=-1;y<=1;++y){
-            [unroll]for(int x=-1;x<=1;++x){
-                float4 neighbour=ink.Load(texel+int3(x,y,0));
-                if(neighbour.a>edge.a)edge=neighbour;
-            }
-        }
-        // Approximate linear luminance to pick the higher-contrast polarity,
-        // including bright reds which have low straight sRGB luma.
-        float luma=dot(edge.rgb*edge.rgb,float3(.2126,.7152,.0722));
-        float inverse=luma>.205?0.:1.;
-        float halo=.95*edge.a*(1.-smoothstep(.20,.98,opacity));
-        below=lerp(below,float4(inverse.xxx,1.),halo);
-    }
+    // One foreground texel. No neighbouring text samples, no shadow,
+    // inverse stroke, glyph-dependent plate or postprocess on type.
     return lerp(below,float4(glyph.rgb,1.),glyph.a);
 }

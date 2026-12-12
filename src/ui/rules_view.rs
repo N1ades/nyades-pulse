@@ -234,7 +234,7 @@ impl UiState {
         let rows = self.settings.rules.rows.len();
         let live = self.settings.rules.live;
         let invalid = self.settings.rules.invalid_file;
-        cv.fill(Rect::new(298., 70., 1., 580.), p.fg, 34);
+        cv.fill(Rect::new(298., 86., 1., 559.), p.fg, 27);
         if toggle(
             cv,
             p,
@@ -294,7 +294,7 @@ impl UiState {
                 Font::Semibold,
                 14.,
                 Rect::new(40., rect.y, 142., rect.h),
-                p.on_accent,
+                if self.expanded {p.fg}else{p.on_accent},
                 row.source.label(),
                 false,
             );
@@ -302,15 +302,15 @@ impl UiState {
                 Font::Regular,
                 13.,
                 Rect::new(193., rect.y, 72., rect.h),
-                p.on_accent,
+                if self.expanded {p.fg}else{p.on_accent},
                 "Draft",
                 true,
             );
         }
         if rows == 0 {
             for (i, text) in [
-                "Adjust the sample on the right,",
-                "test it, then choose Add rule.",
+                "Try the rule locally first.",
+                "Add rule saves it. Output stays off.",
             ]
             .iter()
             .enumerate()
@@ -324,7 +324,7 @@ impl UiState {
             cv.register(item);
             let hover = item.contains(inp.mx, inp.my);
             let fg = if n == slot && self.expanded {
-                p.on_accent
+                p.fg
             } else {
                 super::liquid::list_item(cv, p, item, n == slot, hover)
             };
@@ -409,7 +409,7 @@ impl UiState {
         } else {
             format!("Rule {}", slot + 1)
         };
-        cv.text(Font::Semibold, 21., x, y + 15., p.fg, &title);
+        cv.text(Font::Semibold, 20., x, y + 15., p.fg, &title);
         let dirty = self.changed();
         let status = if invalid {
             "Read error"
@@ -424,9 +424,9 @@ impl UiState {
         };
         cv.text(
             Font::Regular,
-            14.,
-            x + 132.,
-            y + 24.,
+            13.,
+            x + 128.,
+            y + 20.,
             if dirty || invalid { p.warn } else { p.muted },
             status,
         );
@@ -443,7 +443,7 @@ impl UiState {
         let label = |cv: &mut Canvas, dx: f32, dy: f32, text: &str| {
             cv.text(Font::Regular, 13.5, x + dx, y + dy, p.muted, text)
         };
-        cv.fill(Rect::new(x, 142., width, 1.), p.fg, 30);
+        // Space separates the title from its condition; no boxed sub-panel.
         cv.text(Font::Semibold, 16., x, 160., p.fg, "When");
 
         if draw_btn(
@@ -503,7 +503,7 @@ impl UiState {
             "250",
             inp,
         );
-        cv.fill(Rect::new(x, 247., width, 1.), p.fg, 30);
+        cv.fill(Rect::new(x,247.,width,1.),p.fg,21);
         cv.text(Font::Semibold, 16., x, 270., p.fg, "Send");
         self.input(
             cv,
@@ -584,7 +584,7 @@ impl UiState {
                 Font::Semibold,
                 15.,
                 Rect::new(right - 194., 308., 194., 33.),
-                p.accent,
+                p.fg,
                 row.preview().as_deref().unwrap_or("Check value"),
                 false,
             );
@@ -627,7 +627,7 @@ impl UiState {
             explain,
             false,
         );
-        cv.fill(Rect::new(x, 434., width, 1.), p.line, 255);
+        cv.fill(Rect::new(x,434.,width,1.),p.fg,21);
         let reason = row.check(&self.settings, slot, self.output_port()).err();
         let demo = if matches!(row.source, Source::Zone(_) | Source::Link | Source::Beat) {
             1.
@@ -699,7 +699,7 @@ impl UiState {
             format!("{result}   ·   No UDP sent")
         } else {
             format!(
-                "Preview only · no UDP     {}  →  {}",
+                "Local preview   ·   {}  →  {}   ·   No UDP",
                 row.source.label(),
                 row.preview().as_deref().unwrap_or("Check value")
             )
@@ -739,7 +739,7 @@ impl UiState {
             note,
             false,
         );
-        cv.fill(Rect::new(x, 579., width, 1.), p.fg, 30);
+        cv.fill(Rect::new(x,579.,width,1.),p.fg,21);
         let yy = 605.;
         if !new && !invalid {
             let armed = self.armed("delete-osc", inp.now);

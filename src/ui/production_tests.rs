@@ -498,3 +498,179 @@ fn production_canvas_excludes_the_three_unlicensed_font_sources() {
         );
     }
 }
+
+// The normal (not study) frame path, but no runtime is constructed and no
+// actions are dispatched. The only persisted fixture is a fresh test-owned
+// LOCALAPPDATA in target, shared across two independent test processes.
+#[test]
+fn appearance_production_mouse_keyboard_and_forced_solid() -> Result<(), String> {
+    for s in [1.0, 1.25, 1.5] {
+        let mut f = Surface::new(s, Settings::parse("background_opacity=20\n"))?;
+        assert!(matches!(f.local(810., 35.), UiAction::None));
+        assert_eq!(f.ui.overlay, Overlay::ThemeMenu);
+        for (x, v) in [(528., 0), (838., 100), (683., 50)] {
+            assert!(matches!(f.local(x, 511.), UiAction::None));
+            f.settle();
+            assert_eq!(f.ui.settings.theme.background_blur, v);
+            assert_eq!(f.ui.settings.theme.background_opacity, 20);
+            assert!((f.cv.glass[11] - f32::from(v)/100.).abs()<0.0001);
+        }
+        for (key, v) in [(Key::Home,0),(Key::Right,1),(Key::End,100),(Key::Left,99)] {
+            assert!(matches!(f.ui.on_key(key,None),UiAction::None));
+            f.settle();
+            assert_eq!(f.ui.settings.theme.background_blur, v);
+        }
+        f.fallback=true;
+        f.settle();
+        assert_eq!(f.cv.glass[4],1.);
+        assert!(!f.ui.settings.theme.reduce_transparency);
+        assert!(matches!(f.local(821.,368.),UiAction::None));
+        f.settle();
+        assert!(f.ui.settings.theme.reduce_transparency,
+            "The GPU fallback is not the user's saved preference");
+        assert!(matches!(f.local(821.,405.),UiAction::None));
+        f.settle();
+        assert!(f.ui.settings.theme.reduce_motion);
+        assert_eq!(f.ui.settings.theme.background_blur,99);
+        assert_eq!(f.ui.settings.theme.background_opacity,20);
+    }
+    Ok(())
+}
+
+#[test]
+fn appearance_restart_phases() -> Result<(), String> {
+    use std::{env,fs,process::Command,time::SystemTime};
+    const ID:&str="NYADES_APPEARANCE_TEST_PHASE";
+    if let Some(phase)=env::var_os(ID) {
+        let path=crate::config::data_dir()?;
+        let root=env::current_dir().unwrap().join("target").join("appearance-restart");
+        assert!(path.starts_with(&root));
+        assert_eq!(path.parent().unwrap().parent().unwrap(),root);
+        let fixture=Settings::parse("theme=6\ncustom=061104,1A2521,FCFAF8,71EEC1\nbackground_opacity=20\nhue_shift=-67\nreduce_motion=1\nosc_port=9050\n");
+        assert_eq!(fixture.theme.background_blur,60);
+        let mut wanted=fixture.clone();
+        wanted.theme.background_blur=87;
+        match phase.to_str() {
+            Some("save")=>{
+                assert!(!path.exists());
+                let mut f=Surface::new(1.25,fixture)?;
+                assert!(matches!(f.local(810.,35.),UiAction::None));
+                assert!(matches!(f.local(798.,511.),UiAction::None));
+                assert_eq!(f.ui.settings,wanted);
+                f.ui.settings.save()?;
+            }
+            Some("load")=>{
+                assert!(path.join("settings.ini").is_file());
+                let f=Surface::new(1.25,Settings::load())?;
+                assert_eq!(f.ui.settings,wanted);
+            }
+            _=>panic!("Test phase not allowed"),
+        }
+        return Ok(());
+    }
+    let base=env::current_dir().unwrap().join("target/appearance-restart");
+    let scratch=base.join(format!("{}-{}",std::process::id(),
+        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir_all(&base).map_err(|e|e.to_string())?;
+    fs::create_dir(&scratch).map_err(|e|e.to_string())?;
+    for phase in ["save","load"] {
+        let result=Command::new(env::current_exe().unwrap())
+            .args(["--exact","ui::production_tests::appearance_restart_phases","--test-threads=1"])
+            .env("LOCALAPPDATA",&scratch).env("APPDATA",&scratch).env("USERPROFILE",&scratch)
+            .env(ID,phase).output().map_err(|e|e.to_string())?;
+        let report=String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && report.contains("1 passed"),"{}: {}",phase,report);
+    }
+    Ok(())
+}
+
+#[test]
+fn appearance_settings_rows_keep_press_release_and_one_target() -> Result<(), String> {
+    for s in [1.0,1.25,1.5] {
+        let mut f=Surface::new(s,Settings::parse("background_opacity=0\n"))?;
+        for (page,row,x,y,bit) in [
+            (Page::Alerts,330.,895.,136.,WatchFlags::AUTO_WEATHER),
+            (Page::Alerts,330.,894.,424.,WatchFlags::WIN_NOTIFS),
+            (Page::Alerts,330.,640.,463.,WatchFlags::MEDIA_BRIDGE),
+            (Page::Alerts,330.,844.,463.,WatchFlags::FIND_PC),
+            (Page::Health,366.,400.,271.,WatchFlags::HRV_RRI),
+            (Page::Health,366.,400.,317.,WatchFlags::AUTO_HR),
+            (Page::Health,366.,400.,363.,WatchFlags::TRUSLEEP),
+            (Page::Health,366.,400.,409.,WatchFlags::AUTO_SPO2),
+        ] {
+            f.nav(page,row);
+            let before=f.ui.settings.clone();
+            let mut expected=before.clone();
+            expected.watch.flags.toggle(bit);
+            assert!(matches!(f.local(x,y),UiAction::None));
+            assert_eq!(f.ui.settings,expected);
+            assert!(matches!(f.local(x,y),UiAction::None));
+            assert_eq!(f.ui.settings,before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn appearance_black_levels_and_quiet_form() -> Result<(), String> {
+    let settings = Settings::parse("theme=0\nbackground_opacity=70\n");
+    let p=Paint::from(settings.theme);
+    for shift in [0u32,8,16] {
+        let c=|v:u32| (v>>shift)&255;
+        assert!(c(p.bg)<=13, "Near-black canvas, not raised chrome");
+        assert!(c(p.panel)>=c(p.bg)+12 && c(p.raised)>=c(p.panel)+12);
+    }
+    assert!(theme::ratio(p.fg,p.muted)>1.25);
+    for grade in [p.bg,p.panel,p.raised] {assert!(theme::ratio(grade,p.muted)>=4.5);}
+    for scale in [1.,1.25,1.5] {
+        let mut f=Surface::new(scale,settings.clone())?;
+        f.nav(Page::Rules,177.);
+        let buttons=f.cv.mirrors.iter().filter_map(|m|match m{
+            crate::rust_layer::Control::Button{r,primary}=>Some((*r,*primary)),
+            _=>None,
+        }).collect::<Vec<_>>();
+        assert_eq!(buttons,vec![(Rect::new(822.,605.,128.,38.),true)],"Only Add rule uses a lifted glass action.");
+        assert!(matches!(f.local(873.,499.),UiAction::None));
+        assert!(f.ui.settings.rules.rows.is_empty() && !f.ui.settings.rules.live);
+        assert!(matches!(f.local(892.,623.),UiAction::Save));
+        assert_eq!(f.ui.settings.rules.rows.len(),1);
+        assert!(!f.ui.settings.rules.live);
+        f.nav(Page::Contacts,141.);
+        // The RC5 avatar replaced the list. A stale list click must not
+        // change a receiver; the chest button is centred on the figure.
+        let contact=f.ui.settings.contact.clone();
+        assert!(matches!(f.local(90.,163.),UiAction::None));
+        assert_eq!(f.ui.touch_zone,0);
+        assert!(matches!(f.local(228.,232.),UiAction::None));
+        assert_eq!(f.ui.touch_zone,1);
+        assert_eq!(f.ui.settings.contact,contact);
+        assert!(matches!(f.local(810.,35.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::ThemeMenu);
+        assert!(matches!(f.ui.on_key(Key::Escape,None),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::None);
+    }
+    Ok(())
+}
+
+#[test]
+fn appearance_system_limits_never_become_profile_values() -> Result<(), String> {
+    let settings=Settings::parse("theme=0\nbackground_opacity=20\nbackground_blur=77\n");
+    let mut f=Surface::new(1.25,settings.clone())?;
+    for (solid,still,high_contrast) in [
+        (false,true,false),(true,false,false),(false,false,true),(false,false,false)
+    ]{
+        f.cv.accessibility=crate::canvas::Accessibility{solid,still,high_contrast};
+        f.settle();
+        assert_eq!(f.cv.glass[4],if solid||high_contrast {1.}else{0.20});
+        assert_eq!(f.cv.glass[23],if still||high_contrast {0.}else{1.});
+        assert_eq!(f.ui.settings.theme,settings.theme);
+        assert!(matches!(f.local(810.,35.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::ThemeMenu);
+        if solid||high_contrast {
+            let _=f.local(710.,511.);
+            assert_eq!(f.ui.settings.theme,settings.theme);
+        }
+        let _=f.ui.on_key(Key::Escape,None);
+    }
+    Ok(())
+}

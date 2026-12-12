@@ -84,14 +84,18 @@ impl PaintFrame<'_> {
         let solid = u[18] > 0.5 || u[4] <= 0.;
         let dark = u[3] > 0.5;
         let accent = ctx.theme.accent;
-        let rail = rect(14., 14., 220., 672.);
+        // Dock the material to the window, not inside a floating card.
+        // Its leading corners run off canvas. Content can flow beneath it.
+        let rail=rect(-20.,0.,260.,700.);
+        let has_detail=matches!(u[21] as u32,2|3)||(u[21]==1. && !self.cv.rg_blocked);
+        let detail=has_detail.then_some(rect(665.,16.,222.,38.));
         let tools = rect(908., 16., 200., 38.);
         let panel = if dark {
-            Color::hex(0x28282d)
+            Color::hex(0x19191d)
         } else {
-            Color::hex(0xf4f5f9)
+            Color::hex(0xeff0f4)
         };
-        let selected = panel.lerp(accent, if dark { 0.32 } else { 0.18 });
+        let selected=if dark{Color::hex(0x3c3d44)}else{Color::hex(0xd8dbe2)};
         let target = u[6];
         let id = Id::new("pulse-sidebar");
         if !motion || solid {
@@ -100,42 +104,23 @@ impl PaintFrame<'_> {
         let s = if motion && !solid {
             ctx.animate_vec2(
                 id.with("selection"),
-                vec2(124., target),
-                Tuning::new(0.28, 0.83),
+                vec2(120., target),
+                Tuning::new(0.20, 0.90),
             )
         } else {
             ctx.set(
                 id.with("selection"),
-                rust_glass::animation::Spring2d::new(vec2(124., target)),
+                rust_glass::animation::Spring2d::new(vec2(120., target)),
             );
-            rust_glass::animation::Spring2d::new(vec2(124., target))
+            rust_glass::animation::Spring2d::new(vec2(120., target))
         };
-        let row = Rect::from_center_size(s.value(), vec2(198., 33.));
+        let row = Rect::from_center_size(s.value(), vec2(216., 33.));
         if solid {
             let mut p = ctx.background();
-            p.fill(rail, 32., panel);
-            p.stroke(
-                rail,
-                32.,
-                1.,
-                if dark {
-                    Color::white(0.25)
-                } else {
-                    Color::black(0.19)
-                },
-            );
-            p.fill(row, 10., selected);
-            p.fill(tools, Corner::Capsule, panel);
-            p.stroke(
-                tools,
-                Corner::Capsule,
-                1.,
-                if dark {
-                    Color::white(0.25)
-                } else {
-                    Color::black(0.19)
-                },
-            );
+            p.fill(rail,20.,panel);
+            p.fill(row,11.,selected);
+            p.fill(tools,Corner::Capsule,panel);
+            if let Some(q)=detail {p.fill(q,Corner::Capsule,panel);}
             return;
         }
         let rail_hot = motion && rail.contains(anchor);
@@ -144,7 +129,10 @@ impl PaintFrame<'_> {
         } else {
             0.
         };
-        let mut field = Glass::new(rail, 32., ctx.theme.regular).glow(anchor, light);
+        let mut field = Glass::new(rail, 20., ctx.theme.regular).glow(anchor,light);
+        field.material.tint=Some(panel.alpha(if dark {0.33}else{0.25}));
+        field.material.rim*=0.80;
+        field.material.shadow*=0.73;
         ctx.prepare_glass(id, &mut field, false);
         // Keep text appearance stable even during an instantaneous theme change.
         field.darkness = u[3];
@@ -168,6 +156,16 @@ impl PaintFrame<'_> {
             tool.material.rim *= 0.62;
         }
         ctx.background().glass(&tool);
+        if let Some(q)=detail {
+            let hot=motion && q.contains(anchor);
+            let area=if hot && down {q.scale_from_center(0.985,0.963)}else{q};
+            let mut plate=Glass::new(area,Corner::Capsule,ctx.theme.regular)
+                .glow(anchor,if hot {if down {0.74}else{0.19}}else{0.});
+            ctx.prepare_glass(Id::new("context"),&mut plate,false);
+            plate.darkness=u[3];
+            plate.material.rim*=if active {0.72}else{0.39};
+            ctx.background().glass(&plate);
+        }
 
         // At rest selection is a tint within the single navigation surface.
         // On press or in transit it briefly lifts as rust-glass's own BLOB.
@@ -182,18 +180,18 @@ impl PaintFrame<'_> {
         let mut p = ctx.background();
         p.fill(
             row,
-            10.,
-            accent.alpha((if dark { 0.34 } else { 0.18 }) * (1. - 0.55 * lift)),
+            11.,
+            selected.alpha(0.92-0.42*lift),
         );
         if lift > 0.01 {
             let mut bubble = Glass::new(
-                row.scale_from_center(1. + 0.022 * lift, 1. + 0.12 * lift),
+                row.scale_from_center(1. + 0.010 * lift, 1. + 0.073 * lift),
                 12.,
                 geometry(Material::BLOB, u[16] > 0.5),
             )
             .darkness(u[3])
             .presence(lift);
-            bubble.material.tint = Some(accent.alpha(0.18));
+            bubble.material.tint = Some(accent.alpha(0.08));
             p.glass(&bubble);
         }
         if u[14] > 0. {
@@ -232,7 +230,7 @@ impl PaintFrame<'_> {
                     let tint = if crate::theme::ink(raw) == 0xffffff {
                         ctx.theme.accent.lerp(Color::BLACK, 0.42)
                     } else {
-                        ctx.theme.accent.lerp(Color::WHITE, 0.22)
+                        ctx.theme.accent.lerp(Color::WHITE, 0.36)
                     };
                     region(ctx, id, box2, |ui| {
                         let b = Button::new("").width(r.w);
@@ -263,18 +261,23 @@ impl PaintFrame<'_> {
                     track,
                     ..
                 } => {
-                    let mut mirror = *choice;
-                    // Segment ink is centered over the stock thumb/track,
-                    // above the optical pass, just like all other labels.
-                    let titles = vec![""; labels.len()];
-                    region(ctx, id, box2, |ui| {
-                        let _ = ui.add(
-                            Segmented::new(&mut mirror, &titles)
-                                .width(r.w)
-                                .scale(r.h / 34.)
-                                .track_color(Color::hex(*track)),
-                        );
-                    });
+                    // The document owns quiet, matte selectors. One thumb, not
+                    // a stack of three lenses; release is still owned by Pulse.
+                    let d=ctx.theme.dark;
+                    let units=labels.len().max(1) as f32;
+                    let u=box2.width()/units;
+                    let x=box2.left()+*choice as f32*u+u*0.5;
+                    let y=box2.center().y;
+                    let hot=ctx.input.pointer.is_some_and(|p|box2.contains(p));
+                    let down=hot && ctx.input.down && self.p[23]>0.5;
+                    let inset=if down {3.75}else{2.8};
+                    let thumb=Rect::from_center_size(vec2(x,y),
+                        vec2(u-2.*inset,r.h-2.*inset));
+                    let selected=if d {Color::hex(0x48494f)}else{Color::WHITE};
+                    let muted=if d {Color::hex(0x242529)}else{Color::hex(*track)};
+                    let mut surface=ctx.background();
+                    surface.fill(box2,11.,muted);
+                    surface.fill(thumb,8.2,selected);
                 }
             }
         }
@@ -290,8 +293,8 @@ impl App for PaintFrame<'_> {
                 .image(area, 0., id, rect(0., 0., 1., 1.), Color::WHITE);
         } else if self.p[22] > 0. {
             let item = rect(264., self.p[22], 252., 36.);
-            let c = ctx.theme.accent;
-            ctx.background().fill(item, 9., c);
+            let c=if ctx.theme.dark {Color::hex(0x34353a)}else{Color::hex(0xe1e3e8)};
+            ctx.background().fill(item, 10., c);
         }
         let cursor = ctx.input.pointer.unwrap_or(vec2(-300., -300.));
         let down = ctx.input.down;
@@ -320,6 +323,7 @@ struct Layer {
     image: Option<ImageId>,
     last: Instant,
     prev: [f32; 24],
+    blocked: bool,
     prior: Vec<Control>,
     pixels: Vec<u8>,
 }
@@ -344,6 +348,7 @@ impl Engine {
                 image: None,
                 last: Instant::now(),
                 prev: [-1.; 24],
+                blocked:false,
                 prior: Vec::new(),
                 pixels: Vec::new(),
             }));
@@ -397,6 +402,7 @@ impl Engine {
         if !self.repaint
             && !changed
             && events.is_empty()
+            && s.blocked == cv.rg_blocked
             && s.prev == *u
             && s.prior == cv.mirrors
             && !s.pixels.is_empty()
@@ -458,6 +464,7 @@ impl Engine {
                 g.redrawn_px
             );
         }
+        s.blocked=cv.rg_blocked;
         s.prev = *u;
         s.prior.clone_from(&cv.mirrors);
         Ok(&s.pixels)

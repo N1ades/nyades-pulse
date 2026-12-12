@@ -178,16 +178,20 @@ impl From<theme::Theme> for Paint {
     fn from(t: theme::Theme) -> Self {
         let [bg, panel, fg, accent] = t.palette();
         let dark=theme::is_dark(panel);
-        let raised=theme::blend(panel,fg,if dark {0.078}else{0.055});
+        let raised=theme::blend(panel,fg,if dark {0.10}else{0.065});
         let layers=[panel,bg,raised];
         let read=|c|theme::legible(c,&layers);
         let accent=read(accent);
         Self {
             bg,panel,raised,fg:read(fg),
-            muted:read(theme::blend(panel,fg,0.70)),
+            // Secondary labels still carry settings, alarms and units. Allow a
+            // margin for a light/dark window behind the panel, not just its
+            // perfectly opaque base swatch. Never overwrite the user's palette.
+            muted:read(theme::blend(panel,fg,if t.background_opacity<42 {0.945}
+                else if dark {0.752}else{0.737})),
             accent,on_accent:theme::ink(accent),
             secondary:read(t.secondary()),
-            line:theme::blend(panel,fg,if dark{0.115}else{0.132}),
+            line:theme::blend(panel,fg,if dark{0.108}else{0.111}),
             edge:theme::blend(panel,fg,0.34),
             ok:read(if dark {0x69e1ac}else{0x086742}),
             warn:read(if dark {0xffcc75}else{0x834500}),
@@ -764,7 +768,18 @@ impl UiState {
         }
         let p = Paint::from(self.settings.theme);
         #[cfg(feature="rust-glass-ui")]
-        let p=if cv.rg_fallback {Paint{solid:true,still:true,..p}}else{p};
+        let p={
+            let a=cv.accessibility;
+            let wc=if a.high_contrast {theme::ink(p.bg)}else{p.fg};
+            Paint{
+                solid:cv.rg_fallback||p.solid||a.solid||a.high_contrast,
+                still:cv.rg_fallback||p.still||a.still||a.high_contrast,
+                fg:wc,
+                muted:if a.high_contrast {wc}else{p.muted},
+                edge:if a.high_contrast {wc}else{p.edge},
+                ..p
+            }
+        };
         let (w, h) = cv.logical_size();
         if !inp.down {
             self.drag_slider = None;
@@ -859,7 +874,7 @@ impl UiState {
         let lw = 550.0;
         let osc_r = Rect::new(r.x, r.y, lw, r.h);
         cv.surface(osc_r, p.panel, p.line);
-        cv.text(Font::Semibold, 12.0, osc_r.x + 18.0, osc_r.y + 14.0, p.muted, "VRCHAT OSC OUTPUT");
+        cv.text(Font::Semibold, 14.0, osc_r.x + 18.0, osc_r.y + 14.0, p.fg, "VRChat OSC output");
 
         let pw = (osc_r.w - 36.0 - 40.0) / 5.0;
         for (i, (lbl, bit)) in [
@@ -906,7 +921,7 @@ impl UiState {
         let st_r = Rect::new(osc_r.x + osc_r.w + 14.0, r.y, r.w - lw - 14.0, r.h);
         cv.surface(st_r, p.panel, p.line);
         let active_n = snap.channels.iter().filter(|c| c.active).count();
-        cv.text(Font::Semibold, 12.0, st_r.x + 18.0, st_r.y + 14.0, p.muted, if cfg!(feature="study"){"CHATBOX PREVIEW"}else{"LIVE STREAM & CHATBOX"});
+        cv.text(Font::Semibold, 14.0, st_r.x + 18.0, st_r.y + 14.0, p.fg, if cfg!(feature="study"){"Chatbox preview"}else{"Live stream and chatbox"});
         let rate_s = if cfg!(feature="study"){format!("{active_n} channels · UDP off")}else{format!("{active_n} ch · {:.1} pkt/s", snap.pkt_per_sec)};
         let rtw = cv.measure(Font::Regular, 12.0, &rate_s);
         cv.text(Font::Regular, 12.0, st_r.x + st_r.w - rtw - 18.0, st_r.y + 14.0, if snap.vrchat_running { p.ok } else { p.muted }, &rate_s);
@@ -948,7 +963,7 @@ impl UiState {
         // Left Top: Watch D3 Connection & Quick Actions
         let c1 = Rect::new(lx, w.y, col_w, 174.0);
         cv.surface(c1, p.panel, p.line);
-        cv.text(Font::Semibold, 12.0, c1.x + 18.0, c1.y + 15.0, p.muted, "WATCH D3 LINK");
+        cv.text(Font::Semibold, 14.0, c1.x + 18.0, c1.y + 15.0, p.fg, "Watch D3 connection");
         let busy=self.connection.phase.busy();
         draw_status_pill(cv, p, Rect::new(c1.x + c1.w - 142.0, c1.y + 10.0, 124.0, 26.0), if cw.is_some() { p.ok } else { p.muted }, if cw.is_some() { "Connected" } else if busy {"Connecting"} else { "Offline" });
         let meta = cw.map_or_else(
@@ -987,22 +1002,22 @@ impl UiState {
         // Left Bottom: Send Notification (10 Watch D3 Native App Icons)
         let c2 = Rect::new(lx, c1.y + c1.h + 14.0, col_w, w.h - c1.h - 14.0);
         cv.surface(c2, p.panel, p.line);
-        cv.text(Font::Semibold, 12.0, c2.x + 18.0, c2.y + 15.0, p.muted, "SEND NOTIFICATION TO WATCH");
+        cv.text(Font::Semibold, 14.0, c2.x + 18.0, c2.y + 15.0, p.fg, "Send a notification");
         let sw = (c2.w - 36.0 - 24.0) / 5.0;
         for (i, st) in NotifStyle::ALL.into_iter().enumerate() {
             let col = (i % 5) as f32;
             let row = (i / 5) as f32;
             let r = Rect::new(c2.x + 18.0 + col * (sw + 6.0), c2.y + 42.0 + row * 36.0, sw, 30.0);
-            if draw_btn(cv, p, r, st.label(), self.notif_style == st, false, inp) {
+            if liquid::selection(cv, p, r, st.label(), self.notif_style == st, inp) {
                 self.notif_style = st;
             }
         }
         let nt = self.notif_title.clone();
         let nb = self.notif_body.clone();
         self.input(cv, p, EditField::NotifTitle, Rect::new(c2.x + 18.0, c2.y + 124.0, c2.w - 36.0, 38.0), &nt, "Title (e.g. Nyades Pulse)", inp);
-        self.input(cv, p, EditField::NotifBody, Rect::new(c2.x + 18.0, c2.y + 174.0, c2.w - 36.0, 38.0), &nb, "Type message to send to watch wrist…", inp);
+        self.input(cv, p, EditField::NotifBody, Rect::new(c2.x + 18.0, c2.y + 174.0, c2.w - 36.0, 38.0), &nb, "Message to show on your watch…", inp);
 
-        if draw_btn(cv, p, Rect::new(c2.x + 18.0, c2.y + 228.0, c2.w - 36.0, 42.0), "Send Notification to Watch", true, false, inp) {
+        if draw_btn(cv, p, Rect::new(c2.x + 18.0, c2.y + 228.0, c2.w - 36.0, 42.0), "Send notification to watch", true, false, inp) {
             self.commit_edit();
             if self.notif_body.trim().is_empty() {
                 self.set_err("Type a notification message first.");
@@ -1012,13 +1027,13 @@ impl UiState {
                 return UiAction::Watch(WatchCmd::SendNotification { style: self.notif_style, title, text });
             }
         }
-        cv.text_clip(Font::Regular, 12.0, Rect::new(c2.x + 18.0, c2.y + 284.0, c2.w - 36.0, 22.0), p.muted, "Native watch icon selected by app · SMS pops full banner.", false);
+        cv.text_clip(Font::Regular, 12.0, Rect::new(c2.x + 18.0, c2.y + 284.0, c2.w - 36.0, 22.0), p.muted, "Choose an icon above. SMS shows a full banner.", false);
         let calling = cw.is_some_and(|c| c.call_id.is_some());
         if draw_btn(
             cv,
             p,
             Rect::new(c2.x + 18.0, c2.y + 312.0, c2.w - 36.0, 36.0),
-            if calling { "Stop Call Vibrate" } else { "Test Call Vibrate" },
+            if calling { "Stop call vibration" } else { "Test call vibration" },
             calling,
             calling,
             inp,
@@ -1029,14 +1044,14 @@ impl UiState {
         // Right Top: Live Open-Meteo Weather & 8-Day Forecast (+ Manual Override)
         let c3 = Rect::new(rx, w.y, col_w, 274.0);
         cv.surface(c3, p.panel, p.line);
-        cv.text(Font::Semibold, 12.0, c3.x + 18.0, c3.y + 15.0, p.muted, "WEATHER & 8-DAY FORECAST");
+        cv.text(Font::Semibold, 14.0, c3.x + 18.0, c3.y + 15.0, p.fg, "Weather and 8-day forecast");
         let aw = self.settings.watch.flags.has(WatchFlags::AUTO_WEATHER);
-        if draw_btn(cv, p, Rect::new(c3.x + c3.w - 130.0, c3.y + 8.0, 112.0, 28.0), if aw { "Auto 30m · On" } else { "Auto 30m · Off" }, aw, false, inp) {
+        if liquid::toggle(cv, p, Rect::new(c3.x + c3.w - 130.0, c3.y + 8.0, 112.0, 28.0), "Auto 30m", aw, inp) {
             self.settings.watch.flags.toggle(WatchFlags::AUTO_WEATHER);
         }
         let wc = self.settings.watch.weather_city.clone();
         self.input(cv, p, EditField::WeatherCity, Rect::new(c3.x + 18.0, c3.y + 44.0, c3.w - 36.0, 36.0), &wc, "City (Москва, Moscow, Tokyo…)", inp);
-        if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 90.0, c3.w - 36.0, 38.0), "Fetch Live Weather & Push to Watch D3", true, false, inp) {
+        if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 90.0, c3.w - 36.0, 38.0), "Send live weather to watch", false, false, inp) {
             self.commit_edit();
             return UiAction::Watch(WatchCmd::FetchLiveWeather(self.settings.watch.weather_city.clone()));
         }
@@ -1048,7 +1063,7 @@ impl UiState {
         if draw_btn(cv, p, Rect::new(c3.x + c3.w - 142.0, c3.y + 148.0, 124.0, 34.0), self.settings.watch.weather_cond.label(), false, false, inp) {
             self.settings.watch.weather_cond = self.settings.watch.weather_cond.next();
         }
-        if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 190.0, c3.w - 36.0, 34.0), "Push Manual Override", false, false, inp) {
+        if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 190.0, c3.w - 36.0, 34.0), "Send manual weather", false, false, inp) {
             self.commit_edit();
             return UiAction::Watch(WatchCmd::PushWeather {
                 city: self.settings.watch.weather_city.clone(),
@@ -1076,18 +1091,18 @@ impl UiState {
         inp: InputState,
     ) -> UiAction {
         cv.surface(c4, p.panel, p.line);
-        cv.text(Font::Semibold, 12.0, c4.x + 18.0, c4.y + 15.0, p.muted, "PC BRIDGE & WATCH SETTINGS");
+        cv.text(Font::Semibold, 14.0, c4.x + 18.0, c4.y + 15.0, p.fg, "PC and watch controls");
         let wn_on = self.settings.watch.flags.has(WatchFlags::WIN_NOTIFS);
-        if draw_btn(cv, p, Rect::new(c4.x + c4.w - 150.0, c4.y + 8.0, 132.0, 28.0), if wn_on { "Win Notifs · On" } else { "Win Notifs · Off" }, wn_on, false, inp) {
+        if liquid::toggle(cv, p, Rect::new(c4.x + c4.w - 150.0, c4.y + 8.0, 132.0, 28.0), "PC alerts", wn_on, inp) {
             self.settings.watch.flags.toggle(WatchFlags::WIN_NOTIFS);
         }
         let mb = self.settings.watch.flags.has(WatchFlags::MEDIA_BRIDGE);
         let fp = self.settings.watch.flags.has(WatchFlags::FIND_PC);
         let imp = self.settings.watch.flags.has(WatchFlags::IMPERIAL);
-        if draw_btn(cv, p, Rect::new(c4.x + 18.0, c4.y + 44.0, hw, 34.0), if mb { "Media Remote · On" } else { "Media Remote · Off" }, mb, false, inp) {
+        if liquid::toggle(cv, p, Rect::new(c4.x + 18.0, c4.y + 44.0, hw, 34.0), "Media remote", mb, inp) {
             self.settings.watch.flags.toggle(WatchFlags::MEDIA_BRIDGE);
         }
-        if draw_btn(cv, p, Rect::new(c4.x + 28.0 + hw, c4.y + 44.0, hw, 34.0), if fp { "Find-PC · On" } else { "Find-PC · Off" }, fp, false, inp) {
+        if liquid::toggle(cv, p, Rect::new(c4.x + 28.0 + hw, c4.y + 44.0, hw, 34.0), "Find this PC", fp, inp) {
             self.settings.watch.flags.toggle(WatchFlags::FIND_PC);
         }
         if draw_btn(cv, p, Rect::new(c4.x + 18.0, c4.y + 86.0, hw, 34.0), &format!("Lang · {}", self.settings.watch.locale), false, false, inp) {
@@ -1101,16 +1116,16 @@ impl UiState {
             return UiAction::Watch(WatchCmd::SetLanguage { locale: self.settings.watch.locale.clone(), imperial: !imp });
         }
         cv.fill(Rect::new(c4.x + 18.0, c4.y + 128.0, c4.w - 36.0, 1.0), p.line, 200);
-        cv.text(Font::Semibold, 11.5, c4.x + 18.0, c4.y + 138.0, p.muted, "NOW PLAYING ON PC (SYNCED TO WATCH)");
+        cv.text(Font::Semibold, 13.0, c4.x + 18.0, c4.y + 138.0, p.fg, "Playing on this PC · synced to watch");
         let np = cw.map_or("Idle", |c| if c.now_playing.is_empty() { "Idle" } else { &c.now_playing });
         cv.text_clip(Font::Regular, 13.0, Rect::new(c4.x + 18.0, c4.y + 156.0, c4.w - 36.0, 24.0), p.fg, np, false);
-        cv.text(Font::Semibold, 11.5, c4.x + 18.0, c4.y + 188.0, p.muted, "WINDOWS NOTIFICATIONS → WATCH");
+        cv.text(Font::Semibold, 13.0, c4.x + 18.0, c4.y + 188.0, p.fg, "Windows notifications on your watch");
         let wn_status = if wn_on {
             cw.map_or("Waiting for Watch D3 connection…", |c| {
                 if c.last_win_notif.is_empty() { "Listening for Windows toasts…" } else { &c.last_win_notif }
             })
         } else {
-            "Off · enable Win Notifs above to mirror PC toasts"
+            "Off · turn on PC alerts to forward Windows notifications."
         };
         cv.text_clip(Font::Regular, 13.0, Rect::new(c4.x + 18.0, c4.y + 206.0, c4.w - 36.0, 24.0), if wn_on { p.fg } else { p.muted }, wn_status, false);
 
@@ -1132,7 +1147,7 @@ impl UiState {
             || ("REST HR", cw.and_then(|c| c.rest_hr).map_or_else(|| "—".into(), |r| format!("{r} bpm"))),
             |sp| ("SPO2", format!("{sp}%")),
         );
-        draw_metric_tiles(cv, p, Rect::new(w.x, w.y, w.w, 72.0), &[("STEPS", &steps_s, p.fg), ("CALORIES", &kcal_s, p.fg), ("DISTANCE", &dist_s, p.fg), (l4, &v4, p.fg)]);
+        draw_metric_tiles(cv, p, Rect::new(w.x, w.y, w.w, 72.0), &[("Steps", &steps_s, p.fg), ("Calories", &kcal_s, p.fg), ("Distance", &dist_s, p.fg), (l4, &v4, p.fg)]);
 
         let by = w.y + 86.0;
         let bh = w.h - 86.0;
@@ -1141,17 +1156,17 @@ impl UiState {
         // Left Card: Sensors & Goals
         let c1 = Rect::new(w.x, by, lw, bh);
         cv.surface(c1, p.panel, p.line);
-        cv.text(Font::Semibold, 12.0, c1.x + 18.0, c1.y + 16.0, p.muted, "SENSORS & HEALTH GOALS");
+        cv.text(Font::Semibold, 14.0, c1.x + 18.0, c1.y + 16.0, p.fg, "Sensors and goals");
         if draw_btn(cv, p, Rect::new(c1.x + c1.w - 118.0, c1.y + 9.0, 100.0, 28.0), "Sync Health", false, false, inp) {
             return UiAction::Watch(WatchCmd::SyncHealth);
         }
         cv.fill(Rect::new(c1.x + 16.0, c1.y + 46.0, c1.w - 32.0, 1.0), p.line, 255);
 
         let sensor_rows = [
-            ("HRV Mode (Watch UI)", "Raw RR beats for HRV · shows \"Measuring…\" on watch", WatchFlags::HRV_RRI),
-            ("Continuous HR", "24/7 automatic optical heart-rate monitoring", WatchFlags::AUTO_HR),
-            ("TruSleep", "Automatic sleep stages & breathing quality tracking", WatchFlags::TRUSLEEP),
-            ("Auto SpO2", "Periodic blood oxygen saturation measurement", WatchFlags::AUTO_SPO2),
+            ("HRV Mode (Watch UI)", "RR intervals · shows \"Measuring…\" on watch", WatchFlags::HRV_RRI),
+            ("Continuous HR", "Optical heart rate throughout the day", WatchFlags::AUTO_HR),
+            ("TruSleep", "Track sleep stages and breathing quality", WatchFlags::TRUSLEEP),
+            ("Auto SpO2", "Measure blood oxygen periodically", WatchFlags::AUTO_SPO2),
         ];
         for (i, (title, desc, bit)) in sensor_rows.into_iter().enumerate() {
             let ry = c1.y + 52.0 + (i as f32) * 46.0;
@@ -1160,15 +1175,15 @@ impl UiState {
             }
             let on = self.settings.watch.flags.has(bit);
             cv.text_clip(Font::Semibold, 13.5, Rect::new(c1.x + 18.0, ry, c1.w - 114.0, 20.0), p.fg, title, false);
-            cv.text_clip(Font::Regular, 11.5, Rect::new(c1.x + 18.0, ry + 20.0, c1.w - 114.0, 18.0), p.muted, desc, false);
-            if draw_btn(cv, p, Rect::new(c1.x + c1.w - 86.0, ry + 4.0, 68.0, 30.0), if on { "On" } else { "Off" }, on, false, inp) {
+            cv.text_clip(Font::Regular, 12.5, Rect::new(c1.x + 18.0, ry + 20.0, c1.w - 114.0, 18.0), p.muted, desc, false);
+            if liquid::toggle(cv, p, Rect::new(c1.x + c1.w - 86.0, ry + 4.0, 68.0, 30.0), if on { "On" } else { "Off" }, on, inp) {
                 self.settings.watch.flags.toggle(bit);
             }
         }
         cv.fill(Rect::new(c1.x + 18.0, c1.y + 238.0, c1.w - 36.0, 1.0), p.line, 180);
 
         let hi_on = self.settings.watch.flags.has(WatchFlags::HIGH_HR);
-        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 248.0, 132.0, 34.0), if hi_on { "High HR · On" } else { "High HR · Off" }, hi_on, false, inp) {
+        if liquid::selection(cv, p, Rect::new(c1.x + 18.0, c1.y + 248.0, 132.0, 34.0), if hi_on { "High HR · On" } else { "High HR · Off" }, hi_on, inp) {
             self.settings.watch.flags.toggle(WatchFlags::HIGH_HR);
         }
         let mut hiv = f32::from(self.settings.watch.high_hr_bpm);
@@ -1176,7 +1191,7 @@ impl UiState {
             self.settings.watch.high_hr_bpm = hiv.round() as u8;
         }
         let lo_on = self.settings.watch.flags.has(WatchFlags::LOW_HR);
-        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 290.0, 132.0, 34.0), if lo_on { "Low HR · On" } else { "Low HR · Off" }, lo_on, false, inp) {
+        if liquid::selection(cv, p, Rect::new(c1.x + 18.0, c1.y + 290.0, 132.0, 34.0), if lo_on { "Low HR · On" } else { "Low HR · Off" }, lo_on, inp) {
             self.settings.watch.flags.toggle(WatchFlags::LOW_HR);
         }
         let mut lov = f32::from(self.settings.watch.low_hr_bpm);
@@ -1200,7 +1215,7 @@ impl UiState {
         // Right Card: Watch Alarms (flat hairline rows — NO inner box!)
         let c2 = Rect::new(w.x + lw + 14.0, by, w.w - lw - 14.0, bh);
         cv.surface(c2, p.panel, p.line);
-        cv.text(Font::Semibold, 12.0, c2.x + 18.0, c2.y + 16.0, p.muted, "WATCH ALARMS (MAX 5)");
+        cv.text(Font::Semibold, 14.0, c2.x + 18.0, c2.y + 16.0, p.fg, "Alarms · up to 5");
         if draw_btn(cv, p, Rect::new(c2.x + c2.w - 208.0, c2.y + 9.0, 86.0, 28.0), "Refresh", false, false, inp) {
             self.alarms_dirty = false;
             return UiAction::Watch(WatchCmd::RefreshAlarms);
@@ -1347,8 +1362,8 @@ impl UiState {
             _ => 46.0,
         };
 
-        let draw_sh = |cv: &mut Canvas, f: Font, s: f32, r: Rect, txt: &str| {
-            cv.text_clip(f, s, Rect::new(r.x + 1.5, r.y + 1.5, r.w, r.h), 0x00_0000, txt, true);
+        // A live watch sample is drawn once, as is ordinary interface text.
+        let draw_clock = |cv: &mut Canvas, f: Font, s: f32, r: Rect, txt: &str| {
             cv.text_clip(f, s, r, clk_col, txt, true);
         };
 
@@ -1357,8 +1372,8 @@ impl UiState {
                 let x = if lay.pos == 4 { prev_r.x + prev_r.w - 86.0 } else { prev_r.x + 12.0 };
                 let cy = prev_r.y + prev_r.h * 0.5;
                 let step = sz * 0.96;
-                draw_sh(cv, font, sz, Rect::new(x, cy - step, 74.0, step), "08");
-                draw_sh(cv, font, sz, Rect::new(x, cy + 2.0, 74.0, step), "00");
+                draw_clock(cv, font, sz, Rect::new(x, cy - step, 74.0, step), "08");
+                draw_clock(cv, font, sz, Rect::new(x, cy + 2.0, 74.0, step), "00");
             }
             3 | 4 => {
                 let w_box = 112.0;
@@ -1367,10 +1382,10 @@ impl UiState {
                 let y = if matches!(lay.pos, 8 | 9) { prev_r.y + prev_r.h - h_box - 38.0 } else { prev_r.y + 38.0 };
                 if lay.style == 4 {
                     let half = h_box * 0.5;
-                    draw_sh(cv, font, sz * 0.88, Rect::new(x, y, w_box, half), "08");
-                    draw_sh(cv, font, sz * 0.88, Rect::new(x, y + half - 2.0, w_box, half), "00");
+                    draw_clock(cv, font, sz * 0.88, Rect::new(x, y, w_box, half), "08");
+                    draw_clock(cv, font, sz * 0.88, Rect::new(x, y + half - 2.0, w_box, half), "00");
                 } else {
-                    draw_sh(cv, font, sz * 0.84, Rect::new(x, y, w_box, h_box), "08:00");
+                    draw_clock(cv, font, sz * 0.84, Rect::new(x, y, w_box, h_box), "08:00");
                 }
             }
             _ => {
@@ -1381,7 +1396,7 @@ impl UiState {
                     10 => "08·00",
                     _ => "08:00",
                 };
-                draw_sh(cv, font, sz, Rect::new(prev_r.x + 8.0, y, prev_r.w - 16.0, h_box), txt);
+                draw_clock(cv, font, sz, Rect::new(prev_r.x + 8.0, y, prev_r.w - 16.0, h_box), txt);
             }
         }
 
@@ -1412,8 +1427,8 @@ impl UiState {
                 cv.border(cr, p.accent);
             }
             if !txt.is_empty() {
-                cv.text_clip(Font::Semibold, 12.0, Rect::new(cr.x + 1.0, cr.y + 1.0, cr.w, cr.h), 0x00_0000, txt, true);
-                cv.text_clip(Font::Semibold, 12.0, cr, 0xF5_F7FA, txt, true);
+                let sample=if cv.glass[4]<0.55 && !p.solid {p.fg}else{0xF5_F7FA};
+                cv.text_clip(Font::Semibold, 12.5, cr, sample, txt, true);
             } else if active || hov || self.studio_tab == StudioTab::Widgets {
                 cv.text_clip(Font::Semibold, 10.5, cr, p.muted, &format!("+ {tag}"), true);
             }
@@ -1434,14 +1449,14 @@ impl UiState {
 
         // Mode selector: Photo Screen (2183837713) vs Video Screen (2183837673)
         let mw = (c1.w - 44.0) * 0.5;
-        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 12.0, mw, 30.0), "Photo Screen", self.studio.mode == ScreenMode::Photo, false, inp) {
+        if liquid::selection(cv, p, Rect::new(c1.x + 18.0, c1.y + 12.0, mw, 30.0), "Photo Screen", self.studio.mode == ScreenMode::Photo, inp) {
             self.studio.mode = ScreenMode::Photo;
             if self.studio.bg_kind == BgKind::Video {
                 self.studio.bg_kind = BgKind::StudioGrid;
                 self.studio_preview.0 = 0;
             }
         }
-        if draw_btn(cv, p, Rect::new(c1.x + 26.0 + mw, c1.y + 12.0, mw, 30.0), "Video Screen", self.studio.mode == ScreenMode::Video, false, inp) {
+        if liquid::selection(cv, p, Rect::new(c1.x + 26.0 + mw, c1.y + 12.0, mw, 30.0), "Video Screen", self.studio.mode == ScreenMode::Video, inp) {
             self.studio.mode = ScreenMode::Video;
             if !self.studio.bg_path.is_empty() {
                 self.studio.bg_kind = BgKind::Video;
@@ -1566,42 +1581,42 @@ impl UiState {
     }
 
     fn draw_studio_bg_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) -> UiAction {
-        cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, "BACKDROP SOURCE");
+        cv.text(Font::Semibold, 13.0, r.x, r.y, p.fg, "Background");
         let bw = (r.w - 16.0) / 3.0;
         let is_proc = !matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video);
-        if draw_btn(cv, p, Rect::new(r.x, r.y + 22.0, bw, 34.0), "Photo / GIF…", self.studio.bg_kind == BgKind::Image, false, inp) {
+        if liquid::selection(cv, p, Rect::new(r.x, r.y + 22.0, bw, 34.0), "Photo / GIF…", self.studio.bg_kind == BgKind::Image, inp) {
             return UiAction::PickStudioImage;
         }
-        if draw_btn(cv, p, Rect::new(r.x + bw + 8.0, r.y + 22.0, bw, 34.0), "Video / GIF…", self.studio.bg_kind == BgKind::Video, false, inp) {
+        if liquid::selection(cv, p, Rect::new(r.x + bw + 8.0, r.y + 22.0, bw, 34.0), "Video / GIF…", self.studio.bg_kind == BgKind::Video, inp) {
             return UiAction::PickStudioVideo;
         }
-        if draw_btn(cv, p, Rect::new(r.x + (bw + 8.0) * 2.0, r.y + 22.0, bw, 34.0), "Procedural", is_proc, false, inp) && !is_proc {
+        if liquid::selection(cv, p, Rect::new(r.x + (bw + 8.0) * 2.0, r.y + 22.0, bw, 34.0), "Procedural", is_proc, inp) && !is_proc {
             self.studio.mode = ScreenMode::Photo;
             self.studio.bg_kind = BgKind::StudioGrid;
             self.studio_preview.0 = 0;
         }
 
         if is_proc {
-            cv.text(Font::Semibold, 11.5, r.x, r.y + 72.0, p.muted, "PROCEDURAL PATTERN (7 GENERATORS)");
+            cv.text(Font::Semibold, 13.0, r.x, r.y + 72.0, p.fg, "Pattern");
             let gw = (r.w - 24.0) * 0.25;
             for (i, &kind) in BgKind::PROCEDURAL.iter().enumerate() {
                 let col = (i % 4) as f32;
                 let row = (i / 4) as f32;
                 let br = Rect::new(r.x + col * (gw + 8.0), r.y + 94.0 + row * 40.0, gw, 32.0);
-                if draw_btn(cv, p, br, kind.label(), self.studio.bg_kind == kind, false, inp) {
+                if liquid::selection(cv, p, br, kind.label(), self.studio.bg_kind == kind, inp) {
                     self.studio.mode = ScreenMode::Photo;
                     self.studio.bg_kind = kind;
                 }
             }
-            cv.text(Font::Semibold, 11.5, r.x, r.y + 188.0, p.muted, "PRIMARY COLOR (BASE / TOP)");
+            cv.text(Font::Semibold, 13.0, r.x, r.y + 188.0, p.fg, "Base color");
             if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 210.0, r.w, 30.0), self.studio.bg_color_a, inp) {
                 self.studio.bg_color_a = c;
             }
-            cv.text(Font::Semibold, 11.5, r.x, r.y + 256.0, p.muted, "ACCENT / SECONDARY COLOR");
+            cv.text(Font::Semibold, 13.0, r.x, r.y + 256.0, p.fg, "Accent color");
             if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 278.0, r.w, 30.0), self.studio.bg_color_b, inp) {
                 self.studio.bg_color_b = c;
             }
-            cv.text(Font::Semibold, 11.5, r.x, r.y + 324.0, p.muted, "CONTRAST SCRIM (DARKEN FOR CLOCK READABILITY)");
+            cv.text(Font::Semibold, 13.0, r.x, r.y + 324.0, p.fg, "Dim the background for a clearer clock");
             let mut dim = f32::from(self.studio.bg_dim);
             if self.slider(cv, p, "st_dim", Rect::new(r.x, r.y + 346.0, r.w, 32.0), "Backdrop dim", &format!("{}%", dim.round() as u8), &mut dim, 0.0, 85.0, inp) {
                 self.studio.bg_dim = dim.round() as u8;
@@ -1614,7 +1629,7 @@ impl UiState {
                 let base = std::path::Path::new(&self.studio.bg_path).file_name().map_or_else(|| self.studio.bg_path.clone(), |s| s.to_string_lossy().into_owned());
                 format!("Media: {base}")
             };
-            cv.text(Font::Semibold, 11.5, r.x, r.y + 72.0, p.muted, "MEDIA FRAMING & SCRIM");
+            cv.text(Font::Semibold, 13.0, r.x, r.y + 72.0, p.fg, "Position and contrast");
             cv.text_clip(Font::Semibold, 13.0, Rect::new(r.x, r.y + 94.0, r.w - 110.0, 30.0), p.fg, &fname, false);
             if draw_btn(cv, p, Rect::new(r.x + r.w - 102.0, r.y + 94.0, 102.0, 30.0), "Reset Crop", false, false, inp) {
                 self.studio.crop = CropSpec::default();
@@ -1636,11 +1651,11 @@ impl UiState {
                 self.studio.bg_dim = dim.round() as u8;
             }
             if self.studio.mode == ScreenMode::Video {
-                cv.text(Font::Semibold, 11.5, r.x, r.y + 312.0, p.muted, "VIDEO CLIP DURATION (30 FPS H.264)");
+                cv.text(Font::Semibold, 13.0, r.x, r.y + 312.0, p.fg, "Video duration · 30 fps H.264");
                 let dw = (r.w - 24.0) * 0.25;
                 for (i, &secs) in [3u8, 4, 6, 8].iter().enumerate() {
                     let dr = Rect::new(r.x + (i as f32) * (dw + 8.0), r.y + 334.0, dw, 32.0);
-                    if draw_btn(cv, p, dr, &format!("{secs} sec"), self.studio.clip_secs == secs, false, inp) {
+                    if liquid::selection(cv, p, dr, &format!("{secs} sec"), self.studio.clip_secs == secs, inp) {
                         self.studio.clip_secs = secs;
                     }
                 }
@@ -1653,24 +1668,24 @@ impl UiState {
     }
 
     fn draw_studio_clock_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) {
-        cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, "CLOCK STYLE (10 OFFICIAL WATCH D3 STYLES)");
+        cv.text(Font::Semibold, 13.0, r.x, r.y, p.fg, "Clock style");
         let sw = (r.w - 32.0) / 5.0;
         for style in 1u8..=10 {
             let idx = usize::from(style - 1);
             let col = (idx % 5) as f32;
             let row = (idx / 5) as f32;
             let br = Rect::new(r.x + col * (sw + 8.0), r.y + 22.0 + row * 38.0, sw, 30.0);
-            if draw_btn(cv, p, br, WatchFaceLayout::style_name(style), self.studio.layout.style == style, false, inp) {
+            if liquid::selection(cv, p, br, WatchFaceLayout::style_name(style), self.studio.layout.style == style, inp) {
                 self.studio.layout.style = style;
                 self.studio.layout = self.studio.layout.normalized();
             }
         }
 
-        cv.text(Font::Semibold, 11.5, r.x, r.y + 106.0, p.muted, "NATIVE WATCH FONT (1–8)");
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 106.0, p.fg, "Watch font");
         let fw = (r.w - 42.0) / 8.0;
         for f in 1u8..=8 {
             let fr = Rect::new(r.x + f32::from(f - 1) * (fw + 6.0), r.y + 128.0, fw, 30.0);
-            if draw_btn(cv, p, fr, &format!("Font {f}"), self.studio.layout.font == f, false, inp) {
+            if liquid::selection(cv, p, fr, &format!("Font {f}"), self.studio.layout.font == f, inp) {
                 self.studio.layout.font = f;
             }
         }
@@ -1678,15 +1693,15 @@ impl UiState {
         let left_w = 236.0;
         let right_x = r.x + left_w + 18.0;
         let right_w = r.w - left_w - 18.0;
-        cv.text(Font::Semibold, 11.5, r.x, r.y + 174.0, p.muted, "CLOCK SIZE");
-        cv.text(Font::Semibold, 11.5, right_x, r.y + 174.0, p.muted, "CLOCK POSITION");
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 174.0, p.fg, "Clock size");
+        cv.text(Font::Semibold, 13.0, right_x, r.y + 174.0, p.fg, "Position");
 
         let valid_sizes = WatchFaceLayout::valid_sizes(self.studio.layout.style);
         let sz_w = (left_w - 8.0 * (valid_sizes.len().saturating_sub(1) as f32)) / (valid_sizes.len().max(1) as f32);
         for (i, &sz) in valid_sizes.iter().enumerate() {
             let lbl = match sz { 1 => "Small", 2 => "Medium", _ => "Large" };
             let sr = Rect::new(r.x + (i as f32) * (sz_w + 8.0), r.y + 196.0, sz_w, 32.0);
-            if draw_btn(cv, p, sr, lbl, self.studio.layout.size == sz, false, inp) {
+            if liquid::selection(cv, p, sr, lbl, self.studio.layout.size == sz, inp) {
                 self.studio.layout.size = sz;
             }
         }
@@ -1695,12 +1710,12 @@ impl UiState {
         let pos_w = (right_w - 8.0 * (valid_pos.len().saturating_sub(1) as f32)) / (valid_pos.len().max(1) as f32);
         for (i, &pos) in valid_pos.iter().enumerate() {
             let pr = Rect::new(right_x + (i as f32) * (pos_w + 8.0), r.y + 196.0, pos_w, 32.0);
-            if draw_btn(cv, p, pr, WatchFaceLayout::pos_name(pos), self.studio.layout.pos == pos, false, inp) {
+            if liquid::selection(cv, p, pr, WatchFaceLayout::pos_name(pos), self.studio.layout.pos == pos, inp) {
                 self.studio.layout.pos = pos;
             }
         }
 
-        cv.text(Font::Semibold, 11.5, r.x, r.y + 244.0, p.muted, "CLOCK COLOR (#FFRRGGBB)");
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 244.0, p.fg, "Clock color · #RRGGBB");
         let rgb = self.studio.clock_rgb();
         if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 266.0, r.w, 30.0), rgb, inp) {
             self.studio.set_clock_rgb(c);
@@ -1712,42 +1727,42 @@ impl UiState {
             self.studio.set_clock_rgb(0xFF_FFFF);
         }
 
-        cv.text(Font::Semibold, 11.5, r.x, r.y + 356.0, p.muted, "WRIST GESTURE");
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 356.0, p.fg, "Wrist gesture");
         let w_on = self.studio.layout.wrist_switch;
-        if draw_btn(cv, p, Rect::new(r.x, r.y + 378.0, 240.0, 34.0), if w_on { "Wrist-Raise Switch · On" } else { "Wrist-Raise Switch · Off" }, w_on, false, inp) {
+        if liquid::selection(cv, p, Rect::new(r.x, r.y + 378.0, 240.0, 34.0), if w_on { "Wrist-Raise Switch · On" } else { "Wrist-Raise Switch · Off" }, w_on, inp) {
             self.studio.layout.wrist_switch = !w_on;
         }
         cv.text_clip(Font::Regular, 12.5, Rect::new(r.x + 254.0, r.y + 378.0, r.w - 254.0, 34.0), p.muted, "Apply Layout (<1s) syncs clock & widgets live.", false);
     }
 
     fn draw_studio_widgets_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) {
-        cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, "CORNER SLOT (OR CLICK DIRECTLY ON WATCH PREVIEW)");
+        cv.text(Font::Semibold, 13.0, r.x, r.y, p.fg, "Select a corner here or in the preview");
         let cw = (r.w - 24.0) * 0.25;
         let corner_short = ["TL", "TR", "BL", "BR"];
         let corner_full = ["TOP-LEFT (C1)", "TOP-RIGHT (C2)", "BOTTOM-LEFT (C3)", "BOTTOM-RIGHT (C4)"];
         for (i, &tag) in corner_short.iter().enumerate() {
             let cur = self.studio.layout.widgets.get(i).copied().unwrap_or(GalleryWidget::None);
             let cr = Rect::new(r.x + (i as f32) * (cw + 8.0), r.y + 22.0, cw, 36.0);
-            if draw_btn(cv, p, cr, &format!("{tag} · {}", cur.short_label()), self.studio_corner == i, false, inp) {
+            if liquid::selection(cv, p, cr, &format!("{tag} · {}", cur.short_label()), self.studio_corner == i, inp) {
                 self.studio_corner = i;
             }
         }
 
         let cname = corner_full.get(self.studio_corner).copied().unwrap_or("CORNER");
-        cv.text(Font::Semibold, 11.5, r.x, r.y + 74.0, p.muted, &format!("HARDWARE COMPLICATION FOR {cname}"));
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 74.0, p.fg, &format!("Widget for {cname}"));
         let active_w = self.studio.layout.widgets.get(self.studio_corner).copied().unwrap_or(GalleryWidget::None);
         for (i, &wdg) in GalleryWidget::ALL.iter().enumerate() {
             let col = (i % 4) as f32;
             let row = (i / 4) as f32;
             let wr = Rect::new(r.x + col * (cw + 8.0), r.y + 96.0 + row * 40.0, cw, 32.0);
-            if draw_btn(cv, p, wr, wdg.short_label(), active_w == wdg, false, inp)
+            if liquid::selection(cv, p, wr, wdg.short_label(), active_w == wdg, inp)
                 && let Some(slot) = self.studio.layout.widgets.get_mut(self.studio_corner)
             {
                 *slot = wdg;
             }
         }
 
-        cv.text(Font::Semibold, 11.5, r.x, r.y + 232.0, p.muted, "ONE-CLICK 4-CORNER PRESETS");
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 232.0, p.fg, "Presets for all four corners");
         let presets: [(&str, [GalleryWidget; 4]); 4] = [
             ("Health Quad", [GalleryWidget::HeartRate, GalleryWidget::Battery, GalleryWidget::Steps, GalleryWidget::Weather]),
             ("Vitals Pro", [GalleryWidget::HeartRate, GalleryWidget::SpO2, GalleryWidget::BloodPressure, GalleryWidget::Stress]),
@@ -1756,14 +1771,14 @@ impl UiState {
         ];
         for (i, &(lbl, arr)) in presets.iter().enumerate() {
             let pr = Rect::new(r.x + (i as f32) * (cw + 8.0), r.y + 254.0, cw, 34.0);
-            if draw_btn(cv, p, pr, lbl, self.studio.layout.widgets == arr, false, inp) {
+            if liquid::selection(cv, p, pr, lbl, self.studio.layout.widgets == arr, inp) {
                 self.studio.layout.widgets = arr;
             }
         }
 
         // Clean 2×2 flat readout (hairline rules only — zero boxes-in-boxes)
         cv.fill(Rect::new(r.x, r.y + 306.0, r.w, 1.0), p.line, 255);
-        cv.text(Font::Semibold, 11.5, r.x, r.y + 318.0, p.muted, "ACTIVE WATCH D3 CORNER MAP");
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 318.0, p.fg, "Current layout");
         let half_w = (r.w - 16.0) * 0.5;
         for (i, &tag) in corner_full.iter().enumerate() {
             let col = (i % 2) as f32;
@@ -1780,13 +1795,13 @@ impl UiState {
 
     fn draw_studio_layers_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) -> UiAction {
         // 1. Baked HUD Frame
-        cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, "HUD FRAME OVERLAY (BAKED AT 408×480)");
+        cv.text(Font::Semibold, 13.0, r.x, r.y, p.fg, "Frame · 408 × 480");
         let fw = (r.w - 30.0) / 6.0;
         let frame_short = ["None", "Hairline", "Brackets", "Reticle", "Scrim", "Split"];
         for (i, &fk) in FrameKind::ALL.iter().enumerate() {
             let lbl = frame_short.get(i).copied().unwrap_or(fk.label());
             let fr = Rect::new(r.x + (i as f32) * (fw + 6.0), r.y + 20.0, fw, 30.0);
-            if draw_btn(cv, p, fr, lbl, self.studio.frame_kind == fk, false, inp) {
+            if liquid::selection(cv, p, fr, lbl, self.studio.frame_kind == fk, inp) {
                 self.studio.frame_kind = fk;
             }
         }
@@ -1797,15 +1812,15 @@ impl UiState {
         cv.fill(Rect::new(r.x, r.y + 94.0, r.w, 1.0), p.line, 255);
 
         // 2. Custom Cyrillic/Latin Text / Watermark Layer
-        cv.text(Font::Semibold, 11.5, r.x, r.y + 106.0, p.muted, "CUSTOM TEXT / WATERMARK (CYRILLIC & LATIN)");
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 106.0, p.fg, "Watermark · Cyrillic and Latin");
         let txt_val = self.studio.text.text.clone();
         self.input(cv, p, EditField::StudioText, Rect::new(r.x, r.y + 128.0, 242.0, 34.0), &txt_val, "Type badge / title…", inp);
         let brand = self.studio.text.brand_font;
-        if draw_btn(cv, p, Rect::new(r.x + 250.0, r.y + 128.0, 126.0, 34.0), if brand { "Font · Brand" } else { "Font · Clean" }, brand, false, inp) {
+        if liquid::selection(cv, p, Rect::new(r.x + 250.0, r.y + 128.0, 126.0, 34.0), if brand { "Font · Brand" } else { "Font · Clean" }, brand, inp) {
             self.studio.text.brand_font = !brand;
         }
         let sh = self.studio.text.shadow;
-        if draw_btn(cv, p, Rect::new(r.x + 384.0, r.y + 128.0, 108.0, 34.0), if sh { "Shadow · On" } else { "Shadow · Off" }, sh, false, inp) {
+        if liquid::selection(cv, p, Rect::new(r.x + 384.0, r.y + 128.0, 108.0, 34.0), if sh { "Shadow · On" } else { "Shadow · Off" }, sh, inp) {
             self.studio.text.shadow = !sh;
         }
         if draw_btn(cv, p, Rect::new(r.x + 500.0, r.y + 128.0, 38.0, 34.0), "×", false, !self.studio.text.text.is_empty(), inp) {
@@ -1831,8 +1846,8 @@ impl UiState {
         cv.fill(Rect::new(r.x, r.y + 248.0, r.w, 1.0), p.line, 255);
 
         // 3. Alpha PNG Sticker / Logo Layer
-        cv.text(Font::Semibold, 11.5, r.x, r.y + 260.0, p.muted, "ALPHA PNG STICKER / LOGO LAYER");
-        if draw_btn(cv, p, Rect::new(r.x, r.y + 282.0, 176.0, 34.0), "Choose PNG Sticker…", !self.studio.sticker.path.is_empty(), false, inp) {
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 260.0, p.fg, "Sticker or logo · transparent PNG");
+        if liquid::selection(cv, p, Rect::new(r.x, r.y + 282.0, 176.0, 34.0), "Choose PNG Sticker…", !self.studio.sticker.path.is_empty(), inp) {
             return UiAction::PickStudioSticker;
         }
         if draw_btn(cv, p, Rect::new(r.x + 184.0, r.y + 282.0, 114.0, 34.0), "Clear Sticker", false, !self.studio.sticker.path.is_empty(), inp) {
@@ -1888,7 +1903,7 @@ impl UiState {
         cv.text(Font::Regular,13.,r.x,r.y+35.,p.muted,"Configure a documented Huawei Wear Engine layout.");
         for (i,style) in [Style::Classic,Style::Vibrant].into_iter().enumerate(){
             let b=Rect::new(r.x+i as f32*(r.w/2.+2.),r.y+78.,(r.w-8.)/2.,36.);
-            if draw_btn(cv,p,b,style.label(),self.wear.style==style,false,inp){self.wear.style=style;}
+            if liquid::selection(cv,p,b,style.label(),self.wear.style==style, inp){self.wear.style=style;}
         }
         cv.text(Font::Semibold,12.,r.x,r.y+142.,p.muted,"LARGE WIDGET / LOWER LEFT");
         if draw_btn(cv,p,Rect::new(r.x,r.y+165.,r.w,36.),&format!("{}  /  change widget",self.wear.large_name()),false,false,inp) {self.wear.cycle_large();}
@@ -1937,7 +1952,7 @@ impl UiState {
         let tw = (c2.w - 40.0 - 32.0) / 5.0;
         for (i, &(tab, lbl)) in tabs.iter().enumerate() {
             let tr = Rect::new(c2.x + 20.0 + (i as f32) * (tw + 8.0), c2.y + 12.0, tw, 30.0);
-            if draw_btn(cv, p, tr, lbl, self.studio_tab == tab, false, inp) {
+            if liquid::selection(cv, p, tr, lbl, self.studio_tab == tab, inp) {
                 self.studio_tab = tab;
             }
         }
@@ -1976,11 +1991,11 @@ impl UiState {
         let v_cnt = cw.map_or(0, |c| c.gallery_videos.iter().filter(|v| v.is_custom()).count());
         let v_max = cw.map_or(11, |c| c.video_max.max(1));
         let tw = (c1.w - 44.0) * 0.5;
-        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 12.0, tw, 30.0), &format!("Photo Slots ({p_cnt}/{p_max})"), self.face_tab == FaceTab::Photo, false, inp) {
+        if liquid::selection(cv, p, Rect::new(c1.x + 18.0, c1.y + 12.0, tw, 30.0), &format!("Photo Slots ({p_cnt}/{p_max})"), self.face_tab == FaceTab::Photo, inp) {
             self.face_tab = FaceTab::Photo;
             self.gallery_scroll = 0;
         }
-        if draw_btn(cv, p, Rect::new(c1.x + 26.0 + tw, c1.y + 12.0, tw, 30.0), &format!("Video Slots ({v_cnt}/{v_max})"), self.face_tab == FaceTab::Video, false, inp) {
+        if liquid::selection(cv, p, Rect::new(c1.x + 26.0 + tw, c1.y + 12.0, tw, 30.0), &format!("Video Slots ({v_cnt}/{v_max})"), self.face_tab == FaceTab::Video, inp) {
             self.face_tab = FaceTab::Video;
             self.gallery_scroll = 0;
         }
@@ -1988,7 +2003,7 @@ impl UiState {
 
         // Quick action bar: jump to Screen Studio + Built-in video toggle / Refresh
         let ay = c1.y + 60.0;
-        if draw_btn(cv, p, Rect::new(c1.x + 18.0, ay, 198.0, 34.0), "Open Screen Studio →", true, false, inp) {
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, ay, 198.0, 34.0), "Open Screen Studio →", false, false, inp) {
             self.studio.mode = if self.face_tab == FaceTab::Video { ScreenMode::Video } else { ScreenMode::Photo };
             self.page = Page::Studio;
         }
@@ -2030,7 +2045,7 @@ impl UiState {
             FaceTab::Photo => {
                 let photos = cw.map_or(&[][..], |c| c.gallery_photos.as_slice());
                 let p_max = cw.map_or(20, |c| c.gallery_max.max(1));
-                cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, &format!("ON-WATCH PHOTOS ({}/{p_max} · reorder or remove)", photos.len()));
+                cv.text(Font::Semibold, 13.0, r.x, r.y, p.fg, &format!("Photos · {}/{p_max} · reorder or remove", photos.len()));
                 let lr = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(38.0));
                 if lr.contains(inp.mx, inp.my) && inp.wheel.abs() > 0.1 {
                     let max_s = ((photos.len() as i32) * 38 - lr.h as i32).max(0);
@@ -2063,7 +2078,7 @@ impl UiState {
                 let videos = cw.map_or(&[][..], |c| c.gallery_videos.as_slice());
                 let presets = videos.iter().filter(|v| !v.is_custom()).count();
                 let custom: Vec<_> = videos.iter().filter(|v| v.is_custom()).collect();
-                cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, &format!("CUSTOM VIDEOS ({} custom · {presets} built-in)", custom.len()));
+                cv.text(Font::Semibold, 13.0, r.x, r.y, p.fg, &format!("Videos · {} custom · {presets} built-in", custom.len()));
                 let lr = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(38.0));
                 if lr.contains(inp.mx, inp.my) && inp.wheel.abs() > 0.1 {
                     let max_s = ((custom.len() as i32) * 38 - lr.h as i32).max(0);
@@ -2105,7 +2120,7 @@ impl UiState {
     ) -> UiAction {
         cv.surface(c2, p.panel, p.line);
         let faces = cw.map_or(&[][..], |c| c.faces.as_slice());
-        cv.text(Font::Semibold, 12.0, c2.x + 18.0, c2.y + 15.0, p.muted, &format!("INSTALLED WATCH FACES ({})", faces.len()));
+        cv.text(Font::Semibold, 14.0, c2.x + 18.0, c2.y + 15.0, p.fg, &format!("Installed watch faces · {}", faces.len()));
         if draw_btn(cv, p, Rect::new(c2.x + c2.w - 104.0, c2.y + 8.0, 86.0, 28.0), "Refresh", false, false, inp) {
             return UiAction::Watch(WatchCmd::RefreshFaces);
         }
@@ -2136,7 +2151,7 @@ impl UiState {
                 self.selected_face = vi;
             }
             cv.text_clip(Font::Semibold, 13.5, Rect::new(row.x + 10.0, row.y, row.w - 104.0, row.h), p.fg, f.display_name(), false);
-            cv.text_clip(Font::Semibold, 11.5, Rect::new(row.x + row.w - 86.0, row.y, 78.0, row.h), if f.is_current() { p.ok } else { p.muted }, f.badge(), true);
+            cv.text_clip(Font::Semibold, 12.5, Rect::new(row.x + row.w - 86.0, row.y, 78.0, row.h), if f.is_current() { theme::blend(p.ok,p.fg,0.36) } else { p.muted }, f.badge(), true);
         }
 
         // Inline .hwt Watch Face Preview Strip (cover thumbnail + title + resolution)
@@ -2155,7 +2170,7 @@ impl UiState {
             cv.border(thumb, p.edge);
             let tx = thumb.x + thumb.w + 14.0;
             let tw = c2.x + c2.w - tx - 52.0;
-            cv.text(Font::Semibold, 11.0, tx, hy + 12.0, p.muted, "SELECTED .HWT PACKAGE");
+            cv.text(Font::Semibold, 13.0, tx, hy + 12.0, p.fg, "Selected .hwt file");
             cv.text_clip(Font::Semibold, 14.0, Rect::new(tx, hy + 30.0, tw, 22.0), p.fg, &title, false);
             let meta = if screen.is_empty() {
                 "Click Replace Slot to install over a store face".into()
@@ -2213,7 +2228,7 @@ impl UiState {
     fn draw_audio(&mut self,cv:&mut Canvas,p:Paint,r:Rect,inp:InputState,connected:bool){
         use crate::audio::Direction;
         cv.surface(r,p.panel,p.line);
-        cv.text(Font::Semibold,12.0,r.x+18.0,r.y+12.0,p.muted,"WATCH AUDIO  /  THIS PC");
+        cv.text(Font::Semibold,13.5,r.x+18.0,r.y+12.0,p.fg,"Watch audio on this PC");
         let bw=(r.w-162.0)*0.5;
         for (i,(direction,title,shortcut)) in [(Direction::Speaker,"Sound to watch","1"),(Direction::Mic,"Watch microphone","2")].into_iter().enumerate(){
             let slot=Rect::new(r.x+18.0+i as f32*(bw+8.0),r.y+33.0,bw,34.0);
@@ -2244,8 +2259,8 @@ impl UiState {
         // Top Left: Watch Music Storage
         let c1 = Rect::new(w.x, w.y, col_w, top_h);
         cv.surface(c1, p.panel, p.line);
-        let mhdr = cw.map_or("WATCH MUSIC".into(), |c| format!("WATCH MUSIC ({} · {} MB free)", c.songs.len(), c.music_free_mb));
-        cv.text(Font::Semibold, 12.0, c1.x + 18.0, c1.y + 15.0, p.muted, &mhdr);
+        let mhdr = cw.map_or("Music".into(), |c| format!("Music · {} · {} MB free", c.songs.len(), c.music_free_mb));
+        cv.text_clip(Font::Semibold, 13.5, Rect::new(c1.x + 18.0, c1.y + 10.0, c1.w - 245.0, 24.0), p.fg, &mhdr, false);
         let running = cw.and_then(|c| match &c.transfer {
             TransferState::Running { label, pct } => Some((label.as_str(), *pct)),
             TransferState::Idle => None,
@@ -2297,10 +2312,10 @@ impl UiState {
         // Top Right: Watch Apps
         let c2 = Rect::new(w.x + col_w + 14.0, w.y, col_w, top_h);
         cv.surface(c2, p.panel, p.line);
-        let ahdr = cw.map_or("WATCH APPS".into(), |c| {
-            if c.app_os_info.is_empty() { "WATCH APPS".into() } else { format!("WATCH APPS · {}", c.app_os_info) }
+        let ahdr = cw.map_or("Apps".into(), |c| {
+            if c.app_os_info.is_empty() { "Apps".into() } else { format!("Apps · {}", c.app_os_info) }
         });
-        cv.text_clip(Font::Semibold, 12.0, Rect::new(c2.x + 18.0, c2.y + 10.0, c2.w - 236.0, 24.0), p.muted, &ahdr, false);
+        cv.text_clip(Font::Semibold, 13.5, Rect::new(c2.x + 18.0, c2.y + 10.0, c2.w - 236.0, 24.0), p.fg, &ahdr, false);
         if draw_btn(cv, p, Rect::new(c2.x + c2.w - 210.0, c2.y + 8.0, 76.0, 28.0), "Refresh", false, false, inp) {
             return UiAction::Watch(WatchCmd::RefreshApps);
         }
@@ -2345,7 +2360,7 @@ impl UiState {
     fn draw_overlay(&mut self, cv: &mut Canvas, p: Paint, anchor: Rect, inp: InputState) {
         let menu_r = match self.overlay {
             Overlay::RuleSource=>Rect::new(305.,153.,404.,462.),
-            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 72.0, 366.0, 463.0),
+            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 72.0, 366.0, 518.0),
             Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
             Overlay::Tools|Overlay::None => return,
         };
@@ -2413,11 +2428,12 @@ impl UiState {
         let active=self.active_edit==Some(field);
         if active{self.focus.edit_rect=Some(r);}
         let invalid=active && self.edit_error(field,&self.edit_buf).is_some();
-        let inset=self.page==Page::Contacts && self.overlay==Overlay::None && !p.solid && cv.glass[4]>=0.36;
-        let paper=if inset {p.raised} else if theme::is_dark(p.bg){p.bg}else{p.panel};
-        cv.rounded(r,8.,paper,255);
-        if !inset || active || hov {
-            cv.ring(r,8.,if active{1.6}else{1.},if invalid{p.err}else if active{p.accent}else if hov{p.edge}else{theme::blend(paper,p.fg,0.275)});
+        // Quiet editor wells. A contour is an input cue, not ornament.
+        let paper=if theme::is_dark(p.bg){theme::blend(p.panel,p.fg,0.085)}
+                  else{theme::blend(p.panel,p.fg,0.069)};
+        cv.rounded(r,9.,paper,255);
+        if active || invalid || hov || cv.accessibility.high_contrast {
+            cv.ring(r,9.,if active{1.8}else{1.},if invalid{p.err}else if active{p.accent}else{p.edge});
         }
         let mut text=if active { self.edit_buf.clone() } else if val.is_empty(){placeholder.to_owned()}else{val.to_owned()};
         if field==EditField::AccountId && (active||!val.is_empty()){
@@ -2444,7 +2460,8 @@ impl UiState {
     fn slider(&mut self, cv: &mut Canvas, p: Paint, id: &'static str, r: Rect, label: &str, val_lbl: &str, val: &mut f32, min: f32, max: f32, inp: InputState) -> bool {
         cv.register(r);
         let mut changed = false;
-        if id=="opacity" && self.focus.focused(r) && let Some(last)=self.focus.endpoint{
+        let appearance=matches!(id,"opacity"|"blur");
+        if appearance && self.focus.focused(r) && let Some(last)=self.focus.endpoint{
             *val=if last {max} else {min};changed=true;
         }
         if self.focus.focused(r) && self.focus.nudge!=0 {
@@ -2454,7 +2471,7 @@ impl UiState {
         }
         if inp.down && (self.drag_slider == Some(id) || (self.drag_slider.is_none() && inp.pressed && r.contains(inp.mx, inp.my))) {
             self.drag_slider = Some(id);
-            let frac = if id=="opacity" {((inp.mx-r.x-10.)/(r.w-20.).max(1.)).clamp(0.,1.)}
+            let frac = if appearance {((inp.mx-r.x-10.)/(r.w-20.).max(1.)).clamp(0.,1.)}
                 else {((inp.mx - r.x) / r.w.max(1.0)).clamp(0.0, 1.0)};
             let next = min + frac * (max - min);
             if (next - *val).abs() > 1e-4 {
@@ -2463,16 +2480,24 @@ impl UiState {
             }
         }
         let frac = ((*val - min) / (max - min).max(1e-4)).clamp(0.0, 1.0);
-        cv.rounded(r,10.,p.raised,255);
-        let rail=Rect::new(r.x+10.,r.y+r.h-4.,r.w-20.,2.5);
-        cv.rounded(rail,1.25,p.line,255);
+        // Both appearance tracks share the same thumb, inset, keyboard step
+        // and hit region. Percent is continuously readable while dragging.
+        if !appearance {cv.rounded(r,10.,p.raised,255);}
+        let rail=Rect::new(r.x+10.,r.y+r.h-if appearance {6.}else{4.},r.w-20.,2.5);
+        cv.rounded(rail,1.25,if appearance {p.edge}else{p.line},255);
         cv.rounded(Rect::new(rail.x,rail.y,rail.w*frac,rail.h),1.25,p.accent,255);
-        cv.dot(rail.x+rail.w*frac,rail.y+1.25,3.,p.accent);
-        cv.text_clip(Font::Regular, 13.0, Rect::new(r.x + 10.0, r.y, r.w * 0.55, r.h), p.fg, label, false);
+        let x=rail.x+rail.w*frac;
+        if appearance {
+            let hot = r.contains(inp.mx,inp.my) || self.drag_slider==Some(id);
+            cv.dot(x,rail.y+1.25,if hot&&!p.still {7.5}else{6.5},p.accent);
+            cv.dot(x,rail.y+1.25,4.2,p.panel);
+            cv.dot(x,rail.y+1.25,2.1,p.fg);
+        } else {cv.dot(x,rail.y+1.25,3.,p.accent);}
+        cv.text_clip(Font::Regular, 13.0, Rect::new(r.x + 10.0, r.y, r.w * 0.70, if appearance {r.h-13.}else{r.h}), p.fg, label, false);
         let instant;
-        let val_lbl=if id=="opacity"{instant=format!("{:.0}%",*val);instant.as_str()}else{val_lbl};
+        let val_lbl=if appearance{instant=format!("{:.0}%",*val);instant.as_str()}else{val_lbl};
         let vw = cv.measure(Font::Semibold, 13.0, val_lbl);
-        cv.text(Font::Semibold, 13.0, r.x + r.w - 10.0 - vw, r.y + (r.h - 13.0) * 0.5 - 1.0, p.fg, val_lbl);
+        cv.text(Font::Semibold, 13.0, r.x + r.w - 10.0 - vw, r.y + (r.h - 13.0) * 0.5 - if appearance {7.5}else{1.0}, p.fg, val_lbl);
         changed
     }
 }
@@ -2510,35 +2535,61 @@ fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, dang
     let pressed=hov && inp.down;
     let (fill,stroke,fg) = if danger {
         let c=if hov {theme::blend(p.panel,p.err,0.12)}else{p.raised};
-        (c,theme::blend(c,p.err,0.55),theme::legible(p.err,&[c]))
+        (c,theme::blend(c,p.err,0.55),theme::legible(theme::blend(p.err,p.fg,0.30),&[c]))
     } else if primary {
         let c=if pressed {theme::blend(p.accent,p.on_accent,0.14)}else if hov{theme::blend(p.accent,p.fg,0.09)}else{p.accent};
-        (c,c,theme::ink(c))
+        // Preserve the text contrast of flat primary actions after
+        // compositing. Check against the harder endpoint, not just the
+        // uncomposited swatch. This does not change the stored accent.
+        let alpha=if cfg!(feature="rust-glass-ui") {cv.glass[4]}else{1.};
+        let foreground=theme::ink(c);
+        let mut tone=c;
+        if alpha>=0.62 && alpha<1. {
+            for n in 0..=24 {
+                tone=theme::blend(c,0xffffff-foreground,n as f32/24.);
+                let worst=theme::blend(foreground,tone,alpha);
+                if theme::ratio(worst,foreground)>=4.75 {break;}
+            }
+        }
+        (tone,tone,foreground)
     } else {
         let f=if hov {theme::blend(p.panel,p.fg,if pressed{0.20}else{0.14})}else{p.raised};
         (f,if hov{p.edge}else{theme::blend(p.raised,p.fg,0.08)},p.fg)
     };
     let rect=if pressed&&!p.still {r.inflate(-0.75)}else{r};
-    let radius=if cv.origin>0.&&r.h<=41.{8.}else{r.h*0.5};
+    let radius=if !primary && cv.origin>0.&&r.h<=41.{(r.h*0.32).min(12.)}else{r.h*0.5};
     #[cfg(feature="rust-glass-ui")]
-    let mirrored=!danger && cv.mirror(crate::rust_layer::Control::Button{r,primary});
+    let mirrored=primary && !danger && cv.mirror(crate::rust_layer::Control::Button{r,primary});
     #[cfg(not(feature="rust-glass-ui"))]let mirrored=false;
     if !mirrored {
         cv.rounded(rect,radius,fill,255);
         if primary && !p.solid && cv.origin==0.&&r.h>=40. {cv.shoulder(rect,false);}
-        if fill!=stroke {cv.ring(rect,radius,1.,stroke);}
+        if fill!=stroke && (hov || (danger && pressed)) {cv.ring(rect,radius,1.,stroke);}
     }
-    // Upstream's specular hotspot can transiently wash out the white ink.
-    // Tint only the material, so the pressed treatment fades with the paper.
-    if mirrored && primary && p.on_accent==0xffffff {
-        cv.rounded(r,r.h*0.5,0,123);
+    // A single commit button owns the accent. At low fill a cool, dark
+    // tint anchors light labels instead of placing black type on dim glass.
+    let low=cfg!(feature="rust-glass-ui") && !p.solid && cv.glass[4]<0.62;
+    if primary && !danger {
+        if low {
+            let foundation=theme::blend(p.panel,p.accent,if hov {0.40}else{0.29});
+            cv.rounded(rect,radius,foundation,if mirrored{211}else{226});
+        }else if mirrored && p.on_accent==0xffffff {
+            cv.rounded(r,r.h*0.5,0,123);
+        }else if mirrored {
+            let lit=theme::blend(p.accent,0xffffff,0.28);
+            cv.rounded(rect.inflate(-1.6),radius-1.6,lit,if pressed {78}else{108});
+        }
+        if p.still && hov {cv.ring(r,r.h*0.5,if pressed{1.8}else{1.},p.fg);}
     }
+    if cv.accessibility.high_contrast{cv.ring(r,radius,1.,p.fg);}
     let clear=cfg!(feature="rust-glass-ui")&&cv.glass[4]<0.36;
     if clear && (hov||primary) {
-        cv.ring(rect,radius,if pressed{2.1}else{1.15},if danger{p.err}else{p.accent});
+        cv.ring(rect,radius,if pressed{2.2}else if hov{1.8}else{1.15},
+                if danger {p.err} else if hov {p.fg} else {p.accent});
     }
-    let text=if clear&&!danger {p.fg} else if mirrored&&primary {p.on_accent} else {theme::legible(fg,&[fill])};
-    cv.text_clip(Font::Semibold,if r.h>=34.{14.}else{13.},if mirrored{r}else{rect},text,label,true);
+    let text=if (clear||low&&primary)&&!danger {p.fg} else if mirrored&&primary {p.on_accent} else {theme::legible(fg,&[fill])};
+    cv.text_clip(if primary || danger || hov {Font::Semibold}else{Font::Regular},
+        if r.h>=34.{14.}else{13.},if mirrored{r}else{rect},text,label,true);
     inp.clicked && hov
 }
 
@@ -2555,7 +2606,7 @@ fn draw_metric_tiles(cv: &mut Canvas, p: Paint, r: Rect, items: &[(&str, &str, u
     for (i, &(k, v, col)) in items.iter().enumerate() {
         let tr = Rect::new(r.x + (i as f32) * (tw + gap), r.y, tw, r.h);
         cv.surface(tr, p.panel, p.line);
-        cv.text(Font::Semibold, 11.0, tr.x + 14.0, tr.y + 11.0, p.muted, k);
+        cv.text(Font::Semibold, 13.0, tr.x + 14.0, tr.y + 10.0, p.muted, k);
         cv.text_clip(Font::Semibold, 18.0, Rect::new(tr.x + 14.0, tr.y + 28.0, tr.w - 24.0, 32.0), col, v, false);
     }
 }
@@ -2985,3 +3036,35 @@ fn minimal_home_and_primary_routes()->Result<(),String>{
 }
 
 #[cfg(all(test,feature="rust-glass-ui",not(feature="study")))] pub(crate) mod production_tests;
+
+#[cfg(feature="rust-glass-study")]
+impl UiState {
+    /// View state only. Called exclusively by the opt-in hidden fixture runner.
+    pub(crate) fn audit_view_state(&mut self,state:&str,now:Instant) {
+        let prompt=match state {
+            "clear"=>Some(account::CLEAR), "forget"=>Some("forget_tok"),
+            "repair-confirm"=>Some("repair-osc"), "delete-face"=>Some("del_face:demo-dial"),
+            "remove"=>Some("delete-osc"),
+            "delete-song"=>Some("del_song:1"), "delete-app"=>Some("del_app:example.timer"),
+            _=>None,
+        };
+        if let Some(key)=prompt {self.confirm=Some((key.into(),now+Duration::from_secs(8)));}
+        if matches!(state,"speaker-prompt"|"mic-prompt") {
+            let d=if state=="speaker-prompt" {crate::audio::Direction::Speaker} else {crate::audio::Direction::Mic};
+            let route=self.audio.routes.get(d);
+            self.confirm=Some((format!("audio:{d:?}:{route:?}"),now+Duration::from_secs(4)));
+        }
+        match state {
+            "help"=>self.connection.help=true,
+            "zones"|"timing"=>self.touch_zone=6,
+            "preview"=>{self.touch_zone=4;self.touch_demo=Some("Local preview · Left hand · no notification sent".into());},
+            "list"=>self.editor.selected=4,
+            "alarm"=>{self.alarm_time="06:45".into();self.alarm_label="Morning walk".into();self.alarm_repeat=0x60;},
+            "account"=>{self.begin_edit(EditField::AccountId,"");self.edit_buf="12345678".to_owned();},
+            "collapsed"=>self.rail_folded=2,
+            "notification"=>{self.notif_title="Studio".into();self.notif_body="Export finished".into();},
+            "error"=>self.set_err("Preview · Could not apply. Check your settings."),
+            _=>{}
+        }
+    }
+}

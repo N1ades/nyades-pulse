@@ -79,6 +79,10 @@ pub(super) struct Scene {
     bands: Vec<SpriteVisual>,
     #[cfg(feature = "rust-glass-ui")]
     host_strength: f32,
+    #[cfg(feature = "rust-glass-ui")]
+    softness: host_glass::Backdrop,
+    #[cfg(feature = "rust-glass-ui")]
+    tone: host_glass::Tone,
 }
 fn request(host: H) -> Result<()> {
     let yes = 1u32;
@@ -99,12 +103,16 @@ impl Scene {
         let backdrop = composer.CreateSpriteVisual()?;
         let content = composer.CreateSpriteVisual()?;
         let host_brush = composer.CreateHostBackdropBrush()?;
-        backdrop.SetBrush(&host_brush)?;
+        #[cfg(feature="rust-glass-ui")]
+        let softness = host_glass::Backdrop::new(&composer, &host_brush)?;
+        #[cfg(feature="rust-glass-ui")] backdrop.SetBrush(&softness.brush)?;
+        #[cfg(not(feature="rust-glass-ui"))] backdrop.SetBrush(&host_brush)?;
         // A measured fraction of clear transmission remains below the system-
         // sampled blur, even on dark desktops or while another app has focus.
         backdrop.SetOpacity(0.64)?;
         let lens = composer.CreateSpriteVisual()?;
-        lens.SetBrush(&host_brush)?;
+        #[cfg(feature="rust-glass-ui")] lens.SetBrush(&softness.brush)?;
+        #[cfg(not(feature="rust-glass-ui"))] lens.SetBrush(&host_brush)?;
         lens.SetOpacity(0.72)?;
         lens.SetIsVisible(false)?;
         backdrop.SetIsVisible(false)?;
@@ -153,6 +161,10 @@ impl Scene {
         children.InsertAtBottom(&backdrop)?;
         children.InsertAtTop(&lens)?;
         let bands = host_glass::build(&composer, &host_brush, &children).unwrap_or_default();
+        // The tint is a single window-wide compositor layer, not a zone
+        // per text run. The same transform is used under empty areas.
+        #[cfg(feature = "rust-glass-ui")]
+        let tone=host_glass::Tone::new(&composer,&children)?;
         children.InsertAtTop(&content)?;
         let pipeline = Pass::new(dev, w, h)?;
         let scene = Self {
@@ -162,6 +174,8 @@ impl Scene {
             bands,
             #[cfg(feature = "rust-glass-ui")]
             host_strength: -1.,
+            #[cfg(feature="rust-glass-ui")] softness,
+            #[cfg(feature="rust-glass-ui")] tone,
             presents: 0,
             target,
             layer,
@@ -190,6 +204,7 @@ impl Scene {
         self.layer.SetSize(size)?;
         self.backdrop.SetSize(size)?;
         self.lens.SetSize(size)?;
+        #[cfg(feature="rust-glass-ui")] self.tone.visual.SetSize(size)?;
         self.content.SetSize(size)
     }
     pub(super) fn aperture(&mut self, rect: Option<crate::canvas::Rect>) -> Result<()> {
@@ -201,7 +216,7 @@ impl Scene {
             size.X = r.w;
             size.Y = r.h;
             self.geometry.SetSize(size)?;
-            size.X = r.w * (32. / 220.);
+            size.X = r.w * if cfg!(feature="rust-glass-ui"){20. / 260.}else{32. / 220.};
             size.Y = size.X;
             self.geometry.SetCornerRadius(size)?;
             size.X = r.x;
@@ -234,7 +249,9 @@ impl Scene {
         if self.host_strength<=0. && (bg||lens||visible>0||bg_op!=0.||lens_op!=0.||opacity!=0.) {
             return Err(Error::new(E_FAIL,"Hidden host still active"));
         }
-        Ok(format!("host={bg}/{bg_op:.4} lens={lens}/{lens_op:.4} bands={visible}/{opacity:.4}"))
+        let sigma=self.softness.read()?;
+        let tone=self.tone.read()?;
+        Ok(format!("host={bg}/{bg_op:.6} lens={lens}/{lens_op:.6} bands={visible}/{opacity:.6} sigma={sigma:.5} tone={tone:.6}"))
     }
     pub(super) fn frame(
         &mut self,
@@ -261,27 +278,33 @@ impl Scene {
             self.size = (w, h);
         }
         let sc = params[2];
-        // Never keep a cached host tint at 1%, or a host brush at either endpoint.
-        // Opacity changes independently of the geometric aperture.
+        // A separate effect plane sits beneath the surface. Both transparent
+        // endpoints and Blur=0 switch the filter off. Tone is independent.
         #[cfg(feature = "rust-glass-ui")]
         let active = {
-            let k = if params[4] > 0. && params[4] < 1. && params[18] < 0.5 { params[4] } else { 0. };
+            self.tone.set(params[4],params[3]>0.5)?;
+            let (k,sigma)=host_glass::host_parameters(params[4],params[11],sc,params[18]>=0.5);
+            // Empty requests bypass a required non-zero blur by hiding the
+            // visual. The cached positive sigma is harmless and never sampled.
+            if sigma>0.{self.softness.set(sigma)?;}
             if self.host_strength != k {
-                self.backdrop.SetOpacity(0.64*k)?;
-                self.lens.SetOpacity(0.72*k)?;
-                for band in &self.bands { band.SetOpacity(0.82*k)?; }
+                self.backdrop.SetOpacity(k)?;
+                self.lens.SetOpacity(0.40*k)?;
+                // A faint shoulder only at intermediate strengths. Never
+                // punch sharp streaks through a fully blurred text window.
+                for band in &self.bands {band.SetOpacity(0.24*k*(1.-k))?;}
                 self.host_strength=k;
             }
             k>0.
         };
         #[cfg(not(feature = "rust-glass-ui"))]
         let active=params[4]<1.;
-        self.aperture(active.then_some(Rect::new(
-            14. * sc,
-            14. * sc,
-            220. * sc,
-            672. * sc,
-        )))?;
+        let rail=if cfg!(feature="rust-glass-ui"){
+            Rect::new(-20.*sc,0.,260.*sc,700.*sc)
+        }else{
+            Rect::new(14.*sc,14.*sc,220.*sc,672.*sc)
+        };
+        self.aperture(active.then_some(rail))?;
         unsafe {
             let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             #[cfg(feature = "rust-glass-ui")]

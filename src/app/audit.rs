@@ -75,9 +75,15 @@ fn render(
 }
 #[cfg(feature = "rust-glass-study")]
 mod rust_glass;
+#[cfg(feature="rust-glass-study")] mod matrix;
 #[cfg(feature = "rust-glass-study")]
 pub(super) fn run() -> Result<(), String> {
-    rust_glass::run()
+    match std::env::args().nth(2).as_deref() {
+        Some("old-pairs")=>matrix::run(true),
+        Some("final-matrix")=>matrix::run(false),
+        None=>rust_glass::run(),
+        _=>Err("Unknown appearance audit".into()),
+    }
 }
 #[cfg(not(feature = "rust-glass-study"))]
 pub(super) fn run() -> Result<(), String> {

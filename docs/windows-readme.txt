@@ -16,4 +16,12 @@ Touch alerts
 Simulate touch previews the selected zone locally. Send D3 test sends
 one watch notification when the connected watch is ready.
 
+Appearance
+Choose Dark for the low-glare black workspace. Start with Background opacity
+70% and Background blur 60%. Decrease opacity for more background detail.
+At 0% there are no surface fills, so text over busy windows may be hard to
+read. At 0% or 100% opacity, blur pauses. System accessibility settings
+can turn off motion and transparency without changing your saved values.
+Use Tab, the arrow keys, Home and End to adjust a focused slider.
+
 Third-party notices are in licenses/. File checksums are in SHA256SUMS.txt.

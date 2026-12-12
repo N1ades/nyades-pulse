@@ -2,7 +2,7 @@
 //! 60 Hz spring time. No synthetic HWND input, OS capture or command dispatch.
 use super::*;
 
-fn settle(win: &mut native::Surface, cv: &Canvas) -> Result<u32, String> {
+pub(super) fn settle(win: &mut native::Surface, cv: &Canvas) -> Result<u32, String> {
     for n in 1..=90 {
         win.probe(cv, false)?;
         if !win.material_motion() {
@@ -285,6 +285,43 @@ pub(super) fn run() -> Result<(), String> {
             hover.push(at.elapsed().as_secs_f64() * 1000.);
         }
         summary(&mut metrics, &format!("{factor}% plot pointer"), &mut hover);
+        // Same input path as the user, from pointer-down through a real
+        // change to the slider and its immediate-mode settling frame. This
+        // measures the UI thread, not scanout or external DWM cost.
+        let saved=ui.settings.theme;
+        ui.overlay=Overlay::ThemeMenu;
+        ui.settings.theme.background_opacity=20;
+        ui.settings.theme.background_blur=0;
+        render(&mut cv,&mut ui,&s,inp,scale,true);
+        settle(&mut win,&cv)?;
+        let mut blur_ticks=Vec::new();
+        let mut through=Vec::new();
+        for n in 0..=50 {
+            let percent=2*n;
+            let event=InputState{
+                mx:528.+310.*percent as f32/100.,my:511.,pressed:n==0,down:true,clicked:false,
+                now:inp.now+Duration::from_millis(n*18),..inp
+            };
+            let at=Instant::now();
+            render(&mut cv,&mut ui,&s,event,scale,true);
+            win.probe(&cv,false)?;
+            let single=at.elapsed().as_secs_f64()*1000.;
+            render(&mut cv,&mut ui,&s,InputState{pressed:false,..event},scale,true);
+            win.probe(&cv,false)?;
+            let both=at.elapsed().as_secs_f64()*1000.;
+            if ui.settings.theme.background_blur as u64 != percent ||
+               (cv.glass[11]*100.-percent as f32).abs()>0.02 ||
+               ui.settings.theme.background_opacity!=20 {
+                return Err(format!("Blur drag mismatch at {factor}%: {percent}"));
+            }
+            if n>0 {blur_ticks.push(single);through.push(both);}
+        }
+        let release=InputState{mx:838.,my:511.,clicked:true,..inp};
+        render(&mut cv,&mut ui,&s,release,scale,true);
+        summary(&mut metrics, &format!("{factor}% blur pointer"), &mut blur_ticks);
+        summary(&mut metrics, &format!("{factor}% blur settled"), &mut through);
+        ui.overlay=Overlay::None;
+        ui.settings.theme=saved;
     }
     let _ = writeln!(metrics, "At final DPI: {}", win.material_stats());
     ui.settings.theme.reduce_motion = true;
