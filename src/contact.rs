@@ -191,8 +191,10 @@ impl Gate {
         let threshold = f32::from(cfg.threshold_pct.clamp(25, 90)) / 100.0;
         if level <= threshold * 0.5 {
             *armed = true;
+            let due_touch = self.mature(zone, cfg, now);
             let start = self.started.get_mut(zone)?.take()?;
             *self.fired.get_mut(zone)? = false;
+            if due_touch.is_some() { return due_touch; }
             if now.saturating_duration_since(start) >= Duration::from_millis(u64::from(cfg.hold_ms))
                 && cfg.trigger.accepts(false)
             {
@@ -217,7 +219,11 @@ impl Gate {
         }
         // A suppressed event is consumed, never replayed after its cooldown.
         *fired = true;
-        self.reserve(zone, "VRChat touch", cfg, now).ok()
+        let expires = start + Duration::from_millis(u64::from(cfg.hold_ms)) + TTL;
+        if now > expires { return None; }
+        let mut event = self.reserve(zone, "VRChat touch", cfg, now).ok()?;
+        event.expires = expires;
+        Some(event)
     }
 
     fn reserve(&mut self, zone: usize, title: &'static str, cfg: &ContactSettings, now: Instant)
@@ -492,6 +498,31 @@ mod tests {
         cfg.zones[1].enabled = true;
         cfg
     }
+    #[test]
+    fn late_tick_expires_from_due_time_not_poll_time() {
+        let cfg=crate::config::Settings::parse("contact_hold_ms=100\ncontact_zone=0|1|/avatar/parameters/Test\n").contact;
+        let mut gate=Gate::default();
+        let now=Instant::now();
+        let path=&cfg.zones[0].address;
+        assert!(gate.track(path,0.,&cfg,now).is_none());
+        assert!(gate.track(path,1.,&cfg,now).is_none());
+        assert!(gate.mature(0,&cfg,now+Duration::from_secs(999)).is_none());
+    }
+
+    #[test]
+    fn release_on_next_poll_after_hold_does_not_eat_touch() {
+        let cfg=crate::config::Settings::parse("contact_hold_ms=100\ncontact_zone=0|1|/avatar/parameters/Test\n").contact;
+        let mut gate=Gate::default();
+        let now=Instant::now();
+        let path=&cfg.zones[0].address;
+        assert!(gate.track(path,0.,&cfg,now).is_none());
+        assert!(gate.track(path,1.,&cfg,now).is_none());
+        assert!(gate.mature(0,&cfg,now+Duration::from_millis(99)).is_none());
+        let d=gate.track(path,0.,&cfg,now+Duration::from_millis(104));
+        assert_eq!(d.as_ref().map(|d| d.title),Some("VRChat touch"));
+        assert!(!d.is_some_and(|d| d.valid_at(now+Duration::from_millis(451))));
+    }
+
     #[test]
     fn release_only_uses_two_real_edges_and_survives_migration() {
         let saved=crate::config::Settings::parse("contact_trigger=release\ncontact_hold_ms=80\n");

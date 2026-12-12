@@ -2190,7 +2190,7 @@ fn worker_loop(
                         && ctx.snap.link.connected().is_some_and(ConnectedWatch::ready_for_contact_alert)
                     {
                         match s.send_notification(NotifStyle::App, event.title, event.label(), &mut ctx) {
-                            Ok(_) => ctx.notice(format!("D3 acknowledged {}: {}. Vibration depends on watch settings.", event.title, event.label())),
+                            Ok(_) => ctx.notice(format!("D3 replied to {}: {}. Check your wrist; vibration follows watch settings.", event.title, event.label())),
                             Err(e) => ctx.notice(format!("Watch contact alert failed: {e}")),
                         }
                     } else if event.title == "VRChat touch test" {
