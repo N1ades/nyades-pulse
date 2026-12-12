@@ -2,6 +2,17 @@ use crate::theme::Theme;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(not(feature="study"))]
+mod appearance;
+#[cfg(not(feature="study"))]
+pub(crate) use appearance::AppearanceSave;
+#[cfg(not(feature="study"))]
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn appearance_key(key: &str) -> bool {
+    matches!(key, "theme" | "custom" | "background_opacity" | "background_blur"
+        | "hue_shift" | "reduce_motion" | "reduce_transparency")
+}
 
 
 #[cfg(test)]
@@ -439,8 +450,7 @@ impl Settings {
     }
     #[cfg(not(feature="study"))]
     pub fn save(&self) -> Result<(), String> {
-        static LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
-        let _guard=LOCK.lock().map_err(|_|"Settings locked.")?;
+        let _guard=WRITE_LOCK.lock().map_err(|_|"Settings locked.")?;
         self.save_into(&data_dir()?)
     }
 
@@ -465,6 +475,8 @@ impl Settings {
     }
 
     pub fn repair_rules(&mut self)->Result<(),String>{
+        #[cfg(not(feature="study"))]
+        let _guard=WRITE_LOCK.lock().map_err(|_|"Settings locked.")?;
         self.repair_in(&data_dir()?).map(|_|())
     }
 
@@ -563,9 +575,7 @@ impl Settings {
             if let Some((k, v)) = line.split_once('=') {
                 let kt = k.trim();
                 let vt = v.trim();
-                if !existing_appearance && matches!(kt, "theme" | "custom" | "background_opacity"
-                    | "background_blur" | "hue_shift" | "reduce_motion" | "reduce_transparency")
-                {
+                if !existing_appearance && appearance_key(kt) {
                     cfg.theme = crate::theme::Theme::legacy();
                     existing_appearance = true;
                 }

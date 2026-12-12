@@ -798,3 +798,139 @@ fn appearance_custom_zero_accepts_mouse_keys_and_accessibility() -> Result<(),St
     }
     Ok(())
 }
+
+/// A writer keeps the actual Appearance overlay open while a separate
+/// process parses its saved values. Neither process can use an owner path.
+#[test]
+fn appearance_autosave_without_hiding_or_applying_watch_settings() -> Result<(), String> {
+    use crate::config::AppearanceSave;
+    use std::{env,fs,process::Command,time::SystemTime};
+    const PHASE:&str="NYADES_TEST_AUTOSAVE_PHASE";
+    const NAME:&str="ui::production_tests::appearance_autosave_without_hiding_or_applying_watch_settings";
+    const OTHER:&str="# future preferences\r\nunknown_extension=unchanged\r\nosc_port=9050\r\nwin_notifs=0\r\nstep_goal=6500\r\ncontact_hold_ms=130";
+    let root=env::current_dir().unwrap().join("target").join("appearance-autosave");
+    let run=|phase:&str,workspace:&std::path::Path|->Result<(),String>{
+        let result=Command::new(env::current_exe().unwrap())
+            .args(["--exact",NAME,"--test-threads=1","--nocapture"])
+            .env("LOCALAPPDATA",workspace).env("APPDATA",workspace).env("USERPROFILE",workspace)
+            .env(PHASE,phase).output().map_err(|e|e.to_string())?;
+        let report=String::from_utf8_lossy(&result.stdout);
+        let err=String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success() && report.contains("1 passed"),"{phase}: {report} {err}");
+        if phase=="writer"{print!("{report}");}
+        Ok(())
+    };
+    let Some(phase)=env::var_os(PHASE) else {
+        let scratch=root.join(format!("{}-{}",std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).map_err(|e|e.to_string())?;
+        fs::create_dir(&scratch).map_err(|e|e.to_string())?;
+        run("writer",&scratch)?;
+        return Ok(());
+    };
+    let dir=crate::config::data_dir()?;
+    let scratch=dir.parent().unwrap();
+    assert_eq!(scratch.parent().unwrap(),root);
+    assert_eq!(dir,scratch.join("NyadesPulse"));
+    let file=dir.join("settings.ini");
+    if phase=="reader" {
+        let disk=Settings::load();
+        assert_eq!((disk.theme.background_opacity,disk.theme.background_blur),(0,69));
+        assert_eq!(disk.osc.port,9050);
+        assert_eq!(disk.watch.step_goal,6500);
+        assert_eq!(disk.contact.hold_ms,130);
+        let contents=fs::read_to_string(&file).unwrap();
+        assert!(contents.starts_with('\u{feff}') && contents.ends_with(OTHER));
+        assert_eq!(contents.matches("background_opacity=").count(),1);
+        return Ok(());
+    }
+    assert_eq!(phase,"writer");
+    fs::create_dir(&dir).map_err(|e|e.to_string())?;
+    let original=format!("\u{feff}theme=6\r\nbackground_opacity=19\r\nbackground_opacity=20\r\nbackground_blur=69\r\n{OTHER}");
+    fs::write(&file,&original).unwrap();
+    let mut surface=Surface::new(1.25,Settings::load())?;
+    let mut save=AppearanceSave::new(surface.ui.settings.theme);
+    // Model unrelated, uncommitted changes. They must not be serialized.
+    surface.ui.settings.osc.port=9123;
+    surface.ui.settings.watch.step_goal=9000;
+    surface.ui.settings.contact.hold_ms=350;
+    let _=surface.local(810.,35.);
+    let start=Instant::now()-Duration::from_secs(2);
+    for i in 0..300u64 {
+        let mut t=surface.ui.settings.theme;
+        t.background_opacity=(i%100) as u8;
+        assert!(!save.tick(t,true,start+Duration::from_millis(i*4))?);
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(),original);
+    // The last actual mouse sample sits at the left endpoint. No release,
+    // Done, close or Save command is required after the short quiet interval.
+    let _=surface.frame(528.+RAIL,461.,true,false);
+    assert_eq!(surface.ui.settings.theme.background_opacity,0);
+    let at=Instant::now();
+    assert!(!save.tick(surface.ui.settings.theme,true,at)?);
+    let first=loop {
+        if save.tick(surface.ui.settings.theme,true,Instant::now())? {break at.elapsed();}
+        assert!(at.elapsed()<Duration::from_secs(2),"a paused drag never auto-saved");
+        std::thread::sleep(Duration::from_millis(8));
+    };
+    assert!(first>=Duration::from_millis(150));
+    assert_eq!(surface.ui.overlay,Overlay::ThemeMenu);
+    run("reader",scratch)?;
+    assert_eq!(surface.ui.overlay,Overlay::ThemeMenu);
+    let stamp=fs::metadata(&file).unwrap().modified().unwrap();
+    let _=surface.frame(528.+RAIL,461.,false,true);
+    for _ in 0..240 {
+        assert!(!save.tick(surface.ui.settings.theme,false,Instant::now())?);
+    }
+    assert_eq!(stamp,fs::metadata(&file).unwrap().modified().unwrap());
+    // Release and keyboard changes flush without waiting for another frame.
+    let _=surface.frame(683.+RAIL,511.,true,false);
+    assert_eq!(surface.ui.settings.theme.background_blur,50);
+    assert!(!save.tick(surface.ui.settings.theme,true,Instant::now())?);
+    let _=surface.frame(683.+RAIL,511.,false,true);
+    assert!(save.tick(surface.ui.settings.theme,false,Instant::now())?);
+    assert_eq!(Settings::load().theme.background_blur,50);
+    let _=surface.ui.on_key(Key::Right,None);
+    surface.settle();
+    assert!(save.tick(surface.ui.settings.theme,false,Instant::now())?);
+    assert_eq!(Settings::load().theme.background_blur,51);
+    // A final dismissal flushes any outstanding edit.
+    surface.ui.settings.theme.hue_shift=-53;
+    assert!(!save.tick(surface.ui.settings.theme,true,Instant::now())?);
+    let _=surface.local(800.,98.);
+    assert_eq!(surface.ui.overlay,Overlay::None);
+    assert!(save.tick(surface.ui.settings.theme,false,Instant::now())?);
+    assert_eq!(Settings::load().theme.hue_shift,-53);
+    assert!(fs::read_to_string(&file).unwrap().ends_with(OTHER));
+    // A paused write can be denied by an external lock. Do not retry on
+    // idle; releasing the pointer must still flush the final value.
+    let blocker = dir.join(format!("settings.appearance-{}.tmp",std::process::id()));
+    fs::write(&blocker,b"fixture").unwrap();
+    let time=Instant::now();
+    surface.ui.settings.theme.hue_shift=-52;
+    assert!(!save.tick(surface.ui.settings.theme,true,time)?);
+    assert!(save.tick(surface.ui.settings.theme,true,time+Duration::from_secs(1)).is_err());
+    assert_eq!(fs::read(&blocker).unwrap(),b"fixture");
+    fs::remove_file(&blocker).unwrap();
+    assert!(!save.tick(surface.ui.settings.theme,true,time+Duration::from_secs(2))?);
+    assert!(save.tick(surface.ui.settings.theme,false,time+Duration::from_secs(2))?);
+    assert_eq!(Settings::load().theme.hue_shift,-52);
+    // Binary and damaged files must never be repaired implicitly.
+    for raw in [&b"rule=not-valid\n"[..],&[0xffu8,0xfe,0x01,0][..]] {
+        fs::write(&file,raw).unwrap();
+        surface.ui.settings.theme.hue_shift+=1;
+        assert!(save.tick(surface.ui.settings.theme,false,Instant::now()).is_err());
+        assert_eq!(fs::read(&file).unwrap(),raw);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),1);
+    }
+    // A fresh profile gets seven keys, not a snapshot of unsaved drafts.
+    fs::remove_file(&file).unwrap();
+    surface.ui.settings.theme=theme::Theme::default();
+    surface.ui.settings.theme.background_blur=0;
+    assert!(save.tick(surface.ui.settings.theme,false,Instant::now())?);
+    let fresh=fs::read_to_string(&file).unwrap();
+    assert_eq!(fresh.lines().count(),7);
+    assert_eq!(Settings::load(),Settings{theme:surface.ui.settings.theme,..Settings::default()});
+    println!("300 drag frames: 0 writes; quiet commit {first:?}; reader verified while open; 240 idle frames: 0 writes");
+    Ok(())
+}

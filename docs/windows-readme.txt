@@ -21,6 +21,9 @@ New profiles use Custom: #000500 background, #2C2C2C panel, white text and tint,
 Hue +10 degrees, Background opacity 9%, Background blur 69%.
 Reset appearance restores this look. Undo reverses it before the next
 edit or closing Appearance. Existing saved settings take priority.
+Appearance saves automatically on release, after a brief pause while
+dragging, or as soon as you confirm a change with the keyboard. No need
+to close Pulse. This does not save other edits or apply watch settings.
 0% opacity removes all fills. Blur still softens the windows behind Pulse.
 Set blur to 0% as well to see the background unfiltered. Very bright or
 busy backgrounds can make text hard to read at low opacity.

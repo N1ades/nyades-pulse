@@ -451,6 +451,16 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
     let hwnd=surface.hwnd;
     WIN_HWND.store(hwnd,Ordering::Relaxed);
     let mut last_theme = ui.settings.theme;
+    #[cfg(not(feature="study"))]
+    let mut save_appearance = {
+        let mut save = config::AppearanceSave::new(last_theme);
+        move |ui: &mut UiState, held: bool| {
+            if let Err(e) = save.tick(ui.settings.theme, held, Instant::now()) {
+                ui.set_err(format!("Appearance not saved: {e}"));
+            }
+            save.remaining(Instant::now())
+        }
+    };
     style_frameless_dwm(hwnd, last_theme);
 
     // Set taskbar/Alt-Tab app icon (WM_SETICON)
@@ -470,11 +480,19 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         let scale=(pw as f32/LOGICAL_W).min(ph as f32/LOGICAL_H).max(0.5);
         let Some((mut inp,key_act))=surface.poll(&mut ui,scale) else {break};
         inp.mx-=crate::ui::RAIL;
-        if surface.minimized(){surface.dirty=true;surface.wait(Duration::from_millis(160));continue;}
-        if surface.size()!=(pw,ph){ui.window_blur();continue;}
+        if surface.minimized() || surface.size() != (pw,ph) {
+            #[cfg(not(feature="study"))]
+            save_appearance(&mut ui,false);
+            if surface.minimized() {surface.dirty=true;surface.wait(Duration::from_millis(160));}
+            else {ui.window_blur();}
+            continue;
+        }
         let snap=rt.snapshot();
         if !frames.should_paint(&ui,&snap,inp,(pw,ph),std::mem::take(&mut surface.dirty)) {
-            surface.wait(frame::Frames::wait_for(&ui));
+            let wait = frame::Frames::wait_for(&ui);
+            #[cfg(not(feature="study"))]
+            let wait = wait.min(save_appearance(&mut ui,inp.down));
+            surface.wait(wait);
             continue;
         }
         ui.sync(&snap);
@@ -508,6 +526,8 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         }
 
         surface.present(&cv)?;
+        #[cfg(not(feature="study"))]
+        save_appearance(&mut ui,inp.down);
         // Some immediate-mode controls mutate state after their own paint.
         // Settle them before waiting, rather than delaying that state a full tick.
         if follow {surface.dirty=true;continue;}
