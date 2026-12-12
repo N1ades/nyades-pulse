@@ -43,6 +43,7 @@ pub struct Study {
     sample: u32,
     sampled: Instant,
     touch: Option<(usize, Instant)>,
+    last_test: Option<Instant>,
     pending: Option<(Instant, Upload)>,
     serial: u16,
     notice: String,
@@ -189,6 +190,7 @@ impl Study {
             sample: 0,
             sampled: now,
             touch: None,
+            last_test: None,
             pending: None,
             serial: 10,
             notice: String::new(),
@@ -206,7 +208,12 @@ impl Study {
 
     pub fn update_settings(&mut self, settings: Settings) {
         self.device.bg_hr_active = settings.watch.flags.has(WatchFlags::AUTO_HR);
-        if self.cfg.contact.zones != settings.contact.zones {
+        // A zone edit may clear this meter, but must never bypass the
+        // cooldown shared by all zones and manual tests.
+        if self.touch.is_some_and(|(zone, _)| {
+            self.cfg.contact.port != settings.contact.port
+                || self.cfg.contact.zones.get(zone) != settings.contact.zones.get(zone)
+        }) {
             self.touch = None;
         }
         self.cfg = settings;
@@ -321,7 +328,7 @@ impl Study {
     }
 
     fn cooldown(&self, now: Instant) -> u16 {
-        self.touch.map_or(0, |(_, last)| {
+        self.last_test.map_or(0, |last| {
             let elapsed = now.saturating_duration_since(last).as_millis().min(15_000) as u16;
             self.cfg
                 .contact
@@ -344,6 +351,7 @@ impl Study {
             return Err("Wait for the watch cooldown, then try again.".into());
         }
         self.touch = Some((zone, now));
+        self.last_test = Some(now);
         self.note(&format!("{label} touch · no vibration sent"));
         Ok(())
     }
@@ -352,17 +360,27 @@ impl Study {
         let c = &self.cfg.contact;
         let rules = &self.cfg.rules;
         let mut diagnostics = Diagnostics::default();
+        let mut zone_input = false;
         if rules.invalid_file {
             diagnostics.problem = Some("Check the rule format.");
         } else if rules.live {
-            for (i, r) in rules.rows.iter().enumerate().filter(|(_, r)| r.enabled) {
+            for (i, r) in rules
+                .rows
+                .iter()
+                .take(crate::rules::MAX_RULES)
+                .enumerate()
+                .filter(|(_, r)| r.enabled)
+            {
                 match r.check(&self.cfg, i, rules.port) {
-                    Ok(()) => diagnostics.active += 1,
+                    Ok(()) => {
+                        diagnostics.active += 1;
+                        zone_input |= matches!(r.source, crate::rules::Source::Zone(_));
+                    }
                     Err(e) => diagnostics.problem = Some(e),
                 }
             }
         }
-        let status = if !c.active {
+        let status = if !c.active && !zone_input {
             ContactStatus::Disabled
         } else if !c.zones.iter().any(|r| r.enabled) {
             ContactStatus::NoZones
@@ -375,7 +393,8 @@ impl Study {
                 .any(|(i, r)| r.enabled && c.ambiguous(i))
         {
             ContactStatus::Conflict
-        } else if !matches!(self.phase, Stage::Live | Stage::AwaitReading) || self.pending.is_some()
+        } else if c.active
+            && (!matches!(self.phase, Stage::Live | Stage::AwaitReading) || self.pending.is_some())
         {
             ContactStatus::WatchOffline
         } else {
@@ -503,11 +522,19 @@ impl Study {
                 w.video_layout = layout;
             }
             Upload::Face(replace) => {
+                let mut replacing_active = false;
                 if replace {
-                    w.faces.retain(|f| !f.name.starts_with("study-"));
+                    w.faces.retain(|f| {
+                        let drop = f.name.starts_with("study-");
+                        replacing_active |= drop && f.is_current();
+                        !drop
+                    });
                 }
-                w.faces
-                    .push(face(&format!("Dial {id}"), &format!("study-{id}"), 0));
+                w.faces.push(face(
+                    &format!("Dial {id}"),
+                    &format!("study-{id}"),
+                    u32::from(replacing_active),
+                ));
             }
             Upload::Music => {
                 w.music_free_mb = w.music_free_mb.saturating_sub(5);
@@ -929,6 +956,60 @@ mod tests {
         assert_eq!(d.device.transfer, TransferState::Idle);
         assert_eq!(d.device.songs.len(), count + 1);
         assert!(!d.snapshot().hr.live);
+    }
+    #[test]
+    fn touch_rule_listens_in_the_model_without_requiring_alerts_or_watch() {
+        let mut cfg = Settings::default();
+        cfg.contact.active = false;
+        cfg.contact.zones[0].enabled = true;
+        cfg.rules.live = true;
+        let mut r = crate::rules::Rule::example(0);
+        r.enabled = true;
+        cfg.rules.rows.push(r);
+        let mut demo = Study::new(cfg.clone());
+        assert_eq!(demo.snapshot().feedback.status, ContactStatus::Listening);
+        demo.cycle();
+        assert_eq!(demo.snapshot().feedback.status, ContactStatus::Listening);
+        cfg.rules.rows[0].source = crate::rules::Source::Bpm;
+        demo.update_settings(cfg);
+        assert_eq!(demo.snapshot().feedback.status, ContactStatus::Disabled);
+    }
+
+    #[test]
+    fn pending_cooldown_survives_zone_changes_but_stale_meter_clears() {
+        let mut demo = Study::new(Settings::default());
+        assert!(demo.test_touch(0).is_ok());
+        let mut cfg = demo.settings();
+        cfg.contact.zones[1].enabled = !cfg.contact.zones[1].enabled;
+        demo.update_settings(cfg.clone());
+        assert!(demo.test_touch(1).is_err());
+        assert!(demo.snapshot().feedback.observed.is_some());
+        cfg.contact.zones[0].address = "/avatar/parameters/TestOther".into();
+        demo.update_settings(cfg);
+        assert!(demo.snapshot().feedback.observed.is_none());
+        assert!(demo.test_touch(0).is_err());
+    }
+
+    #[test]
+    fn face_slot_replacement_preserves_active_identity() {
+        let mut d = Study::new(Settings::default());
+        d.finish(Upload::Face(false));
+        let current = d.device.faces.last().unwrap().clone();
+        d.watch_cmd(WatchCmd::ActivateFace {
+            name: current.name,
+            version: current.version,
+        });
+        d.finish(Upload::Face(true));
+        assert_eq!(d.device.faces.iter().filter(|f| f.is_current()).count(), 1);
+        assert!(d.device.faces.last().unwrap().is_current());
+        let other = d.device.faces[1].clone();
+        d.watch_cmd(WatchCmd::ActivateFace {
+            name: other.name,
+            version: other.version,
+        });
+        d.finish(Upload::Face(true));
+        assert!(d.device.faces[1].is_current());
+        assert!(!d.device.faces.last().unwrap().is_current());
     }
     #[test]
     fn settings_are_in_memory_and_legacy_routes_follow_flags() {
