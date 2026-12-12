@@ -147,7 +147,12 @@ struct Writer<'a> {
 impl Writer<'_> {
     fn flush(&mut self) -> Result<(), String> {
         if self.db.is_none() {
-            self.db = Some(Store::open(&self.path)?);
+            let db = Store::open(&self.path)?;
+            let first = db.first_new_id()?;
+            if let Ok(mut status) = self.status.lock() {
+                status.first_new_id.get_or_insert(first);
+            }
+            self.db = Some(db);
         }
         let db = self.db.as_mut().ok_or("History storage is unavailable.")?;
         let count = if self.pending.is_empty() {

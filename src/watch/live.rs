@@ -63,27 +63,35 @@ impl Stream {
 /// Bit 0 enables the subscription. Each transition issues a new ticket so that
 /// a delayed report cannot cross a quick Off / On boundary.
 #[derive(Debug)]
-pub(crate) struct LiveHrGate(AtomicU64);
+pub(crate) struct LiveHrGate {
+    generation: AtomicU64,
+    pub(super) periodic: super::periodic::Control,
+}
+
+pub(super) fn silent_start() -> Tlv {
+    Tlv::new().u8(1, 1).u8(2, 2)
+}
 
 impl LiveHrGate {
     pub(crate) fn new(enabled: bool) -> Self {
-        Self(AtomicU64::new(u64::from(enabled)))
+        Self { generation: AtomicU64::new(u64::from(enabled)), periodic: Default::default() }
     }
 
     /// The runtime settings write lock serializes changes.
     pub(crate) fn set(&self, enabled: bool) {
         if self.ticket().is_some() != enabled {
-            self.0.fetch_add(1, Ordering::AcqRel);
+            self.cancel_periodic();
+            self.generation.fetch_add(1, Ordering::AcqRel);
         }
     }
 
     pub(crate) fn ticket(&self) -> Option<u64> {
-        let n = self.0.load(Ordering::Acquire);
+        let n = self.generation.load(Ordering::Acquire);
         (n & 1 == 1).then_some(n)
     }
 
     pub(crate) fn off_generation(&self) -> Option<u64> {
-        let n = self.0.load(Ordering::Acquire);
+        let n = self.generation.load(Ordering::Acquire);
         (n & 1 == 0).then_some(n)
     }
 
@@ -105,7 +113,7 @@ impl LiveHrGate {
     ) -> Option<T> {
         let ticket = ticket?;
         let body = match mode {
-            HrStreamMode::SilentBpm => Tlv::new().u8(1, 1).u8(2, 2),
+            HrStreamMode::SilentBpm => silent_start(),
             HrStreamMode::ActiveRri => Tlv::new().u8(1, 3),
             HrStreamMode::Off => return None,
         };

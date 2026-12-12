@@ -35,6 +35,21 @@ pub enum TransferState {
     },
 }
 
+/// Minimum seconds between starts. This is not a sensor frequency.
+pub const PERIODIC_INTERVALS: [u64; 4] = [60, 300, 900, 3600];
+
+/// A schedule belongs to one open session. It is never restored on reconnect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeriodicHr {
+    #[default]
+    Off,
+    Starting,
+    Waiting,
+    Stopping,
+    Sleeping,
+    Paused,
+}
+
 /// Status of Pulse's reporting request, not the physical optical sensor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LiveHrRelease {
@@ -61,6 +76,9 @@ pub struct ConnectedWatch {
     pub wear: WearState,
     pub bg_hr_active: bool,
     pub live_hr_release: LiveHrRelease,
+    pub periodic_hr: PeriodicHr,
+    pub periodic_secs: u64,
+    pub periodic_supported: bool,
     /// An existing stream has not been confirmed closed. Never reconnect silently.
     pub live_hr_needs_reconnect: bool,
     pub finding: bool,
@@ -176,6 +194,8 @@ pub struct WatchSnapshot {
 
 #[derive(Clone, Debug)]
 pub enum WatchCmd {
+    StartPeriodic { session: u64, interval_secs: u64 },
+    StopPeriodic { session: u64 },
     Connect,
     Disconnect,
     PairWatch,

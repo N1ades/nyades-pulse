@@ -29,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod api;
 mod live;
+mod periodic;
 pub use api::*;
 pub(crate) use live::LiveHrGate;
 
@@ -58,6 +59,7 @@ pub enum WatchEvent {
     State(WatchSnapshot),
     LiveBeat { bpm: Option<u16>, intervals: Vec<u16>, ticket: u64, readings: Batch },
     WithoutRequest { epoch: u64, readings: Batch },
+    Periodic { serial: u64, readings: Batch },
     Readings(Batch),
     LiveWeather { city: String, temp_c: i8, icon: u8 },
     Notice(String),
@@ -270,6 +272,8 @@ struct Session {
     synced_icon_pkgs: HashSet<String>,
     hr_stream: live::Stream,
     passive_epoch: Option<u64>,
+    periodic: periodic::Schedule,
+    periodic_supported: bool,
     hr_ticket: Option<u64>,
     reset_link: bool,
     last_hr_open: Option<Instant>,
@@ -308,6 +312,8 @@ impl Session {
             synced_icon_pkgs: HashSet::new(),
             hr_stream: live::Stream::default(),
             passive_epoch: None,
+            periodic: periodic::Schedule::default(),
+            periodic_supported: false,
             hr_ticket: None,
             reset_link: false,
             last_hr_open: None,
@@ -436,6 +442,7 @@ impl Session {
             }
             // 1A/06 Account reset prompt -> NEVER confirm!
             (0x1A, 0x06) => ctx.notice("Safety: ignored watch account-reset prompt (1A/06)."),
+            (0x19, 0x03) if self.periodic.in_flight() => self.receive_periodic(&pkt, ctx),
             // Archive a direct unsolicited reading only with immutable proof
             // that this authenticated link began Off and never requested HR.
             (0x19, 0x03) if self.authenticated_d3_endpoint && !self.negotiating && !self.reset_link
@@ -778,7 +785,7 @@ impl Session {
         ctx.snap.link=LinkState::Connecting("Verifying Watch D3 and the saved Huawei ID.".into());
         ctx.push();
         let clock=proto::build_time_sync(unix_secs() as u32,win::local_tz_offset_secs());
-        self.verified_info=d3::post_auth(
+        (self.verified_info, self.periodic_supported)=d3::post_auth(
             |s,c,t| self.request(s,c,t,true,false,Duration::from_secs(6),ctx),
             ||account.unwrap_or_else(load_account_id),&clock,
         )?;
@@ -831,6 +838,9 @@ impl Session {
             last_win_notif: prev_win_notif,
             bg_hr_active: self.hr_stream.mode() != HrStreamMode::Off,
             live_hr_release: self.hr_stream.release,
+            periodic_supported: self.periodic_supported,
+            periodic_hr: self.periodic.phase,
+            periodic_secs: self.periodic.seconds(),
             live_hr_needs_reconnect: self.hr_stream.release == LiveHrRelease::Unverified && ctx.live_hr.ticket().is_none(),
             ..ConnectedWatch::default()
         };
@@ -1011,6 +1021,7 @@ impl Session {
     }
 
     fn close_hr_stream(&mut self, ctx: &mut Ctx<'_>) {
+        let bpm = self.hr_stream.mode() == HrStreamMode::SilentBpm;
         let Some(cmd) = self.hr_stream.begin_stop() else { return };
         self.hr_ticket = None;
         self.last_hr_beat = None;
@@ -1018,6 +1029,9 @@ impl Session {
         self.publish_live_state(ctx);
         let reply = self.request(0x19, 0x01, &cmd, true, false, Duration::from_secs(3), ctx);
         self.hr_stream.stop_result(reply.as_ref().ok());
+        if bpm && self.hr_stream.release == LiveHrRelease::Acknowledged {
+            self.periodic_supported = true;
+        }
         self.last_hr_open = None;
         self.last_hr_attempt = Some(Instant::now());
         self.hr_backoff = Duration::from_secs(3);
@@ -1034,13 +1048,18 @@ impl Session {
     fn publish_live_state(&self, ctx: &mut Ctx<'_>) {
         let active = self.hr_stream.mode() != HrStreamMode::Off;
         let release = self.hr_stream.release;
-        let reconnect = release == LiveHrRelease::Unverified && ctx.live_hr.ticket().is_none();
+        let reconnect = release == LiveHrRelease::Unverified
+            && (ctx.live_hr.ticket().is_none() || self.periodic.phase == PeriodicHr::Paused);
         if let Some(w) = ctx.snap.link.connected_mut()
             && (w.bg_hr_active != active || w.live_hr_needs_reconnect != reconnect
-                || w.live_hr_release != release)
+                || w.live_hr_release != release || w.periodic_hr != self.periodic.phase
+                || w.periodic_supported != self.periodic_supported || w.periodic_secs != self.periodic.seconds())
         {
             w.bg_hr_active = active;
             w.live_hr_release = release;
+            w.periodic_hr = self.periodic.phase;
+            w.periodic_secs = self.periodic.seconds();
+            w.periodic_supported = self.periodic_supported;
             w.live_hr_needs_reconnect = reconnect;
             ctx.push();
         }
@@ -1048,6 +1067,7 @@ impl Session {
 
     fn maintain_bg_hr(&mut self, ctx: &mut Ctx<'_>) {
         if !self.authenticated_d3_endpoint || self.negotiating || self.reset_link { return; }
+        if self.service_periodic(ctx, false) { return; }
         let ticket = ctx.live_hr.ticket();
         if self.hr_ticket != ticket {
             self.hr_ticket = ticket;
@@ -2021,6 +2041,10 @@ fn worker_loop(
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(cmd) = rx.try_recv() {
+            // Do not leave an interval request open across blocking operations.
+            if let Some(s) = active.as_mut() && s.periodic.in_flight() {
+                s.finish_periodic(&mut ctx);
+            }
             match cmd {
                 WatchCmd::SetWatchPrefs { flags, weather_city } => {
                     let prev_wn = ctx.flags.has(WatchFlags::WIN_NOTIFS);
@@ -2175,25 +2199,31 @@ fn worker_loop(
 
         let err = if let Some(s) = active.as_mut() {
             s.maintain_bg_hr(&mut ctx);
-            s.push_media(&mut ctx, false);
-            s.poll_win_notifs(&mut ctx);
-            if ctx.flags.has(WatchFlags::AUTO_WEATHER)
-                && !ctx.weather_city.trim().is_empty()
-                && s.last_auto_weather.is_none_or(|t| t.elapsed() >= Duration::from_mins(30))
-            {
-                s.last_auto_weather = Some(Instant::now());
-                let city = ctx.weather_city.clone();
-                if let Ok(msg) = s.fetch_and_push_live_weather(&city, &mut ctx) {
-                    ctx.notice(msg);
+            // Start only here, after the command queue is empty. Do not start
+            // during connection setup, a settings update or a transfer.
+            s.service_periodic(&mut ctx, true);
+            if !s.periodic.in_flight() {
+                s.push_media(&mut ctx, false);
+                s.poll_win_notifs(&mut ctx);
+                if ctx.flags.has(WatchFlags::AUTO_WEATHER)
+                    && !ctx.weather_city.trim().is_empty()
+                    && s.last_auto_weather.is_none_or(|t| t.elapsed() >= Duration::from_mins(30))
+                {
+                    s.last_auto_weather = Some(Instant::now());
+                    let city = ctx.weather_city.clone();
+                    if let Ok(msg) = s.fetch_and_push_live_weather(&city, &mut ctx) {
+                        ctx.notice(msg);
+                    }
                 }
-            }
-            if s.last_health.elapsed() >= Duration::from_secs(120) {
-                s.refresh_health(&mut ctx);
-                ctx.push();
+                if s.last_health.elapsed() >= Duration::from_secs(120) {
+                    s.refresh_health(&mut ctx);
+                    ctx.push();
+                }
             }
             match s.pump() {
                 Ok(pkts) => {
                     for p in pkts { s.on_unsolicited(p, &mut ctx); }
+                    if s.periodic.in_flight() { s.service_periodic(&mut ctx, false); }
                     None
                 }
                 Err(e) => Some(e),
