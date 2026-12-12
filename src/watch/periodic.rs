@@ -2,8 +2,8 @@
 //! The worker owns both the 19/01 exchange and its release. UI requests can
 //! invalidate a plan while the worker is waiting for its reply.
 use super::{
-    ConnectedWatch, Ctx, HrStreamMode, LiveHrGate, LiveHrRelease, PERIODIC_INTERVALS, Packet,
-    PeriodicHr, Session, d3, live,
+    ConnectedWatch, Ctx, HrStreamMode, LiveHrGate, LiveHrRelease, Packet, PeriodicHr, Session, d3,
+    live,
 };
 use crate::history::{Batch, Source};
 use std::sync::{Mutex, atomic::Ordering};
@@ -42,7 +42,7 @@ impl LiveHrGate {
             || w.layout_session != session
             || !available(w)
             || w.periodic_hr != PeriodicHr::Off
-            || !PERIODIC_INTERVALS.contains(&seconds)
+            || !super::valid_interval(seconds)
         {
             return false;
         }
@@ -121,6 +121,7 @@ pub(super) struct Schedule {
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Open,
+    InvalidTimer,
     Release,
     Hold,
     Pass,
@@ -158,12 +159,19 @@ impl Schedule {
         let Some(plan) = wanted else {
             return Action::Pass;
         };
+        // A busy watch delays an Open. Keep the plan and the user's Stop
+        // control visible. Do not recover missed periods as a burst.
+        self.plan = Some(plan);
         if !may_start || self.next_start.is_some_and(|next| now < next) {
+            self.phase = PeriodicHr::Sleeping;
             return Action::Hold;
         }
-        self.plan = Some(plan);
+        let Some(next) = now.checked_add(plan.interval) else {
+            *self = Self::default();
+            return Action::InvalidTimer;
+        };
         self.phase = PeriodicHr::Starting;
-        self.next_start = Some(now + plan.interval);
+        self.next_start = Some(next);
         self.deadline = None;
         Action::Open
     }
@@ -199,10 +207,9 @@ impl Schedule {
             && Some(plan) == wanted
         {
             self.phase = PeriodicHr::Sleeping;
-            if self.next_start.is_none_or(|t| now >= t) {
-                // A long operation does not authorize an immediate extra request.
-                self.next_start = Some(now + plan.interval);
-            }
+            // Start-to-start spacing is a lower bound. If a cycle takes
+            // longer, only one new cycle can become due, after this ACK.
+            self.next_start = Some(self.next_start.map_or(now, |due| due.max(now)));
         } else {
             *self = Self::default();
         }
@@ -220,7 +227,9 @@ impl Session {
         {
             return None;
         }
-        let w = ctx.snap.link.contact_target().ok()?;
+        // A transfer can temporarily make contact_target unavailable.
+        // Session identity, cancellation and ownership still apply.
+        let w = ctx.snap.link.connected()?;
         ctx.live_hr
             .desired()
             .filter(|p| p.session == w.layout_session)
@@ -277,6 +286,7 @@ impl Session {
     pub(super) fn service_periodic(&mut self, ctx: &mut Ctx<'_>, may_start: bool) -> bool {
         let wanted = self.wanted_periodic(ctx);
         let ready = may_start
+            && ctx.snap.link.contact_target().is_ok()
             && self.hr_stream.mode() == HrStreamMode::Off
             && matches!(
                 self.hr_stream.release,
@@ -290,7 +300,18 @@ impl Session {
                 }
                 return false;
             }
-            Action::Hold => return true,
+            Action::InvalidTimer => {
+                ctx.live_hr.discard(wanted);
+                self.publish_live_state(ctx);
+                ctx.notice("This timer interval is too large. Enter a shorter one.");
+                return true;
+            }
+            Action::Hold => {
+                if old_phase != self.periodic.phase {
+                    self.publish_live_state(ctx);
+                }
+                return true;
+            }
             Action::Release => {
                 self.finish_periodic(ctx);
                 return true;
@@ -303,7 +324,7 @@ impl Session {
         self.publish_live_state(ctx);
         // Re-check the session immediately before send. A cancellation between
         // this check and the reply can release this session's own ACK once.
-        if self.wanted_periodic(ctx) != wanted {
+        if self.wanted_periodic(ctx) != wanted || ctx.snap.link.contact_target().is_err() {
             self.periodic = Schedule::default();
             self.publish_live_state(ctx);
             return true;
@@ -360,7 +381,7 @@ mod tests {
         assert!(!gate.request_periodic(&w, 3, 60));
         gate.set(false);
         assert!(gate.desired().is_none());
-        for (session, secs) in [(0, 60), (2, 60), (3, 0), (3, 59), (3, u64::MAX)] {
+        for (session, secs) in [(0, 60), (2, 60), (3, 0), (3, u64::MAX)] {
             assert!(!gate.request_periodic(&w, session, secs));
         }
         w.periodic_supported = false;
@@ -372,7 +393,10 @@ mod tests {
         w.bg_hr_active = true;
         assert!(!gate.request_periodic(&w, 3, 60));
         w.bg_hr_active = false;
-        for secs in PERIODIC_INTERVALS {
+        for secs in super::super::PERIODIC_INTERVALS
+            .into_iter()
+            .chain([1, 7, 59, 61, 7200])
+        {
             assert!(gate.request_periodic(&w, 3, secs));
             assert!(!gate.request_periodic(&w, 3, secs));
             gate.stop_periodic(2);
@@ -405,14 +429,57 @@ mod tests {
             s.decide(t + Duration::from_secs(60), desired, true),
             Action::Open
         );
-        s.opened(t, true, desired);
-        assert_eq!(s.decide(t + REPORT_WINDOW, desired, true), Action::Release);
-        assert!(s.accept_one(t + REPORT_WINDOW, desired).is_none());
-        s.released(t + Duration::from_secs(400), true, desired);
+        let second = t + Duration::from_secs(60);
+        s.opened(second, true, desired);
         assert_eq!(
-            s.decide(t + Duration::from_secs(400), desired, true),
-            Action::Hold
+            s.decide(second + REPORT_WINDOW, desired, true),
+            Action::Release
         );
+        assert!(s.accept_one(second + REPORT_WINDOW, desired).is_none());
+        let late = t + Duration::from_secs(400);
+        s.released(late, true, desired);
+        assert_eq!(s.decide(late, desired, true), Action::Open);
+        assert_eq!(s.decide(late, desired, true), Action::Hold);
+    }
+
+    #[test]
+    fn periodic_custom_seconds_wait_for_ack_and_keep_stop_visible_while_busy() {
+        let gate = LiveHrGate::new(false);
+        let mut s = Schedule::default();
+        let now = Instant::now();
+        assert!(gate.request_periodic(&watch(), 3, 1));
+        let plan = gate.desired();
+        assert_eq!(s.decide(now, plan, false), Action::Hold);
+        assert_eq!((s.phase, s.seconds()), (Sleeping, 1));
+        assert_eq!(s.decide(now, plan, true), Action::Open);
+        s.opened(now, true, plan);
+        let report = now + Duration::from_secs(4);
+        assert_eq!(s.decide(report, plan, true), Action::Hold);
+        assert!(s.accept_one(report, plan).is_some());
+        assert_eq!(s.decide(report, plan, true), Action::Release);
+        let ack = report + Duration::from_secs(2);
+        s.released(ack, true, plan);
+        assert_eq!(s.decide(ack, plan, false), Action::Hold);
+        assert_eq!((s.phase, s.seconds()), (Sleeping, 1));
+        gate.stop_periodic(3);
+        assert_eq!(s.decide(ack, gate.desired(), false), Action::Pass);
+        assert_eq!((s.phase, s.seconds()), (Off, 0));
+        assert_eq!(s.decide(ack, gate.desired(), true), Action::Pass);
+    }
+
+    #[test]
+    fn periodic_timer_rechecks_platform_overflow_before_every_start() {
+        let (_, mut schedule, now) = new_plan();
+        let mut plan = Plan {
+            session: 3,
+            epoch: 0,
+            serial: 4,
+            interval: Duration::MAX,
+        };
+        assert_eq!(schedule.decide(now, Some(plan), true), Action::InvalidTimer);
+        assert_eq!(schedule.phase, Off);
+        plan.interval = Duration::from_secs(59);
+        assert_eq!(schedule.decide(now, Some(plan), true), Action::Open);
     }
 
     #[test]
