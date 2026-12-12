@@ -25,7 +25,7 @@ pub const LOGICAL_W:f32=980.;
 pub const RAIL:f32=240.;
 pub const OUTER_W:f32=LOGICAL_W+RAIL;
 pub const LOGICAL_H: f32 = 700.0;
-const PAGES:[Page;10]=[Page::Pulse,Page::Contacts,Page::Rules,Page::Output,Page::Device,Page::Alerts,Page::Health,Page::Studio,Page::Faces,Page::Media];
+const PAGES:[Page;10]=[Page::Pulse,Page::Contacts,Page::Rules,Page::Output,Page::Device,Page::Alerts,Page::Health,Page::Media,Page::Studio,Page::Faces];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -455,6 +455,7 @@ impl UiState {
             };
         }
         if let Some(w) = snap.watch.link.connected() {
+            if self.alarms_dirty && self.alarms_local==w.alarms { self.alarms_dirty=false; }
             if !self.alarms_dirty {
                 self.alarms_local.clone_from(&w.alarms);
             }
@@ -887,8 +888,8 @@ impl UiState {
         let st_r = Rect::new(osc_r.x + osc_r.w + 14.0, r.y, r.w - lw - 14.0, r.h);
         cv.surface(st_r, p.panel, p.line);
         let active_n = snap.channels.iter().filter(|c| c.active).count();
-        cv.text(Font::Semibold, 12.0, st_r.x + 18.0, st_r.y + 14.0, p.muted, "LIVE STREAM & CHATBOX");
-        let rate_s = format!("{active_n} ch · {:.1} pkt/s", snap.pkt_per_sec);
+        cv.text(Font::Semibold, 12.0, st_r.x + 18.0, st_r.y + 14.0, p.muted, if cfg!(feature="study"){"CHATBOX PREVIEW"}else{"LIVE STREAM & CHATBOX"});
+        let rate_s = if cfg!(feature="study"){format!("{active_n} channels · UDP off")}else{format!("{active_n} ch · {:.1} pkt/s", snap.pkt_per_sec)};
         let rtw = cv.measure(Font::Regular, 12.0, &rate_s);
         cv.text(Font::Regular, 12.0, st_r.x + st_r.w - rtw - 18.0, st_r.y + 14.0, if snap.vrchat_running { p.ok } else { p.muted }, &rate_s);
 
@@ -900,7 +901,7 @@ impl UiState {
         } else {
             "0.000".into()
         };
-        let vrc_st = if snap.legacy_error {"Check the OSC host or port"}else if snap.vrchat_running { "VRChat Live" } else { "Standby (UDP)" };
+        let vrc_st = if cfg!(feature="study"){"Simulation only"}else if snap.legacy_error {"Check the OSC host or port"}else if snap.vrchat_running { "VRChat Live" } else { "Standby (UDP)" };
         let mode_s = if is_auto { "Auto (OSCQuery)" } else { "Broadcast All" };
         for (i, (k, v)) in [("VRChat", vrc_st), ("HRPercent", norm.as_str()), ("Routing", mode_s)].into_iter().enumerate() {
             let ry = st_r.y + 90.0 + (i as f32) * 32.0;
@@ -933,7 +934,7 @@ impl UiState {
         let busy=self.connection.phase.busy();
         draw_status_pill(cv, p, Rect::new(c1.x + c1.w - 142.0, c1.y + 10.0, 124.0, 26.0), if cw.is_some() { p.ok } else { p.muted }, if cw.is_some() { "Connected" } else if busy {"Connecting"} else { "Offline" });
         let meta = cw.map_or_else(
-            || self.connection.phase.title().to_owned(),
+            || self.connection.phase.screen_title().to_owned(),
             |c| format!("{} · {} · {}", c.info.model, c.info.firmware, c.wear.label()),
         );
         cv.text_clip(Font::Regular, 13.5, Rect::new(c1.x + 18.0, c1.y + 44.0, c1.w - 36.0, 24.0), p.fg, &meta, false);
@@ -1187,7 +1188,7 @@ impl UiState {
             return UiAction::Watch(WatchCmd::RefreshAlarms);
         }
         if draw_btn(cv, p, Rect::new(c2.x + c2.w - 114.0, c2.y + 9.0, 96.0, 28.0), "Save Alarms", self.alarms_dirty, false, inp) {
-            self.alarms_dirty = false;
+            // The worker is asynchronous. A stale snapshot cannot acknowledge a write.
             return UiAction::Watch(WatchCmd::SaveAlarms(self.alarms_local.clone()));
         }
         cv.fill(Rect::new(c2.x + 16.0, c2.y + 46.0, c2.w - 32.0, 1.0), p.line, 255);
@@ -1215,6 +1216,7 @@ impl UiState {
             }
             if let Some(i) = rem {
                 self.alarms_local.remove(i);
+                for (j,a) in self.alarms_local.iter_mut().enumerate(){a.index=(j+1)as u8;}
                 self.alarms_dirty = true;
             }
         }

@@ -5,7 +5,7 @@ use super::*;
 use Font::{Regular as R, Semibold as B};
 
 pub(super) const PLOT: Rect = Rect::new(54., 230., 863., 212.);
-const NAV_Y: [f32; 10] = [100., 145., 190., 235., 350., 395., 440., 538., 583., 485.];
+const NAV_Y: [f32; 10] = [100., 145., 190., 235., 350., 395., 440., 485., 538., 583.];
 const NAMES: [&str; 10] = [
     "Pulse",
     "Touch alerts",
@@ -14,9 +14,9 @@ const NAMES: [&str; 10] = [
     "Connection",
     "Notifications",
     "Health & alarms",
+    "Audio & apps",
     "Screen Studio",
     "Watch faces",
-    "Audio & apps",
 ];
 const TITLES: [&str; 10] = [
     "Heart rate",
@@ -26,9 +26,9 @@ const TITLES: [&str; 10] = [
     "Your watch",
     "Notifications",
     "Health & alarms",
+    "Audio & apps",
     "Screen Studio",
     "Watch faces",
-    "Audio & apps",
 ];
 const HINTS: [&str; 10] = [
     "",
@@ -38,9 +38,9 @@ const HINTS: [&str; 10] = [
     "Manage the connection and troubleshoot pairing.",
     "Messages, weather and controls for your PC.",
     "Your activity, heart rate monitoring and alarms.",
+    "Manage music, applications, PC audio and your Huawei ID.",
     "Design a photo or video background and set its layout.",
     "Organize gallery slots and installed watch faces.",
-    "Manage music, applications, PC audio and your Huawei ID.",
 ];
 const fn left(x: f32) -> f32 {
     x - RAIL
@@ -641,6 +641,66 @@ mod tests {
             clicked: false,
             wheel: 0.,
             now: Instant::now(),
+        }
+    }
+    #[test]
+    fn alarm_draft_survives_old_snapshot_until_matching_ack() {
+        let mut snap = crate::study::Study::new(Default::default()).snapshot();
+        let mut u = UiState::new(Default::default(), false);
+        u.page = Page::Health;
+        let mut cv = Canvas::new().unwrap();
+        render(&mut u, &mut cv, 1., &snap, neutral());
+        let click = |u: &mut UiState, cv: &mut Canvas, x: f32, y: f32| {
+            let tap = InputState {
+                mx: x,
+                my: y,
+                ..neutral()
+            };
+            render(
+                u,
+                cv,
+                1.,
+                &snap,
+                InputState {
+                    pressed: true,
+                    down: true,
+                    ..tap
+                },
+            );
+            render(
+                u,
+                cv,
+                1.,
+                &snap,
+                InputState {
+                    clicked: true,
+                    ..tap
+                },
+            )
+        };
+        let initial = u.alarms_local[0].enabled;
+        let _ = click(&mut u, &mut cv, 550., 275.);
+        assert_ne!(u.alarms_local[0].enabled, initial);
+        let draft = u.alarms_local.clone();
+        let act = click(&mut u, &mut cv, 895., 227.);
+        assert!(matches!(act, UiAction::Watch(WatchCmd::SaveAlarms(_))));
+        render(&mut u, &mut cv, 1., &snap, neutral());
+        assert_eq!(u.alarms_local, draft);
+        if let LinkState::Connected(ref mut w) = snap.watch.link {
+            w.alarms = draft.clone();
+        }
+        render(&mut u, &mut cv, 1., &snap, neutral());
+        assert_eq!(u.alarms_local, draft);
+        assert!(!u.alarms_dirty);
+    }
+    #[test]
+    fn keyboard_scroll_follows_visible_sidebar_order() {
+        let mut u = UiState::new(Default::default(), false);
+        u.page = Page::Health;
+        let _ = u.on_key(Key::NextPage, None);
+        assert_eq!(u.page, Page::Media);
+        for row in NAV_Y.windows(2) {
+            assert!(row[0] < row[1]);
         }
     }
     #[test]

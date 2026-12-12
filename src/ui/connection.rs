@@ -89,6 +89,47 @@ impl Phase {
             Self::Connected => "Pulse receives watch data over Bluetooth.",
         }
     }
+    pub(super) fn screen_title(self) -> &'static str {
+        if !cfg!(feature = "study") {
+            return self.title();
+        }
+        match self {
+            Self::Idle => "Demo watch is offline",
+            Self::Opening => "Connecting the demo watch",
+            Self::Windows => "Windows pairing preview",
+            Self::Confirmation => "Watch confirmation preview",
+            Self::Timeout => "Demo confirmation timed out",
+            Self::RadioError => "Demo watch is unavailable",
+            Self::PairRequired => "Pair the demo watch",
+            Self::WindowsError => "Pairing failed in the demo",
+            Self::Missing => "No demo watch selected",
+            Self::Connected => "Demo watch connected",
+        }
+    }
+    pub(super) fn screen_tip(self) -> &'static str {
+        if !cfg!(feature = "study") {
+            return self.tip();
+        }
+        match self {
+            Self::Idle => "Connect the demo watch to explore sample data.",
+            Self::Opening => "This is a simulation. Your watch won’t receive a request.",
+            Self::Windows | Self::Confirmation => {
+                "No real request was sent. Change the demo state in the sidebar or cancel."
+            }
+            Self::Timeout => {
+                "Retry to preview the pairing steps. Nothing will appear on your watch."
+            }
+            Self::Connected => "These are sample readings. The preview doesn’t use Bluetooth.",
+            _ => "This is a simulation. Your devices and saved pairing are unchanged.",
+        }
+    }
+    pub(super) fn screen_help(self) -> &'static str {
+        if cfg!(feature = "study") {
+            "Use the Simulation control in the sidebar to switch between demo states."
+        } else {
+            self.help()
+        }
+    }
     pub(super) fn primary(self) -> &'static str {
         match self {
             Self::Windows | Self::Opening | Self::Confirmation => "Cancel",
@@ -176,6 +217,42 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "study")]
+    #[test]
+    fn preview_never_prompts_the_user_to_act_on_a_real_watch() {
+        use Phase::*;
+        for p in [
+            Idle,
+            Opening,
+            Windows,
+            Confirmation,
+            Timeout,
+            RadioError,
+            PairRequired,
+            WindowsError,
+            Missing,
+            Connected,
+        ] {
+            let description = format!(
+                "{} {} {}",
+                p.screen_title(),
+                p.screen_tip(),
+                p.screen_help()
+            )
+            .to_lowercase();
+            assert!(description.contains("demo") || description.contains("preview"));
+            for unsafe_text in [
+                "sent a request",
+                "tap the checkmark",
+                "unlock",
+                "wake your",
+                "receives watch data",
+                "rfcomm",
+            ] {
+                assert!(!description.contains(unsafe_text));
+            }
+        }
+    }
     #[test]
     fn unavailable_watch_points_to_windows_instead_of_pairing_in_a_loop() {
         let mut f = Flow::default();

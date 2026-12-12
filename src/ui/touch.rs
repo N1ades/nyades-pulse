@@ -335,7 +335,7 @@ impl UiState {
         if !inp.down {
             self.test_capture = None;
         }
-        let help = if cfg!(feature="study"){"Simulated. No notification sent."}else if ready.is_none() {
+        let help = if cfg!(feature="study"){if ready.is_none() {"Connect the demo watch first."}else{"Simulated. No notification sent."}}else if ready.is_none() {
             "Connect an idle D3 for a real test."
         } else {
             "Sends one real watch notification."

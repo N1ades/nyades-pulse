@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy)]
 enum Stage {
     Live,
+    AwaitReading,
     Idle,
     Opening(Instant),
     Pairing(Instant),
@@ -110,8 +111,8 @@ fn fixture(cfg: &Settings) -> ConnectedWatch {
         last_weather: "Sample · 18 °C".into(),
         faces: vec![
             face("Afterglow", "demo-dial", 0),
-            face("Gallery", "2183837673", 0x1A),
-            face("Motion", "2183837713", 0x2B),
+            face("Gallery", "2183837673", 0x2A),
+            face("Motion", "2183837713", 0x1B),
         ],
         gallery_max: 20,
         gallery_photos: vec![
@@ -232,7 +233,8 @@ impl Study {
             Stage::Live => Stage::Idle,
             Stage::Idle | Stage::Opening(_) | Stage::Unpaired => Stage::Waiting,
             Stage::Pairing(_) | Stage::Waiting => Stage::Timeout,
-            Stage::Timeout => Stage::Live,
+            Stage::Timeout => Stage::AwaitReading,
+            Stage::AwaitReading => Stage::Live,
         };
         self.set_phase(stage, Instant::now());
     }
@@ -335,7 +337,7 @@ impl Study {
         let Some((label, _)) = BODY_ZONES.get(zone) else {
             return Err("Choose a touch zone first.".into());
         };
-        if !matches!(self.phase, Stage::Live) || self.pending.is_some() {
+        if !matches!(self.phase, Stage::Live | Stage::AwaitReading) || self.pending.is_some() {
             return Err("Connect an idle preview watch first.".into());
         }
         if self.cooldown(now) > 0 {
@@ -373,7 +375,8 @@ impl Study {
                 .any(|(i, r)| r.enabled && c.ambiguous(i))
         {
             ContactStatus::Conflict
-        } else if !matches!(self.phase, Stage::Live) || self.pending.is_some() {
+        } else if !matches!(self.phase, Stage::Live | Stage::AwaitReading) || self.pending.is_some()
+        {
             ContactStatus::WatchOffline
         } else {
             ContactStatus::Listening
@@ -412,7 +415,9 @@ impl Study {
         let now = Instant::now();
         self.tick(now);
         let link = match self.phase {
-            Stage::Live => LinkState::Connected(Box::new(self.device.clone())),
+            Stage::Live | Stage::AwaitReading => {
+                LinkState::Connected(Box::new(self.device.clone()))
+            }
             Stage::Idle => LinkState::Disconnected("Preview paused".into()),
             Stage::Opening(_) => LinkState::Connecting("Opening preview…".into()),
             Stage::Pairing(t) if now.saturating_duration_since(t) < Duration::from_secs(2) => {
@@ -446,14 +451,10 @@ impl Study {
         AppSnapshot {
             hr,
             watch,
-            vrchat_running: live,
+            vrchat_running: false,
             legacy_error: false,
             feedback: self.feedback(now),
-            pkt_per_sec: if live && channels.iter().any(|c| c.active) {
-                3.2
-            } else {
-                0.0
-            },
+            pkt_per_sec: 0.,
             channels,
             notice_seq: self.sequence,
             notice: self.notice.clone(),
@@ -533,7 +534,12 @@ impl Study {
         match cmd {
             C::Disconnect => self.set_phase(Stage::Idle, now),
             C::Connect => {
-                if !matches!(self.phase, Stage::Unpaired | Stage::Live) {
+                if self.pending.is_some() {
+                    self.note("Cancel the simulated transfer before reconnecting.");
+                } else if !matches!(
+                    self.phase,
+                    Stage::Unpaired | Stage::Opening(_) | Stage::Pairing(_) | Stage::Waiting
+                ) {
                     self.set_phase(Stage::Opening(now), now);
                 }
             }
@@ -562,7 +568,9 @@ impl Study {
                 self.device.bg_hr_active = flags.has(WatchFlags::AUTO_HR);
                 self.note("Preferences saved in memory");
             }
-            _ if !matches!(self.phase, Stage::Live) => self.note("Connect the preview watch first"),
+            _ if !matches!(self.phase, Stage::Live | Stage::AwaitReading) => {
+                self.note("Connect the preview watch first")
+            }
             C::RefreshAll
             | C::RefreshAlarms
             | C::RefreshFaces
@@ -649,14 +657,26 @@ impl Study {
                     .iter()
                     .position(|f| f.name == name && f.version == version)
                 {
-                    faces.swap(0, i);
+                    for (n, f) in faces.iter_mut().enumerate() {
+                        f.face_type = (f.face_type & !1) | u32::from(n == i);
+                    }
                     self.note("Watch face selected");
                 }
             }
-            C::DeleteFace { name, version } => self
-                .device
-                .faces
-                .retain(|f| !(f.name == name && f.version == version)),
+            C::DeleteFace { name, version } => {
+                let faces = &mut self.device.faces;
+                if let Some(i) = faces
+                    .iter()
+                    .position(|f| f.name == name && f.version == version)
+                {
+                    if faces[i].is_factory() || faces[i].is_current() {
+                        self.note("The demo keeps built-in faces and the active face.");
+                    } else {
+                        faces.remove(i);
+                        self.note("Removed from the demo watch");
+                    }
+                }
+            }
             C::PushStudioPhoto(design) => self.start(Upload::Photo(design.layout), "Photo"),
             C::PushStudioVideo(design) => self.start(Upload::Video(design.layout), "Video"),
             C::ApplyStudioLayout { is_video, layout } => {
@@ -714,6 +734,75 @@ mod tests {
     use crate::watch::WatchPrompt;
 
     #[test]
+    fn selecting_face_preserves_order_types_and_identity() {
+        let mut d = Study::new(Settings::default());
+        let target = d.device.faces[1].clone();
+        assert_eq!(target.title, "Gallery");
+        assert!(target.is_photo() && !target.is_video());
+        assert!(d.device.faces[2].is_video());
+        let origin = d
+            .device
+            .faces
+            .iter()
+            .map(|f| f.name.clone())
+            .collect::<Vec<_>>();
+        for i in [1, 0, 2, 2] {
+            let face = d.device.faces[i].clone();
+            d.watch_cmd(WatchCmd::ActivateFace {
+                name: face.name.clone(),
+                version: face.version.clone(),
+            });
+            assert!(d.device.faces[i].is_current());
+            assert_eq!(d.device.faces.iter().filter(|f| f.is_current()).count(), 1);
+            assert_eq!(
+                d.device
+                    .faces
+                    .iter()
+                    .map(|f| f.name.clone())
+                    .collect::<Vec<_>>(),
+                origin
+            );
+        }
+    }
+    #[test]
+    fn connected_without_a_reading_is_a_separate_demo_state() {
+        let mut d = Study::new(Settings::default());
+        let mut found = false;
+        for _ in 0..6 {
+            d.cycle();
+            let snap = d.snapshot();
+            if snap.watch.link.connected().is_some() && !snap.hr.live {
+                assert!(snap.hr.history.is_empty());
+                assert_eq!(snap.hr.bpm, 0);
+                found = true;
+            }
+        }
+        assert!(found);
+    }
+    #[test]
+    fn live_reconnect_shows_progress_without_pairing_or_a_new_identity() {
+        let mut demo = Study::new(Settings::default());
+        let initial = demo.snapshot();
+        demo.watch_cmd(WatchCmd::Connect);
+        let opening = demo.snapshot();
+        assert!(matches!(opening.watch.link, LinkState::Connecting(_)));
+        assert!(opening.watch.link.prompt().is_none());
+        assert_eq!(opening.watch.account_linked, initial.watch.account_linked);
+        demo.tick(Instant::now() + Duration::from_secs(2));
+        let next = demo.snapshot();
+        assert_eq!(
+            next.watch.link.connected().map(|w| &w.mac_str),
+            initial.watch.link.connected().map(|w| &w.mac_str)
+        );
+        demo.watch_cmd(WatchCmd::Connect);
+        demo.watch_cmd(WatchCmd::Disconnect);
+        demo.tick(Instant::now() + Duration::from_secs(2));
+        assert!(matches!(
+            demo.snapshot().watch.link,
+            LinkState::Disconnected(_)
+        ));
+    }
+    #[test]
     fn sample_history_and_discrete_steps_are_reproducible() {
         let mut demo = Study::new(Settings::default());
         let initial = demo.snapshot();
@@ -738,6 +827,13 @@ mod tests {
     }
 
     #[test]
+    fn preview_cannot_claim_a_real_udp_rate_or_vrchat_connection() {
+        let s = Study::new(Settings::default()).snapshot();
+        assert_eq!(s.pkt_per_sec, 0.);
+        assert!(!s.vrchat_running);
+    }
+
+    #[test]
     fn preview_link_and_pairing_are_cancellable_and_do_not_reveal_ids() {
         let mut demo = Study::new(Settings::default());
         demo.cycle();
@@ -752,6 +848,9 @@ mod tests {
             demo.snapshot().watch.link.prompt(),
             Some(WatchPrompt::ConfirmationTimeout)
         );
+        demo.cycle();
+        let waiting = demo.snapshot();
+        assert!(waiting.watch.link.connected().is_some() && !waiting.hr.live);
         demo.cycle();
         assert!(demo.snapshot().hr.live);
         demo.watch_cmd(WatchCmd::PairWatch);

@@ -91,7 +91,9 @@ impl UiState {
         self.page = page;
         self.overlay = Overlay::None;
         self.confirm = None;
-        self.test_capture = None;self.pin_index=None;self.read_index=None;
+        self.test_capture = None;
+        self.pin_index = None;
+        self.read_index = None;
         self.notice = Notice::Idle;
         self.focus.cancel();
     }
@@ -240,7 +242,15 @@ impl UiState {
                     50.,
                     85.,
                     ink,
-                    if online { if cfg!(feature="study"){"Demo D3 connected"}else{"D3 connected"} } else { "D3 offline" },
+                    if online {
+                        if cfg!(feature = "study") {
+                            "Demo D3 connected"
+                        } else {
+                            "D3 connected"
+                        }
+                    } else {
+                        "D3 offline"
+                    },
                 );
             }
         } else {
@@ -257,7 +267,10 @@ impl UiState {
         inp: InputState,
     ) -> UiAction {
         let mid = w.x + w.w / 2.;
-        if self.expanded&&snap.hr.live&&snap.watch.link.connected().is_some()&&snap.hr.bpm>0{return self.overview(cv,p,snap,inp);}
+        if self.expanded && snap.hr.live && snap.watch.link.connected().is_some() && snap.hr.bpm > 0
+        {
+            return self.overview(cv, p, snap, inp);
+        }
         if !p.solid && !self.expanded {
             if snap.hr.live && snap.watch.link.connected().is_some() && snap.hr.bpm > 0 {
                 cv.protect(Rect::new(57., 124., 853., 472.));
@@ -301,8 +314,8 @@ impl UiState {
                 );
                 return UiAction::None;
             }
-            center(cv, Font::Semibold, 32., 357., title, phase.title());
-            center(cv, Font::Regular, 16., 406., detail, phase.tip());
+            center(cv, Font::Semibold, 32., 357., title, phase.screen_title());
+            center(cv, Font::Regular, 16., 406., detail, phase.screen_tip());
             if draw_btn(
                 cv,
                 p,
@@ -318,13 +331,17 @@ impl UiState {
                 let label = if self.connection.help {
                     "Hide help"
                 } else {
-                    "No prompt on your watch?"
+                    if cfg!(feature = "study") {
+                        "How does this demo work?"
+                    } else {
+                        "No prompt on your watch?"
+                    }
                 };
                 if text_action(cv, p, Rect::new(mid - 126., 499., 252., 37.), label, inp) {
                     self.connection.help = !self.connection.help;
                 }
                 if self.connection.help {
-                    center(cv, Font::Regular, 15., 551., detail, phase.help());
+                    center(cv, Font::Regular, 15., 551., detail, phase.screen_help());
                 }
             } else if phase == connection::Phase::Missing {
                 if text_action(
@@ -360,7 +377,11 @@ impl UiState {
                 31.,
                 357.,
                 title,
-                "Watch D3 is connected",
+                if cfg!(feature = "study") {
+                    "Demo watch is connected"
+                } else {
+                    "Watch D3 is connected"
+                },
             );
             center(
                 cv,
@@ -368,7 +389,11 @@ impl UiState {
                 16.,
                 406.,
                 detail,
-                "Waiting for a heart rate reading.",
+                if cfg!(feature = "study") {
+                    "No sample yet. Change the demo state in the sidebar to show readings."
+                } else {
+                    "Waiting for a heart rate reading."
+                },
             );
             if text_action(
                 cv,
@@ -466,7 +491,11 @@ impl UiState {
             w.x + 20.,
             w.y + 22.,
             p.fg,
-            "VRChat output & chatbox",
+            if self.expanded {
+                "Heart rate channels"
+            } else {
+                "VRChat output & chatbox"
+            },
         );
         cv.text(
             Font::Regular,
@@ -474,7 +503,11 @@ impl UiState {
             w.x + 20.,
             w.y + 66.,
             p.muted,
-            "These channels run separately from your custom OSC rules.",
+            if cfg!(feature = "study") {
+                "Preview the built-in formats. This simulation sends no UDP data."
+            } else {
+                "These channels run separately from your custom OSC rules."
+            },
         );
         cv.fill(Rect::new(w.x + 20., w.y + 112., w.w - 40., 1.), p.line, 255);
         let act = self.draw_pulse_osc(cv, p, Rect::new(w.x, w.y + 126., w.w, 193.), snap, inp);
@@ -511,7 +544,11 @@ impl UiState {
         let x = w.x + 40.;
         let y = w.y + 35.;
         let cw = snap.watch.link.connected();
-        let reason = snap.watch.link.status_text();
+        let reason = if cfg!(feature = "study") {
+            "In-memory demo. No Bluetooth requests, pairing or vibration."
+        } else {
+            snap.watch.link.status_text()
+        };
         let phase = self.connection.phase;
         cv.text(
             Font::Semibold,
@@ -522,13 +559,13 @@ impl UiState {
             if self.connection.cancelling {
                 "Cancelling…"
             } else {
-                phase.title()
+                phase.screen_title()
             },
         );
         let help = if self.connection.cancelling {
             "Your saved pairing won’t be removed."
         } else {
-            phase.tip()
+            phase.screen_tip()
         };
         cv.text(Font::Regular, 16., x, y + 53., p.muted, help);
         if !self.connection.cancelling {
@@ -582,7 +619,11 @@ impl UiState {
                         cv,
                         p,
                         Rect::new(x + 219., y + 99., 239., 43.),
-                        "No prompt on your watch?",
+                        if cfg!(feature = "study") {
+                            "How does this demo work?"
+                        } else {
+                            "No prompt on your watch?"
+                        },
                         false,
                         false,
                         inp,
@@ -709,15 +750,33 @@ impl UiState {
             cv,
             p,
             Rect::new(x + 12., menu.y + 331., width - 24., 42.),
-            if cfg!(feature="study"){"Simulate startup"}else{"Start with Windows"},
+            if cfg!(feature = "study") {
+                "Simulate startup"
+            } else {
+                "Start with Windows"
+            },
             self.startup,
             inp,
         ) {
             return UiAction::ToggleStartup;
         }
         for (i, (label, action)) in [
-            (if cfg!(feature="study"){"Data · kept in memory"}else{"Open data folder"}, UiAction::OpenFolder),
-            (if cfg!(feature="study"){"Quit simulation"}else{"Quit Pulse"}, UiAction::Quit),
+            (
+                if cfg!(feature = "study") {
+                    "Data · kept in memory"
+                } else {
+                    "Open data folder"
+                },
+                UiAction::OpenFolder,
+            ),
+            (
+                if cfg!(feature = "study") {
+                    "Quit simulation"
+                } else {
+                    "Quit Pulse"
+                },
+                UiAction::Quit,
+            ),
         ]
         .into_iter()
         .enumerate()
