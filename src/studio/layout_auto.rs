@@ -16,7 +16,7 @@ const QUIET: Duration = Duration::from_millis(420);
 const QUEUE_LIMIT: Duration = Duration::from_secs(3);
 const READ_LIMIT: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(40);
-const MANUAL: &str = "Preview only - use manual sync";
+const MANUAL: &str = "Incomplete slot data · refresh slots";
 const UNVERIFIED: &str = "Not verified - check the watch";
 const VERIFIED: &str = "Verified on watch";
 const SAME: &str = "Already matches watch";
@@ -96,7 +96,7 @@ impl Target {
     fn capture(w: &ConnectedWatch, video: bool, selected: Option<&str>) -> Option<Self> {
         if w.layout_session == 0
             || !matches!(w.transfer, TransferState::Idle)
-            || !matches!(w.info.model.trim(), "RIV-B10" | "RIV-B11" | "RIV-B12")
+            || w.contact_device != crate::watch::contact_gate::ContactDevice::CurrentD3
         {
             return None;
         }
@@ -248,6 +248,10 @@ impl Default for LayoutAuto {
     }
 }
 impl LayoutAuto {
+    pub fn target_name(&self)->Option<&str>{
+        let target=self.target.as_ref()?;
+        target.slots.get(target.selected).map(Slot::name)
+    }
     pub fn enabled(&self) -> bool {
         self.enabled
     }
@@ -281,8 +285,13 @@ impl LayoutAuto {
         }
         if self.target.is_none() {
             self.message = match w {
-                None => "Offline - preview only",
-                Some(w) if !matches!(w.transfer, TransferState::Idle) => "Transfer active - preview only",
+                None => "Connect a watch to sync",
+                Some(w) if !matches!(w.transfer, TransferState::Idle) => "Wait for the transfer to finish",
+                Some(w) if w.contact_device!=crate::watch::contact_gate::ContactDevice::CurrentD3 => "Watch session not confirmed",
+                Some(w) if !w.faces.iter().any(|f| f.is_current() && if video{f.is_video()}else{f.is_photo()}) =>
+                    if video{"Activate the Video face on your watch"}else{"Activate the Photo face on your watch"},
+                Some(w) if slot.is_none() && if video{w.gallery_videos.iter().any(|v|v.kind==2&&!v.hidden)}else{!w.gallery_photos.is_empty()} => "Choose a slot for clock and widget edits",
+                Some(w) if if video{w.gallery_videos.is_empty()}else{w.gallery_photos.is_empty()} =>"No slots loaded · refresh the gallery",
                 Some(_) => MANUAL,
             };
         } else if let Some(reply) = w.and_then(|w| w.layout_reply) {
@@ -368,7 +377,7 @@ impl LayoutAuto {
     pub fn failed(&mut self, req: &AutoRequest) {
         self.complete(AutoReply {
             id: req.id,
-            message: "Not queued - preview only",
+            message: "Not queued · watch is busy",
         });
     }
     pub fn complete(&mut self, reply: AutoReply) {
@@ -868,6 +877,7 @@ mod tests {
             ..Default::default()
         };
         w.info.model = "RIV-B10".into();
+        w.contact_device=crate::watch::contact_gate::ContactDevice::authenticated(true,&w.info);
         w.faces.push(InstalledFace {
             name: "studio".into(),
             version: "3".into(),
@@ -1028,6 +1038,42 @@ mod tests {
             }
         });
         (reply, calls)
+    }
+    #[test]
+    fn riva_b10_clock_changes_one_of_five_active_videos_and_never_touches_stock() -> Test {
+        let mut w=watch(true);
+        w.info.model="Riva-B10".into();
+        w.info.firmware="7.0.0.109(SP28C00M01)".into();
+        w.contact_device=crate::watch::contact_gate::ContactDevice::authenticated(true,&w.info);
+        w.gallery_videos=(1..=11).map(|index| {
+            let custom=index<=5;
+            let name=if custom{format!("motion{index}")}else{format!("A100_Rom{index}")};
+            GalleryVideo{index,kind:if custom{2}else{1},hidden:!custom,mp4:format!("{name}.mp4"),png:format!("{name}.png"),..Default::default()}
+        }).collect();
+        assert!(queued(&w,true,None).is_err());
+        let base=WatchFaceLayout {style:9,pos:3,font:5,size:1,..Default::default()};
+        let mut rows=vec![base.clone();11];
+        let before=read_gallery(&w,true,&rows,&base);
+        for i in 0..5{
+            let name=&w.gallery_videos[i].mp4;
+            let (_auto,req)=queued(&w,true,Some(name))?;
+            rows[i].font=8;
+            let after=read_gallery(&w,true,&rows,&base);
+            let (reply,calls)=simulate(&req,&w,&before,&after);
+            assert!(reply.verified(),"{i}: {reply:?}");
+            assert_eq!(calls.iter().map(|(cid,_)|*cid).collect::<Vec<_>>(),[15,2,16,15,2]);
+            assert_eq!(calls[2].1.get(0x83),after.get(0x83));
+            assert_eq!(req.readback(reply).map(|(n,_)|n),Some(name.clone()));
+            rows[i].font=5;
+        }
+        let (_auto,req)=queued(&w,true,Some("motion1.mp4"))?;
+        let (reply,_)=simulate(&req,&w,&before,&before);
+        assert!(!reply.verified(),"old gallery is not a successful sync");
+        assert!(queued(&w,true,Some("A100_Rom6.mp4")).is_err());
+        w.info.model="RIV-B10B".into();
+        w.contact_device=crate::watch::contact_gate::ContactDevice::authenticated(true,&w.info);
+        assert!(queued(&w,true,Some("motion1.mp4")).is_err());
+        Ok(())
     }
     #[test]
     fn ordinary_refresh_selects_the_requested_row_and_rejects_bad_snapshots() {

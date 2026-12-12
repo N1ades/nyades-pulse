@@ -20,8 +20,7 @@ pub struct HrSnapshot {
 pub struct Feedback {
     pub status: ContactStatus,
     pub observed: Option<(usize, f32, Instant)>,
-    pub cooldown_ms: u16,
-    pub diagnostics: crate::rules::Diagnostics,
+    pub cooldown_ms: u64,
 }
 
 #[derive(Clone, Debug, Default)]

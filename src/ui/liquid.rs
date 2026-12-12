@@ -271,39 +271,6 @@ pub(super) fn rail_paint(p: Paint) -> Paint {
         }
     }
 }
-pub(super) fn list_item(cv: &mut Canvas, p: Paint, item: Rect, on: bool, hover: bool) -> u32 {
-    if !p.solid && cv.origin == 0. {
-        if on {
-            cv.lens(item, false);
-            return rail_paint(p).fg;
-        }
-        if hover {
-            cv.rounded(item, item.h * 0.5, p.fg, 15);
-        }
-        return rail_paint(p).fg;
-    }
-    if cv.origin > 0. && !on && !hover {
-        return p.fg;
-    }
-    let fill = if on {
-        theme::blend(p.panel, p.accent, 0.135)
-    } else if hover {
-        p.raised
-    } else {
-        p.panel
-    };
-    cv.rounded(item, item.h * 0.5, fill, 255);
-    if on {
-        cv.rounded(
-            Rect::new(item.x + 7., item.y + 12., 3., item.h - 24.),
-            1.5,
-            p.accent,
-            255,
-        );
-    }
-    theme::legible(if on { p.accent } else { p.fg }, &[fill])
-}
-
 pub(super) fn glyph(cv: &mut Canvas, page: Page, x: f32, y: f32, color: u32) {
     let mut path = |points: &[(f32, f32)]| {
         let points: Vec<_> = points.iter().map(|(a, b)| (x + a, y + b)).collect();
@@ -354,7 +321,7 @@ pub(super) fn glyph(cv: &mut Canvas, page: Page, x: f32, y: f32, color: u32) {
             path(&[(2., 6.), (2., 3.), (4., 1.)]);
             path(&[(12., 1.), (13., 3.), (13., 4.)]);
         }
-        Page::Rules | Page::Output => {
+        Page::Output => {
             path(&[(2., 4.), (6., 4.), (9., 9.), (13., 14.), (16., 14.)]);
             path(&[(2., 14.), (6., 14.), (12., 4.), (16., 4.)]);
             path(&[(14., 2.), (16., 4.), (14., 6.)]);
@@ -426,7 +393,7 @@ impl UiState {
         match self.page {
             Page::Pulse => 0.,
             Page::Contacts => 1.,
-            Page::Rules | Page::Output => 2.,
+            Page::Output => 2.,
             _ => 3.,
         }
     }
@@ -439,7 +406,7 @@ impl UiState {
         inp: InputState,
     ) {
         let labels = ["Pulse", "Touch", "OSC", "Tools"];
-        let pages = [Page::Pulse, Page::Contacts, Page::Rules, Page::Device];
+        let pages = [Page::Pulse, Page::Contacts, Page::Output, Page::Device];
         let now = inp.now;
         let target = self.nav_target();
         let delta = now.saturating_duration_since(self.lens_at).as_secs_f32();
@@ -502,7 +469,7 @@ impl UiState {
             }
             // Small, truthfully scoped running indicators do not turn an
             // armed alert into a claim that the watch is currently connected.
-            if (i == 1 && self.settings.contact.active) || (i == 2 && self.settings.rules.live) {
+            if i==1 && self.settings.contact.active {
                 cv.dot(item.x + item.w - 10., item.y + item.h / 2., 2.7, p.accent);
             }
             if hover && inp.clicked {

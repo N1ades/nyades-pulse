@@ -47,55 +47,46 @@ mod migration_tests {
 }
 
 #[cfg(test)]
-mod rule_migration {
-    use crate::config::Settings;
-    const ROW:&str="rule=1|z0|both|0.65|b|state|1|250|/avatar/parameters/Test";
+mod dormant_rules {
+    use crate::config::{Settings,OscFlags};
+    const OLD:&str="rules_live=1\nrule_port=9001\nrule=broken\nrule=1|z0|both|0.65|b|state|1|250|/avatar/parameters/Test\n";
     #[test]
-    fn exit_never_overwrites_a_broken_file_without_an_explicit_repair() -> Result<(),String>{
-        let dir=std::env::temp_dir().join(format!("pulse-invalid-{}-{}",std::process::id(),
+    fn archived_lines_survive_touch_osc_and_damaged_ini_is_not_replaced() -> Result<(),String>{
+        let dir=std::env::temp_dir().join(format!("pulse-archive-{}-{}",std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
         std::fs::create_dir(&dir).map_err(|e|e.to_string())?;
-        let original=format!("rules_live=1\nrule=broken\n{ROW}\n");
         let file=dir.join("settings.ini");
-        std::fs::write(&file,&original).map_err(|e|e.to_string())?;
-        let mut cfg=Settings::parse(&original);
-        assert!(cfg.rules.invalid_file&&!cfg.rules.live);
-        assert!(cfg.save_into(&dir).is_err());
-        assert_eq!(std::fs::read_to_string(&file).ok().as_ref(),Some(&original));
-        for broken in [vec![0xff,0xfe,65,0],original.replace("/Test","/External").into_bytes()]{
-            std::fs::write(&file,&broken).map_err(|e|e.to_string())?;
-            assert!(Settings::default().save_into(&dir).is_err());
-            assert!(cfg.repair_in(&dir).is_err());
-            assert_eq!(std::fs::read(&file).ok().as_ref(),Some(&broken));
+        std::fs::write(&file,OLD).map_err(|e|e.to_string())?;
+        let mut cfg=Settings::parse(OLD);
+        cfg.contact.cooldown_ms=0;
+        cfg.osc.port=9123;
+        cfg.save_into(&dir)?;
+        let saved=std::fs::read_to_string(&file).map_err(|e|e.to_string())?;
+        assert!(saved.contains(OLD));
+        let check=Settings::parse(&saved);
+        assert_eq!((check.contact.cooldown_ms,check.osc.port),(0,9123));
+        assert_eq!(cfg.archived_rules,check.archived_rules);
+        for damaged in [vec![0xff,0xfe,65,0],vec![65,0,66]] {
+            std::fs::write(&file,&damaged).map_err(|e|e.to_string())?;
+            assert!(cfg.save_into(&dir).is_err());
+            assert_eq!(std::fs::read(&file).map_err(|e|e.to_string())?,damaged);
         }
-        std::fs::write(&file,&original).map_err(|e|e.to_string())?;
-        let backup=cfg.repair_in(&dir)?;
-        assert_eq!(std::fs::read_to_string(&backup).ok().as_ref(),Some(&original));
-        assert!(!cfg.rules.invalid_file&&!cfg.rules.live);
-        let clean=Settings::parse(&std::fs::read_to_string(&file).map_err(|e|e.to_string())?);
-        assert_eq!(clean.rules,cfg.rules);
-        assert_eq!(clean.rules.rows.len(),1);
-        for f in [file,backup]{std::fs::remove_file(f).map_err(|e|e.to_string())?;}
+        std::fs::remove_file(file).map_err(|e|e.to_string())?;
         std::fs::remove_dir(dir).map_err(|e|e.to_string())
     }
     #[test]
-    fn supported_rules_are_not_discarded_or_applied_by_default() {
-        let cfg=Settings::parse(&format!("osc_port=9234\nrule_port=9312\n{ROW}\n"));
-        let saved=cfg.serialize();
-        assert!(saved.contains(ROW));
-        assert!(saved.contains("rules_live=0\n"));
-        assert!(saved.contains("rule_port=9312\n"));
-        assert!(saved.contains("osc_port=9234\n"));
-    }
-    #[test]
-    fn malformed_fields_are_fail_closed_not_coerced() {
-        for row in [ROW.replace("0.65","NaN"), ROW.replace("z0","exec"), ROW.replace("both","?"),
-            ROW.replace("|b|","|str|"), ROW.replace("/avatar/parameters/Test","/input/Jump"),
-            ROW.replace("state","eval"), ROW.replace("250","0"), ROW.replace("0.65","2.0")] {
-            let cfg=Settings::parse(&format!("rules_live=1\n{row}\n"));
-            let saved=cfg.serialize();
-            assert!(saved.contains("rules_live=0\n"),"{row}");
-            assert!(!saved.contains("rule=1|"));
+    fn new_packs_do_not_flip_prior_choices() {
+        for mask in 0..64 {
+            let input=format!("osc_flags={mask}\n{OLD}");
+            let cfg=Settings::parse(&input);
+            assert_eq!(cfg.osc.flags.0,mask);
+            let restored=Settings::parse(&cfg.serialize());
+            assert_eq!(restored.osc.flags.0,mask);
+            assert_eq!(restored.archived_rules,cfg.archived_rules);
+        }
+        let flags=Settings::default().osc.flags;
+        for flag in [OscFlags::VRCOSC,OscFlags::NYADES,OscFlags::CLASSIC,OscFlags::DIGITS,OscFlags::CHATBOX] {
+            assert!(flags.has(flag));
         }
     }
 }
@@ -296,7 +287,7 @@ impl OscFlags {
     pub const DIGITS: u16 = 1 << 4;
     pub const CHATBOX: u16 = 1 << 5;
 
-    pub const DEFAULT: Self = Self(Self::OSCQUERY | Self::VRCOSC | Self::NYADES | Self::CLASSIC);
+    pub const DEFAULT: Self = Self(Self::OSCQUERY | Self::VRCOSC | Self::NYADES | Self::CLASSIC | Self::DIGITS | Self::CHATBOX);
 
     pub fn has(self, bit: u16) -> bool {
         (self.0 & bit) != 0
@@ -412,7 +403,8 @@ impl Default for WatchSettings {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
-    pub rules: crate::rules::RuleBook,
+    /// Passive INI preservation only. No rule parser or execution engine is linked.
+    pub(crate) archived_rules: Vec<String>,
     pub contact: crate::contact::ContactSettings,
     pub theme: Theme,
     pub osc: OscSettings,
@@ -446,9 +438,6 @@ impl Settings {
 
     #[cfg(feature="study")]
     pub fn save(&self)->Result<(),String>{
-        if self.rules.invalid_file{return Err("Check invalid rules first.".into());}
-        let parsed=Self::parse(&self.serialize());
-        if parsed.rules.invalid_file{return Err("Rule validation failed.".into());}
         Ok(())
     }
     #[cfg(not(feature="study"))]
@@ -458,15 +447,18 @@ impl Settings {
     }
 
     fn save_into(&self,dir:&std::path::Path) -> Result<(), String> {
-        if self.rules.invalid_file {return Err("Unreadable OSC rules. Use OSC rules → Back up & repair first.".into());}
-        // Never overwrite an unreadable or damaged file, including damage
-        // introduced by an external editor while the tray app was running.
+        // Keep even unknown legacy rows exactly as found; they're inert. Do not
+        // discard changes made by an external editor, or touch damaged files.
         match fs::read_to_string(dir.join("settings.ini")) {
-            Ok(raw) if Self::parse(&raw).rules.invalid_file=>return Err("Settings file changed. Reopen Pulse to review it.".into()),
-            Err(e) if e.kind()!=std::io::ErrorKind::NotFound=>return Err(format!("Original settings not readable: {e}")),
-            _=>{}
+            Ok(raw) if raw.contains('\0')=>Err("Existing settings need review.".into()),
+            Ok(raw)=>{
+                let mut next=self.clone();
+                next.archived_rules=Self::parse(&raw).archived_rules;
+                next.write_ini(dir)
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>self.write_ini(dir),
+            Err(e)=>Err(format!("Original settings not readable: {e}")),
         }
-        self.write_ini(dir)
     }
 
     fn write_ini(&self,dir:&std::path::Path)->Result<(),String>{
@@ -475,35 +467,6 @@ impl Settings {
         let tmp = dir.join("settings.ini.tmp");
         fs::write(&tmp, self.serialize()).map_err(|e| e.to_string())?;
         fs::rename(&tmp, &path).map_err(|e| e.to_string())
-    }
-
-    pub fn repair_rules(&mut self)->Result<(),String>{
-        #[cfg(not(feature="study"))]
-        let _guard=WRITE_LOCK.lock().map_err(|_|"Settings locked.")?;
-        self.repair_in(&data_dir()?).map(|_|())
-    }
-
-    fn repair_in(&mut self,dir:&std::path::Path)->Result<PathBuf,String>{
-        use std::io::Write;
-        if !self.rules.invalid_file {return Err("No repair needed.".to_owned());}
-        let data=fs::read(dir.join("settings.ini")).map_err(|e|e.to_string())?;
-        let mut clean=Self::parse(std::str::from_utf8(&data).map_err(|e|e.to_string())?);
-        if clean.rules!=self.rules {
-            return Err("Settings have changed. Reopen Pulse to review the current file.".to_owned());
-        }
-        let epoch=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let copy=dir.join(format!("settings.before-repair-{epoch}.ini"));
-        let mut file=fs::File::create_new(&copy).map_err(|e|e.to_string())?;
-        file.write_all(&data).and_then(|_|file.sync_all()).map_err(|e|e.to_string())?;
-        drop(file);
-        clean.rules.live=false;
-        clean.rules.invalid_file=false;
-        if fs::read(dir.join("settings.ini")).map_err(|e|e.to_string())?!=data {
-            return Err("File changed during repair. Original and backup preserved.".into());
-        }
-        clean.write_ini(dir)?;
-        *self=clean;
-        Ok(copy)
     }
 
     pub fn serialize(&self) -> String {
@@ -558,7 +521,7 @@ impl Settings {
         let _=writeln!(s,"background_blur={}",self.theme.background_blur);
         let _=writeln!(s,"hue_shift={}\nreduce_motion={}\nreduce_transparency={}",self.theme.hue_shift,
             u8::from(self.theme.reduce_motion),u8::from(self.theme.reduce_transparency));
-        self.rules.write(&mut s);
+        for row in &self.archived_rules {let _ = writeln!(s,"{row}");}
         let c = &self.contact;
         let _ = writeln!(s, "contact_active={}\ncontact_port={}\ncontact_cooldown_ms={}\ncontact_threshold_pct={}",
             u8::from(c.active), c.port, c.cooldown_ms, c.threshold_pct);
@@ -571,6 +534,10 @@ impl Settings {
 
     pub fn parse(raw: &str) -> Self {
         let mut cfg = Self::default();
+        // A pre-list installation without an explicit mask never opted into Chatbox.
+        if !raw.trim().is_empty() {
+            cfg.osc.flags.0 &= !(OscFlags::DIGITS | OscFlags::CHATBOX);
+        }
         // Legacy flags may express an existing choice. A dedicated key takes priority;
         // a malformed or conflicting duplicate must never silently turn forwarding on.
         let mut mirror: Option<bool> = None;
@@ -583,7 +550,9 @@ impl Settings {
                     cfg.theme = crate::theme::Theme::legacy();
                     existing_appearance = true;
                 }
-                if kt == "watch_live_hr" {
+                if matches!(kt,"rules_live"|"rule_port"|"rule") {
+                    cfg.archived_rules.push(line.to_owned());
+                } else if kt == "watch_live_hr" {
                     // Older files have no key and keep automatic streaming. Fail closed
                     // on malformed values or two conflicting choices in the same file.
                     cfg.watch.live_hr &= vt == "1";
@@ -601,7 +570,6 @@ impl Settings {
                 if let Some(zone) = cfg.contact.zones.get_mut(i) { zone.enabled = false; }
             }
         }
-        if cfg.rules.invalid_file { cfg.rules.live=false; }
         if let Some(enabled) = mirror {
             if enabled { cfg.watch.flags.0 |= WatchFlags::WIN_NOTIFS; }
             else { cfg.watch.flags.0 &= !WatchFlags::WIN_NOTIFS; }
@@ -617,12 +585,11 @@ impl Settings {
             return;
         }
         match k {
-            "rules_live"|"rule_port"|"rule" => self.rules.parse_line(k,v),
             "contact_active" => self.contact.active = v == "1",
             "contact_port" => if let Ok(port) = v.parse::<u16>() && port > 0 { self.contact.port = port; },
-            "contact_cooldown_ms" => if let Ok(ms) = v.parse::<u16>() { self.contact.cooldown_ms = ms.clamp(1000, 15_000); },
-            "contact_threshold_pct" => if let Ok(n) = v.parse::<u8>() { self.contact.threshold_pct = n.clamp(25, 90); },
-            "contact_hold_ms" => if let Ok(ms) = v.parse::<u16>() { self.contact.hold_ms = ms.min(2000); },
+            "contact_cooldown_ms" => if let Ok(ms) = v.parse::<u64>() { self.contact.cooldown_ms = ms; },
+            "contact_threshold_pct" => if let Ok(n @ 0..=100) = v.parse::<u8>() { self.contact.threshold_pct = n; },
+            "contact_hold_ms" => if let Ok(ms) = v.parse::<u64>() { self.contact.hold_ms = ms; },
             "contact_trigger" => if let Some(edge) = crate::contact::Trigger::parse(v) { self.contact.trigger = edge; },
             "contact_zone" => {
                 if let Some((index, tail)) = v.split_once('|')
@@ -669,23 +636,25 @@ impl Settings {
             "osc_flags" => if let Ok(f) = v.parse::<u16>() { self.osc.flags = OscFlags(f); },
             "bpm_min" => if let Ok(n) = v.parse::<u16>() { self.osc.bpm_min = n.clamp(BPM_SCALE_MIN, BPM_SCALE_MAX - 10); },
             "bpm_max" => if let Ok(n) = v.parse::<u16>() { self.osc.bpm_max = n.clamp(BPM_SCALE_MIN + 10, BPM_SCALE_MAX); },
-            "norm_max" => if let Ok(n) = v.parse::<u16>() { self.osc.norm_max = n.clamp(120, 260); },
-            "smooth" | "smoothing" => if let Ok(n) = v.parse::<u8>() { self.osc.smooth_pct = n.min(85); },
+            "norm_max" => if let Ok(n @ 1..) = v.parse::<u16>() { self.osc.norm_max = n; },
+            "smooth" | "smoothing" => if let Ok(n @ 0..=99) = v.parse::<u8>() { self.osc.smooth_pct = n; },
             "cal_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { self.osc.cal_scale = f.clamp(0.1, 10.0); },
             "cal_offset" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { self.osc.cal_offset = f.clamp(-100.0, 100.0); },
             "chatbox_tpl" if !v.is_empty() => v.clone_into(&mut self.osc.chatbox_tpl),
             "chatbox_ms" => if let Ok(ms) = v.parse::<u16>() { self.osc.chatbox_interval_ms = ms.clamp(1500, 10_000); },
             "route" => {
-                let parts: Vec<&str> = v.split('|').collect();
-                if let (Some(&addr), Some(&src), Some(&ty), Some(&en)) =
-                    (parts.first(), parts.get(1), parts.get(2), parts.get(3))
+                let parts: Vec<&str> = v.splitn(5, '|').collect();
+                if let [addr, src, ty, en] = parts.as_slice()
                     && !addr.trim().is_empty()
+                    && MetricSource::ALL.iter().any(|s| s.key() == *src)
+                    && matches!(*ty, "f"|"i"|"b"|"Float"|"Int"|"Bool")
+                    && matches!(*en, "0"|"1")
                 {
                     self.osc.custom_routes.push(CustomRoute {
                         address: addr.trim().to_owned(),
                         source: MetricSource::from_key(src),
                         param_type: OscParamType::from_key(ty),
-                        enabled: en != "0",
+                        enabled: *en == "1",
                     });
                 }
             }

@@ -89,6 +89,7 @@ fn watch_mark(cv: &mut Canvas, p: Paint, x: f32, y: f32) {
 impl UiState {
     pub(super) fn go(&mut self, page: Page) {
         self.page = page;
+        self.custom_picker = None;
         self.rail_folded=shell::expand(page,self.rail_folded);
         self.overlay = Overlay::None;
         self.confirm = None;
@@ -123,8 +124,6 @@ impl UiState {
         }
         if self.page == Page::Contacts {
             cv.controls[4..].sort_by_key(|r| *r != touch::SIM && *r != touch::TEST);
-        } else if self.page == Page::Rules {
-            cv.controls[4..].sort_by_key(|r| if r.y > 520. && r.x >= 300. { 0 } else { 1 });
         }
     }
 
@@ -210,8 +209,7 @@ impl UiState {
         snap: &AppSnapshot,
     ) {
         let (label, next) = match self.page {
-            Page::Rules => ("VRChat output & chatbox", Some(Page::Output)),
-            Page::Output => ("Back to OSC rules", Some(Page::Rules)),
+            Page::Output => ("VRChat output", None),
             Page::Device => ("Watch connection", None),
             Page::Alerts => ("Alerts & notifications", None),
             Page::Health => ("Health & alarms", None),
@@ -227,7 +225,7 @@ impl UiState {
             0x171719
         };
         if let Some(page) = next {
-            if !self.expanded && matches!(self.page,Page::Contacts|Page::Rules){
+            if !self.expanded && self.page==Page::Contacts{
                 let link=if self.page==Page::Contacts{Rect::new(649.,77.,171.,32.)}else{Rect::new(529.,77.,227.,32.)};
                 if text_action(cv,p,link,label,inp){
                     self.commit_edit();
@@ -538,52 +536,10 @@ impl UiState {
         snap: &AppSnapshot,
         inp: InputState,
     ) -> UiAction {
-        cv.rounded(w, 24., p.panel, 255);
-        cv.text(
-            Font::Semibold,
-            27.,
-            w.x + 20.,
-            w.y + 22.,
-            p.fg,
-            if self.expanded {
-                "Heart rate channels"
-            } else {
-                "VRChat output & chatbox"
-            },
-        );
-        cv.text(
-            Font::Regular,
-            15.,
-            w.x + 20.,
-            w.y + 66.,
-            p.muted,
-            if cfg!(feature = "study") {
-                "Preview the built-in formats. This simulation sends no UDP data."
-            } else {
-                "These channels run separately from your custom OSC rules."
-            },
-        );
-        cv.fill(Rect::new(w.x + 20., w.y + 112., w.w - 40., 1.), p.line, 255);
-        let act = self.draw_pulse_osc(cv, p, Rect::new(w.x, w.y + 126., w.w, 193.), snap, inp);
-        cv.fill(Rect::new(w.x + 20., w.y + 346., w.w - 40., 1.), p.line, 255);
-        cv.text(Font::Semibold, 18., w.x + 20., w.y + 376., p.fg, "Routing");
-        cv.text(
-            Font::Regular,
-            15.,
-            w.x + 20.,
-            w.y + 414.,
-            p.muted,
-            "Auto checks the active avatar for matching parameters. All sends every selected pack.",
-        );
-        cv.text(
-            Font::Regular,
-            15.,
-            w.x + 20.,
-            w.y + 444.,
-            p.muted,
-            "Use OSC rules to map a single signal to a specific address.",
-        );
-        act
+        let top=if self.expanded{76.}else{w.y};
+        let act=self.draw_pulse_osc(cv,p,Rect::new(34.,top,916.,160.),snap,inp);
+        let list=self.custom_output(cv,p,Rect::new(34.,top+173.,916.,410.),inp);
+        if matches!(act,UiAction::None){list}else{act}
     }
 
     pub(super) fn device(

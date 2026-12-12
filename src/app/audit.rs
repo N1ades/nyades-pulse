@@ -161,7 +161,6 @@ pub(super) fn run() -> Result<(), String> {
     let pages = [
         (Page::Pulse, "pulse"),
         (Page::Contacts, "touch"),
-        (Page::Rules, "rules"),
         (Page::Output, "output"),
         (Page::Device, "device"),
         (Page::Alerts, "alerts"),
@@ -173,7 +172,6 @@ pub(super) fn run() -> Result<(), String> {
     for (page, name) in [
         (Page::Pulse, "pulse"),
         (Page::Contacts, "touch"),
-        (Page::Rules, "rules"),
     ] {
         for id in 0..=1 {
             ui.page = page;

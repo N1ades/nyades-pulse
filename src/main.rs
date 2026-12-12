@@ -13,7 +13,6 @@ mod contact;
 mod crypto;
 mod osc;
 mod proto;
-mod rules;
 #[cfg_attr(feature="study",path="study_runtime.rs")]
 mod runtime;
 mod studio;

@@ -1,12 +1,14 @@
 //! Watch D3 Custom Screen Constructor ("Screen Studio"):
 //! 408×480 procedural + photo/video + HUD frame + alpha PNG sticker + Cyrillic/Latin text compositor,
-//! pure-Rust PNG overlay encoder for ffmpeg video compositing, and local preset library.
+//! pure-Rust PNG overlay encoder for ffmpeg video compositing, and one local working copy.
 
 use crate::canvas::{blend_bgra_over, draw_text_onto_bgra};
+#[cfg(not(feature = "study"))]
 use crate::config;
 use crate::proto::{GalleryWidget, WatchFaceLayout};
 use crate::win::{self, CropSpec};
 use std::fmt::Write as _;
+#[cfg(not(feature = "study"))]
 use std::fs;
 use std::path::Path;
 
@@ -15,6 +17,10 @@ pub mod preview;
 pub mod layout_auto;
 pub mod thumbs;
 pub use backings::{BackStyle, Backdrop, clock_box, CORNERS};
+
+// Existing photo crop, FFmpeg and preview limits, not firmware capabilities.
+pub(crate) const MAX_CROP_ZOOM: f32 = 4.;
+pub(crate) const VIDEO_CAPS: std::ops::RangeInclusive<u8> = 2..=10;
 
 pub const COLOR_SWATCHES: [u32; 12] = [
     0xFF_FFFF, // Pure White
@@ -120,11 +126,11 @@ impl BgKind {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameKind {
-    #[default]
     Brackets,
     None,
     Hairline,
     Reticle,
+    #[default]
     Scrim,
     SplitCard,
 }
@@ -168,7 +174,8 @@ impl FrameKind {
             "reticle" => Self::Reticle,
             "scrim" => Self::Scrim,
             "split" => Self::SplitCard,
-            _ => Self::Brackets,
+            "brackets" => Self::Brackets,
+            _ => Self::default(),
         }
     }
 }
@@ -177,9 +184,9 @@ impl FrameKind {
 pub struct TextLayer {
     pub text: String,
     pub brand_font: bool,
-    pub size: u16,  // 14..=48 px on 408×480 watch canvas
-    pub x_pct: i8,  // -80..=80
-    pub y_pct: i8,  // -80..=80
+    pub size: u16,  // 12..=56 px on 408×480 watch canvas
+    pub x_pct: i8,  // -100..=100; center to edge
+    pub y_pct: i8,  // -100..=100; center to edge
     pub color: u32, // 0xRRGGBB
     pub shadow: bool,
 }
@@ -187,7 +194,7 @@ pub struct TextLayer {
 impl Default for TextLayer {
     fn default() -> Self {
         Self {
-            text: "NYADES".into(),
+            text: String::new(),
             brand_font: true,
             size: 24,
             x_pct: 0,
@@ -201,9 +208,15 @@ impl Default for TextLayer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StickerLayer {
     pub path: String,
-    pub scale_pct: u8, // 15..=100
-    pub x_pct: i8,     // -80..=80
-    pub y_pct: i8,     // -80..=80
+    pub scale_pct: u8, // 0..=100; zero hides the sticker but keeps its source
+    pub x_pct: i8,     // -100..=100; center to edge
+    pub y_pct: i8,     // -100..=100; center to edge
+}
+
+impl StickerLayer {
+    pub fn visible(&self) -> bool {
+        self.scale_pct != 0 && !self.path.is_empty()
+    }
 }
 
 impl Default for StickerLayer {
@@ -220,7 +233,7 @@ pub struct ScreenDesign {
     pub bg_path: String,
     pub bg_color_a: u32,
     pub bg_color_b: u32,
-    pub bg_dim: u8, // 0..=85%
+    pub bg_dim: u8, // 0..=100%
     pub crop: CropSpec,
     pub clip_secs: u8, // output cap, not padding
     pub speed_pct: u16,
@@ -235,12 +248,12 @@ pub struct ScreenDesign {
 
 impl Default for ScreenDesign {
     fn default() -> Self {
-        builtin_presets().into_iter().next().unwrap_or_else(|| Self {
-            name: "Nyades Studio".into(),
+        Self {
+            name: "Screen".into(),
             mode: ScreenMode::Photo,
             bg_kind: BgKind::StudioGrid,
             bg_path: String::new(),
-            bg_color_a: 0x0A_0D14,
+            bg_color_a: 0x08_0B12,
             bg_color_b: 0x6C_B8FF,
             bg_dim: 0,
             crop: CropSpec::default(),
@@ -248,12 +261,12 @@ impl Default for ScreenDesign {
             speed_pct: 100,
             clock_back: Backdrop::default(),
             widgets_back: Backdrop::default(),
-            frame_kind: FrameKind::Brackets,
+            frame_kind: FrameKind::default(),
             frame_color: 0x6C_B8FF,
-            layout: WatchFaceLayout::default(),
+            layout: WatchFaceLayout { size: 2, ..Default::default() },
             text: TextLayer::default(),
             sticker: StickerLayer::default(),
-        })
+        }
     }
 }
 
@@ -264,7 +277,7 @@ impl ScreenDesign {
             || (self.widgets_back.active() && self.layout.widgets.iter().any(|w|*w!=GalleryWidget::None))
             || self.frame_kind != FrameKind::None
             || !self.text.text.trim().is_empty()
-            || !self.sticker.path.is_empty()
+            || self.sticker.visible()
     }
 
     pub fn clock_rgb(&self) -> u32 {
@@ -278,7 +291,8 @@ impl ScreenDesign {
     }
 }
 
-/// Curated starter Watch D3 screen templates — immediately pushable with zero setup.
+/// Frozen input for the native export regression test. Never load these into the app.
+#[cfg(test)]
 #[allow(clippy::too_many_lines)]
 pub fn builtin_presets() -> Vec<ScreenDesign> {
     vec![
@@ -425,91 +439,94 @@ pub fn builtin_presets() -> Vec<ScreenDesign> {
     ]
 }
 
-// ---------------------------------------------------------------------------
-// Local Preset Persistence (%LOCALAPPDATA%\NyadesPulse\screens.txt)
-// ---------------------------------------------------------------------------
-
+// A working copy contains one design. Do not read the previous preset library.
 fn esc(s: &str) -> String {
-    s.replace(['\r', '\n', '|'], " ")
+    s.replace(['\r', '\n'], " ")
 }
 
+fn write_fields(out: &mut String, d: &ScreenDesign, coordinate: impl Fn(f32) -> String) {
+    let l = d.layout.normalized();
+    let _ = writeln!(
+        out,
+        "name={}\nmode={}\nbg_kind={}\nbg_path={}\nbg_a={:06X}\nbg_b={:06X}\nbg_dim={}\nzoom={}\npan_x={}\npan_y={}\nclip={}\nframe={}\nframe_col={:06X}\nstyle={}\nfont={}\nsize={}\npos={}\nclock_col={}\nwrist={}\nwidgets={},{},{},{}\ntext={}\ntext_brand={}\ntext_size={}\ntext_xy={},{}\ntext_col={:06X}\ntext_sh={}\nsticker={}\nsticker_sc={}\nsticker_xy={},{}\n",
+        esc(&d.name),
+        d.mode.key(),
+        d.bg_kind.key(),
+        esc(&d.bg_path),
+        d.bg_color_a & 0xFF_FFFF,
+        d.bg_color_b & 0xFF_FFFF,
+        d.bg_dim,
+        coordinate(d.crop.zoom),
+        coordinate(d.crop.pan_x),
+        coordinate(d.crop.pan_y),
+        d.clip_secs,
+        d.frame_kind.key(),
+        d.frame_color & 0xFF_FFFF,
+        l.style,
+        l.font,
+        l.size,
+        l.pos,
+        esc(&l.color),
+        u8::from(l.wrist_switch),
+        l.widgets[0].key(),
+        l.widgets[1].key(),
+        l.widgets[2].key(),
+        l.widgets[3].key(),
+        esc(&d.text.text),
+        u8::from(d.text.brand_font),
+        d.text.size,
+        d.text.x_pct,
+        d.text.y_pct,
+        d.text.color & 0xFF_FFFF,
+        u8::from(d.text.shadow),
+        esc(&d.sticker.path),
+        d.sticker.scale_pct,
+        d.sticker.x_pct,
+        d.sticker.y_pct,
+    );
+    if d.speed_pct!=100 { let _=writeln!(out, "speed={}",d.speed_pct); }
+    for (key,value) in [("clock_back",d.clock_back),("widgets_back",d.widgets_back)] {
+        if value!=Backdrop::default() { let _=writeln!(out,"{key}={}",value.encode()); }
+    }
+}
+
+// The native compositor's regression fixture compares the previous export byte for byte.
+#[cfg(test)]
 pub fn serialize_presets(list: &[ScreenDesign]) -> String {
     let mut out = String::new();
     for d in list {
-        let l = d.layout.normalized();
-        let _ = writeln!(
-            out,
-            "[screen]\nname={}\nmode={}\nbg_kind={}\nbg_path={}\nbg_a={:06X}\nbg_b={:06X}\nbg_dim={}\nzoom={:.3}\npan_x={:.3}\npan_y={:.3}\nclip={}\nframe={}\nframe_col={:06X}\nstyle={}\nfont={}\nsize={}\npos={}\nclock_col={}\nwrist={}\nwidgets={},{},{},{}\ntext={}\ntext_brand={}\ntext_size={}\ntext_xy={},{}\ntext_col={:06X}\ntext_sh={}\nsticker={}\nsticker_sc={}\nsticker_xy={},{}\n",
-            esc(&d.name),
-            d.mode.key(),
-            d.bg_kind.key(),
-            esc(&d.bg_path),
-            d.bg_color_a & 0xFF_FFFF,
-            d.bg_color_b & 0xFF_FFFF,
-            d.bg_dim,
-            d.crop.zoom,
-            d.crop.pan_x,
-            d.crop.pan_y,
-            d.clip_secs,
-            d.frame_kind.key(),
-            d.frame_color & 0xFF_FFFF,
-            l.style,
-            l.font,
-            l.size,
-            l.pos,
-            esc(&l.color),
-            u8::from(l.wrist_switch),
-            l.widgets[0].key(),
-            l.widgets[1].key(),
-            l.widgets[2].key(),
-            l.widgets[3].key(),
-            esc(&d.text.text),
-            u8::from(d.text.brand_font),
-            d.text.size,
-            d.text.x_pct,
-            d.text.y_pct,
-            d.text.color & 0xFF_FFFF,
-            u8::from(d.text.shadow),
-            esc(&d.sticker.path),
-            d.sticker.scale_pct,
-            d.sticker.x_pct,
-            d.sticker.y_pct,
-        );
-        if d.speed_pct!=100 { let _=writeln!(out, "speed={}",d.speed_pct); }
-        for (key,value) in [("clock_back",d.clock_back),("widgets_back",d.widgets_back)] {
-            if value!=Backdrop::default() { let _=writeln!(out,"{key}={}",value.encode()); }
-        }
+        out.push_str("[screen]\n");
+        write_fields(&mut out, d, |v| format!("{v:.3}"));
     }
     out
 }
 
+pub(crate) fn serialize_draft(d: &ScreenDesign) -> String {
+    let mut out = String::from("[screen-draft-v1]\n");
+    write_fields(&mut out, d, |v| v.to_string());
+    out.push_str("end=1\n");
+    out
+}
+
 #[allow(clippy::cognitive_complexity)]
-pub fn parse_presets(raw: &str) -> Vec<ScreenDesign> {
-    let mut out = Vec::new();
-    let mut cur: Option<ScreenDesign> = None;
-    for line in raw.lines() {
-        let t = line.trim();
-        if t == "[screen]" {
-            if let Some(d) = cur.take() {
-                out.push(d);
-            }
-            cur = Some(ScreenDesign::default());
-            continue;
-        }
-        let Some(d) = cur.as_mut() else { continue };
-        let Some((k, v)) = t.split_once('=') else { continue };
+pub(crate) fn parse_draft(raw: &str) -> Option<ScreenDesign> {
+    let body = raw.strip_prefix("[screen-draft-v1]\n")?.strip_suffix("end=1\n")?;
+    let mut d = ScreenDesign::default();
+    for t in body.lines().filter(|line| !line.is_empty()) {
+        let (k, v) = t.split_once('=')?;
         match k {
+            "end" => return None,
             "name" if !v.is_empty() => v.clone_into(&mut d.name),
             "mode" => d.mode = ScreenMode::parse(v),
             "bg_kind" => d.bg_kind = BgKind::parse(v),
             "bg_path" => v.clone_into(&mut d.bg_path),
             "bg_a" => { if let Ok(c) = u32::from_str_radix(v, 16) { d.bg_color_a = c & 0xFF_FFFF; } }
             "bg_b" => { if let Ok(c) = u32::from_str_radix(v, 16) { d.bg_color_b = c & 0xFF_FFFF; } }
-            "bg_dim" => { if let Ok(n) = v.parse::<u8>() { d.bg_dim = n.min(85); } }
-            "zoom" => { if let Ok(z) = v.parse::<f32>() { d.crop.zoom = z.clamp(1.0, 3.0); } }
-            "pan_x" => { if let Ok(x) = v.parse::<f32>() { d.crop.pan_x = x.clamp(-1.0, 1.0); } }
-            "pan_y" => { if let Ok(y) = v.parse::<f32>() { d.crop.pan_y = y.clamp(-1.0, 1.0); } }
-            "clip" => { if let Ok(c) = v.parse::<u8>() { d.clip_secs = c.clamp(2, 10); } }
+            "bg_dim" => { if let Ok(n) = v.parse::<u8>() { d.bg_dim = n.min(100); } }
+            "zoom" => { if let Ok(z) = v.parse::<f32>() && z.is_finite() { d.crop.zoom = z.clamp(1.0, MAX_CROP_ZOOM); } }
+            "pan_x" => { if let Ok(x) = v.parse::<f32>() && x.is_finite() { d.crop.pan_x = x.clamp(-1.0, 1.0); } }
+            "pan_y" => { if let Ok(y) = v.parse::<f32>() && y.is_finite() { d.crop.pan_y = y.clamp(-1.0, 1.0); } }
+            "clip" => { if let Ok(c) = v.parse::<u8>() { d.clip_secs = c.clamp(*VIDEO_CAPS.start(), *VIDEO_CAPS.end()); } }
             "speed" => d.speed_pct=v.parse::<u16>().unwrap_or(100).clamp(25,300),
             "clock_back" => d.clock_back=Backdrop::parse(v).unwrap_or_default(),
             "widgets_back" => d.widgets_back=Backdrop::parse(v).unwrap_or_default(),
@@ -534,63 +551,68 @@ pub fn parse_presets(raw: &str) -> Vec<ScreenDesign> {
             "text_size" => { if let Ok(n) = v.parse::<u16>() { d.text.size = n.clamp(12, 56); } }
             "text_xy" => {
                 if let Some((xs, ys)) = v.split_once(',') {
-                    if let Ok(x) = xs.parse::<i8>() { d.text.x_pct = x.clamp(-85, 85); }
-                    if let Ok(y) = ys.parse::<i8>() { d.text.y_pct = y.clamp(-85, 85); }
+                    if let Ok(x) = xs.parse::<i8>() { d.text.x_pct = x.clamp(-100, 100); }
+                    if let Ok(y) = ys.parse::<i8>() { d.text.y_pct = y.clamp(-100, 100); }
                 }
             }
             "text_col" => { if let Ok(c) = u32::from_str_radix(v, 16) { d.text.color = c & 0xFF_FFFF; } }
             "text_sh" => d.text.shadow = v == "1",
             "sticker" => v.clone_into(&mut d.sticker.path),
-            "sticker_sc" => { if let Ok(n) = v.parse::<u8>() { d.sticker.scale_pct = n.clamp(15, 100); } }
+            "sticker_sc" => { if let Ok(n) = v.parse::<u8>() { d.sticker.scale_pct = n.min(100); } }
             "sticker_xy" => {
                 if let Some((xs, ys)) = v.split_once(',') {
-                    if let Ok(x) = xs.parse::<i8>() { d.sticker.x_pct = x.clamp(-85, 85); }
-                    if let Ok(y) = ys.parse::<i8>() { d.sticker.y_pct = y.clamp(-85, 85); }
+                    if let Ok(x) = xs.parse::<i8>() { d.sticker.x_pct = x.clamp(-100, 100); }
+                    if let Ok(y) = ys.parse::<i8>() { d.sticker.y_pct = y.clamp(-100, 100); }
                 }
             }
             _ => {}
         }
     }
-    if let Some(d) = cur {
-        out.push(d);
-    }
-    for d in &mut out {
-        d.layout = d.layout.normalized();
-    }
-    out
+    d.layout = d.layout.normalized();
+    Some(d)
 }
 
-#[cfg(feature="study")]
-static STUDY_PRESETS:std::sync::Mutex<Option<String>>=std::sync::Mutex::new(None);
-#[cfg(feature="study")]
-pub fn load_presets()->Vec<ScreenDesign>{
-     STUDY_PRESETS.lock().ok().and_then(|v|v.as_deref().map(parse_presets)).unwrap_or_else(builtin_presets)
-}
-#[cfg(not(feature="study"))]
-pub fn load_presets() -> Vec<ScreenDesign> {
-    if let Ok(dir) = config::data_dir()
-        && let Ok(raw) = fs::read_to_string(dir.join("screens.txt"))
-    {
-        let parsed = parse_presets(&raw);
-        if !parsed.is_empty() {
-            return parsed;
-        }
-    }
-    builtin_presets()
+#[cfg(feature = "study")]
+static STUDY_DRAFT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "study")]
+pub fn load_draft() -> ScreenDesign {
+    STUDY_DRAFT.lock().ok()
+        .and_then(|v| v.as_deref().and_then(parse_draft))
+        .unwrap_or_default()
 }
 
-#[cfg(feature="study")]
-pub fn save_presets(list:&[ScreenDesign])->Result<(),String>{
-    *STUDY_PRESETS.lock().map_err(|_|"Study presets unavailable")?=Some(serialize_presets(list)); Ok(())
+#[cfg(feature = "study")]
+pub fn save_draft(d: &ScreenDesign) -> Result<(), String> {
+    *STUDY_DRAFT.lock().map_err(|_| "Study draft unavailable")? = Some(serialize_draft(d));
+    Ok(())
 }
-#[cfg(not(feature="study"))]
-pub fn save_presets(list: &[ScreenDesign]) -> Result<(), String> {
+
+#[cfg(not(feature = "study"))]
+const DRAFT_FILE: &str = "screen-draft.ini";
+
+#[cfg(not(feature = "study"))]
+pub fn load_draft() -> ScreenDesign {
+    config::data_dir().ok()
+        .and_then(|dir| fs::read_to_string(dir.join(DRAFT_FILE)).ok())
+        .and_then(|raw| parse_draft(&raw))
+        .unwrap_or_default()
+}
+
+#[cfg(not(feature = "study"))]
+pub fn save_draft(d: &ScreenDesign) -> Result<(), String> {
+    use std::io::Write;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().map_err(|_| "Studio draft locked")?;
     let dir = config::data_dir()?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join("screens.txt");
-    let tmp = dir.join("screens.txt.tmp");
-    fs::write(&tmp, serialize_presets(list)).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    let tmp = dir.join("screen-draft.ini.tmp");
+    let mut file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    file.write_all(serialize_draft(d).as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| e.to_string())?;
+    drop(file);
+    fs::rename(tmp, dir.join(DRAFT_FILE)).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -730,7 +752,7 @@ pub fn render_overlay_bgra(
 
     // 1. Uniform background dim layer (for crisp clock contrast)
     if design.bg_dim > 0 {
-        let alpha = ((u16::from(design.bg_dim.min(85)) * 255) / 100) as u8;
+        let alpha = ((u16::from(design.bg_dim.min(100)) * 255) / 100) as u8;
         fill_rect_bgra(&mut ov, sz, [0, 0, width as i32, height as i32], 0x00_0000, alpha);
     }
 
@@ -784,12 +806,12 @@ pub fn render_overlay_bgra(
     }
 
     // 3. Optional PNG Sticker / Logo Layer (alpha-blended)
-    if !design.sticker.path.is_empty()
+    if design.sticker.visible()
         && let Some((sw, sh, sbytes)) = sticker_src
         && sw > 0
         && sh > 0
     {
-        let frac = f32::from(design.sticker.scale_pct.clamp(15, 100)) / 100.0;
+        let frac = f32::from(design.sticker.scale_pct.min(100)) / 100.0;
         let max_dim = (width as f32) * frac;
         let aspect = (sw as f32) / (sh as f32);
         let (dw, dh) = if aspect >= 1.0 {
@@ -797,6 +819,8 @@ pub fn render_overlay_bgra(
         } else {
             ((max_dim * aspect).round() as i32, max_dim.round() as i32)
         };
+        // A nonzero percentage can round down to zero on a small canvas or a narrow sticker.
+        let (dw, dh) = (dw.max(1), dh.max(1));
         let cx = (width as f32) * (0.5 + f32::from(design.sticker.x_pct) / 200.0);
         let cy = (height as f32) * (0.5 + f32::from(design.sticker.y_pct) / 200.0);
         let ox = (cx - dw as f32 * 0.5).round() as i32;
@@ -864,7 +888,7 @@ pub fn render_watch_photo_408x480(d: &ScreenDesign, w: u16, h: u16) -> Result<Ve
     } else {
         None
     };
-    let sticker = if d.sticker.path.is_empty() {
+    let sticker = if !d.sticker.visible() {
         None
     } else {
         win::load_image_bgra_source(Path::new(&d.sticker.path)).ok()
@@ -883,7 +907,7 @@ pub fn render_video_overlay_png(d: &ScreenDesign, w: u16, h: u16) -> Option<Vec<
     if !d.has_overlay() {
         return None;
     }
-    let sticker = if d.sticker.path.is_empty() {
+    let sticker = if !d.sticker.visible() {
         None
     } else {
         win::load_image_bgra_source(Path::new(&d.sticker.path)).ok()
@@ -949,30 +973,98 @@ pub fn encode_png_bgra(w: u32, h: u32, bgra: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod local_backdrop_tests {
     use super::*;
+
+    fn blank_design() -> ScreenDesign {
+        ScreenDesign {
+            bg_dim: 0,
+            frame_kind: FrameKind::None,
+            text: TextLayer { text: String::new(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn separate_backdrops_are_local_persistent_and_never_part_of_the_native_descriptor() {
-        let d = ScreenDesign { bg_dim:0, frame_kind:FrameKind::None, text:TextLayer{text:String::new(),..Default::default()}, ..Default::default() };
-        let old=serialize_presets(std::slice::from_ref(&d));
+    fn numeric_limits_studio_dim_covers_the_entire_alpha_domain() {
+        let mut d = blank_design();
+        let original = d.layout.clone();
+        for n in 0u8..=100 {
+            d.bg_dim = n;
+            let stored = serialize_draft(&d);
+            let read = &parse_draft(&stored).expect("roundtrip");
+            assert_eq!(read.bg_dim, n);
+            assert_eq!(read.layout, original);
+            let pixels = render_overlay_bgra(read, None, 17, 21);
+            let expected = (u16::from(n) * 255 / 100) as u8;
+            assert!(pixels.chunks_exact(4).all(|p| p == [0, 0, 0, expected]));
+        }
+    }
+
+    #[test]
+    fn numeric_limits_studio_sticker_zero_hides_without_deleting_the_source() {
+        let mut d = blank_design();
+        d.sticker.path = "synthetic.png".to_owned();
+        let image = Some((1, 1, &[7u8, 63, 241, 255][..]));
+        for n in [0u8, 1, 2, 14, 15, 99, 100] {
+            d.sticker.scale_pct = n;
+            d.sticker.y_pct = 0;
+            let stored = serialize_draft(&d);
+            let read = &parse_draft(&stored).expect("roundtrip");
+            assert_eq!(read.sticker, d.sticker);
+            assert_eq!(read.has_overlay(), n > 0);
+            let pix = render_overlay_bgra(read, image, 100, 120);
+            assert_eq!(pix.chunks_exact(4).filter(|p| p[3] > 0).count(), usize::from(n).pow(2));
+        }
+    }
+
+    #[test]
+    fn numeric_limits_studio_edges_roundtrip_and_clip_to_the_canvas() {
+        let mut d = blank_design();
+        d.sticker.path = "synthetic.png".to_owned();
+        d.sticker.scale_pct = 10;
+        let image = Some((1, 1, &[17u8, 101, 202, 255][..]));
+        for n in -100i8..=100 {
+            d.sticker.x_pct = n;
+            d.sticker.y_pct = -n;
+            d.text.x_pct = -n;
+            d.text.y_pct = n;
+            let stored = serialize_draft(&d);
+            let read = &parse_draft(&stored).expect("roundtrip");
+            assert_eq!(read.sticker, d.sticker);
+            assert_eq!(read.text, d.text);
+            if n.unsigned_abs() == 100 {
+                let pix = render_overlay_bgra(read, image, 100, 120);
+                assert_eq!(pix.chunks_exact(4).filter(|p| p[3] > 0).count(), 25);
+                let corner = if n < 0 { 119 * 100 } else { 99 };
+                assert_eq!(pix[corner * 4 + 3], 255);
+            }
+        }
+    }
+    #[test]
+    fn separate_backdrops_are_local_persistent_and_never_part_of_the_native_descriptor() -> Result<(), String> {
+        let d = ScreenDesign { frame_kind: FrameKind::None, ..Default::default() };
+        let old = serialize_draft(&d);
         assert!(!d.has_overlay());
-        let modified=parse_presets(&format!("{old}clock_back=glass,46,213344\nwidgets_back=shadow,73,203040\n"));
-        let m=&modified[0];
-        assert_eq!(parse_presets(&old)[0].speed_pct,100);
-        for rate in [25,50,100,200,300] {
-            let mut styled=m.clone();
-            styled.speed_pct=rate;
-            styled.layout.font=8;
-            assert_eq!(parse_presets(&serialize_presets(std::slice::from_ref(&styled))),vec![styled]);
+        let patch = |fields: &str| {
+            parse_draft(&old.replace("end=1\n", &format!("{fields}end=1\n"))).ok_or("missing draft")
+        };
+        let m = patch("clock_back=glass,46,213344\nwidgets_back=shadow,73,203040\n")?;
+        assert_eq!(parse_draft(&old).ok_or("no draft")?.speed_pct, 100);
+        for rate in [25, 50, 100, 200, 300] {
+            let mut styled = m.clone();
+            styled.speed_pct = rate;
+            styled.layout.font = 8;
+            assert_eq!(parse_draft(&serialize_draft(&styled)), Some(styled));
         }
         assert!(m.has_overlay());
-        assert_eq!(m.layout,d.layout);
-        let bytes=render_overlay_bgra(m,None,408,480);
-        assert!(bytes.chunks_exact(4).any(|p| p[3]>0));
-        assert!(bytes.chunks_exact(4).all(|p| p[3]<255));
-        assert!(bytes[185*408*4..285*408*4].iter().all(|&b|b==0));
-        assert_eq!(parse_presets(&serialize_presets(&modified)),modified);
-        let none=parse_presets(&format!("{old}clock_back=none,56,334455\n"));
-        assert!(!none[0].has_overlay());
-        assert_eq!(serialize_presets(&parse_presets(&old)),old);
+        assert_eq!(m.layout, d.layout);
+        let bytes = render_overlay_bgra(&m, None, 408, 480);
+        assert!(bytes.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(bytes.chunks_exact(4).all(|p| p[3] < 255));
+        assert!(bytes[185 * 408 * 4..285 * 408 * 4].iter().all(|&b| b == 0));
+        assert_eq!(parse_draft(&serialize_draft(&m)), Some(m));
+        assert!(!patch("clock_back=none,56,334455\n")?.has_overlay());
+        assert_eq!(serialize_draft(&parse_draft(&old).ok_or("no draft")?), old);
+        Ok(())
     }
 }
 
@@ -980,22 +1072,55 @@ mod local_backdrop_tests {
 mod tests {
     use super::*;
 
-    #[test]
-    fn studio_presets_roundtrip_and_render_408x480_png() {
-        let builtins = builtin_presets();
-        assert!(builtins.len() >= 4);
-        let serialized = serialize_presets(&builtins);
-        let parsed = parse_presets(&serialized);
-        assert_eq!(parsed.len(), builtins.len());
-        assert_eq!(parsed.first().map(|d| d.name.as_str()), Some("Nyades Studio"));
-        assert_eq!(parsed.get(1).map(|d| d.layout.style), Some(4));
-        assert_eq!(parsed.get(1).map(|d| d.layout.pos), Some(6));
 
-        let Some(first) = parsed.first() else { return };
+    #[test]
+    fn studio_fresh_screen_has_only_the_edge_scrim() {
+        let d = ScreenDesign::default();
+        assert_eq!(d.frame_kind, FrameKind::Scrim);
+        assert_eq!(FrameKind::default(), FrameKind::Scrim);
+        assert_eq!(d.bg_dim, 0);
+        assert!(d.text.text.is_empty() && TextLayer::default().text.is_empty());
+        let ov = render_overlay_bgra(&d, None, 408, 480);
+        assert_eq!(ov.get(..4), Some(&[0, 0, 0, 185][..]));
+        assert!(ov.chunks_exact(4).all(|p| p.starts_with(&[0, 0, 0])));
+        assert!(ov.chunks_exact(4 * 408).skip(116).take(248).flatten().all(|&b| b == 0));
+        let bare = ScreenDesign { frame_kind: FrameKind::None, ..d };
+        assert!(!bare.has_overlay());
+        assert!(render_overlay_bgra(&bare, None, 408, 480).iter().all(|&b| b == 0));
+        assert!(render_video_overlay_png(&bare, 408, 480).is_none());
+    }
+
+    #[test]
+    fn studio_draft_keeps_user_text_crop_and_explicit_frames() {
+        for frame_kind in FrameKind::ALL {
+            let mut d = ScreenDesign { frame_kind, mode: ScreenMode::Video, ..Default::default() };
+            d.crop = CropSpec { zoom: 1.447931, pan_x: -0.123456, pan_y: 0.998765 };
+            d.text.text = "Кадр | Studio = B".into();
+            d.bg_path = "demo=frame.mp4".into();
+            d.sticker.path = "example.png".into();
+            d.sticker.x_pct = -17;
+            d.layout.style = 4;
+            d.layout.pos = 6;
+            d.layout.font = 6;
+            let raw = serialize_draft(&d);
+            assert_eq!(parse_draft(&raw), Some(d));
+            assert!(parse_draft(&format!("{raw}{raw}")).is_none());
+            assert!(parse_draft(raw.trim_end_matches("end=1\n")).is_none());
+        }
+        assert!(parse_draft(&serialize_presets(&builtin_presets())).is_none());
+        assert!(parse_draft("").is_none());
+    }
+
+    #[test]
+    fn studio_draft_roundtrip_and_render_408x480_png() -> Result<(), String> {
+        let d = ScreenDesign::default();
+        let first = &parse_draft(&serialize_draft(&d)).ok_or("no draft")?;
+        assert_eq!(first, &d);
         let frame = render_screen_bgra(first, None, None, 408, 480);
         assert_eq!(frame.len(), 408 * 480 * 4);
         let ov = render_overlay_bgra(first, None, 408, 480);
         let png = encode_png_bgra(408, 480, &ov);
         assert_eq!(png.get(..8), Some(&b"\x89PNG\r\n\x1A\n"[..]));
+        Ok(())
     }
 }

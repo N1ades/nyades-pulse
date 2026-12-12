@@ -8,7 +8,6 @@ use crate::{
         FitnessTotals, GalleryPhoto, GalleryVideo, InstalledFace, ProductInfo, WatchAlarm,
         WatchApp, WatchFaceLayout, WatchSong,
     },
-    rules::Diagnostics,
     runtime::{AppSnapshot, Feedback, HrSnapshot},
     watch::{ConnectedWatch, LinkState, TransferState, WatchCmd, WatchSnapshot, WearState},
 };
@@ -87,6 +86,8 @@ fn fixture(cfg: &Settings) -> ConnectedWatch {
     ConnectedWatch {
         name: "HUAWEI WATCH D3".into(),
         mac_str: "DEMO".into(),
+        layout_session: 1,
+        contact_device: crate::watch::contact_gate::ContactDevice::CurrentD3,
         cipher: "Preview",
         info: ProductInfo {
             name: "HUAWEI WATCH D3".into(),
@@ -98,6 +99,7 @@ fn fixture(cfg: &Settings) -> ConnectedWatch {
         wear: WearState::OnWrist,
         bg_hr_active: cfg.watch.live_hr,
         live_hr_needs_reconnect: false,
+        totals_valid: true,
         totals: FitnessTotals {
             steps: 7246,
             calories: 328,
@@ -332,13 +334,12 @@ impl Study {
         }
     }
 
-    fn cooldown(&self, now: Instant) -> u16 {
+    fn cooldown(&self, now: Instant) -> u64 {
         self.last_test.map_or(0, |last| {
-            let elapsed = now.saturating_duration_since(last).as_millis().min(15_000) as u16;
+            let elapsed = u64::try_from(now.saturating_duration_since(last).as_millis()).unwrap_or(u64::MAX);
             self.cfg
                 .contact
                 .cooldown_ms
-                .clamp(1_000, 15_000)
                 .saturating_sub(elapsed)
         })
     }
@@ -363,29 +364,7 @@ impl Study {
 
     fn feedback(&self, now: Instant) -> Feedback {
         let c = &self.cfg.contact;
-        let rules = &self.cfg.rules;
-        let mut diagnostics = Diagnostics::default();
-        let mut zone_input = false;
-        if rules.invalid_file {
-            diagnostics.problem = Some("Check the rule format.");
-        } else if rules.live {
-            for (i, r) in rules
-                .rows
-                .iter()
-                .take(crate::rules::MAX_RULES)
-                .enumerate()
-                .filter(|(_, r)| r.enabled)
-            {
-                match r.check(&self.cfg, i, rules.port) {
-                    Ok(()) => {
-                        diagnostics.active += 1;
-                        zone_input |= matches!(r.source, crate::rules::Source::Zone(_));
-                    }
-                    Err(e) => diagnostics.problem = Some(e),
-                }
-            }
-        }
-        let status = if !c.active && !zone_input {
+        let status = if !c.active {
             ContactStatus::Disabled
         } else if !c.zones.iter().any(|r| r.enabled) {
             ContactStatus::NoZones
@@ -409,7 +388,6 @@ impl Study {
             status,
             observed: self.touch.map(|(i, at)| (i, 1.0, at)),
             cooldown_ms: self.cooldown(now),
-            diagnostics,
         }
     }
 
@@ -636,7 +614,7 @@ impl Study {
                 self.device.last_win_notif = "Preview · Example alert".into();
                 self.note("Sample alert · nothing sent");
             }
-            C::VrchatTouch(event) => {
+            C::VrchatTouch(event,_) => {
                 if event.valid_at(now)
                     && let Some(i) = BODY_ZONES
                         .iter()
@@ -961,21 +939,11 @@ mod tests {
         assert!(!d.snapshot().hr.live);
     }
     #[test]
-    fn touch_rule_listens_in_the_model_without_requiring_alerts_or_watch() {
-        let mut cfg = Settings::default();
-        cfg.contact.active = false;
+    fn archived_rules_never_enable_receiver() {
+        let mut cfg=Settings::parse("rules_live=1\nrule_port=9001\nrule=broken\n");
         cfg.contact.zones[0].enabled = true;
-        cfg.rules.live = true;
-        let mut r = crate::rules::Rule::example(0);
-        r.enabled = true;
-        cfg.rules.rows.push(r);
-        let mut demo = Study::new(cfg.clone());
-        assert_eq!(demo.snapshot().feedback.status, ContactStatus::Listening);
-        demo.cycle();
-        assert_eq!(demo.snapshot().feedback.status, ContactStatus::Listening);
-        cfg.rules.rows[0].source = crate::rules::Source::Bpm;
-        demo.update_settings(cfg);
-        assert_eq!(demo.snapshot().feedback.status, ContactStatus::Disabled);
+        let mut study=Study::new(cfg);
+        assert_eq!(study.snapshot().feedback.status,ContactStatus::Disabled);
     }
 
     #[test]

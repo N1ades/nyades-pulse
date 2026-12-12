@@ -13,8 +13,21 @@ Touch alerts
 4. To receive notifications, turn on Watch alerts, choose when to notify
    and click Save.
 
-Simulate touch previews the selected zone locally. Send D3 test sends
-one watch notification when the connected watch is ready.
+Simulate touch stays on this PC. Send D3 test requests one notification even
+with the zones and Watch alerts off. It needs the current authorized session,
+not a particular spelling of the watch name. It waits during a transfer or a
+pending alert. The watch decides whether to vibrate. Cooldown and Min. hold
+accept nonnegative whole milliseconds. Cooldown 0 removes the extra delay;
+a held contact does not repeat.
+
+VRChat output
+VRCOSC, Nyades, Classic, Digits and Chatbox are fixed entries with independent
+switches. A new profile starts with these enabled. Existing saved choices win.
+Chatbox can show your data to other users. Turn it off before connecting if
+you do not want that. Changes apply live; select Save to keep them.
+Use Add parameter with a name or /avatar/parameters/... path, choose a signal,
+then switch that row on. Each address can have one active source. Auto filters
+by known avatar parameters. Stored rules from older builds do not run.
 
 Appearance
 New profiles use Custom: #000500 background, #2C2C2C panel, white text and tint,
@@ -37,15 +50,10 @@ separate from Continuous HR, the daily monitoring setting on the watch.
 Turning live readings off clears the PC data. If a subscription is already
 active, use Reconnect without live HR to start a new session without it.
 
-Touch alerts
-Simulate touch runs locally. Send D3 test requests one notification even when
-the receiver and all zones are off. It respects the shared cooldown and
-will not run during a transfer. The watch decides whether to vibrate.
-A paired Windows name with a three-digit hexadecimal suffix can identify the
-D3 only after successful app authorization and in the absence of a conflicting
-product model. A saved display name alone cannot authorize an alert.
-
 Screen Studio
+Pulse starts with an empty design and Scrim edges. There is no built-in text.
+You can add your own text under Layers. Changes go to one local draft. Saving
+the draft never sends a file to your watch.
 Install a current FFmpeg with libx264 on PATH for video / GIF preview and upload.
 The preview follows timestamps as decoded by FFmpeg. For GIF, the standard
 decoder treats delays shorter than 20 ms as 100 ms. If a render falls behind,
@@ -57,7 +65,7 @@ samples of D3 font slots 1-8. The watch draws its own time and widget values.
 Clock and widget backings are part of the background: use Push to change or
 reposition them. Sync alone never transfers or replaces a background.
 Auto sync only runs after a cosmetic edit on a verified active watch face.
-Select a specific row under Manage Slots to edit it. Widgets are shared on
+Use Choose slot to select a custom row. Widgets are shared on
 that face. Esc cancels pending edits. Turn off Auto sync to edit offline.
 Sync all requires confirmation and can change all layouts, the wrist switch
 and the active face. Only a matching watch readback is called verified.

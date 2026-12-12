@@ -410,6 +410,13 @@ pub struct ProductInfo {
 }
 
 impl ProductInfo {
+    /// Exact 01/07 tag 0A values for D3. Riva-B10 is its observed firmware spelling;
+    /// do not derive other aliases or infer a model from a prefix.
+    pub fn is_d3_product(&self) -> bool {
+        ["RIV-B10", "RIV-B11", "RIV-B12", "Riva-B10"]
+            .iter().any(|id| self.model.trim().eq_ignore_ascii_case(id))
+    }
+
     pub fn parse(tlv: &Tlv) -> Self {
         Self {
             firmware: tlv.get_str(0x07),
@@ -560,12 +567,23 @@ pub fn parse_alarms(tlv: &Tlv) -> Vec<WatchAlarm> {
         .collect()
 }
 
-pub fn build_alarms_tlv(alarms: &[WatchAlarm]) -> Tlv {
+// Existing Pulse encoder budgets, counted in Unicode scalar values.
+pub(crate) const ALARM_LABEL_CHARS: usize = 24;
+pub(crate) const NOTIFICATION_TITLE_CHARS: usize = 60;
+pub(crate) const NOTIFICATION_BODY_CHARS: usize = 360;
+pub(crate) const WEATHER_CITY_CHARS: usize = 40;
+
+pub(crate) const ALARM_SLOTS:usize = 5;
+
+pub fn build_alarms_tlv(alarms: &[WatchAlarm]) -> Result<Tlv, String> {
+    if alarms.len()>ALARM_SLOTS || alarms.iter().any(|a| a.name.chars().count()>ALARM_LABEL_CHARS) {
+        return Err("Pulse cannot encode this entire alarm list. Edit it on your watch.".into());
+    }
     if alarms.is_empty() {
-        return Tlv::new().sub(0x81, &Tlv::new().sub(0x82, &Tlv::new().u8(0x03, 1)));
+        return Ok(Tlv::new().sub(0x81, &Tlv::new().sub(0x82, &Tlv::new().u8(0x03, 1))));
     }
     let mut outer = Tlv::new();
-    for (i, a) in alarms.iter().take(5).enumerate() {
+    for (i, a) in alarms.iter().enumerate() {
         let hm = (u16::from(a.hour.min(23)) << 8) | u16::from(a.minute.min(59));
         let mut e = Tlv::new()
             .u8(0x03, (i + 1) as u8)
@@ -573,12 +591,11 @@ pub fn build_alarms_tlv(alarms: &[WatchAlarm]) -> Tlv {
             .u16(0x05, hm)
             .u8(0x06, a.repeat);
         if !a.name.is_empty() {
-            let short: String = a.name.chars().take(24).collect();
-            e = e.str(0x07, &short);
+            e = e.str(0x07, &a.name);
         }
         outer = outer.sub(0x82, &e);
     }
-    Tlv::new().sub(0x81, &outer)
+    Ok(Tlv::new().sub(0x81, &outer))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -871,8 +888,8 @@ pub struct NotifSpec<'a> {
 
 /// Verified on Huawei Watch D3 (`7.0.0.109`) with `02/08 {01:1}` enabled.
 pub fn build_notification_spec(spec: &NotifSpec<'_>, unix_secs: u64, unix_ms: u64) -> Tlv {
-    let tc: String = spec.title.chars().take(60).collect();
-    let bc: String = spec.text.chars().take(360).collect();
+    let tc: String = spec.title.chars().take(NOTIFICATION_TITLE_CHARS).collect();
+    let bc: String = spec.text.chars().take(NOTIFICATION_BODY_CHARS).collect();
     let sub: String = spec.app_name.trim().chars().take(32).collect();
     let mut list = Tlv::new();
     for (tt, s) in [(3u8, tc.as_str()), (2u8, sub.as_str()), (1u8, bc.as_str())] {
@@ -1049,7 +1066,7 @@ pub struct LiveWeather {
 }
 
 pub fn build_weather_current_live(w: &LiveWeather, now: u32) -> Tlv {
-    let c: String = w.city.chars().take(40).collect();
+    let c: String = w.city.chars().take(WEATHER_CITY_CHARS).collect();
     Tlv::new()
         .sub(0x81, &Tlv::new().u8(0x02, w.icon).u16(0x03, (8u16 << 8) | 2))
         .sub(0x85, &Tlv::new().u8(0x06, w.low_c as u8).u8(0x07, w.high_c as u8))

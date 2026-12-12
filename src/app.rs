@@ -1,6 +1,7 @@
 //! Native Windows tray + HiDPI per-pixel-alpha surface.
 
 mod native;
+mod draft;
 mod frame;
 use crate::canvas::Canvas;
 use crate::config::{self, Settings};
@@ -473,12 +474,19 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
     }
 
     let mut frames=frame::Frames::default();
+    let mut draft=draft::Draft::new(&ui.studio);
     loop {
         let start=Instant::now();
         let before=ui.settings.clone();
         let (pw,ph)=surface.size();
         let scale=(pw as f32/LOGICAL_W).min(ph as f32/LOGICAL_H).max(0.5);
-        let Some((mut inp,key_act))=surface.poll(&mut ui,scale) else {break};
+        let poll=surface.poll(&mut ui,scale);
+        if let Err(message)=draft.tick(&ui.studio,Instant::now(),poll.as_ref().is_some_and(|(i,_)|i.down),poll.is_none(),crate::studio::save_draft) {
+            if poll.is_none() { return Err(message); }
+            ui.set_err(message);
+            surface.dirty=true;
+        }
+        let Some((mut inp,key_act))=poll else {break};
         inp.mx-=crate::ui::RAIL;
         if surface.minimized() || surface.size() != (pw,ph) {
             #[cfg(not(feature="study"))]
@@ -527,6 +535,12 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         }
 
         let follow=settle_key || inp.clicked || (ui.page==crate::ui::Page::Studio && inp.wheel!=0.) || ui.settings!=before || !matches!(act, UiAction::None);
+        if matches!(&act, UiAction::Quit | UiAction::Hide | UiAction::Minimize)
+            && let Err(message)=draft.tick(&ui.studio,Instant::now(),false,true,crate::studio::save_draft) {
+            ui.set_err(message);
+            surface.dirty=true;
+            continue;
+        }
         if handle_ui_action(act, hwnd, &mut ui, rt) {
             return Ok(());
         }
@@ -562,8 +576,7 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
         },
         UiAction::Hide => {
             if let Err(e)=ui.settings.save(){
-                if ui.settings.rules.invalid_file {log_error(&e);}
-                else {ui.set_err(format!("Save failed: {e}"));return false;}
+                ui.set_err(format!("Save failed: {e}"));return false;
             }
             return true;
         }
@@ -574,16 +587,6 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
             return true;
         }
         #[cfg(feature="study")]UiAction::StudyCycle=>{rt.cycle();}
-        #[cfg(feature="study")]UiAction::RepairRules=>{
-            ui.settings.rules.invalid_file=false;ui.settings.rules.live=false;
-            rt.update_settings(ui.settings.clone());ui.set_info("Simulated repair · output off · no files changed.");
-        }
-        #[cfg(not(feature="study"))]UiAction::RepairRules=>{
-            match ui.settings.repair_rules(){
-                Ok(())=>{rt.update_settings(ui.settings.clone());ui.set_ok("Original backed up in the data folder. Review remaining rules. Output is off.");},
-                Err(e)=>ui.set_err(format!("Backup or repair failed: {e}")),
-            }
-        }
         UiAction::Save => {
             match ui.settings.save() {
                 Ok(()) => ui.set_ok(if cfg!(feature="study"){"Simulation · settings kept for this session only."}else{"Settings saved."}),

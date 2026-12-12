@@ -43,8 +43,8 @@ pub struct ConnectedWatch {
     pub layout_rows:Vec<(bool,String,WatchFaceLayout)>,
     pub name: String,
     pub mac_str: String,
-    /// From the active Classic bond after successful app authorization, never from saved display text.
-    pub paired_d3_name: bool,
+    /// Evidence from the authorized session; never a persisted device identity.
+    pub(crate) contact_device: contact_gate::ContactDevice,
     pub info: ProductInfo,
     pub cipher: &'static str,
     pub battery: Option<u8>,
@@ -55,6 +55,7 @@ pub struct ConnectedWatch {
     pub finding: bool,
     pub call_id: Option<u32>,
     pub totals: FitnessTotals,
+    pub totals_valid: bool,
     pub spo2: Option<u8>,
     pub rest_hr: Option<u8>,
     pub screen: (u16, u16),
@@ -184,7 +185,7 @@ pub enum WatchCmd {
         title: String,
         text: String,
     },
-    VrchatTouch(crate::contact::ContactDelivery),
+    VrchatTouch(crate::contact::ContactDelivery, u64),
     PushWeather {
         city: String,
         temp_c: i8,

@@ -8,7 +8,6 @@ impl UiState {
         use std::hash::{Hash, Hasher};
         let scope = (self.page == Page::Studio).then(|| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.preset_idx.hash(&mut h);
             self.slot_target.hash(&mut h);
             (self.studio.mode == ScreenMode::Video).hash(&mut h);
             if let Some(w) = cw {
@@ -106,15 +105,12 @@ impl UiState {
     }
 
     pub(super) fn target_number(&self, w: Option<&ConnectedWatch>) -> Option<usize> {
-        let (session, v, id) = self.slot_target.as_ref()?;
-        let w = w.filter(|w| w.layout_session == *session)?;
-        if *v {
-            w.gallery_videos
-                .iter()
-                .filter(|f| f.is_custom())
-                .position(|f| f.mp4 == *id)
-        } else {
-            w.gallery_photos.iter().position(|f| f.name == *id)
+        let id=self.layout_auto.target_name()?;
+        let w=w?;
+        if self.studio.mode==ScreenMode::Video{
+            w.gallery_videos.iter().filter(|v|v.is_custom()).position(|v|v.mp4==id)
+        }else{
+            w.gallery_photos.iter().position(|v|v.name==id)
         }
     }
 
@@ -176,10 +172,18 @@ impl UiState {
                 });
             }
         }
+        if draw_btn(cv,p,Rect::new(x+232.,y,c1.w-268.,30.),
+            if self.target_number(cw).is_some(){"Slots"}else{"Choose slot"},self.target_number(cw).is_none(),false,inp){
+            self.cancel_layout();
+            self.face_tab=if self.studio.mode==ScreenMode::Video{FaceTab::Video}else{FaceTab::Photo};
+            self.gallery_scroll=0;
+            self.page=Page::Faces;
+            return UiAction::None;
+        }
         if draw_btn(
             cv,
             p,
-            Rect::new(x + 232., y, c1.w - 268., 30.),
+            Rect::new(x + 232., c1.y+494., c1.w - 268., 30.),
             "Load",
             false,
             false,

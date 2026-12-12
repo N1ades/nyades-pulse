@@ -69,8 +69,8 @@ pub struct WatchControl {
 }
 
 impl WatchControl {
-    pub fn try_touch(&self, event:crate::contact::ContactDelivery)->Result<(), &'static str> {
-        self.tx.send(WatchCmd::VrchatTouch(event)).map_err(|_|"Watch service unavailable. Restart Pulse.")
+    pub fn try_touch(&self, event:crate::contact::ContactDelivery, session:u64)->Result<(), &'static str> {
+        self.tx.send(WatchCmd::VrchatTouch(event,session)).map_err(|_|"Watch service unavailable. Restart Pulse.")
     }
 
     pub fn send(&self, cmd: WatchCmd) {
@@ -251,7 +251,7 @@ struct Session {
     parser: PacketParser,
     negotiating: bool,
     verified_info: ProductInfo,
-    paired_d3_name: bool,
+    authenticated_d3_endpoint: bool,
     inbox: VecDeque<Packet>,
     link: LinkInfo,
     key: Option<Vec<u8>>,
@@ -289,7 +289,7 @@ impl Session {
             parser: PacketParser::default(),
             negotiating:true,
             verified_info:ProductInfo::default(),
-            paired_d3_name:false,
+            authenticated_d3_endpoint:false,
             inbox: VecDeque::new(),
             link: LinkInfo { slice_size: 244, mtu: 20, auth_version: 1, support_type: 4, encrypt_method: 0 },
             key: None,
@@ -796,7 +796,7 @@ impl Session {
             layout_session:FACE_SESSION.fetch_add(1,Ordering::Relaxed),
             name: self.name.clone(),
             mac_str: self.mac_str.clone(),
-            paired_d3_name:self.paired_d3_name,
+            contact_device:api::contact_gate::ContactDevice::authenticated(self.authenticated_d3_endpoint,&self.verified_info),
             cipher: if self.link.uses_gcm() { "AES-GCM" } else { "AES-CBC" },
             screen: (408, 480),
             last_win_notif: prev_win_notif,
@@ -832,7 +832,10 @@ impl Session {
         if let Ok(p) = self.request(0x07, 0x03, &Tlv::new().empty(1), true, false, Duration::from_secs(4), ctx)
             && let (Some(t), Some(w)) = (&p.tlv, ctx.snap.link.connected_mut())
         {
-            w.totals = proto::parse_fitness_totals(t);
+            w.totals_valid = t.get(0x81).and_then(Tlv::parse).is_some_and(|rows| {
+                rows.items.iter().any(|(id,data)| *id==0x83 && Tlv::parse(data).is_some_and(|row| row.get_u64(5).is_some() && row.get_u64(6).is_some()))
+            });
+            if w.totals_valid { w.totals = proto::parse_fitness_totals(t); }
         }
         let now = unix_secs() as u32;
         let cnt_req = Tlv::new().empty(0x81).u32(3, now.saturating_sub(86_400)).u32(4, now);
@@ -1894,7 +1897,7 @@ fn open_watch(
     ctx.snap.link = LinkState::Connecting("Checking Windows Bluetooth for Watch D3.".into());
     ctx.push();
     let (mac, name) = resolve_watch(store, gate)?;
-    let paired_name=win::ensure_os_paired(mac, explicit_pair, gate, || {
+    win::ensure_os_paired(mac, explicit_pair, gate, || {
         ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
         ctx.push();
     })?;
@@ -1910,9 +1913,10 @@ fn open_watch(
     ctx.push();
     sess.handshake(store, explicit_pair, ctx)?;
     gate.check()?;
-    // The OS name was read from the selected, matching Classic address. Never
-    // use a stored alias, and do not publish the evidence before app authorization.
-    sess.paired_d3_name=api::contact_gate::exact_name(&paired_name);
+    // ensure_os_paired already verified Classic address, model family and bond.
+    // Re-use that evidence only after the encrypted handshake and account checks.
+    // A user-facing name is not a second transport authorization.
+    sess.authenticated_d3_endpoint=true;
     sess.refresh_all(ctx);
     gate.check()?;
     Ok(sess)
@@ -2044,16 +2048,16 @@ fn worker_loop(
                 WatchCmd::CancelTransfer => {
                     ctx.cancel_transfer.store(false, Ordering::Relaxed);
                 }
-                WatchCmd::VrchatTouch(event) => {
+                WatchCmd::VrchatTouch(event,session) => {
                     if let Some(s) = active.as_mut()
                         && event.valid_at(Instant::now())
-                        && ctx.snap.link.contact_target().is_ok()
+                        && ctx.snap.link.check_contact_session(session).is_ok()
                     {
                         if let Err(e)=s.enable_notifications(&mut ctx) {
                             ctx.notice(format!("Could not prepare watch alerts: {e}"));
                             continue;
                         }
-                        if !event.valid_at(Instant::now()){
+                        if !event.valid_at(Instant::now()) || ctx.snap.link.check_contact_session(session).is_err(){
                             ctx.notice("Alert expired while preparing notifications. Nothing sent. Try again.");
                             continue;
                         }
@@ -2240,7 +2244,11 @@ fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<Str
             Ok(format!("Loaded {n} alarm(s) from Watch D3."))
         }
         WatchCmd::SaveAlarms(list) => {
-            let _ = s.request_ok(0x08, 0x01, &proto::build_alarms_tlv(&list), false, Duration::from_secs(5), ctx)?;
+            if ctx.snap.link.connected().is_some_and(|w| w.alarms.len()>proto::ALARM_SLOTS) {
+                return Err("Pulse cannot replace a longer alarm list. Edit it on your watch.".into());
+            }
+            let payload=proto::build_alarms_tlv(&list)?;
+            let _ = s.request_ok(0x08, 0x01, &payload, false, Duration::from_secs(5), ctx)?;
             s.refresh_alarms(ctx);
             ctx.push();
             let n = ctx.snap.link.connected().map_or(0, |w| w.alarms.len());

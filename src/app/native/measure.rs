@@ -2,6 +2,7 @@
 //! No runtime, D3 access, desktop readback or OS input injection.
 use super::*;
 #[cfg(all(feature="rust-glass-ui",not(feature="study")))] mod studio_fixture;
+#[cfg(all(feature="rust-glass-ui",not(feature="study")))] mod touch_fixture;
 use crate::{runtime::AppSnapshot, ui::Page};
 use std::fmt::Write as _;
 #[link(name = "kernel32")]

@@ -64,7 +64,7 @@ impl HrTracker {
         self.live = true;
         self.bpm = bpm;
         self.last_beat = Some(Instant::now());
-        let alpha = 1.0 - (f32::from(smooth_pct) / 100.0).clamp(0.0, 0.85);
+        let alpha = 1.0 - (f32::from(smooth_pct) / 100.0).clamp(0.0, 0.99);
         self.smoothed = if self.smoothed <= 1.0 {
             f32::from(bpm)
         } else {
@@ -156,7 +156,6 @@ pub struct Runtime {
     watch_snap: Mutex<(WatchSnapshot, u64, String)>,
     app_snap: Mutex<AppSnapshot>,
     watch_ctrl: WatchControl,
-    sensor_epoch: AtomicU64,
     stopping: AtomicBool,
     contact_epoch: Arc<AtomicU64>,
     receiver:Mutex<ContactInput>,
@@ -187,7 +186,6 @@ impl Runtime {
                 watch_snap,
                 app_snap: Mutex::new(AppSnapshot::default()),
                 watch_ctrl,
-                sensor_epoch: AtomicU64::new(0),
                 stopping: AtomicBool::new(false),
                 receiver:Mutex::new(ContactInput::with_epoch(Arc::clone(&epoch))),
                 feedback:Mutex::new(Feedback::default()),
@@ -196,9 +194,8 @@ impl Runtime {
         });
 
         let router=Arc::clone(&rt);
-        if thread::Builder::new().name("touch-rules".into()).spawn(move||router.router_loop()).is_err()
+        if thread::Builder::new().name("touch-input".into()).spawn(move||router.router_loop()).is_err()
             && let Ok(mut f)=rt.feedback.lock() {
-            f.diagnostics.problem=Some("Receiver unavailable. Restart Pulse.");
             f.status=ContactStatus::PortUnavailable;
         }
         let r2 = rt.clone();
@@ -220,7 +217,6 @@ impl Runtime {
                         input.invalidate_watch();
                     }
                     if previous.map(|w|&w.mac_str)!=next.map(|w|&w.mac_str){
-                        self.sensor_epoch.fetch_add(1,Ordering::AcqRel);
                         if let Ok(mut h)=self.hr.lock(){*h=HrTracker::default();}
                     }
                     g.0 = snap;
@@ -263,7 +259,6 @@ impl Runtime {
         let changed_watch = g.watch.flags != wflags || g.watch.weather_city != wcity;
         if g.watch.live_hr != next.watch.live_hr {
             self.live_hr.set(next.watch.live_hr);
-            self.sensor_epoch.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut h) = self.hr.lock() { *h = HrTracker::default(); }
             if let Ok(mut snap) = self.app_snap.lock() { snap.hr = HrSnapshot::default(); }
         }
@@ -320,13 +315,10 @@ impl Runtime {
         watch.0.link.check_contact_session(session)?;
         let mut input=self.receiver.lock().map_err(|_|"Receiver unavailable.")?;
         let event=input.manual_test(&cfg.contact,zone,Instant::now(),true)?;
-        self.watch_ctrl.try_touch(event)
+        self.watch_ctrl.try_touch(event,session)
     }
 
     fn router_loop(&self) {
-        use crate::rules::{Source,Program};
-        let mut program=Program::default();
-        let mut generation=self.sensor_epoch.load(Ordering::Acquire);
         while !self.stopping.load(Ordering::Acquire) {
             {
                 let Ok(cfg)=self.settings.read() else { break };
@@ -337,50 +329,16 @@ impl Runtime {
                 let link=watch.0.link.connected();
                 let ready=watch.0.link.contact_target().is_ok();
                 let mut error=None;
-                let status=input.route(&cfg,ready,now,&mut program,|event|{
-                    if let Err(reason)=self.watch_ctrl.try_touch(event){ error=Some(reason); }
+                let status=input.route(&cfg,ready,now,|event|{
+                    if let Some(current)=link && let Err(reason)=self.watch_ctrl.try_touch(event,current.layout_session){ error=Some(reason); }
                 });
-                let sensor_epoch=self.sensor_epoch.load(Ordering::Acquire);
-                if sensor_epoch!=generation {
-                    for source in Source::ALL {
-                        if !matches!(source,Source::Zone(_)|Source::Link){program.clear(Some(source));}
-                    }
-                    generation=sensor_epoch;
-                }
-                if program.stats.active>0 {
-                    let hr=self.hr.lock().ok();
-                    let active=hr.as_ref().filter(|h|h.live && h.last_beat.is_some_and(|t|
-                        now.saturating_duration_since(t)<Duration::from_secs(40)) && link.is_some());
-                    let beat=active.and_then(|h|h.last_beat).map(|t|
-                        f32::from(u8::from(now.saturating_duration_since(t)<Duration::from_millis(120))));
-                    let readings=[
-                        (Source::Link,Some(f32::from(u8::from(link.is_some())))),
-                        (Source::Bpm,active.map(|h|f32::from(h.bpm))),
-                        (Source::Average,active.map(|h|f32::from(h.avg()))),
-                        (Source::Hrv,active.and_then(|h| h.hrv_ms)),
-                        (Source::Beat,beat),
-                        (Source::Battery,link.and_then(|w|w.battery).map(f32::from)),
-                        (Source::Steps,link.map(|w|w.totals.steps as f32)),
-                        (Source::Calories,link.map(|w|w.totals.calories as f32)),
-                    ];
-                    drop(hr);
-                    // Clear absent sensors before any flush, never feed synthetic zeros.
-                    for (src,raw) in readings {
-                        if raw.is_none() { program.clear(Some(src)); }
-                    }
-                    for (src,raw) in readings {
-                        if let Some(value)=raw { program.sample(src,value,now); }
-                    }
-                    program.flush(now);
-                }
                 if let Ok(mut feedback)=self.feedback.lock() {
                     *feedback=Feedback {
                         status,
                         observed:input.observed,
                         cooldown_ms:input.cooldown_left(&cfg.contact,now),
-                        diagnostics:program.stats.clone(),
                     };
-                    if let Some(reason)=error { feedback.diagnostics.problem=Some(reason); }
+                    if error.is_some() {feedback.status=ContactStatus::WatchOffline;}
                 }
             }
             thread::sleep(Duration::from_millis(20));
@@ -450,8 +408,8 @@ impl Runtime {
                 .connected()
                 .map_or((None, crate::proto::FitnessTotals::default()), |w| (w.battery, w.totals));
 
-            osc.tick(
-                &cfg.osc,
+            osc.tick_settings(
+                &cfg,
                 &disc,
                 Telemetry {
                     connected: hr_snap.live,
@@ -459,7 +417,8 @@ impl Runtime {
                     smoothed_bpm: hr_snap.smoothed_bpm,
                     avg_bpm: hr_snap.avg_bpm,
                     battery: bat,
-                    hrv_ms: hr_snap.hrv_ms,
+                    hrv_ms: hr_snap.hrv_ms.filter(|_|hr_snap.live),
+                    totals_valid: watch_snap.link.connected().is_some_and(|w| w.totals_valid),
                     steps: totals.steps,
                     calories: totals.calories,
                     beat_pulse: hr_snap.beat_pulse,

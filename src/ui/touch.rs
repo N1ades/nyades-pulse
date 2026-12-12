@@ -151,7 +151,7 @@ impl UiState {
             let live = enabled
                 && snap.feedback.observed.is_some_and(|(zone, value, at)| {
                     zone == button.zone
-                        && value * 100. >= f32::from(self.settings.contact.threshold_pct)
+                        && value > 0. && value * 100. >= f32::from(self.settings.contact.threshold_pct)
                         && inp.now.saturating_duration_since(at) < Duration::from_secs(8)
                 });
             if button.paint(cv, p, button.zone == self.touch_zone, enabled, live, inp) {
@@ -261,12 +261,12 @@ impl UiState {
             ContactStatus::WatchOffline => (
                 match snap.watch.link.contact_target() {
                     Ok(_) => "Checking watch readiness.".into(),
-                    Err(reason) => format!("{reason}. Touch rules can still run."),
+                    Err(reason) => format!("{reason}."),
                 },
                 p.warn,
             ),
             ContactStatus::Disabled => {
-                ("Turn on watch alerts or a rule to listen.".into(), p.muted)
+                ("Turn on watch alerts to listen.".into(), p.muted)
             }
             ContactStatus::Listening => (
                 if cfg!(feature = "study") {
@@ -320,7 +320,15 @@ impl UiState {
             };
         }
         let label = if wait > 0 {
-            format!("Wait {:.1} s", f32::from(wait) / 1000.)
+            if wait < 1000 {
+                format!("Wait {wait} ms")
+            } else if wait < 60_000 {
+                format!("Wait {}.{} s", wait / 1000, (wait % 1000) / 100)
+            } else if wait < 86_400_000 {
+                format!("Wait {} min", wait.div_ceil(60_000))
+            } else {
+                format!("Wait {} d", wait.div_ceil(86_400_000))
+            }
         } else {
             if cfg!(feature = "study") {
                 "Preview D3 test"
@@ -344,7 +352,7 @@ impl UiState {
             Err(reason) => reason,
             Ok(_) if cfg!(feature = "study") => "Simulated notification",
             Ok(_) if wait > 0 => "Watch alert cooldown",
-            Ok(_) => "One alert · watch controls vibration",
+            Ok(_) => "One notification · not a call",
         };
 
         cv.text_clip(
@@ -388,19 +396,19 @@ impl UiState {
                 "Threshold (%)",
                 EditField::ContactThreshold,
                 cfg.threshold_pct.to_string(),
-                "25–90",
+                "0–100",
             ),
             (
                 "Min. hold (ms)",
                 EditField::ContactHold,
                 cfg.hold_ms.to_string(),
-                "0–2000",
+                "0 = immediately",
             ),
             (
                 "Cooldown (ms)",
                 EditField::ContactCooldown,
                 cfg.cooldown_ms.to_string(),
-                "1000–15000",
+                "0 = no delay",
             ),
         ];
         for (n, (label, field, value, hint)) in fields.into_iter().enumerate() {
@@ -415,7 +423,7 @@ impl UiState {
             x,
             569.,
             body.muted,
-            "A held touch won’t repeat. Tests share the cooldown.",
+            "Cooldown 0 = no delay. A held touch won’t repeat.",
         );
         let footer = if cfg!(feature = "study") {
             "For this simulation only."

@@ -4,6 +4,12 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+impl UiState {
+    pub(crate) fn has_d3_target(&self) -> bool {
+        self.focus.hit(855., 292.) == Some(touch::TEST)
+    }
+}
+
 struct Surface {
     cv: Canvas,
     ui: UiState,
@@ -12,7 +18,7 @@ struct Surface {
     fallback: bool,
 }
 
-// Disable loading the owner's Studio presets during construction. No real
+// Disable reading a local draft during construction. No real
 // account is read: build WatchSnapshot explicitly, never through Default.
 fn fresh_ui(settings: Settings) -> UiState {
     static CONSTRUCT: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -101,18 +107,43 @@ impl Surface {
 }
 
 #[test]
-fn production_ten_routes_in_the_full_shell_and_solid_fallback() -> Result<(), String> {
+fn studio_text_is_an_optional_user_layer() -> Result<(), String> {
+    for s in [1., 1.25, 1.5] {
+        let mut f = Surface::new(s, Settings::default())?;
+        f.ui.page = Page::Studio;
+        f.ui.studio_tab = StudioTab::Layers;
+        f.settle();
+        assert!(f.ui.studio.text.text.is_empty());
+        assert_eq!(f.ui.active_edit, None);
+        assert!(matches!(f.local(458., 302.), UiAction::None));
+        assert_eq!(f.ui.active_edit, Some(EditField::StudioText));
+        assert!(f.ui.edit_buf.is_empty());
+        for ch in "Кадр | B".chars() {
+            f.ui.on_char(ch);
+        }
+        let _ = f.ui.on_key(Key::Enter, None);
+        assert_eq!(f.ui.studio.text.text, "Кадр | B");
+        f.settle();
+        assert!(matches!(f.local(925., 321.), UiAction::None));
+        assert_eq!(f.ui.active_edit, None);
+        assert!(f.ui.studio.text.text.is_empty());
+        assert_eq!(f.ui.layout_auto.next_due(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn production_nine_routes_in_the_full_shell_and_solid_fallback() -> Result<(), String> {
     let pages = [
         (Page::Pulse, 105.),
         (Page::Contacts, 141.),
-        (Page::Rules, 177.),
-        (Page::Output, 213.),
-        (Page::Device, 294.),
-        (Page::Alerts, 330.),
-        (Page::Health, 366.),
-        (Page::Media, 402.),
-        (Page::Studio, 483.),
-        (Page::Faces, 519.),
+        (Page::Output, 177.),
+        (Page::Device, 258.),
+        (Page::Alerts, 294.),
+        (Page::Health, 330.),
+        (Page::Media, 366.),
+        (Page::Studio, 447.),
+        (Page::Faces, 483.),
     ];
     for (scale, fallback) in [(1., false), (1.25, false), (1.5, false), (1.25, true)] {
         let mut f = Surface::new(scale, Settings::parse("background_opacity=20\n"))?;
@@ -452,6 +483,8 @@ fn production_touch_simulation_and_watch_action_never_cross() -> Result<(), Stri
         UiAction::None
     ));
     f.snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
+        layout_session: 72,
+        contact_device: crate::watch::contact_gate::ContactDevice::CurrentD3,
         info: crate::proto::ProductInfo {
             model: "RIV-B10".into(),
             ..Default::default()
@@ -470,6 +503,34 @@ fn production_touch_simulation_and_watch_action_never_cross() -> Result<(), Stri
 }
 
 #[test]
+fn production_touch_zero_and_long_times_are_not_clamped() -> Result<(), String> {
+    let mut f = Surface::new(1.25, Settings::default())?;
+    f.nav(Page::Contacts, 141.);
+    for (hold, cooldown, threshold) in [(0u64, 0u64, 0), (60001, 912345, 100), (u64::MAX, u64::MAX, 1)] {
+        for (x, value) in [(716., hold.to_string()), (895., cooldown.to_string()), (555., threshold.to_string())] {
+            f.local(x, 539.);
+            f.ui.on_key(Key::SelectAll, None);
+            f.ui.on_key(Key::Paste, Some(&value));
+            f.ui.on_key(Key::Enter, None);
+            assert_eq!(f.ui.active_edit, None, "{value}");
+        }
+        assert!(matches!(f.local(893., 624.), UiAction::Save));
+        let c = Settings::parse(&f.ui.settings.serialize()).contact;
+        assert_eq!((c.hold_ms,c.cooldown_ms,c.threshold_pct), (hold,cooldown,threshold));
+    }
+    for bad in ["-1", "18446744073709551616", "1.5", ""] {
+        f.local(895.,539.);
+        f.ui.on_key(Key::SelectAll,None);
+        f.ui.on_key(Key::Paste, Some(bad));
+        f.ui.on_key(Key::Enter, None);
+        assert_eq!(f.ui.active_edit,Some(EditField::ContactCooldown));
+        assert_eq!(f.ui.settings.contact.cooldown_ms,u64::MAX);
+        f.ui.on_key(Key::Escape,None);
+    }
+    Ok(())
+}
+
+#[test]
 fn production_touch_bonded_suffix_only_on_same_idle_authorized_session() -> Result<(), String> {
     use crate::watch::{ConnectedWatch, TransferState, contact_gate};
     for scale in [1.0, 1.25, 1.5] {
@@ -479,7 +540,10 @@ fn production_touch_bonded_suffix_only_on_same_idle_authorized_session() -> Resu
         assert!(f.ui.settings.contact.zones.iter().all(|z| !z.enabled));
         let sample = ConnectedWatch {
             layout_session: 91,
-            paired_d3_name: contact_gate::exact_name("HUAWEI WATCH D3-A1F"),
+            contact_device: contact_gate::ContactDevice::authenticated(
+                crate::win::is_watch_d3("HUAWEI WATCH D3-A1F"),
+                &crate::proto::ProductInfo::parse(&crate::proto::Tlv::new().str(0x0A,"Riva-B10"))),
+            info: crate::proto::ProductInfo::parse(&crate::proto::Tlv::new().str(0x0A,"Riva-B10")),
             name: "untrusted saved alias".into(),
             ..Default::default()
         };
@@ -500,8 +564,8 @@ fn production_touch_bonded_suffix_only_on_same_idle_authorized_session() -> Resu
             let mut changed = sample.clone();
             match kind {
                 0 => changed.transfer = TransferState::Running { label:"fixture".into(), pct:10 },
-                1 => changed.paired_d3_name = false,
-                2 => changed.info.model = "RIV-B10B".into(),
+                1 => changed.contact_device=contact_gate::ContactDevice::Unconfirmed,
+                2 => changed.contact_device=contact_gate::ContactDevice::Conflict,
                 _ => changed.layout_session += 1,
             }
             set(&mut f, changed);
@@ -515,20 +579,24 @@ fn production_touch_bonded_suffix_only_on_same_idle_authorized_session() -> Resu
 }
 
 #[test]
-fn production_osc_preview_is_not_apply_and_apply_is_not_live() -> Result<(), String> {
-    let mut cfg = Settings::default();
-    cfg.contact.zones[0].enabled = true;
-    let mut f = Surface::new(1.25, cfg)?;
-    f.nav(Page::Rules, 177.);
-    assert!(matches!(f.local(917., 106.), UiAction::None));
-    assert!(matches!(f.local(849., 502.), UiAction::None));
-    assert!(matches!(&f.ui.notice, Notice::Info(s) if s.contains("true") && s.contains("false")));
-    assert!(f.ui.settings.rules.rows.is_empty() && !f.ui.settings.rules.live);
-    assert!(matches!(f.local(881., 616.), UiAction::Save));
-    assert_eq!(f.ui.settings.rules.rows.len(), 1);
-    assert!(f.ui.settings.rules.rows[0].enabled && !f.ui.settings.rules.live);
-    assert!(matches!(f.local(535., 35.), UiAction::None));
-    assert_eq!(f.ui.page, Page::Output);
+fn production_archived_rules_are_inert_in_navigation_and_editing() -> Result<(), String> {
+    let source="rules_live=1\nrule_port=9312\nrule=broken\nrule=1|z0|both|0.65|b|state|1|250|/avatar/parameters/Test\n";
+    for scale in [1.,1.25,1.5] {
+        let mut f=Surface::new(scale, Settings::parse(source))?;
+        f.nav(Page::Contacts,141.);
+        assert!(f.ui.edit_error(EditField::ContactPort,"9312").is_none());
+        assert!(f.ui.edit_error(EditField::ContactAddress(0),"/avatar/parameters/Test").is_none());
+        assert!(matches!(f.ui.on_key(Key::NextPage,None),UiAction::None));
+        assert_eq!(f.ui.page,Page::Output);
+        f.settle();
+        assert_eq!(PAGES.len(),9);
+        assert!(f.ui.settings.serialize().contains(source));
+        assert!(matches!(f.ui.on_key(Key::PreviousPage,None),UiAction::None));
+        assert_eq!(f.ui.page,Page::Contacts);
+        f.tap(109.,70.);
+        f.nav(Page::Device,150.);
+        assert_eq!(f.ui.page,Page::Device);
+    }
     Ok(())
 }
 
@@ -679,7 +747,7 @@ fn live_hr_switch_works_before_connect_and_with_readings() -> Result<(), String>
             assert!(f.ui.settings.serialize().lines().any(|line| line == state));
             assert_eq!(f.ui.settings.watch.flags, original.watch.flags);
             assert_eq!(f.ui.settings.osc, original.osc);
-            assert_eq!(f.ui.settings.rules, original.rules);
+            assert_eq!(f.ui.settings.archived_rules, original.archived_rules);
         };
         toggle(&mut f, "watch_live_hr=0");
         f.snap.watch.link = LinkState::Connected(Default::default());
@@ -757,17 +825,6 @@ fn appearance_black_levels_and_quiet_form() -> Result<(), String> {
     for grade in [p.bg,p.panel,p.raised] {assert!(theme::ratio(grade,p.muted)>=4.5);}
     for scale in [1.,1.25,1.5] {
         let mut f=Surface::new(scale,settings.clone())?;
-        f.nav(Page::Rules,177.);
-        let buttons=f.cv.mirrors.iter().filter_map(|m|match m{
-            crate::rust_layer::Control::Button{r,primary}=>Some((*r,*primary)),
-            _=>None,
-        }).collect::<Vec<_>>();
-        assert_eq!(buttons,vec![(Rect::new(822.,605.,128.,38.),true)],"Only Add rule uses a lifted glass action.");
-        assert!(matches!(f.local(873.,499.),UiAction::None));
-        assert!(f.ui.settings.rules.rows.is_empty() && !f.ui.settings.rules.live);
-        assert!(matches!(f.local(892.,623.),UiAction::Save));
-        assert_eq!(f.ui.settings.rules.rows.len(),1);
-        assert!(!f.ui.settings.rules.live);
         f.nav(Page::Contacts,141.);
         // The RC5 avatar replaced the list. A stale list click must not
         // change a receiver; the chest button is centred on the figure.
@@ -1031,9 +1088,74 @@ fn appearance_autosave_without_hiding_or_applying_watch_settings() -> Result<(),
     Ok(())
 }
 
+#[test]
+fn production_output_edits_reach_actual_user_rows() -> Result<(),String>{
+    let mut f=Surface::new(1.25,Settings::default())?;
+    f.ui.page=Page::Output;
+    for (i,bit) in [OscFlags::VRCOSC,OscFlags::NYADES,OscFlags::CLASSIC,OscFlags::DIGITS,OscFlags::CHATBOX].into_iter().enumerate(){
+        let mask=f.ui.settings.osc.flags.0;
+        assert!(matches!(f.local(889.,321.+i as f32*44.),UiAction::None));
+        assert_eq!(f.ui.settings.osc.flags.0,mask^bit);
+        assert!(f.ui.settings.osc.custom_routes.is_empty());
+    }
+    let long=format!("User{}", "A".repeat(300));
+    assert!(matches!(f.local(858.,276.),UiAction::None));
+    assert_eq!(f.ui.active_edit,Some(EditField::CustomOsc(0)));
+    f.ui.on_key(Key::Paste,Some(&long));
+    f.ui.on_key(Key::Enter,None);
+    f.settle();
+    let row=f.ui.settings.osc.custom_routes.first().ok_or("missing row")?;
+    assert_eq!(row.address,long);
+    assert!(!row.enabled);
+    assert!(matches!(f.local(889.,541.),UiAction::None));
+    assert!(f.ui.settings.osc.custom_routes[0].enabled);
+    assert!(matches!(f.local(524.,132.),UiAction::Save));
+    let stored=Settings::parse(&f.ui.settings.serialize());
+    assert_eq!(stored.osc,f.ui.settings.osc);
+    Ok(())
+}
+
+#[test]
+fn studio_bridge_five_riva_slots_require_selection_then_one_cosmetic_write()->Result<(),String>{
+    for scale in [1.,1.25,1.5]{
+        let mut f=Surface::new(scale,Settings::default())?;
+        let mut w=studio_sample();
+        w.info.model="Riva-B10".into();
+        w.contact_device=crate::watch::contact_gate::ContactDevice::authenticated(true,&w.info);
+        w.faces[0].face_type=0x11;
+        w.video_max=11;
+        w.gallery_videos=(1..=11).map(|index|crate::proto::GalleryVideo{
+            index,kind:if index<=5{2}else{1},hidden:index>5,mp4:if index<=5{format!("movie{index}.mp4")}else{format!("A100_{index}.mp4")},..Default::default()
+        }).collect();
+        f.snap.watch.link=LinkState::Connected(Box::new(w.clone()));
+        f.ui.page=Page::Studio;
+        f.ui.studio.mode=ScreenMode::Video;
+        f.ui.studio_tab=StudioTab::Clock;
+        f.settle();
+        assert!(matches!(f.local(505.,312.),UiAction::None));
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        assert!(matches!(f.local(292.,578.),UiAction::None));
+        assert_eq!(f.ui.page,Page::Faces);
+        assert_eq!(f.ui.face_tab,FaceTab::Video);
+        assert!(matches!(f.local(161.,270.),UiAction::None));
+        assert_eq!(f.ui.page,Page::Studio);
+        assert_eq!(f.ui.slot_target,Some((77,true,"movie1.mp4".into())));
+        f.settle();
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        assert!(matches!(f.local(570.,312.),UiAction::None));
+        let due=f.ui.layout_auto.next_due().ok_or("Riva-B10 clock should arm")?;
+        let UiAction::Watch(WatchCmd::AutoLayout(req))=f.frame_at(-5.,-8.,false,false,due) else{return Err("one expected request".into())};
+        assert!(req.validate(&w));
+        w.gallery_videos[0].mp4="replacement.mp4".into();
+        assert!(!req.validate(&w));
+    }
+    Ok(())
+}
+
 fn studio_sample() -> crate::watch::ConnectedWatch {
     let mut w=crate::watch::ConnectedWatch{layout_session:77,gallery_max:20,..Default::default()};
     w.info.model="RIV-B10".into();
+    w.contact_device=crate::watch::contact_gate::ContactDevice::authenticated(true,&w.info);
     w.faces.push(crate::proto::InstalledFace{name:"studio".into(),version:"3".into(),face_type:0x21,..Default::default()});
     w.gallery_photos.push(crate::proto::GalleryPhoto{index:0,name:"day.png".into(),..Default::default()});
     w
@@ -1087,5 +1209,27 @@ fn studio_bridge_edits_are_debounced_no_implicit_push_or_stale_session() -> Resu
         assert_eq!(f.ui.studio.layout.font,3);
         assert_eq!(f.ui.layout_auto.next_due(),None);
     }
+    Ok(())
+}
+
+#[test]
+fn production_alarm_overflow_cannot_partially_replace_a_longer_list() -> Result<(),String>{
+    let mut f=Surface::new(1.0, Settings::default())?;
+    let six=(1..=6).map(|index| WatchAlarm {index, hour:index, ..Default::default()}).collect::<Vec<_>>();
+    assert_eq!(crate::proto::parse_alarms(&crate::proto::build_alarms_tlv(&six[..5])?),six[..5]);
+    assert!(crate::proto::build_alarms_tlv(&six).is_err());
+    let mut item=six[0].clone();
+    item.name="a".repeat(25);
+    assert!(crate::proto::build_alarms_tlv(&[item]).is_err());
+    f.snap.watch.link=LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
+        alarms:six.clone(), ..Default::default()
+    }));
+    f.ui.page=Page::Health;
+    f.settle();
+    assert_eq!(f.ui.alarms_local.len(),6);
+    assert!(matches!(f.local(889.,222.),UiAction::None));
+    f.snap.watch.link.connected_mut().unwrap().alarms.truncate(5);
+    f.settle();
+    assert!(matches!(f.local(889.,222.),UiAction::Watch(WatchCmd::SaveAlarms(list)) if list==six[..5]));
     Ok(())
 }

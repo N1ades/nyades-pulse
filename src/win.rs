@@ -277,7 +277,7 @@ macro_rules! windows_result {
     }};
 }
 
-fn is_watch_d3(name: &str) -> bool {
+pub(crate) fn is_watch_d3(name: &str) -> bool {
     let normalized = name.to_ascii_lowercase();
     normalized.split_once("watch d3").is_some_and(|(vendor, rest)| {
         matches!(vendor.trim(),""|"huawei") && !rest.starts_with(|c: char| c.is_alphanumeric())

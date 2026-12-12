@@ -49,7 +49,6 @@ impl Frames {
                         || prev.observed != curr.observed
                         || prev.cooldown_ms.div_ceil(100) != curr.cooldown_ms.div_ceil(100)
                 }
-                Page::Rules => old.feedback.diagnostics != snap.feedback.diagnostics,
                 Page::Studio => ui.studio_player.due.is_some_and(|due|now>=due)
                     ||ui.layout_auto.next_due().is_some_and(|due|now>=due),
                 Page::Faces=>ui.face_tab==crate::ui::FaceTab::Video&&ui.thumbs.dirty(now),
