@@ -4,6 +4,16 @@ version = "0.3.0-rc.3"
 edition = "2024"
 publish = false
 
+[features]
+default=[]
+study=[]
+
+[profile.study]
+inherits="release"
+opt-level=2
+lto=false
+codegen-units=16
+
 [profile.release]
 opt-level = "s"
 lto = true
@@ -15,14 +25,16 @@ strip = true
 opt-level = "z"
 
 [dependencies]
+windows-core = { version = "0.62.2", default-features = false }
 ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
 arboard = { version = "3", default-features = false }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
 windows = { version = "0.62.2", default-features = false, features = [
+    "Graphics_Effects","Win32_System_WinRT_Graphics_Direct2D",
     "System","UI_Composition","UI_Composition_Desktop",
     "Win32_System_WinRT","Win32_System_WinRT_Composition",
-    "Win32_Graphics_Direct3D","Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc","Win32_Graphics_Direct3D","Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi","Win32_Graphics_Dxgi_Common",
     "Devices_Bluetooth",
     "Devices_Enumeration",

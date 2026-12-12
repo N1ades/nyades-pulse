@@ -45,8 +45,12 @@ pub struct Canvas {
     w: u32,
     h: u32,
     scale: f32,
-    pixels: Vec<u32>,
+    pub(crate) pixels: Vec<u32>,
     optics:glass::Cache,
+    pub(crate) origin:f32,
+    pub(crate) content:Vec<u32>,
+    pub(crate) glass:[f32;24],
+    pub(crate) window_active:bool,
     pub controls: Vec<Rect>,
     fonts: [FontRef<'static>; 4],
     fallback: Option<FontVec>,
@@ -89,7 +93,7 @@ impl Canvas {
             h: 1,
             scale: 1.0,
             pixels: vec![0],
-            optics:Default::default(),
+            optics:Default::default(),origin:0.,content:Vec::new(),glass:[0.;24],window_active:true,
             controls:Vec::new(),
             fonts: [
                 load(sys).or_else(|_|load(FONT_REGULAR))?,
@@ -103,7 +107,7 @@ impl Canvas {
     }
 
     pub fn begin(&mut self, w: u32, h: u32, scale: f32, bg: u32) {
-        self.optics=Default::default();
+        self.optics=Default::default();self.glass=[0.;24];self.origin=0.;
         self.w = w.max(1);
         self.h = h.max(1);
         let sc = scale.clamp(0.5, 3.0);
@@ -118,6 +122,30 @@ impl Canvas {
         self.pixels.fill(bg | 0xFF00_0000);
     }
 
+    pub fn chart_area(&mut self,pts:&[(f32,f32)],baseline:f32,rgb:u32){
+        let s=self.scale;
+        let width=self.w as usize;
+        let bottom=(baseline*s).round().clamp(0.,self.h as f32)as usize;
+        let fade=(s*158.).max(1.);
+        for pair in pts.windows(2){
+            let (x0,y0)=pair[0];let(x1,y1)=pair[1];
+            let l=(x0+self.origin)*s;
+            let r=(x1+self.origin)*s;
+            let start=l.round().clamp(0.,self.w as f32)as usize;
+            let end=r.round().clamp(0.,self.w as f32)as usize;
+            for x in start..end{
+                let t=((x as f32+0.5-l)/(r-l).max(0.001)).clamp(0.,1.);
+                let top=((y0+(y1-y0)*t)*s).round().clamp(0.,bottom as f32)as usize;
+                for y in top..bottom{
+                    let p=&mut self.pixels[y*width+x];
+                    let a=((bottom-y)as f32/fade*43.).min(43.)as u8;
+                    *p=blend_px(*p,rgb,a);
+                }
+            }
+        }
+    }
+
+    pub fn start_workspace(&mut self,active:bool){self.origin=crate::ui::RAIL;self.window_active=active;}
     pub fn pixels(&self) -> &[u32] {
         &self.pixels
     }
@@ -127,7 +155,7 @@ impl Canvas {
     }
 
     pub fn logical_size(&self) -> (f32, f32) {
-        (self.w as f32 / self.scale, self.h as f32 / self.scale)
+        (self.w as f32 / self.scale-self.origin, self.h as f32 / self.scale)
     }
 
     fn sx(&self, v: f32) -> i32 {
@@ -138,9 +166,9 @@ impl Canvas {
         if r.w <= 0.0 || r.h <= 0.0 || alpha == 0 {
             return;
         }
-        let x0 = self.sx(r.x).clamp(0, self.w as i32) as usize;
+        let x0 = self.sx(r.x+self.origin).clamp(0, self.w as i32) as usize;
         let y0 = self.sx(r.y).clamp(0, self.h as i32) as usize;
-        let x1 = self.sx(r.x + r.w).clamp(0, self.w as i32) as usize;
+        let x1 = self.sx(r.x + self.origin + r.w).clamp(0, self.w as i32) as usize;
         let y1 = self.sx(r.y + r.h).clamp(0, self.h as i32) as usize;
         if x0 >= x1 || y0 >= y1 {
             return;
@@ -172,7 +200,7 @@ impl Canvas {
     fn rect_layer(&mut self, r:Rect, radius:f32, width:f32, rgb:u32, alpha:u8) {
         if r.w<=0. || r.h<=0. || alpha==0{return;}
         let sc=self.scale;
-        let left=r.x*sc;let right=(r.x+r.w)*sc;
+        let left=(r.x+self.origin)*sc;let right=(r.x+r.w+self.origin)*sc;
         let top=r.y*sc;let bottom=(r.y+r.h)*sc;
         let rad=radius.max(0.).min(r.h.min(r.w)*0.5)*sc;
         let stroke=(width*sc).max(0.);
@@ -192,9 +220,13 @@ impl Canvas {
             let cut=if hollow{rad.max(stroke)-(inner*inner-dy*dy).max(0.).sqrt()}else{0.};
             let Some(span)=self.pixels.get_mut(row+x0..row+x1) else{continue};
             let mut margin=span.len();
-            if !hollow && alpha==255 && span.len()>2 && edge>=0.5 {
+            if !hollow && span.len()>2 && edge>=0.5 {
                 let last=span.len()-1;
-                if let Some(full)=span.get_mut(1..last) {full.fill(rgb|0xff00_0000);}
+                if let Some(full)=span.get_mut(1..last) {
+                    if alpha==255{full.fill(rgb|0xff00_0000);}
+                    else if full.iter().all(|p|*p==0){full.fill((rgb&0xffffff)|(u32::from(alpha)<<24));}
+                    else{for px in full{*px=blend_px(*px,rgb,alpha);}}
+                }
                 margin=1;
             } else if hollow {
                 margin=((cut-inset+1.5).ceil() as usize).min(span.len());
@@ -225,6 +257,9 @@ impl Canvas {
     }
 
     pub fn surface(&mut self, r: Rect, fill: u32, stroke: u32) {
+        if self.origin>0.&&r.h>=72.{
+            self.rounded(r,21.,fill,255);return;
+        }
         let radius=if r.h>=72. {16.}else{(r.h*0.32).min(11.)};
         self.rounded(r,radius,fill,255);
         if r.h<72. && fill!=stroke {self.ring(r,radius,1.,stroke);}
@@ -235,9 +270,9 @@ impl Canvas {
         if r.w <= 0.0 || r.h <= 0.0 || src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize) * (src_h as usize) * 4 {
             return;
         }
-        let x0 = self.sx(r.x).clamp(0, self.w as i32) as usize;
+        let x0 = self.sx(r.x+self.origin).clamp(0, self.w as i32) as usize;
         let y0 = self.sx(r.y).clamp(0, self.h as i32) as usize;
-        let x1 = self.sx(r.x + r.w).clamp(0, self.w as i32) as usize;
+        let x1 = self.sx(r.x + self.origin + r.w).clamp(0, self.w as i32) as usize;
         let y1 = self.sx(r.y + r.h).clamp(0, self.h as i32) as usize;
         let dw = x1.saturating_sub(x0);
         let dh = y1.saturating_sub(y0);
@@ -281,15 +316,15 @@ impl Canvas {
         let sc=self.scale;
         let (mut l,mut t,mut r,mut b)=(x0,y0,x0,y0);
         for &(x,y) in pts {l=l.min(x);t=t.min(y);r=r.max(x);b=b.max(y);}
-        let ox=((l-width-2.)*sc).floor().clamp(0.,self.w as f32) as usize;
+        let ox=((l+self.origin-width-2.)*sc).floor().clamp(0.,self.w as f32) as usize;
         let oy=((t-width-2.)*sc).floor().clamp(0.,self.h as f32) as usize;
-        let end_x=((r+width+2.)*sc).ceil().clamp(0.,self.w as f32) as usize;
+        let end_x=((r+self.origin+width+2.)*sc).ceil().clamp(0.,self.w as f32) as usize;
         let end_y=((b+width+2.)*sc).ceil().clamp(0.,self.h as f32) as usize;
         let (w,h)=(end_x.saturating_sub(ox),end_y.saturating_sub(oy));
         if w==0 || h==0 {return;}
         let mut pb=PathBuilder::new();
-        pb.move_to(x0*sc-ox as f32, y0*sc-oy as f32);
-        for &(x,y) in pts.iter().skip(1){pb.line_to(x*sc-ox as f32,y*sc-oy as f32);}
+        pb.move_to((x0+self.origin)*sc-ox as f32, y0*sc-oy as f32);
+        for &(x,y) in pts.iter().skip(1){pb.line_to((x+self.origin)*sc-ox as f32,y*sc-oy as f32);}
         let Some(path)=pb.finish() else{return};
         // Rasterize coverage only over the path's bounds rather than allocating
         // an entire display-sized buffer for each tiny navigation icon.
@@ -351,7 +386,7 @@ impl Canvas {
         let symbols = f_sym.as_scaled(em(f_sym, spx));
         let fb_scaled = self.fallback.as_ref().map(|f| f.as_scaled(em(f, spx)));
         let baseline = (y * self.scale + (spx + primary.ascent() + primary.descent()) * 0.5).round() as i32;
-        let mut cx = x * self.scale;
+        let mut cx = (x+self.origin) * self.scale;
 
         for ch in text.chars() {
             let gid = primary.glyph_id(ch);
@@ -479,8 +514,9 @@ fn rasterize_glyph<F: ab_glyph::Font>(fref: &F, use_gid: GlyphId, spx: f32) -> G
     }
 }
 
-fn blend_px(bg: u32, fg: u32, alpha: u8) -> u32 {
+pub(crate) fn blend_px(bg: u32, fg: u32, alpha: u8) -> u32 {
     let ba=bg>>24;
+    if ba==0 && alpha>0{return (fg&0x00ff_ffff)|(u32::from(alpha)<<24);}
     if ba<255 {
         // Canvas stores straight-alpha BGRA. Blend glyph coverage into it
         // without leaving opaque boxes around antialiased edges.

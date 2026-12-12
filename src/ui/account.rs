@@ -22,7 +22,7 @@ impl UiState {
         let replace = Rect::new(x, y, clear.x - x - 12., 36.);
         let forget = Rect::new(right - 158., y, 158., 36.);
         let header = if saved {
-            "Huawei ID saved"
+            if cfg!(feature="study"){"Huawei ID saved · simulated"}else{"Huawei ID saved"}
         } else {
             "No Huawei ID saved"
         };
@@ -127,7 +127,7 @@ impl UiState {
         } else {
             (
                 p.muted,
-                "Save keeps your ID on this PC. After pairing, Pulse sends it to your D3 over an encrypted connection.",
+                if cfg!(feature="study"){"Simulation only. Use a made-up number. No ID is written to disk or sent."}else{"Save keeps your ID on this PC. After pairing, Pulse sends it to your D3 over an encrypted connection."},
             )
         };
         cv.text_clip(Font::Regular, 13., helper, ink, text, false);

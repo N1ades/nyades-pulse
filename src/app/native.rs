@@ -20,7 +20,7 @@ fn opaque(hwnd: H) {
 }
 
 const POPUP: u32 = 0x80000000;
-const CLASS_NAME: &str = "NyadesPulse.LiquidSurface";
+const CLASS_NAME:&str=if cfg!(feature="study"){"NyadesPulse.FullStudy.03"}else{"NyadesPulse.LiquidSurface"};
 const OVER: u32 = 0x01ff0000; // AC_SRC_OVER | flags=0 | ConstantAlpha=255 | AC_SRC_ALPHA
 #[repr(C)]
 struct Info {
@@ -270,10 +270,31 @@ fn key(v: usize, ctrl: bool, shift: bool, repeat: bool) -> Option<Key> {
     })
 }
 
+#[repr(C)]#[derive(Default)]
+struct MonitorInfo{size:u32,monitor:WorkArea,work:WorkArea,flags:u32}
+#[link(name="user32")]
+unsafe extern "system"{
+    fn MonitorFromRect(rect:*const WorkArea,flags:u32)->H;
+    fn GetMonitorInfoW(m:H,info:*mut MonitorInfo)->i32;
+}
+fn fitted_rect(r:&WorkArea,work:&WorkArea,dpi:u16)->(i32,i32,i32,i32){
+    let scale=fit_scale(f32::from(dpi),work.right-work.left,work.bottom-work.top);
+    let w=(LOGICAL_W*scale).round()as i32;
+    let h=(LOGICAL_H*scale).round()as i32;
+    (r.left.clamp(work.left,(work.right-w).max(work.left)),r.top.clamp(work.top,(work.bottom-h).max(work.top)),w,h)
+}
+#[test]
+fn negative_monitor_coordinates_keep_all_controls_visible(){
+    let w=WorkArea{left:-1600,right:0,top:65,bottom:925};
+    let r=WorkArea{left:-1200,right:100,top:80,bottom:1020};
+    let(x,y,ww,hh)=fitted_rect(&r,&w,192);
+    assert!(x>=w.left&&y>=w.top&&x+ww<=w.right&&y+hh<=w.bottom);
+}
 unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isize {
     let x = i32::from(l as i16);
     let y = i32::from((l >> 16) as i16);
     match msg {
+        0x0007 => post(Event::Repaint),
         0x0010 => post(Event::Close),
         0x000f => {
             post(Event::Repaint);
@@ -323,18 +344,16 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
             }
         }
         0x02e0 if l != 0 => {
-            // Accept the suggested physical rectangle without stealing focus.
-            let r = unsafe { &*(l as *const WorkArea) };
-            unsafe {
-                let _ = SetWindowPos(
-                    h,
-                    0,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    0x14,
-                );
+            // Preserve the suggested local position, but shrink the full work
+            // area to fit a smaller secondary monitor at its new DPI.
+            let r=unsafe{&*(l as *const WorkArea)};
+            let mut info=MonitorInfo{size:size_of::<MonitorInfo>()as u32,..Default::default()};
+            unsafe{
+                let monitor=MonitorFromRect(r,2);
+                let (x,y,width,height)=if monitor!=0&&GetMonitorInfoW(monitor,&raw mut info)!=0{
+                    fitted_rect(r,&info.work,w as u16)
+                }else{(r.left,r.top,r.right-r.left,r.bottom-r.top)};
+                let _=SetWindowPos(h,0,x,y,width,height,0x14);
             }
             post(Event::Blur);
         }
@@ -374,7 +393,7 @@ impl Surface {
         let title = wide(if preview {
             "Nyades Pulse · Preview"
         } else {
-            "Nyades Pulse"
+            if cfg!(feature="study"){"Nyades Pulse · Full UI 03 · Simulation"}else{"Nyades Pulse"}
         });
         let x = area.left + (area.right - area.left - w as i32).max(0) / 2;
         let y = area.top + (area.bottom - area.top - h as i32).max(0) / 2;
@@ -401,7 +420,8 @@ impl Surface {
         EVENTS.with(|q| q.borrow_mut().clear());
         let scene = match compositor::Scene::new(hwnd, w as u32, h as u32) {
             Ok(m) => Some(m),
-            Err(_) => {
+            Err(e) => {
+                if preview && cfg!(feature="study"){unsafe{DestroyWindow(hwnd);} return Err(format!("GPU compositor: {e:?}"));}
                 opaque(hwnd);
                 None
             }
@@ -445,27 +465,30 @@ impl Surface {
             ));
         }
     }
-    fn submit(&mut self, cv: &Canvas) -> Result<(), String> {
-        if let Some(scene) = self.scene.as_mut() {
-            self.dib.write(cv.pixels(), true)?;
-            if scene
-                .aperture(cv.aperture())
-                .and_then(|_| scene.submit(&self.dib))
-                .is_ok()
-            {
+    #[cfg(feature="study")]
+    pub(super) fn probe(&mut self,cv:&Canvas,read:bool)->Result<Vec<u32>,String>{
+        let scene=self.scene.as_mut().ok_or("GPU compositor unavailable")?;
+        scene.frame(&cv.content,cv,&cv.glass,read).map_err(|e|e.to_string())
+    }
+    #[cfg(feature="study")]
+    pub(super) fn stats(&self)->(usize,usize){
+        self.scene.as_ref().map_or((0,0),|s|(s.presents,s.bands()))
+    }
+    fn submit(&mut self, cv:&Canvas)->Result<(),String>{
+        if let Some(scene)=self.scene.as_mut() {
+            if cv.origin>0. && scene.frame(&cv.content,cv,&cv.glass,false).is_ok(){
                 return Ok(());
             }
-            // Lost device: never expose sharp windows under the UI.
-            self.scene = None;
-            self.layered = false;
+            self.scene=None;
+            self.layered=false;
             opaque(self.hwnd);
         }
-        self.dib.write(cv.pixels(), false)?;
-        if self.dib.put(self.hwnd) {
-            Ok(())
-        } else {
-            Err("Window presentation failed".into())
-        }
+        // Lost device: the very same controls and ink on an opaque background.
+        if cv.origin>0. && cv.content.len()==cv.pixels().len(){
+            let flat:Vec<u32>=cv.content.iter().zip(cv.pixels()).map(|(&b,&i)|crate::canvas::blend_px(b,i,(i>>24) as u8)).collect();
+            self.dib.write(&flat,false)?;
+        }else{self.dib.write(cv.pixels(),false)?;}
+        if self.dib.put(self.hwnd){Ok(())}else{Err("Window presentation failed".into())}
     }
 
     pub(super) fn present(&mut self, cv: &Canvas) -> Result<(), String> {
@@ -601,6 +624,7 @@ impl Surface {
         Some((input, action))
     }
 
+    pub(super) fn focused(&self)->bool{unsafe{GetForegroundWindow()==self.hwnd}}
     pub(super) fn minimized(&self) -> bool {
         unsafe { IsIconic(self.hwnd) != 0 }
     }

@@ -161,6 +161,7 @@ dependencies = [
  "miniz_oxide",
  "tiny-skia",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

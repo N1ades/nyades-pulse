@@ -1,0 +1,62 @@
+//! UI boundary shared by native transports and in-memory study.
+use crate::{contact::ContactStatus, osc::ChannelView, watch::WatchSnapshot};
+use std::time::Instant;
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HrSnapshot {
+    pub live: bool,
+    pub bpm: u16,
+    pub smoothed_bpm: f32,
+    pub avg_bpm: u16,
+    pub min_bpm: u16,
+    pub max_bpm: u16,
+    pub hrv_ms: Option<f32>,
+    pub beat_pulse: bool,
+    pub history: Vec<(u16, u16)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Feedback {
+    pub status: ContactStatus,
+    pub observed: Option<(usize, f32, Instant)>,
+    pub cooldown_ms: u16,
+    pub diagnostics: crate::rules::Diagnostics,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AppSnapshot {
+    pub hr: HrSnapshot,
+    pub watch: WatchSnapshot,
+    pub vrchat_running: bool,
+    pub legacy_error: bool,
+    pub feedback: Feedback,
+    pub pkt_per_sec: f32,
+    pub channels: Vec<ChannelView>,
+    pub notice_seq: u64,
+    pub notice: String,
+}
+
+impl AppSnapshot {
+    pub fn tray_tooltip(&self) -> String {
+        if cfg!(feature = "study") {
+            return "Nyades Pulse · Simulation · No devices connected".into();
+        }
+        let bat = self
+            .watch
+            .link
+            .connected()
+            .and_then(|w| w.battery)
+            .map_or_else(String::new, |b| format!(" · Bat {b}%"));
+        if self.hr.live && self.hr.bpm > 0 {
+            let vrc = if self.vrchat_running {
+                " · VRChat"
+            } else {
+                ""
+            };
+            format!("Nyades Pulse — {} BPM{bat}{vrc}", self.hr.bpm)
+        } else if self.watch.link.connected().is_some() {
+            format!("Nyades Pulse — Watch D3 linked{bat}")
+        } else {
+            "Nyades Pulse — Waiting for Watch D3".into()
+        }
+    }
+}

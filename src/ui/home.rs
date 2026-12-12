@@ -91,7 +91,7 @@ impl UiState {
         self.page = page;
         self.overlay = Overlay::None;
         self.confirm = None;
-        self.test_capture = None;
+        self.test_capture = None;self.pin_index=None;self.read_index=None;
         self.notice = Notice::Idle;
         self.focus.cancel();
     }
@@ -240,7 +240,7 @@ impl UiState {
                     50.,
                     85.,
                     ink,
-                    if online { "D3 connected" } else { "D3 offline" },
+                    if online { if cfg!(feature="study"){"Demo D3 connected"}else{"D3 connected"} } else { "D3 offline" },
                 );
             }
         } else {
@@ -257,7 +257,8 @@ impl UiState {
         inp: InputState,
     ) -> UiAction {
         let mid = w.x + w.w / 2.;
-        if !p.solid {
+        if self.expanded&&snap.hr.live&&snap.watch.link.connected().is_some()&&snap.hr.bpm>0{return self.overview(cv,p,snap,inp);}
+        if !p.solid && !self.expanded {
             if snap.hr.live && snap.watch.link.connected().is_some() && snap.hr.bpm > 0 {
                 cv.protect(Rect::new(57., 124., 853., 472.));
             } else {
@@ -307,7 +308,7 @@ impl UiState {
                 p,
                 Rect::new(mid - 100., 446., 200., 46.),
                 phase.primary(),
-                true,
+                !phase.busy(),
                 false,
                 inp,
             ) {
@@ -708,15 +709,15 @@ impl UiState {
             cv,
             p,
             Rect::new(x + 12., menu.y + 331., width - 24., 42.),
-            "Start with Windows",
+            if cfg!(feature="study"){"Simulate startup"}else{"Start with Windows"},
             self.startup,
             inp,
         ) {
             return UiAction::ToggleStartup;
         }
         for (i, (label, action)) in [
-            ("Open data folder", UiAction::OpenFolder),
-            ("Quit Pulse", UiAction::Quit),
+            (if cfg!(feature="study"){"Data · kept in memory"}else{"Open data folder"}, UiAction::OpenFolder),
+            (if cfg!(feature="study"){"Quit simulation"}else{"Quit Pulse"}, UiAction::Quit),
         ]
         .into_iter()
         .enumerate()

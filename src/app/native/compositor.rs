@@ -1,7 +1,13 @@
 //! Windows.UI.Composition underlay and GPU-backed, premultiplied content.
 //! The system, not Pulse, samples the host. There is no capture API here.
-use super::{Dib, DwmSetWindowAttribute, H};
+use super::{DwmSetWindowAttribute, H};
+use crate::canvas::{Canvas, Rect};
 use std::cell::OnceCell;
+use windows::Win32::Graphics::{
+    Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::D3DCompile},
+    Direct3D11::*,
+};
+use windows::core::PCSTR;
 use windows::{
     System::DispatcherQueueController,
     UI::Composition::{
@@ -31,6 +37,7 @@ use windows::{
     },
     core::{Error, Interface, Result},
 };
+mod host_glass;
 const USE_HOST_BRUSH: u32 = 17;
 struct Dispatcher(DispatcherQueueController);
 impl Drop for Dispatcher {
@@ -65,6 +72,9 @@ pub(super) struct Scene {
     ctx: ID3D11DeviceContext,
     size: (u32, u32),
     composer: Compositor,
+    pipeline: Pass,
+    pub presents: usize,
+    bands: Vec<SpriteVisual>,
 }
 fn request(host: H) -> Result<()> {
     let yes = 1u32;
@@ -88,11 +98,12 @@ impl Scene {
         backdrop.SetBrush(&host_brush)?;
         // A measured fraction of clear transmission remains below the system-
         // sampled blur, even on dark desktops or while another app has focus.
-        backdrop.SetOpacity(0.68)?;
+        backdrop.SetOpacity(0.64)?;
         let lens = composer.CreateSpriteVisual()?;
         lens.SetBrush(&host_brush)?;
-        lens.SetOpacity(0.82)?;
+        lens.SetOpacity(0.72)?;
         lens.SetIsVisible(false)?;
+        backdrop.SetIsVisible(false)?;
         let geometry = composer.CreateRoundedRectangleGeometry()?;
         let clip = composer.CreateGeometricClipWithGeometry(&geometry)?;
         lens.SetClip(&clip)?;
@@ -137,8 +148,13 @@ impl Scene {
         let children = layer.Children()?;
         children.InsertAtBottom(&backdrop)?;
         children.InsertAtTop(&lens)?;
+        let bands = host_glass::build(&composer, &host_brush, &children).unwrap_or_default();
         children.InsertAtTop(&content)?;
+        let pipeline = Pass::new(dev, w, h)?;
         let scene = Self {
+            pipeline,
+            bands,
+            presents: 0,
             target,
             layer,
             backdrop,
@@ -154,6 +170,10 @@ impl Scene {
         scene.layout(w, h)?;
         scene.target.SetRoot(&scene.layer)?;
         Ok(scene)
+    }
+    #[cfg(feature = "study")]
+    pub(super) fn bands(&self) -> usize {
+        self.bands.len()
     }
     fn layout(&self, w: u32, h: u32) -> Result<()> {
         let mut size = self.layer.Size()?;
@@ -173,22 +193,37 @@ impl Scene {
             size.X = r.w;
             size.Y = r.h;
             self.geometry.SetSize(size)?;
-            size.X = r.h * 0.5;
+            size.X = r.w * (32. / 220.);
             size.Y = size.X;
             self.geometry.SetCornerRadius(size)?;
             size.X = r.x;
             size.Y = r.y;
             self.geometry.SetOffset(size)?;
         }
+        if !self.bands.is_empty()
+            && host_glass::layout(&self.composer, &self.bands, self.size, rect).is_err()
+        {
+            for band in self.bands.drain(..) {
+                let _ = band.SetIsVisible(false);
+            }
+        }
         self.lens.SetIsVisible(rect.is_some())?;
         self.backdrop.SetIsVisible(rect.is_some())?;
         self.focus = rect;
         Ok(())
     }
-    pub(super) fn submit(&mut self, frame: &Dib) -> Result<()> {
-        let (w, h) = (frame.w as u32, frame.h as u32);
+    pub(super) fn frame(
+        &mut self,
+        back: &[u32],
+        front: &Canvas,
+        params: &[f32; 24],
+        read: bool,
+    ) -> Result<Vec<u32>> {
+        let (w, h) = front.size();
+        let (w, h) = (w as u32, h as u32);
         if self.size != (w, h) {
             unsafe {
+                self.ctx.ClearState();
                 self.swap.ResizeBuffers(
                     2,
                     w,
@@ -197,14 +232,25 @@ impl Scene {
                     Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
                 )?;
             }
+            self.pipeline.textures = Textures::new(&self.pipeline.dev, w, h)?;
             self.layout(w, h)?;
             self.size = (w, h);
         }
+        let sc = params[2];
+        self.aperture((params[4] < 1.).then_some(Rect::new(
+            14. * sc,
+            14. * sc,
+            220. * sc,
+            672. * sc,
+        )))?;
         unsafe {
             let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            self.ctx
-                .UpdateSubresource(&buffer, 0, None, frame.bits.cast(), w * 4, 0);
-            self.swap.Present(0, Dxgi::DXGI_PRESENT(0)).ok()
+            let result = self
+                .pipeline
+                .paint(&self.ctx, &buffer, w, h, back, front, params, read)?;
+            self.swap.Present(0, Dxgi::DXGI_PRESENT(0)).ok()?;
+            self.presents += 1;
+            Ok(result)
         }
     }
 }
@@ -214,36 +260,201 @@ impl Drop for Scene {
         let _ = self.composer.Close();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::WorkArea;
-    #[test]
-    #[ignore = "explicit hidden WinRT host composition probe"]
-    fn native_host_accepts_first_frame_and_dpi_resize() -> std::result::Result<(), String> {
-        let mut surface = super::super::Surface::new(700, 500, &WorkArea::default(), true)?;
-        let scene = surface.scene.as_mut().ok_or("GPU unavailable")?;
-        for (w, h) in [(700, 500), (1470, 1050), (980, 700)] {
-            let mut frame = Dib::new(w, h)?;
-            frame.pixels().fill(0x40201234);
-            let scale = w as f32 / 980.;
-            let capsule =
-                crate::canvas::Rect::new(266. * scale, 20. * scale, 112. * scale, 40. * scale);
-            scene
-                .aperture(Some(capsule))
-                .map_err(|e| format!("Material: {e:?}"))?;
-            let pos = scene
-                .geometry
-                .Offset()
-                .map_err(|e| format!("Offset: {e:?}"))?;
-            assert_eq!(pos.X, capsule.x);
-            assert_eq!(pos.Y, capsule.y);
-            scene
-                .submit(&frame)
-                .map_err(|e| format!("Submit {w} {h}: {e:?}"))?;
-            println!("Host and swapchain: {w}x{h}");
+fn compile(entry: &'static [u8], target: &'static [u8]) -> Result<Vec<u8>> {
+    let source = include_bytes!("material.hlsl");
+    let (mut code, mut error) = (None, None);
+    unsafe {
+        let hr = D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR(entry.as_ptr()),
+            PCSTR(target.as_ptr()),
+            1 << 15,
+            0,
+            &raw mut code,
+            Some(&raw mut error),
+        );
+        if let Some(e) = error
+            && hr.is_err()
+        {
+            let bytes =
+                std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize());
+            return Err(Error::new(
+                E_FAIL,
+                String::from_utf8_lossy(bytes).into_owned(),
+            ));
         }
-        Ok(())
+        hr?;
+        let blob = code.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        Ok(
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+                .to_vec(),
+        )
+    }
+}
+struct Textures {
+    back: ID3D11Texture2D,
+    ink: ID3D11Texture2D,
+    views: [Option<ID3D11ShaderResourceView>; 2],
+}
+fn texture(dev: &ID3D11Device, w: u32, h: u32, staging: bool) -> Result<ID3D11Texture2D> {
+    let d = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: if staging {
+            D3D11_USAGE_STAGING
+        } else {
+            D3D11_USAGE_DEFAULT
+        },
+        BindFlags: if staging {
+            0
+        } else {
+            D3D11_BIND_SHADER_RESOURCE.0 as u32
+        },
+        CPUAccessFlags: if staging {
+            D3D11_CPU_ACCESS_READ.0 as u32
+        } else {
+            0
+        },
+        ..Default::default()
+    };
+    let mut t = None;
+    unsafe {
+        dev.CreateTexture2D(&d, None, Some(&raw mut t))?;
+    }
+    t.ok_or_else(|| Error::from_hresult(E_FAIL))
+}
+impl Textures {
+    fn new(dev: &ID3D11Device, w: u32, h: u32) -> Result<Self> {
+        let back = texture(dev, w, h, false)?;
+        let ink = texture(dev, w, h, false)?;
+        let mut views = [None, None];
+        unsafe {
+            dev.CreateShaderResourceView(&back, None, Some(&raw mut views[0]))?;
+            dev.CreateShaderResourceView(&ink, None, Some(&raw mut views[1]))?;
+        }
+        Ok(Self { back, ink, views })
+    }
+}
+struct Pass {
+    dev: ID3D11Device,
+    v: ID3D11VertexShader,
+    p: ID3D11PixelShader,
+    uniforms: [Option<ID3D11Buffer>; 1],
+    sampler: [Option<ID3D11SamplerState>; 1],
+    textures: Textures,
+}
+impl Pass {
+    fn new(dev: ID3D11Device, w: u32, h: u32) -> Result<Self> {
+        let (mut v, mut p, mut b, mut s) = (None, None, None, None);
+        unsafe {
+            dev.CreateVertexShader(&compile(b"vert\0", b"vs_5_0\0")?, None, Some(&raw mut v))?;
+            dev.CreatePixelShader(&compile(b"frag\0", b"ps_5_0\0")?, None, Some(&raw mut p))?;
+            let buffer = D3D11_BUFFER_DESC {
+                ByteWidth: 96,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            dev.CreateBuffer(&buffer, None, Some(&raw mut b))?;
+            let sampler = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxLOD: 0.,
+                ..Default::default()
+            };
+            dev.CreateSamplerState(&sampler, Some(&raw mut s))?;
+        }
+        let missing = || Error::from_hresult(E_FAIL);
+        let textures = Textures::new(&dev, w, h)?;
+        Ok(Self {
+            dev,
+            textures,
+            v: v.ok_or_else(missing)?,
+            p: p.ok_or_else(missing)?,
+            uniforms: [b],
+            sampler: [s],
+        })
+    }
+    fn paint(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        buffer: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+        back: &[u32],
+        ink: &Canvas,
+        u: &[f32; 24],
+        read: bool,
+    ) -> Result<Vec<u32>> {
+        assert_eq!(back.len(), w as usize * h as usize);
+        assert_eq!(ink.size(), (w as usize, h as usize));
+        let mut rt = None;
+        unsafe {
+            self.dev
+                .CreateRenderTargetView(buffer, None, Some(&raw mut rt))?;
+            let t = &self.textures;
+            ctx.UpdateSubresource(&t.back, 0, None, back.as_ptr().cast(), w * 4, 0);
+            ctx.UpdateSubresource(&t.ink, 0, None, ink.pixels().as_ptr().cast(), w * 4, 0);
+            let constant = self.uniforms[0]
+                .as_ref()
+                .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            ctx.UpdateSubresource(constant, 0, None, u.as_ptr().cast(), 0, 0);
+            ctx.OMSetRenderTargets(Some(&[rt]), None);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: w as f32,
+                Height: h as f32,
+                MaxDepth: 1.,
+                ..Default::default()
+            }]));
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.v, None);
+            ctx.PSSetShader(&self.p, None);
+            ctx.PSSetSamplers(0, Some(&self.sampler));
+            ctx.PSSetConstantBuffers(0, Some(&self.uniforms));
+            ctx.PSSetShaderResources(0, Some(&t.views));
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            ctx.OMSetRenderTargets(None, None);
+        }
+        if !read {
+            return Ok(Vec::new());
+        }
+        // Only our pre-compositor texture, with its own alpha. Never capture
+        // a monitor, another window or a desktop backdrop.
+        let stage = texture(&self.dev, w, h, true)?;
+        let mut pixels = vec![0u32; (w * h) as usize];
+        unsafe {
+            ctx.CopyResource(&stage, buffer);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))?;
+            for y in 0..h as usize {
+                let row = mapped
+                    .pData
+                    .cast::<u8>()
+                    .add(y * mapped.RowPitch as usize)
+                    .cast::<u32>();
+                std::ptr::copy_nonoverlapping(
+                    row,
+                    pixels.as_mut_ptr().add(y * w as usize),
+                    w as usize,
+                );
+            }
+            ctx.Unmap(&stage, 0);
+        }
+        Ok(pixels)
     }
 }

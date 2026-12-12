@@ -527,6 +527,13 @@ pub fn parse_presets(raw: &str) -> Vec<ScreenDesign> {
     out
 }
 
+#[cfg(feature="study")]
+static STUDY_PRESETS:std::sync::Mutex<Option<String>>=std::sync::Mutex::new(None);
+#[cfg(feature="study")]
+pub fn load_presets()->Vec<ScreenDesign>{
+     STUDY_PRESETS.lock().ok().and_then(|v|v.as_deref().map(parse_presets)).unwrap_or_else(builtin_presets)
+}
+#[cfg(not(feature="study"))]
 pub fn load_presets() -> Vec<ScreenDesign> {
     if let Ok(dir) = config::data_dir()
         && let Ok(raw) = fs::read_to_string(dir.join("screens.txt"))
@@ -539,6 +546,11 @@ pub fn load_presets() -> Vec<ScreenDesign> {
     builtin_presets()
 }
 
+#[cfg(feature="study")]
+pub fn save_presets(list:&[ScreenDesign])->Result<(),String>{
+    *STUDY_PRESETS.lock().map_err(|_|"Study presets unavailable")?=Some(serialize_presets(list)); Ok(())
+}
+#[cfg(not(feature="study"))]
 pub fn save_presets(list: &[ScreenDesign]) -> Result<(), String> {
     let dir = config::data_dir()?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

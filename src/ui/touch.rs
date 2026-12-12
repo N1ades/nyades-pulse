@@ -128,7 +128,7 @@ impl UiState {
         if toggle(
             cv,
             p,
-            Rect::new(right - 162., y + 13., 162., 38.),
+            Rect::new(right - 162.,y + if self.expanded{175.}else{13.},162.,38.),
             "Watch alerts",
             active,
             inp,
@@ -323,7 +323,7 @@ impl UiState {
         let label = if wait > 0 {
             format!("Wait {:.1} s", f32::from(wait) / 1000.)
         } else {
-            "Send D3 test".into()
+            if cfg!(feature="study"){"Preview D3 test"}else{"Send D3 test"}.into()
         };
         let allowed = device.is_some() && (self.focus.focused(test) || self.test_capture == device);
         let send = if device.is_some() {
@@ -335,7 +335,7 @@ impl UiState {
         if !inp.down {
             self.test_capture = None;
         }
-        let help = if ready.is_none() {
+        let help = if cfg!(feature="study"){"Simulated. No notification sent."}else if ready.is_none() {
             "Connect an idle D3 for a real test."
         } else {
             "Sends one real watch notification."
@@ -358,7 +358,7 @@ impl UiState {
             x,
             start,
             p.fg,
-            "Vibration follows your D3 notification settings.",
+            if cfg!(feature="study"){"The watch and receiver are simulated."}else{"Vibration follows your D3 notification settings."},
         );
         cv.text(
             Font::Regular,
@@ -366,7 +366,7 @@ impl UiState {
             x,
             start + 22.,
             p.muted,
-            "Check wrist detection and Do Not Disturb on the watch.",
+            if cfg!(feature="study"){"Save keeps changes only for this session."}else{"Check wrist detection and Do Not Disturb on the watch."},
         );
         if draw_btn(
             cv,

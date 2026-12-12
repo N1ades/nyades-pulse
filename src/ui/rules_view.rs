@@ -233,7 +233,7 @@ impl UiState {
         let rows = self.settings.rules.rows.len();
         let live = self.settings.rules.live;
         let invalid = self.settings.rules.invalid_file;
-        cv.text(Font::Semibold, 19., x, y + 17., p.fg, "OSC rules");
+        cv.text(Font::Semibold, 19., x, y + 17., p.fg, "Saved rules");
         cv.text(
             Font::Regular,
             14.,
@@ -246,7 +246,7 @@ impl UiState {
             cv,
             p,
             Rect::new(x, y + 53., list.w - 36., 39.),
-            if live { "Output on" } else { "Output off" },
+            if live { "Send rules · On" } else { "Send rules · Off" },
             live,
             inp,
         ) {
@@ -318,7 +318,7 @@ impl UiState {
             } else if live {
                 "Live"
             } else {
-                "Ready"
+                "Paused"
             };
             cv.text_clip(
                 Font::Regular,
@@ -406,7 +406,7 @@ impl UiState {
             cv,
             p,
             Rect::new(right - 138., y + 14., 138., 38.),
-            "Enabled",
+            "Use this rule",
             row.enabled,
             inp,
         ) {

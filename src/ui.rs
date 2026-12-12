@@ -5,6 +5,7 @@
 mod focus;
 mod liquid;
 mod home;
+mod shell;
 mod connection;
 mod account;
 mod touch;
@@ -20,7 +21,9 @@ use crate::watch::{LinkState, TransferState, WatchCmd};
 use crate::win::{CropSpec, HwtPreview};
 use std::time::{Duration, Instant};
 
-pub const LOGICAL_W: f32 = 980.0;
+pub const LOGICAL_W:f32=980.;
+pub const RAIL:f32=240.;
+pub const OUTER_W:f32=LOGICAL_W+RAIL;
 pub const LOGICAL_H: f32 = 700.0;
 const PAGES:[Page;10]=[Page::Pulse,Page::Contacts,Page::Rules,Page::Output,Page::Device,Page::Alerts,Page::Health,Page::Studio,Page::Faces,Page::Media];
 
@@ -117,6 +120,7 @@ pub enum UiAction {
     Watch(WatchCmd),
     TestTouch(usize),
     RepairRules,
+    #[cfg(feature="study")]StudyCycle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +217,10 @@ pub struct UiState {
     pub hover_button:bool,
     focus:focus::Focus,
     header_controls:Vec<Rect>,
+    expanded:bool,
+    read_index:Option<usize>,
+    pin_index:Option<usize>,
+    inspected:Vec<(u16,u16)>,
     lens_at:Instant,
     lens_pos:f32,
     touch_zone:usize,
@@ -393,7 +401,7 @@ impl UiState {
             hover_input: false,
             hover_button:false,
             focus:Default::default(),
-            header_controls:Vec::new(),
+            header_controls:Vec::new(),expanded:false,read_index:None,pin_index:None,inspected:Vec::new(),
             lens_at:Instant::now(),
             lens_pos:-1.,
             touch_zone:0,
@@ -512,6 +520,8 @@ impl UiState {
                 } else if self.overlay != Overlay::None {
                     self.focus.cancel();
                     self.overlay = Overlay::None;
+                } else if self.page==Page::Pulse && self.pin_index.take().is_some(){
+                    self.read_index=None;
                 } else if self.confirm.as_ref().is_some_and(|(key,_)|key==account::CLEAR){
                     self.confirm=None;
                     self.focus.cancel();
@@ -529,7 +539,9 @@ impl UiState {
             }
             Key::Paste if self.active_edit.is_some() => {
                 if let Some(txt)=clip {
+                    let txt=if self.active_edit==Some(EditField::AccountId){txt.trim()}else{txt};
                     if txt.chars().count()>140 || txt.chars().any(char::is_control) {
+                        if self.active_edit==Some(EditField::AccountId){self.account_draft.clear();self.edit_buf.clear();self.focus.selected=true;}
                         self.set_err("Paste one line, up to 140 characters.");
                     } else if let Some(field)=self.active_edit {
                         let proposed=if self.focus.selected {txt.to_owned()}else{format!("{}{txt}",self.edit_buf)};
@@ -574,6 +586,11 @@ impl UiState {
     }
 
     pub(crate) fn pointer_target(&self,input:InputState)->Option<(i32,i32)> {
+        if self.expanded && input.mx>=-RAIL&&input.my>=0.&&input.my<LOGICAL_H {
+            if (!self.settings.theme.reduce_motion&&input.mx<0.) || (self.page==Page::Pulse&&self.overlay==Overlay::None&&shell::PLOT.contains(input.mx,input.my)){
+                return Some(((input.mx*2.).round()as i32,(input.my*2.).round()as i32));
+            }
+        }
         if input.down {return Some((input.mx.round() as i32,input.my.round() as i32));}
         self.focus.hit(input.mx,input.my).map(|r| (r.x.round() as i32,r.y.round() as i32))
     }
@@ -728,7 +745,7 @@ impl UiState {
             // An invalid draft must never prevent stopping an active route.
             let stop=self.overlay==Overlay::None && (
                 (self.page==Page::Rules && self.settings.rules.live && Rect::new(34.,167.,218.,39.).contains(inp.mx,inp.my))
-                || (self.page==Page::Contacts && self.settings.contact.active && Rect::new(779.,127.,162.,38.).contains(inp.mx,inp.my)));
+                || (self.page==Page::Contacts && self.settings.contact.active && Rect::new(779.,if self.expanded{289.}else{127.},162.,38.).contains(inp.mx,inp.my)));
             if self.active_edit.is_some()&&!stop{inp.clicked=false;}
         }
         let p = Paint::from(self.settings.theme);
@@ -749,17 +766,16 @@ impl UiState {
         };
         let mut act = UiAction::None;
 
-        if !p.solid {
-            cv.backdrop(p.bg,p.panel,p.accent,self.settings.theme.background_opacity,matches!(self.page,Page::Contacts|Page::Rules));
-        }
-        let (header_act, theme_anchor) = self.draw_header(cv, p, w, snap, main_inp);
-        if !matches!(header_act, UiAction::None) {
-            act = header_act;
-        }
-
-        // One optical layer over the workspace.
-        let tab_r = home::navigation(w);
-        self.draw_tabs(cv, p, tab_r, snap, main_inp);
+        self.expanded=cv.origin>0.;
+        let (header_act,theme_anchor)=if self.expanded{
+            self.workspace(cv,p,w,snap,main_inp)
+        }else{
+            if !p.solid {cv.backdrop(p.bg,p.panel,p.accent,self.settings.theme.background_opacity,matches!(self.page,Page::Contacts|Page::Rules));}
+            let h=self.draw_header(cv,p,w,snap,main_inp);
+            self.draw_tabs(cv,p,home::navigation(w),snap,main_inp);
+            h
+        };
+        if !matches!(header_act,UiAction::None){act=header_act;}
 
         // ── 3. Full-Width Open Workspace (1-level flat cards on bg, ZERO boxes-in-boxes) ──
         let work = Rect::new(16.0, 114.0, w - 32.0, (h - 114.0 - 44.0).max(200.0));
@@ -779,7 +795,7 @@ impl UiState {
             act = work_act;
         }
 
-        self.page_context(cv,p,main_inp,snap);
+        if !self.expanded||matches!(self.page,Page::Contacts|Page::Output|Page::Rules){self.page_context(cv,p,main_inp,snap);}
         // Commit active text input when clicking outside any text box
         if main_inp.clicked && !self.hover_input && self.active_edit.is_some() {
             self.commit_edit();
@@ -804,7 +820,7 @@ impl UiState {
                 cv.text_clip(Font::Regular,13.5,Rect::new(36.,h-37.,w-72.,32.),ink,text,true);
             }
         }
-        self.promote_actions(cv);
+        if self.expanded{self.prioritize(cv);}else{self.promote_actions(cv);}
         cv.controls.append(&mut self.header_controls);
         // ── 5. Modal overlays ──
         if self.overlay != Overlay::None {
@@ -1859,12 +1875,17 @@ impl UiState {
         cv.text_clip(Font::Regular,13.,Rect::new(r.x,r.y+220.,r.w,26.),p.fg,"The export is a configuration for a compatible HarmonyOS app.",false);
         cv.text_clip(Font::Regular,13.,Rect::new(r.x,r.y+248.,r.w,26.),p.muted,"Windows cannot install this JSON. No existing watch face is changed.",false);
         if draw_btn(cv,p,Rect::new(r.x,r.y+306.,175.,36.),"Export config (.json)",true,false,inp){
+            #[cfg(feature="study")]
+            self.set_info(format!("Simulated JSON export · {} bytes · not written to disk.",self.wear.json().len()));
+            #[cfg(not(feature="study"))]
             match crate::config::data_dir().and_then(|p|self.wear.export(&p.join("WearLayouts"))){
                 Ok(path)=>self.set_ok(format!("Exported {}",path.file_name().unwrap_or_default().to_string_lossy())),
                 Err(e)=>self.set_err(format!("Export failed: {e}")),
             }
         }
         if draw_btn(cv,p,Rect::new(r.x+185.,r.y+306.,140.,36.),"Open exports",false,false,inp){
+            #[cfg(feature="study")]self.set_info("Simulation · exports stay in memory.");
+            #[cfg(not(feature="study"))]
             if let Err(e)=crate::config::data_dir().and_then(|p|{let d=p.join("WearLayouts");std::fs::create_dir_all(&d).map_err(|e|e.to_string())?;
                 std::process::Command::new("explorer.exe").arg(d).spawn().map(|_|()).map_err(|e|e.to_string())}){self.set_err(e)}
         }
@@ -2452,7 +2473,7 @@ fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, dang
     let rect=if pressed&&!p.still {r.inflate(-0.75)}else{r};
     let radius=r.h*0.5;
     cv.rounded(rect,radius,fill,255);
-    if primary && !p.solid && r.h>=40. {cv.shoulder(rect,false);}
+    if primary && !p.solid && cv.origin==0.&&r.h>=40. {cv.shoulder(rect,false);}
     if fill!=stroke {cv.ring(rect,radius,1.,stroke);}
     cv.text_clip(Font::Semibold,if r.h>=34.{14.}else{13.},rect,theme::legible(fg,&[fill]),label,true);
     inp.clicked && hov

@@ -6,7 +6,7 @@ use crate::canvas::Canvas;
 use crate::config::{self, Settings};
 use crate::runtime::Runtime;
 use crate::theme;
-use crate::ui::{InputState, Key, LOGICAL_H, LOGICAL_W, UiAction, UiState};
+use crate::ui::{InputState, Key, LOGICAL_H, OUTER_W as LOGICAL_W, UiAction, UiState};
 use crate::watch::WatchCmd;
 use crate::win;
 use std::cell::{Cell, RefCell};
@@ -21,7 +21,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 type H = isize;
-const CLASS: &str = "NyadesPulse.Tray";
+#[cfg(not(feature="study"))]
+const CLASS:&str="NyadesPulse.Tray";
+#[cfg(feature="study")]
+const CLASS:&str="NyadesPulse.StudyTray.03";
+#[cfg(feature="study")]mod audit;
+#[cfg(feature="study")]pub fn audit_study()->Result<(),String>{audit::run()}
 const WM_TRAY: u32 = 0x8001;
 const WM_REOPEN: u32 = 0x8003;
 const WM_TIP: u32 = 0x8008;
@@ -273,7 +278,7 @@ pub fn run(background: bool) -> Result<(), String> {
     unsafe { let _ = SetProcessDpiAwarenessContext(-4); } // PerMonitorV2 BEFORE any window!
 
     let cls = wide(CLASS);
-    let mtx = unsafe { CreateMutexW(0, 0, wide("Local\\Nyades.Pulse").as_ptr()) };
+    let mtx = unsafe { CreateMutexW(0, 0, wide(if cfg!(feature="study"){"Local\\Nyades.Pulse.FullStudy03"}else{"Local\\Nyades.Pulse"}).as_ptr()) };
     if mtx == 0 {
         return Err("Failed to create single-instance mutex".into());
     }
@@ -294,14 +299,15 @@ pub fn run(background: bool) -> Result<(), String> {
     };
     unsafe { let _ = RegisterClassW(&raw const wc); }
     TASKBAR_MSG.store(unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) }, Ordering::Relaxed);
-    let hwnd = unsafe { CreateWindowExW(0, cls.as_ptr(), wide("Nyades Pulse Tray").as_ptr(), 0, 0, 0, 0, 0, 0, 0, inst, 0) };
+    let hwnd = unsafe { CreateWindowExW(0, cls.as_ptr(), wide(if cfg!(feature="study"){"Nyades Pulse · Simulation tray"}else{"Nyades Pulse Tray"}).as_ptr(), 0, 0, 0, 0, 0, 0, 0, inst, 0) };
     if hwnd == 0 {
         return Err("Failed to create tray window".into());
     }
     TRAY_HWND.store(hwnd, Ordering::Relaxed);
 
     let icon = unsafe { LoadImageW(inst, std::ptr::dangling::<u16>().with_addr(1), 1, 16, 16, 0x8000) };
-    let settings = Settings::load();
+    #[cfg(not(feature="study"))]let settings=Settings::load();
+    #[cfg(feature="study")]let settings=Settings::default();
     let rt = Runtime::start(settings, Arc::new(move || {
         let h = TRAY_HWND.load(Ordering::Relaxed);
         if h != 0 { unsafe { let _ = PostMessageW(h, WM_TIP, 0, 0); } }
@@ -359,9 +365,9 @@ fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu == 0 { return; }
-        let _ = AppendMenuW(menu, 0, IDM_OPEN as usize, wide("Open Nyades Pulse").as_ptr());
+        let _ = AppendMenuW(menu, 0, IDM_OPEN as usize, wide(if cfg!(feature="study"){"Open Pulse simulation"}else{"Open Nyades Pulse"}).as_ptr());
         let st_flags = if win::startup_enabled() { 0x0008 } else { 0 };
-        let _ = AppendMenuW(menu, st_flags, IDM_STARTUP as usize, wide("Start with Windows").as_ptr());
+        let _ = AppendMenuW(menu, st_flags, IDM_STARTUP as usize, wide(if cfg!(feature="study"){"Simulate startup"}else{"Start with Windows"}).as_ptr());
         let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
         let _ = AppendMenuW(menu, 0, IDM_QUIT as usize, wide("Quit").as_ptr());
         let mut pt = Point::default();
@@ -458,7 +464,8 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         let before=ui.settings.clone();
         let (pw,ph)=surface.size();
         let scale=(pw as f32/LOGICAL_W).min(ph as f32/LOGICAL_H).max(0.5);
-        let Some((inp,key_act))=surface.poll(&mut ui,scale) else {break};
+        let Some((mut inp,key_act))=surface.poll(&mut ui,scale) else {break};
+        inp.mx-=crate::ui::RAIL;
         if surface.minimized(){surface.dirty=true;surface.wait(Duration::from_millis(160));continue;}
         if surface.size()!=(pw,ph){ui.window_blur();continue;}
         let snap=rt.snapshot();
@@ -468,6 +475,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         }
         ui.sync(&snap);
         cv.begin(pw as u32,ph as u32,scale,ui.settings.theme.palette()[0]);
+        cv.start_workspace(surface.focused());
         let settle_key=ui.settle_key();
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
         // Escape is read before the worker snapshot. Don't turn a stale
@@ -478,7 +486,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         }else{key_act};
         let act = if matches!(ui_act, UiAction::None) { key_act } else { ui_act };
 
-        if inp.mx>=0.&&inp.my>=0.&&inp.mx<LOGICAL_W&&inp.my<LOGICAL_H {surface.cursor(ui.hover_input,ui.hover_button);}
+        if inp.mx>=-crate::ui::RAIL&&inp.my>=0.&&inp.mx<LOGICAL_W&&inp.my<LOGICAL_H {surface.cursor(ui.hover_input,ui.hover_button);}
 
         if ui.settings != before {
             rt.update_settings(ui.settings.clone());
@@ -526,7 +534,12 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
             if th != 0 { unsafe { let _ = PostMessageW(th, WM_QUIT_APP, 0, 0); } }
             return true;
         }
-        UiAction::RepairRules=>{
+        #[cfg(feature="study")]UiAction::StudyCycle=>{rt.cycle();}
+        #[cfg(feature="study")]UiAction::RepairRules=>{
+            ui.settings.rules.invalid_file=false;ui.settings.rules.live=false;
+            rt.update_settings(ui.settings.clone());ui.set_info("Simulated repair · output off · no files changed.");
+        }
+        #[cfg(not(feature="study"))]UiAction::RepairRules=>{
             match ui.settings.repair_rules(){
                 Ok(())=>{rt.update_settings(ui.settings.clone());ui.set_ok("Original backed up in the data folder. Review remaining rules. Output is off.");},
                 Err(e)=>ui.set_err(format!("Backup or repair failed: {e}")),
@@ -534,7 +547,7 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
         }
         UiAction::Save => {
             match ui.settings.save() {
-                Ok(()) => ui.set_ok("Settings saved."),
+                Ok(()) => ui.set_ok(if cfg!(feature="study"){"Simulation · settings kept for this session only."}else{"Settings saved."}),
                 Err(e) => ui.set_err(format!("Save failed: {e}")),
             }
         }
@@ -543,7 +556,7 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
             match win::set_startup(next) {
                 Ok(()) => {
                     ui.startup = next;
-                    ui.set_ok(if next { "Enabled Start with Windows." } else { "Disabled Start with Windows." });
+                    ui.set_ok(if cfg!(feature="study"){"Simulation · Windows startup unchanged."}else if next { "Enabled Start with Windows." } else { "Disabled Start with Windows." });
                 }
                 Err(e) => ui.set_err(e),
             }
@@ -552,54 +565,62 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
             rt.reset_stats();
             ui.set_info("Session HR stats cleared.");
         }
-        UiAction::OpenBluetooth => {
+        #[cfg(feature="study")] UiAction::OpenBluetooth=>ui.set_info("Simulation · Windows Bluetooth settings stay closed."),
+        #[cfg(feature="study")] UiAction::OpenFolder=>ui.set_info("Simulation · files are kept in memory."),
+        #[cfg(feature="study")] UiAction::PickStudioImage=>ui.set_studio_image("study-image.png".into()),
+        #[cfg(feature="study")] UiAction::PickStudioVideo=>ui.set_studio_video("study-loop.mp4".into()),
+        #[cfg(feature="study")] UiAction::PickStudioSticker=>ui.set_studio_sticker("study-mark.png".into()),
+        #[cfg(feature="study")] UiAction::PickHwt=>ui.hwt_path="Aurora-study.hwt".into(),
+        #[cfg(feature="study")] UiAction::PickMusic=>rt.watch_cmd(WatchCmd::UploadMusic("Rain sample.mp3".into())),
+        #[cfg(feature="study")] UiAction::PickApp=>rt.watch_cmd(WatchCmd::InstallApp("Study Clock.hap".into())),
+        #[cfg(not(feature="study"))] UiAction::OpenBluetooth => {
             // Fixed local URI, exclusively on the user's explicit Open Bluetooth action.
             let none=std::ptr::null();
             let result=unsafe{ShellExecuteW(hwnd,wide("open").as_ptr(),wide("ms-settings:bluetooth").as_ptr(),none,none,1)};
             if result<=32 { ui.set_err("Open Windows Settings > Bluetooth & devices > Add device."); }
         }
-        UiAction::OpenFolder => {
+        #[cfg(not(feature="study"))] UiAction::OpenFolder => {
             if let Ok(dir) = config::data_dir() {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = Command::new("explorer.exe").arg(&dir).spawn();
             }
         }
-        UiAction::PickStudioImage => {
+        #[cfg(not(feature="study"))] UiAction::PickStudioImage => {
             if let Some(p) = win::pick_file(hwnd, "Choose Background Image", &[("Images & GIF", "*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif"), ("All", "*.*")]) {
                 ui.set_studio_image(p);
                 ui.set_info("Background image loaded · drag watch preview to crop or scroll to zoom.");
             }
         }
-        UiAction::PickStudioVideo => {
+        #[cfg(not(feature="study"))] UiAction::PickStudioVideo => {
             if let Some(p) = win::pick_file(hwnd, "Choose Background Video / GIF", &[("Videos & GIF", "*.mp4;*.gif;*.webm;*.mov;*.mkv;*.avi"), ("All", "*.*")]) {
                 ui.set_studio_video(p);
                 ui.set_info("Video loaded in Screen Studio · drag preview to crop & push to Watch D3.");
             }
         }
-        UiAction::PickStudioSticker => {
+        #[cfg(not(feature="study"))] UiAction::PickStudioSticker => {
             if let Some(p) = win::pick_file(hwnd, "Choose PNG Sticker / Logo", &[("PNG & Images", "*.png;*.webp;*.jpg;*.bmp"), ("All", "*.*")]) {
                 ui.set_studio_sticker(p);
                 ui.set_info("Sticker added · drag preview in Layers tab or adjust scale/position.");
             }
         }
-        UiAction::PickHwt => {
+        #[cfg(not(feature="study"))] UiAction::PickHwt => {
             if let Some(p) = win::pick_file(hwnd, "Choose .hwt Watch Face", &[("Watch Face", "*.hwt;*.bin"), ("All", "*.*")]) {
                 ui.hwt_path = p;
                 ui.set_info("Watch face selected · preview loaded.");
             }
         }
-        UiAction::PickMusic => {
+        #[cfg(not(feature="study"))] UiAction::PickMusic => {
             if let Some(p) = win::pick_file(hwnd, "Upload Audio to Watch D3", &[("Audio", "*.mp3;*.wav;*.aac;*.m4a;*.flac;*.opus"), ("All", "*.*")]) {
                 rt.watch_cmd(WatchCmd::UploadMusic(p));
             }
         }
-        UiAction::PickApp => {
+        #[cfg(not(feature="study"))] UiAction::PickApp => {
             if let Some(p) = win::pick_file(hwnd, "Install Watch App", &[("Watch App", "*.hap;*.bin"), ("All", "*.*")]) {
                 rt.watch_cmd(WatchCmd::InstallApp(p));
             }
         }
         UiAction::TestTouch(zone) => match rt.test_touch(zone) {
-            Ok(()) => ui.set_info("Test requested. Waiting for the Watch D3 reply."),
+            Ok(()) => ui.set_info(if cfg!(feature="study"){"Simulated alert only. Nothing sent to a watch."}else{"Test requested. Waiting for the Watch D3 reply."}),
             Err(reason) => ui.set_err(reason),
         },
         UiAction::Watch(cmd) => rt.watch_cmd(cmd),

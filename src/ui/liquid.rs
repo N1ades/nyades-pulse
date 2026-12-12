@@ -29,7 +29,7 @@ pub(super) fn selection(
         r
     };
     cv.rounded(part, part.h.min(34.) * 0.42, f, 255);
-    if on && p.solid {
+    if on && (p.solid||cv.origin>0.) {
         cv.ring(part, part.h.min(34.) * 0.42, 1., p.accent);
     }
     let col = theme::legible(if on { p.accent } else { p.fg }, &[f]);
@@ -66,7 +66,7 @@ pub(super) fn toggle(
     );
     cv.rounded(sw, 11.5, fill, 255);
     let x = if on { sw.x + sw.w - 11.5 } else { sw.x + 11.5 };
-    cv.dot(x, sw.y + 12., 10.1, theme::blend(fill, 0x000000, 0.20));
+    cv.dot(x,sw.y+11.5,10.8,theme::ink(fill));
     cv.dot(
         x,
         sw.y + 11.5,
@@ -117,7 +117,7 @@ pub(super) fn segment(
             };
             cv.rounded(item, item.h * 0.5, fill, 255);
             if chosen {
-                cv.ring(item, item.h * 0.5, 0.85, theme::blend(fill, p.fg, 0.13));
+                cv.ring(item,item.h*0.5,1.15,theme::legible(p.accent,&[fill]));
             }
         }
         let color = theme::legible(if chosen { p.accent } else { p.fg }, &[fill]);
@@ -154,7 +154,7 @@ pub(super) fn rail_paint(p: Paint) -> Paint {
     }
 }
 pub(super) fn list_item(cv: &mut Canvas, p: Paint, item: Rect, on: bool, hover: bool) -> u32 {
-    if !p.solid {
+    if !p.solid&&cv.origin==0. {
         if on {
             cv.lens(item, false);
             return rail_paint(p).fg;
@@ -164,6 +164,7 @@ pub(super) fn list_item(cv: &mut Canvas, p: Paint, item: Rect, on: bool, hover: 
         }
         return rail_paint(p).fg;
     }
+    if cv.origin>0. && !on && !hover{return p.fg;}
     let fill = if on {
         theme::blend(p.panel, p.accent, 0.135)
     } else if hover {
@@ -299,6 +300,7 @@ pub(super) fn glyph(cv: &mut Canvas, page: Page, x: f32, y: f32, color: u32) {
 
 impl UiState {
     pub(super) fn nav_target(&self) -> f32 {
+        if self.expanded{return shell::center_y(self.page);}
         match self.page {
             Page::Pulse => 0.,
             Page::Contacts => 1.,

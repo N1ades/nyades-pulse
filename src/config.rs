@@ -407,6 +407,9 @@ pub struct Settings {
 }
 
 pub static AUDIT:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature="study")]
+pub fn data_dir()->Result<PathBuf,String>{Err("Dry run: no personal folders.".into())}
+#[cfg(not(feature="study"))]
 pub fn data_dir() -> Result<PathBuf, String> {
     if AUDIT.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("Personal data is unavailable during the visual audit.".into());
@@ -428,6 +431,14 @@ impl Settings {
         Self::parse(&raw)
     }
 
+    #[cfg(feature="study")]
+    pub fn save(&self)->Result<(),String>{
+        if self.rules.invalid_file{return Err("Check invalid rules first.".into());}
+        let parsed=Self::parse(&self.serialize());
+        if parsed.rules.invalid_file{return Err("Rule validation failed.".into());}
+        Ok(())
+    }
+    #[cfg(not(feature="study"))]
     pub fn save(&self) -> Result<(), String> {
         static LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
         let _guard=LOCK.lock().map_err(|_|"Settings locked.")?;
