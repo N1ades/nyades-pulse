@@ -1,5 +1,6 @@
 # Run from the repository root after a locked Windows x64 release build.
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $metadata = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
 if ($LASTEXITCODE) { throw 'Cannot read Cargo metadata.' }
 $version = ($metadata.packages | Where-Object id -EQ $metadata.resolve.root).version
@@ -40,14 +41,20 @@ $inventory = foreach ($pkg in ($metadata.packages | Sort-Object name, version)) 
         notice_count = $notices.Count
     }
 }
-$inventory | Export-Csv -LiteralPath (Join-Path $licenses 'inventory.csv') -UseQuotes AsNeeded -NoTypeInformation
+$inventory | Export-Csv -LiteralPath (Join-Path $licenses 'inventory.csv') -Encoding utf8 -NoTypeInformation
 $entries = foreach ($file in (Get-ChildItem -LiteralPath $root -File -Recurse | Sort-Object FullName)) {
-    $path = [IO.Path]::GetRelativePath($root, $file.FullName).Replace('\', '/')
+    $path = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
     "$((Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant())  $path"
 }
-Set-Content -LiteralPath (Join-Path $root 'SHA256SUMS.txt') -Value $entries -Encoding utf8
+[IO.File]::WriteAllLines((Join-Path $root 'SHA256SUMS.txt'), [string[]]$entries)
 $zip = "$root.zip"
-[IO.Compression.ZipFile]::CreateFromDirectory($root, $zip)
+$writer = [IO.Compression.ZipFile]::Open($zip, 'Create')
+try {
+    foreach ($file in (Get-ChildItem -LiteralPath $root -File -Recurse)) {
+        $path = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($writer, $file.FullName, $path)
+    }
+} finally { $writer.Dispose() }
 $archive = [IO.Compression.ZipFile]::OpenRead($zip)
 try {
     if ($archive.Entries.Count -ne $entries.Count + 1) { throw 'Unexpected ZIP contents.' }

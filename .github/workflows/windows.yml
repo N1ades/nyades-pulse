@@ -15,10 +15,12 @@ concurrency:
 
 jobs:
   windows:
-    runs-on: windows-2025
+    if: github.repository == 'N1ades/nyades-pulse' && github.event.repository.private && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: [self-hosted, Windows, X64, nyades-pulse, nyades-laptop]
     timeout-minutes: 45
     env:
-      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v6
@@ -26,16 +28,16 @@ jobs:
           persist-credentials: false
 
       - name: Test production and simulated UI
-        shell: pwsh
+        shell: powershell
         run: |
-          rustup default stable
           rustc --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --profile study --bin nyades-pulse
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --profile study --bin nyades-pulse --features rust-glass-study -- ui:: study::tests:: app::frame:: app::native::negative_monitor footer_fits rust_layer:: --skip music_apps_detects_routes_and_arms_before_applying
 
       - name: Build and verify Windows ZIP
-        shell: pwsh
+        shell: powershell
         run: |
           $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=workspace --remap-path-prefix=$env:GITHUB_WORKSPACE=pulse"
           cargo build --locked --release --bin nyades-pulse
@@ -43,10 +45,9 @@ jobs:
           ./scripts/package-windows.ps1
 
       - name: Publish new versions to Releases
-        if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: pwsh
+        shell: powershell
         run: |
           $tag = "v$env:PULSE_VERSION"
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne $tag) {
