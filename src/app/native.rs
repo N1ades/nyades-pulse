@@ -321,6 +321,11 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
             }
         }
         0x020a => post(Event::Wheel((w >> 16) as i16)),
+        0x0218 if matches!(w,0x04|0x07|0x12) => {
+            // Suspend/resume drops any armed gesture and cancels the pattern.
+            post(Event::Blur);
+            return unsafe { DefWindowProcW(h,msg,w,l) };
+        }
         0x0008 | 0x001f => {
             post(Event::Blur);
             unsafe {

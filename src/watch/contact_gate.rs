@@ -62,6 +62,10 @@ impl LinkState {
         if !matches!(w.transfer, TransferState::Idle) {
             return Err(BUSY);
         }
+        if w.finding { return Err("Use Stop Ring first"); }
+        if w.call_id.is_some() {
+            return Err("Finish the call test first");
+        }
         match w.contact_device {
             ContactDevice::Conflict => Err(DIFFERENT),
             ContactDevice::CurrentD3 if w.layout_session != 0 => Ok(w),

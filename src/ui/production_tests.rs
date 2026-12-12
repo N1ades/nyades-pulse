@@ -790,14 +790,14 @@ fn appearance_settings_rows_keep_press_release_and_one_target() -> Result<(), St
     for s in [1.0,1.25,1.5] {
         let mut f=Surface::new(s,Settings::parse("background_opacity=0\n"))?;
         for (page,row,x,y,bit) in [
-            (Page::Alerts,330.,895.,136.,WatchFlags::AUTO_WEATHER),
-            (Page::Alerts,330.,894.,424.,WatchFlags::WIN_NOTIFS),
-            (Page::Alerts,330.,640.,463.,WatchFlags::MEDIA_BRIDGE),
-            (Page::Alerts,330.,844.,463.,WatchFlags::FIND_PC),
-            (Page::Health,366.,400.,271.,WatchFlags::HRV_RRI),
-            (Page::Health,366.,400.,317.,WatchFlags::AUTO_HR),
-            (Page::Health,366.,400.,363.,WatchFlags::TRUSLEEP),
-            (Page::Health,366.,400.,409.,WatchFlags::AUTO_SPO2),
+            (Page::Alerts,294.,895.,136.,WatchFlags::AUTO_WEATHER),
+            (Page::Alerts,294.,894.,424.,WatchFlags::WIN_NOTIFS),
+            (Page::Alerts,294.,640.,463.,WatchFlags::MEDIA_BRIDGE),
+            (Page::Alerts,294.,844.,463.,WatchFlags::FIND_PC),
+            (Page::Health,330.,400.,271.,WatchFlags::HRV_RRI),
+            (Page::Health,330.,400.,317.,WatchFlags::AUTO_HR),
+            (Page::Health,330.,400.,363.,WatchFlags::TRUSLEEP),
+            (Page::Health,330.,400.,409.,WatchFlags::AUTO_SPO2),
         ] {
             f.nav(page,row);
             let before=f.ui.settings.clone();
@@ -1068,8 +1068,15 @@ fn appearance_autosave_without_hiding_or_applying_watch_settings() -> Result<(),
     assert!(!save.tick(surface.ui.settings.theme,true,time+Duration::from_secs(2))?);
     assert!(save.tick(surface.ui.settings.theme,false,time+Duration::from_secs(2))?);
     assert_eq!(Settings::load().theme.hue_shift,-52);
+    // Retired rule records are inert text, never an obstacle to saving appearance.
+    let old=b"rule=not-valid\n";
+    fs::write(&file,old).unwrap();
+    surface.ui.settings.theme.hue_shift+=1;
+    assert!(save.tick(surface.ui.settings.theme,false,Instant::now())?);
+    assert!(fs::read(&file).unwrap().ends_with(old));
+    assert_eq!(Settings::load().theme, surface.ui.settings.theme);
     // Binary and damaged files must never be repaired implicitly.
-    for raw in [&b"rule=not-valid\n"[..],&[0xffu8,0xfe,0x01,0][..]] {
+    for raw in [&b"not\0text\n"[..],&[0xffu8,0xfe,0x01,0][..]] {
         fs::write(&file,raw).unwrap();
         surface.ui.settings.theme.hue_shift+=1;
         assert!(save.tick(surface.ui.settings.theme,false,Instant::now()).is_err());
@@ -1083,7 +1090,11 @@ fn appearance_autosave_without_hiding_or_applying_watch_settings() -> Result<(),
     assert!(save.tick(surface.ui.settings.theme,false,Instant::now())?);
     let fresh=fs::read_to_string(&file).unwrap();
     assert_eq!(fresh.lines().count(),7);
-    assert_eq!(Settings::load(),Settings{theme:surface.ui.settings.theme,..Settings::default()});
+    // An appearance-only file is indistinguishable from an old installation
+    // without an explicit OSC mask. Do not silently opt it into Chatbox.
+    let mut expected=Settings{theme:surface.ui.settings.theme,..Settings::default()};
+    expected.osc.flags.0 &= !(OscFlags::DIGITS | OscFlags::CHATBOX);
+    assert_eq!(Settings::load(),expected);
     println!("300 drag frames: 0 writes; quiet commit {first:?}; reader verified while open; 240 idle frames: 0 writes");
     Ok(())
 }
@@ -1282,5 +1293,74 @@ fn live_hr_release_ui_tracks_only_the_current_session() -> Result<(), String> {
             assert_eq!(f.ui.settings.contact, untouched.contact);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn pulse_call_starts_only_after_an_intentional_release() -> Result<(), String> {
+    for s in [1., 1.25, 1.5, 2.] {
+        let mut f=Surface::new(s,Settings::default())?;
+        let mut w=studio_sample();
+        w.layout_session=91;
+        f.snap.watch.link=LinkState::Connected(Box::new(w));
+        f.ui.page=Page::Contacts;
+        assert!(matches!(f.local(572.,625.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::CallTest);
+        f.settle();
+        for (x,field,v) in [(327.,EditField::CallOn,"1"),(505.,EditField::CallGap,"0"),(683.,EditField::CallCount,"5")] {
+            assert!(matches!(f.local(x,290.),UiAction::None));
+            assert_eq!(f.ui.active_edit,Some(field));
+            f.ui.on_key(Key::SelectAll,None);
+            f.ui.on_key(Key::Paste,Some(v));
+            assert!(matches!(f.ui.on_key(Key::Enter,None),UiAction::None));
+            assert_eq!(f.ui.active_edit,None);
+        }
+        assert_eq!(f.ui.settings.call.encode(),"1,0,5");
+        assert_eq!(Settings::parse(&f.ui.settings.serialize()).call,f.ui.settings.call);
+        assert!(matches!(f.frame(696.+RAIL,511.,true,false),UiAction::None));
+        f.snap.watch.link.connected_mut().unwrap().layout_session=95;
+        assert!(matches!(f.frame(696.+RAIL,511.,false,true),UiAction::None));
+        assert!(matches!(f.local(696.,511.),UiAction::StartCall(95)));
+        assert!(f.ui.call_queued);
+        assert!(matches!(f.local(696.,511.),UiAction::None));
+        assert!(matches!(f.local(555.,511.),UiAction::StopCall(95)));
+        let w=f.snap.watch.link.connected_mut().unwrap();
+        w.call_id=Some(102);
+        w.transfer=TransferState::Running {label:"fixture".into(),pct:21};
+        assert!(matches!(f.local(555.,511.),UiAction::StopCall(95)));
+        // Dismiss cancels in-flight work out of band. It is not consent to retry
+        // a failed Stop against an otherwise idle watch.
+        f.ui.call_queued=false;
+        assert!(matches!(f.local(722.,180.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::None);
+        assert!(!f.ui.settings.contact.active);
+        assert!(f.ui.settings.contact.zones.iter().all(|z| !z.enabled));
+    }
+    Ok(())
+}
+#[test]
+fn pulse_call_dismiss_and_invalid_edit_never_arm() -> Result<(), String> {
+    let mut f=Surface::new(1.25,Settings::default())?;
+    f.ui.page=Page::Contacts;
+    assert!(matches!(f.local(572.,625.),UiAction::None));
+    assert_eq!(f.ui.overlay,Overlay::CallTest);
+    assert!(matches!(f.local(696.,511.),UiAction::None));
+    f.snap.watch.link=LinkState::Connected(Box::new(studio_sample()));
+    for (x,bad) in [(327.,"0"),(505.,"-1"),(683.,"65537"),(327.,"4294967296")] {
+        assert!(matches!(f.local(x,290.),UiAction::None));
+        f.ui.on_key(Key::SelectAll,None);
+        f.ui.on_key(Key::Paste,Some(bad));
+        assert!(matches!(f.local(696.,511.),UiAction::None));
+        assert!(f.ui.active_edit.is_some());
+        assert!(!f.ui.call_queued);
+        assert!(matches!(f.local(722.,180.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::None);
+        assert!(matches!(f.local(572.,625.),UiAction::None));
+    }
+    f.ui.on_key(Key::Escape,None);
+    assert_eq!(f.ui.overlay,Overlay::None);
+    assert!(matches!(f.local(572.,625.),UiAction::None));
+    f.ui.window_blur();
+    assert_eq!(f.ui.overlay,Overlay::None);
     Ok(())
 }

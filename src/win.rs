@@ -232,6 +232,23 @@ impl RfcommStream {
         Ok(())
     }
 
+    // The stream is nonblocking. Zero here is WSAEWOULDBLOCK, not a
+    // successful zero-length write. The caller owns one absolute deadline.
+    pub(crate) fn try_call_write(&self,data:&[u8])->Result<usize,()> {
+        match transfer_count(unsafe {send(self.sock,data.as_ptr(),data.len().min(4096) as i32,0)}) {
+            Ok(0)=>Err(()), Ok(n)=>Ok(n), Err(10035)=>Ok(0), Err(_)=>Err(()),
+        }
+    }
+    pub(crate) fn call_writable(&self,budget:Duration)->Result<(),()> {
+        socket_ready(self.sock,true,budget).map(|_|()).map_err(|_|())
+    }
+    pub(crate) fn read_call(&self,buf:&mut[u8],budget:Duration)->Result<usize,()> {
+        if !socket_ready(self.sock,false,budget).map_err(|_|())? {return Ok(0);}
+        match transfer_count(unsafe {recv(self.sock,buf.as_mut_ptr(),buf.len() as i32,0)}) {
+            Ok(0)=>Err(()), Ok(n)=>Ok(n), Err(10035|WSAETIMEDOUT)=>Ok(0), Err(_)=>Err(()),
+        }
+    }
+
     pub fn read_chunk(&self, buf: &mut [u8]) -> Result<usize, String> {
         bounded_io(
             false,

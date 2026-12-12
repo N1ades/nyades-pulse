@@ -473,6 +473,14 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         if sm_ico != 0 { let _ = SendMessageW(hwnd, 0x0080, 0, sm_ico); }
     }
 
+    #[cfg(not(feature="study"))]
+    struct CancelOnClose<'a>(&'a Runtime);
+    #[cfg(not(feature="study"))]
+    impl Drop for CancelOnClose<'_>{
+        fn drop(&mut self){ self.0.cancel_call(); }
+    }
+    #[cfg(not(feature="study"))]
+    let _call_guard=CancelOnClose(rt);
     let mut frames=frame::Frames::default();
     let mut draft=draft::Draft::new(&ui.studio);
     loop {
@@ -480,7 +488,17 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         let before=ui.settings.clone();
         let (pw,ph)=surface.size();
         let scale=(pw as f32/LOGICAL_W).min(ph as f32/LOGICAL_H).max(0.5);
+        #[cfg(not(feature="study"))]
+        let was_call=ui.overlay==crate::ui::Overlay::CallTest;
         let poll=surface.poll(&mut ui,scale);
+        #[cfg(not(feature="study"))]
+        {
+            if poll.is_none() || surface.minimized() || surface.size() != (pw,ph)
+                || (was_call && ui.overlay!=crate::ui::Overlay::CallTest) {rt.cancel_call();}
+            let pending=rt.call_queued();
+            surface.dirty|=pending!=ui.call_queued;
+            ui.call_queued=pending;
+        }
         if let Err(message)=draft.tick(&ui.studio,Instant::now(),poll.as_ref().is_some_and(|(i,_)|i.down),poll.is_none(),crate::studio::save_draft) {
             if poll.is_none() { return Err(message); }
             ui.set_err(message);
@@ -510,6 +528,8 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         #[cfg(feature="rust-glass-ui")] { cv.rg_fallback=!surface.material_ready(); }
         let settle_key=ui.settle_key();
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
+        #[cfg(not(feature="study"))]
+        if was_call && ui.overlay!=crate::ui::Overlay::CallTest {rt.cancel_call();}
         // Escape is read before the worker snapshot. Don't turn a stale
         // cancellation into Disconnect if the D3 has just connected.
         let key_act=if matches!(key_act,UiAction::Watch(WatchCmd::Disconnect))
@@ -522,6 +542,11 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
 
         if ui.settings != before {
             rt.update_settings(ui.settings.clone());
+            #[cfg(not(feature="study"))]
+            if ui.settings.call != before.call
+                && let Err(e)=config::save_pattern(ui.settings.call) {
+                ui.set_err(format!("Test pattern changed for this session only. Could not save: {e}"));
+            }
             #[cfg(not(feature="study"))]
             if ui.settings.watch.live_hr != before.watch.live_hr
                 && let Err(e) = config::save_live_hr(ui.settings.watch.live_hr)
@@ -661,6 +686,20 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
                 rt.watch_cmd(WatchCmd::InstallApp(p));
             }
         }
+        #[cfg(not(feature="study"))]
+        UiAction::StartCall(session)=>{
+            if let Err(e)=rt.start_call(session) {
+                ui.call_queued=false;
+                ui.set_err(e);
+            }
+        },
+        #[cfg(not(feature="study"))]
+        UiAction::StopCall(session)=>if let Err(e)=rt.stop_call(session){ui.set_err(e);},
+        #[cfg(feature="study")]
+        UiAction::StartCall(_)|UiAction::StopCall(_)=>{
+            ui.call_queued=false;
+            ui.set_info("Simulation only. Nothing sent to a watch.");
+        },
         UiAction::TestTouch(zone, session) => match rt.test_touch(zone, session) {
             Ok(()) => ui.set_info(if cfg!(feature="study"){"Simulated alert only. Nothing sent to a watch."}else{"Test requested. Waiting for the Watch D3 reply."}),
             Err(reason) => ui.set_err(reason),

@@ -7,6 +7,7 @@ mod app;
 #[cfg(feature="study")]#[path="study_audio.rs"]mod audio;
 #[cfg(not(feature="study"))]
 mod audio;
+mod call;
 mod canvas;
 mod config;
 mod contact;

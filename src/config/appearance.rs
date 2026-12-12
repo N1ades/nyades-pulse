@@ -108,6 +108,52 @@ fn write_theme(dir: &Path, theme: Theme) -> Result<bool, String> {
     commit(dir, &path, &original, &next, "appearance")
 }
 
+pub(crate) fn save_pattern(pattern: crate::call::Pattern) -> Result<(),String>{
+    let _guard=WRITE_LOCK.lock().map_err(|_|"Settings locked.")?;
+    write_pattern(&data_dir()?,pattern).map(|_|())
+}
+
+fn write_pattern(dir:&Path, pattern:crate::call::Pattern)->Result<bool,String>{
+    let path=dir.join("settings.ini");
+    let original=read(&path)?;
+    // Preserve the fresh-install output defaults, even if the first preference
+    // the owner changes is a call duration.
+    let initial=Settings::default().serialize();
+    let raw=original.as_deref().filter(|s|!s.trim().is_empty()).unwrap_or(&initial);
+    let body=raw.trim_start_matches('\u{feff}');
+    let newline=if body.contains("\r\n"){"\r\n"}else{"\n"};
+    let mut next=raw[..raw.len()-body.len()].to_owned();
+    next.push_str("call_pattern=");
+    next.push_str(&pattern.encode());
+    next.push_str(newline);
+    for line in body.split_inclusive('\n'){
+        if line.split_once('=').is_none_or(|(key,_)|key.trim()!="call_pattern") {
+            next.push_str(line);
+        }
+    }
+    if original.as_deref()==Some(next.as_str()){return Ok(false);}
+    if Settings::parse(&next).call!=pattern{return Err("Invalid call pattern.".into());}
+    commit(dir,&path,&original,&next,"call-pattern")
+}
+
+#[cfg(test)]
+#[test]
+fn call_pattern_save_only_changes_its_own_setting()->Result<(),String>{
+    let path=std::env::temp_dir().join(format!("pulse-pattern-{}-{:?}",std::process::id(),std::thread::current().id()));
+    fs::create_dir(&path).map_err(|e|e.to_string())?;
+    let file=path.join("settings.ini");
+    let legacy="\u{feff}watch_live_hr=0\r\nrule=broken\r\ncontact_cooldown_ms=0\r\ncall_pattern=20,5,1\r\n# extra";
+    fs::write(&file,legacy).map_err(|e|e.to_string())?;
+    let p=crate::call::Pattern{on_ms:12,gap_ms:0,repeats:4};
+    assert!(write_pattern(&path,p)?);
+    let next=fs::read_to_string(&file).map_err(|e|e.to_string())?;
+    assert_eq!(next,"\u{feff}call_pattern=12,0,4\r\nwatch_live_hr=0\r\nrule=broken\r\ncontact_cooldown_ms=0\r\n# extra");
+    assert_eq!(Settings::parse(&next).call,p);
+    assert!(!write_pattern(&path,p)?);
+    fs::remove_file(file).map_err(|e|e.to_string())?;
+    fs::remove_dir(path).map_err(|e|e.to_string())
+}
+
 pub(crate) fn save_live_hr(enabled: bool) -> Result<(), String> {
     let _guard = WRITE_LOCK.lock().map_err(|_| "Settings locked.")?;
     write_live_hr(&data_dir()?, enabled).map(|_| ())

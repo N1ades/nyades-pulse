@@ -425,12 +425,10 @@ impl UiState {
             body.muted,
             "Cooldown 0 = no delay. A held touch won’t repeat.",
         );
-        let footer = if cfg!(feature = "study") {
-            "For this simulation only."
-        } else {
-            "Uses your D3 notification settings."
-        };
-        cv.text(R, 13., x, 618., body.muted, footer);
+        if draw_btn(cv,p,Rect::new(x,606.,218.,36.),"Test call vibration…",false,false,inp) {
+            self.open_call_sheet();
+            return UiAction::None;
+        }
         if draw_btn(
             cv,
             p,

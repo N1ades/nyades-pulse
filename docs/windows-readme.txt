@@ -20,6 +20,15 @@ pending alert. The watch decides whether to vibrate. Cooldown and Min. hold
 accept nonnegative whole milliseconds. Cooldown 0 removes the extra delay;
 a held contact does not repeat.
 
+Manual call pulse test
+Open Touch alerts > Test call vibration. Set the on time, gap and pulse count,
+then press Start test. This sends watch-only call alerts. It does not dial
+a phone or change ordinary touch alerts. Timing refers to commands, not to
+the vibration motor. Watch settings and response time can change what you feel.
+Press Stop to cancel. A missed reply cancels the rest of the pattern. If a
+stop is unconfirmed, use Stop again while still connected. Closing the panel
+cancels active work; a lost connection cannot guarantee a final stop.
+
 VRChat output
 VRCOSC, Nyades, Classic, Digits and Chatbox are fixed entries with independent
 switches. A new profile starts with these enabled. Existing saved choices win.

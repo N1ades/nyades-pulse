@@ -258,6 +258,7 @@ impl Runtime {
         let Ok(mut g) = self.settings.write() else { return };
         let changed_watch = g.watch.flags != wflags || g.watch.weather_city != wcity;
         if g.watch.live_hr != next.watch.live_hr {
+            self.watch_ctrl.cancel_call(None);
             self.live_hr.set(next.watch.live_hr);
             if let Ok(mut h) = self.hr.lock() { *h = HrTracker::default(); }
             if let Ok(mut snap) = self.app_snap.lock() { snap.hr = HrSnapshot::default(); }
@@ -308,6 +309,28 @@ impl Runtime {
     // Manual alerts enter the very same gate as live touches. Hold the settings
     // and watch snapshots through admission so a link transition invalidates any
     // queued delivery before the worker gets a chance to write it.
+    pub fn call_queued(&self)->bool { self.watch_ctrl.call_queued() }
+    pub fn cancel_call(&self) { self.watch_ctrl.cancel_call(None); }
+    pub fn start_call(&self,session:u64)->Result<(), &'static str> {
+        if self.stopping.load(Ordering::Acquire) {return Err("Pulse is closing.");}
+        let cfg=self.settings.read().map_err(|_|"Settings unavailable.")?;
+        let watch=self.watch_snap.lock().map_err(|_|"Watch state unavailable.")?;
+        watch.0.link.check_contact_session(session)?;
+        let mut input=self.receiver.lock().map_err(|_|"Receiver unavailable.")?;
+        // Reserve the shared single-flight permit; it is never sent as a touch.
+        let permit=input.manual_test(&cfg.contact,0,Instant::now(),true)?;
+        self.watch_ctrl.try_call(permit,session,cfg.call)
+    }
+    pub fn stop_call(&self,session:u64)->Result<(), &'static str> {
+        if self.watch_ctrl.cancel_call(Some(session)) { return Ok(()); }
+        let watch=self.watch_snap.lock().map_err(|_|"Watch state unavailable.")?;
+        let Some(w)=watch.0.link.connected().filter(|w|session!=0&&w.layout_session==session)
+            else {return Err("Watch connection changed. Stop not confirmed.")};
+        if let Some(id)=w.call_id {
+            self.watch_ctrl.retry_call_stop(crate::call::timer::CallKey{session,id})?;
+        }
+        Ok(())
+    }
     pub fn test_touch(&self, zone:usize, session:u64)->Result<(), &'static str> {
         if self.stopping.load(Ordering::Acquire) {return Err("Pulse is closing.");}
         let cfg=self.settings.read().map_err(|_|"Settings unavailable.")?;
@@ -352,6 +375,10 @@ impl Runtime {
         self.contact_epoch.fetch_add(1, Ordering::AcqRel);
         self.watch_ctrl.stop();
         drop(_guard);
+        let start=Instant::now();
+        while self.call_queued() && start.elapsed()<Duration::from_millis(2400) {
+            thread::sleep(Duration::from_millis(10));
+        }
         thread::sleep(Duration::from_millis(80));
     }
 

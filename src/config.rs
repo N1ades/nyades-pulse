@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[cfg(not(feature="study"))]
 mod appearance;
 #[cfg(not(feature="study"))]
-pub(crate) use appearance::{AppearanceSave, save_live_hr};
+pub(crate) use appearance::{AppearanceSave, save_live_hr, save_pattern};
 #[cfg(not(feature="study"))]
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -405,6 +405,7 @@ impl Default for WatchSettings {
 pub struct Settings {
     /// Passive INI preservation only. No rule parser or execution engine is linked.
     pub(crate) archived_rules: Vec<String>,
+    pub call: crate::call::Pattern,
     pub contact: crate::contact::ContactSettings,
     pub theme: Theme,
     pub osc: OscSettings,
@@ -507,6 +508,7 @@ impl Settings {
             w.step_goal,
         );
         let _ = writeln!(s, "watch_live_hr={}", u8::from(w.live_hr));
+        let _ = writeln!(s, "call_pattern={}",self.call.encode());
         for r in &o.custom_routes {
             let _ = writeln!(
                 s,
@@ -552,6 +554,8 @@ impl Settings {
                 }
                 if matches!(kt,"rules_live"|"rule_port"|"rule") {
                     cfg.archived_rules.push(line.to_owned());
+                } else if kt == "call_pattern" {
+                    cfg.call=crate::call::Pattern::parse(vt).unwrap_or_default();
                 } else if kt == "watch_live_hr" {
                     // Older files have no key and keep automatic streaming. Fail closed
                     // on malformed values or two conflicting choices in the same file.

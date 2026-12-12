@@ -593,14 +593,6 @@ impl Study {
                     "Find watch stopped"
                 });
             }
-            C::CallVibrate(on) => {
-                self.device.call_id = on.then_some(1);
-                self.note(if on {
-                    "Call · simulated"
-                } else {
-                    "Call stopped"
-                });
-            }
             C::SyncTime => self.note("Clock sync simulated"),
             C::SetLanguage { locale, imperial } => {
                 let w = &mut self.cfg.watch;

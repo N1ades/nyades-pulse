@@ -4,6 +4,7 @@
 
 mod account;
 mod studio_sync;
+mod pulse_worker;
 use account::{AccountEdit,format_account_hint,persist_account_id};
 use crate::config::{self, WatchFlags};
 use crate::crypto::{self, aes_cbc_decrypt, aes_gcm_decrypt, aes_gcm_encrypt, hkdf_sha256, hmac_sha256, sha256};
@@ -66,6 +67,7 @@ pub struct WatchControl {
     cancel_transfer: Arc<AtomicBool>,
     cancel_connect: Arc<AtomicBool>,
     pair_pending: Arc<AtomicBool>,
+    pulse: pulse_worker::Admission,
 }
 
 impl WatchControl {
@@ -74,6 +76,9 @@ impl WatchControl {
     }
 
     pub fn send(&self, cmd: WatchCmd) {
+        // Cancellation is out of band: the sole RFCOMM owner may currently
+        // be waiting for a pulse deadline. Never queue Stop behind a transfer.
+        self.pulse.cancel(None);
         if matches!(cmd, WatchCmd::Disconnect) {
             // The queue is serviced by the very worker that may be waiting on
             // Windows or a D3 reply. Signal cancellation before enqueueing.
@@ -89,6 +94,7 @@ impl WatchControl {
     }
 
     pub fn stop(&self) {
+        self.pulse.cancel(None);
         self.cancel_transfer.store(true, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
     }
@@ -112,7 +118,7 @@ pub fn spawn(
     let _ = thread::Builder::new()
         .name("watch-d3".into())
         .spawn(move || worker_loop(&rx, &s2, &c2, &pair_cancel, &pending, &live_hr, initial_flags, initial_city, &emit));
-    WatchControl { tx, stop, cancel_transfer, cancel_connect, pair_pending }
+    WatchControl { tx, stop, cancel_transfer, cancel_connect, pair_pending, pulse:Default::default() }
 }
 
 // ---------------------------------------------------------------------------
@@ -261,7 +267,8 @@ struct Session {
     notifications_ready:bool,
     notif_seq: u32,
     p2p_seq: u16,
-    active_call_id: u32,
+    call_timer: crate::call::timer::CallTimer,
+    call_ambiguous: bool,
     p2p_icon_inbox: VecDeque<Vec<u8>>,
     registered_pkgs: HashSet<String>,
     synced_icon_pkgs: HashSet<String>,
@@ -298,7 +305,8 @@ impl Session {
             notifications_ready:false,
             notif_seq: 100,
             p2p_seq: 1,
-            active_call_id: 0,
+            call_timer:Default::default(),
+            call_ambiguous:false,
             p2p_icon_inbox: VecDeque::new(),
             registered_pkgs: HashSet::new(),
             synced_icon_pkgs: HashSet::new(),
@@ -453,16 +461,11 @@ impl Session {
                     self.on_hr_rri(tlv, ctx);
                 }
             }
-            // 02/* Watch notification / call action feedback (e.g. Reject/Mute pressed on watch)
-            (0x02, cid) => {
-                if matches!(cid, 0x02 | 0x03 | 0x05)
-                    && let Some(w) = ctx.snap.link.connected_mut()
-                    && w.call_id.is_some()
-                {
-                    w.call_id = None;
-                    ctx.push();
-                }
-            }
+            // Feedback alone doesn't identify our call or verify a Stop.
+            // While a pattern owns the channel the pulse driver also consumes
+            // these packets as cancellation, never as an ACK.
+            (0x02, 0x01) => self.call_ambiguous=true,
+            (0x02, _) => {}
             // 0B/01 Watch triggered Find My PC
             (0x0B, 0x01) => {
                 if ctx.flags.has(WatchFlags::FIND_PC)
@@ -789,8 +792,10 @@ impl Session {
             .connected()
             .map(|c| c.last_win_notif.clone())
             .unwrap_or_default();
+        let prev_finding=ctx.snap.link.connected().is_some_and(|w|w.finding);
         static FACE_SESSION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let mut w = ConnectedWatch {
+            finding:prev_finding,
             layout_session:FACE_SESSION.fetch_add(1,Ordering::Relaxed),
             name: self.name.clone(),
             mac_str: self.mac_str.clone(),
@@ -1085,7 +1090,9 @@ impl Session {
             unix_secs(),
             unix_millis(),
         );
-        let _ = self.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx)?;
+        if let Err(error)=self.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx) {
+            self.call_ambiguous=true; return Err(error);
+        }
         Ok(format!("Watch D3 replied to the {} notification. Check your watch.", style.label()))
     }
 
@@ -1102,7 +1109,9 @@ impl Session {
             text: toast.body.trim(),
         };
         let tlv = proto::build_notification_spec(&spec, unix_secs(), unix_millis());
-        let _ = self.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx)?;
+        if let Err(error)=self.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx){
+            self.call_ambiguous=true; return Err(error);
+        }
         Ok(())
     }
 
@@ -1978,14 +1987,16 @@ fn worker_loop(
                     ctx.flags = flags;
                     ctx.weather_city = weather_city;
                     if let Some(s) = active.as_mut() {
+                        // Do not replay notifications that arrived while mirroring was
+                        // disabled, even if a pending manual Stop defers permission and I/O.
+                        let changed = prev_wn != flags.has(WatchFlags::WIN_NOTIFS);
+                        if changed { s.notif_watcher.reset_watermark(); }
+                        if s.call_timer.active().is_some() {continue;}
                         s.maintain_bg_hr(&mut ctx);
                         s.push_media(&mut ctx, true);
-                        if prev_wn != flags.has(WatchFlags::WIN_NOTIFS) {
-                            s.notif_watcher.reset_watermark();
-                            if flags.has(WatchFlags::WIN_NOTIFS) {
-                                let _ = s.enable_notifications(&mut ctx);
-                                let _ = s.notif_watcher.poll();
-                            }
+                        if changed && flags.has(WatchFlags::WIN_NOTIFS) {
+                            let _ = s.enable_notifications(&mut ctx);
+                            let _ = s.notif_watcher.poll();
                         }
                     }
                 }
@@ -2086,7 +2097,7 @@ fn worker_loop(
                             if let Some(dead) = active.take() {
                                 dead.rfcomm.close_now();
                             }
-                            ctx.snap.link = LinkState::Connecting("Reconnecting Watch D3 after cancel…".into());
+                            ctx.snap.link = LinkState::Connecting("Reconnecting Watch D3 after channel reset…".into());
                             ctx.push();
                             next_try = Instant::now() + Duration::from_secs(2);
                         }
@@ -2125,7 +2136,9 @@ fn worker_loop(
         }
 
         let err = if let Some(s) = active.as_mut() {
-            s.maintain_bg_hr(&mut ctx);
+            let manual_stop = s.call_timer.active().is_some();
+            if !manual_stop || ctx.live_hr.ticket().is_none(){s.maintain_bg_hr(&mut ctx);}
+            if !manual_stop {
             s.push_media(&mut ctx, false);
             s.poll_win_notifs(&mut ctx);
             if ctx.flags.has(WatchFlags::AUTO_WEATHER)
@@ -2142,7 +2155,8 @@ fn worker_loop(
                 s.refresh_health(&mut ctx);
                 ctx.push();
             }
-            match s.pump() {
+            }
+            match if manual_stop {s.pump_while_waiting_for_stop()} else {s.pump()} {
                 Ok(pkts) => {
                     for p in pkts { s.on_unsolicited(p, &mut ctx); }
                     None
@@ -2166,6 +2180,9 @@ fn worker_loop(
 
 #[allow(clippy::too_many_lines)]
 fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<String, String> {
+    if s.call_timer.active().is_some() && !pulse_worker::allowed_during_stop(&cmd) {
+        return Err("Call stop unconfirmed. Use Stop before sending another command.".into())
+    }
     match cmd {
         WatchCmd::RefreshAll => {
             s.refresh_all(ctx);
@@ -2177,31 +2194,8 @@ fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<Str
             ctx.push();
             Ok(if start { "Ringing Watch D3… click Stop Ring to silence.".into() } else { "Stopped Watch D3 ring.".into() })
         }
-        WatchCmd::CallVibrate(start) => {
-            if start {
-                s.notif_seq = s.notif_seq.wrapping_add(1).max(1);
-                let id = s.notif_seq;
-                s.active_call_id = id;
-                let tlv = proto::build_call_state(id, 0x01, unix_secs(), unix_millis());
-                let _ = s.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx)?;
-                if let Some(w) = ctx.snap.link.connected_mut() { w.call_id = Some(id); }
-                ctx.push();
-                Ok("Incoming call vibrate started — click Stop Call Vibrate to hang up.".into())
-            } else {
-                let id = if s.active_call_id != 0 { s.active_call_id } else { s.notif_seq };
-                let (us, ums) = (unix_secs(), unix_millis());
-                let offhook = proto::build_call_state(id, 0x0C, us, ums);
-                let _ = s.request_ok(0x02, 0x01, &offhook, true, Duration::from_secs(4), ctx);
-                let idle = proto::build_call_state(id, 0x0D, us, ums);
-                let _ = s.request_ok(0x02, 0x01, &idle, true, Duration::from_secs(4), ctx);
-                let del_tlv = proto::build_delete_notification(id);
-                let _ = s.send(0x02, 0x06, &del_tlv, true, false);
-                s.active_call_id = 0;
-                if let Some(w) = ctx.snap.link.connected_mut() { w.call_id = None; }
-                ctx.push();
-                Ok("Stopped call vibrate.".into())
-            }
-        }
+        WatchCmd::CallPulse(request) => s.call_pulse(request,ctx),
+        WatchCmd::RetryCallStop(key,token) => s.retry_call_stop(key,&token,ctx),
         WatchCmd::SyncTime => {
             s.sync_time(ctx)?;
             Ok("Watch D3 clock & timezone synced to PC.".into())
@@ -2369,7 +2363,7 @@ mod pairing_flow_tests {
     #[test]
     fn disconnect_reaches_a_blocked_worker_before_it_reads_its_queue() {
         let (tx,rx)=mpsc::channel();
-        let control=WatchControl { tx, stop:Arc::default(), cancel_transfer:Arc::default(), cancel_connect:Arc::default(), pair_pending:Arc::default() };
+        let control=WatchControl { tx, stop:Arc::default(), cancel_transfer:Arc::default(), cancel_connect:Arc::default(), pair_pending:Arc::default(), pulse:Default::default() };
         control.send(WatchCmd::Disconnect);
         assert!(control.cancel_connect.load(Ordering::Acquire));
         assert!(matches!(rx.try_recv(),Ok(WatchCmd::Disconnect)));
@@ -2379,7 +2373,7 @@ mod pairing_flow_tests {
     #[test]
     fn rapid_repeat_and_closed_channel_do_not_leave_a_second_pair() {
         let (tx,rx)=mpsc::channel();
-        let control=WatchControl{tx,stop:Arc::default(),cancel_transfer:Arc::default(),cancel_connect:Arc::default(),pair_pending:Arc::default()};
+        let control=WatchControl{tx,stop:Arc::default(),cancel_transfer:Arc::default(),cancel_connect:Arc::default(),pair_pending:Arc::default(),pulse:Default::default()};
         control.send(WatchCmd::PairWatch);
         control.send(WatchCmd::PairWatch);
         assert!(matches!(rx.try_recv(),Ok(WatchCmd::PairWatch)));

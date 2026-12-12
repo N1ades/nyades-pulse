@@ -269,3 +269,100 @@ fn live_hr_release_native_proof() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "Requires D3D11. Only the hidden test render target; no device."]
+fn pulse_call_native_proof() -> Result<(), String> {
+    let out = std::path::Path::new("target/call-fixtures/proof");
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    config::AUDIT.store(true, Ordering::Relaxed);
+    let _ = unsafe { SetProcessDpiAwarenessContext(-4) };
+    let mut win = Surface::new(1220, 700, &WorkArea::default(), true)?;
+    assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
+    let mut cv = Canvas::new()?;
+    let mut ui = UiState::new(Settings::default(), false);
+    ui.page = Page::Contacts;
+    assert!(!ui.settings.contact.active);
+    assert!(ui.settings.contact.zones.iter().all(|z| !z.enabled));
+    let mut snap = AppSnapshot {
+        watch: crate::watch::WatchSnapshot {
+            link: LinkState::default(),
+            account_linked: false,
+            account_hint: String::new(),
+        },
+        hr: Default::default(),
+        vrchat_running: false,
+        legacy_error: false,
+        feedback: Default::default(),
+        pkt_per_sec: 0.,
+        channels: vec![],
+        notice_seq: 0,
+        notice: String::new(),
+    };
+    let raw = crate::proto::Tlv::new()
+        .str(0x0A, "Riva-B10")
+        .str(0x07, "7.0.0.109(SP28C00M01)");
+    let mut w = ConnectedWatch {
+        layout_session: 91,
+        info: crate::proto::ProductInfo::parse(&raw),
+        name: "HUAWEI WATCH D3".into(),
+        ..Default::default()
+    };
+    assert_eq!(w.info.model, "Riva-B10");
+    w.contact_device = crate::watch::contact_gate::ContactDevice::authenticated(true,&w.info);
+    for (key, active,status) in [
+        ("open",false,""),
+        ("idle",false,""),
+        ("on",true,"Start acknowledged"),
+        ("failed",true,"Stop unconfirmed - use Stop"),
+        ("ack",false,"Stop acknowledged"),
+    ] {
+        if key!="open"{ui.overlay=crate::ui::Overlay::CallTest;}
+        let mut current = w.clone();
+        current.call_id = active.then_some(101);
+        current.call_status = status;
+        snap.watch.link = LinkState::Connected(Box::new(current));
+        ui.settings.call.repeats=3;
+        ui.settings.call.gap_ms=0;
+        ui.settings.call.on_ms=600;
+        for _ in 0..2 {
+            ui.sync(&snap);
+            cv.begin(1220, 700, 1., ui.settings.theme.palette()[0]);
+            cv.start_workspace(true);
+            let input = InputState {
+                mx: -600.,
+                my: -600.,
+                pressed: false,
+                down: false,
+                clicked: false,
+                wheel: 0.,
+                now: Instant::now(),
+            };
+            assert!(matches!(ui.render_and_update(&mut cv, &snap, input), UiAction::None));
+        }
+        let frame = win
+            .scene
+            .as_mut()
+            .ok_or("GPU unavailable")?
+            .frame(&cv.content, &cv, &cv.glass, true)
+            .map_err(|e| e.to_string())?;
+        let mut pixels = Vec::with_capacity(frame.len() * 4);
+        for px in frame {
+            let [b, g, r, a] = px.to_le_bytes();
+            let bg = |tone: u32| ((u32::from(255 - a) * tone + 127) / 255) as u8;
+            pixels.extend_from_slice(&[
+                b.saturating_add(bg(43)),
+                g.saturating_add(bg(32)),
+                r.saturating_add(bg(24)),
+                255,
+            ]);
+        }
+        std::fs::write(
+            out.join(format!("call-{key}.png")),
+            studio::encode_png_bgra(1220, 700, &pixels),
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
+    }
+    Ok(())
+}

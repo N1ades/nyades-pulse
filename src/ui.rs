@@ -11,6 +11,7 @@ mod account;
 mod input_fields;
 mod touch;
 mod custom_output;
+mod call_test;
 mod studio_sync;
 #[cfg(all(test, feature = "study"))]
 mod studio_ranges;
@@ -58,6 +59,7 @@ pub enum EditField {
     OscDest,
     ContactPort,
     ContactCooldown,
+    CallOn, CallGap, CallCount,
     ContactThreshold,
     ContactHold,
     ContactAddress(usize),
@@ -79,7 +81,7 @@ impl EditField {
     fn strict(self)->bool {
         matches!(self,Self::AccountId|Self::ContactAddress(_)|Self::ContactPort|Self::ContactCooldown
             |Self::ContactThreshold|Self::ContactHold|Self::OscDest|Self::CustomHex|Self::ClockHex
-            |Self::CustomOsc(_)|Self::NormMax)
+            |Self::CustomOsc(_)|Self::NormMax|Self::CallOn|Self::CallGap|Self::CallCount)
     }
 }
 
@@ -89,6 +91,7 @@ pub enum Overlay {
     ThemeMenu,
     Tools,
     ColorPicker(usize),
+    CallTest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +120,8 @@ pub enum UiAction {
     PickApp,
     Watch(WatchCmd),
     TestTouch(usize,u64),
+    StartCall(u64),
+    StopCall(u64),
     #[cfg(feature="study")]StudyCycle,
 }
 
@@ -229,6 +234,8 @@ pub struct UiState {
     touch_zone:usize,
     touch_map:touch::BodyMap,
     test_capture:Option<(usize,String,u64)>,
+    pub(crate) call_queued: bool,
+    call_press: Option<u64>,
     touch_demo:Option<String>,
     custom_page:usize,
     custom_picker:Option<usize>,
@@ -419,6 +426,7 @@ impl UiState {
             touch_zone:0,
             touch_map:Default::default(),
             test_capture:None,
+            call_queued:false, call_press:None,
             touch_demo:None,
             custom_page:0,
             custom_picker:None,
@@ -494,6 +502,10 @@ impl UiState {
         }
         match key {
             Key::Escape => {
+                if self.overlay==Overlay::CallTest {
+                    self.close_call_sheet();
+                    return UiAction::None;
+                }
                 if self.active_edit.is_some() {
                     self.active_edit = None;
                     self.focus.edit_rect=None;
@@ -586,7 +598,21 @@ impl UiState {
         !self.settings.theme.reduce_motion && (ripple || nav)
     }
     pub(crate) fn settle_key(&self)->bool { self.focus.activate }
+    fn open_call_sheet(&mut self) {
+        self.focus.cancel();
+        self.call_press=None;
+        self.notice=Notice::Idle;
+        self.overlay=Overlay::CallTest;
+    }
+    fn close_call_sheet(&mut self) {
+        self.focus.cancel();
+        self.call_press=None;
+        self.active_edit=None;
+        self.edit_buf.clear();
+        self.overlay=Overlay::None;
+    }
     pub fn window_blur(&mut self){
+        if self.overlay==Overlay::CallTest { self.close_call_sheet(); }
         self.focus.blur();
         self.test_capture=None;
         self.drag_slider=None;
@@ -603,6 +629,10 @@ impl UiState {
             return Some("Use 24-hour time, for example 08:05 or 23:59.");
         }
         match field {
+            EditField::CallOn if !matches!(val.parse::<u32>(),Ok(1..)) =>Some("Enter a positive duration in whole milliseconds."),
+            EditField::CallGap if val.parse::<u32>().is_err() =>Some("Use whole milliseconds, 0 or more. Check for overflow."),
+            EditField::CallCount if !matches!(val.parse::<u32>(),Ok(1..=crate::call::timer::MAX_REPEATS)) =>
+                Some("Enter 1 to 65,536 pulses. Each needs its own 16-bit call ID."),
             EditField::NormMax if !matches!(val.parse::<u16>(),Ok(1..)) =>Some("Use a positive BPM value (1 to 65535)."),
             EditField::AccountId if !val.is_empty() && (!(6..=32).contains(&val.len()) || !val.bytes().all(|b|b.is_ascii_digit()))=>
                 Some("Use 6 to 32 digits for the Huawei ID. Esc cancels."),
@@ -656,6 +686,9 @@ impl UiState {
         }
         if matches!(self.notice,Notice::Err(_)){self.notice=Notice::Idle;}
         match field {
+            EditField::CallOn => if let Ok(v)=val.parse(){self.settings.call.on_ms=v;self.notice=Notice::Idle;},
+            EditField::CallGap => if let Ok(v)=val.parse(){self.settings.call.gap_ms=v;self.notice=Notice::Idle;},
+            EditField::CallCount => if let Ok(v)=val.parse(){self.settings.call.repeats=v;self.notice=Notice::Idle;},
             EditField::OscDest => {
                 if let Some((h, p)) = val.trim().rsplit_once(':')
                     && let Ok(port) = p.parse::<u16>()
@@ -737,7 +770,8 @@ impl UiState {
         if inp.clicked && self.active_edit.is_some() && self.focus.edit_rect.is_none_or(|r|!r.contains(inp.mx,inp.my)) {
             self.commit_edit();
             // An invalid draft must never prevent stopping an active route.
-            let stop=self.overlay==Overlay::None && self.page==Page::Contacts && self.settings.contact.active && touch::ALERT_SWITCH.contains(inp.mx,inp.my);
+            let stop=(self.overlay==Overlay::None && self.page==Page::Contacts && self.settings.contact.active && touch::ALERT_SWITCH.contains(inp.mx,inp.my))
+                || (self.overlay==Overlay::CallTest && call_test::cancel_hit(inp));
             if self.active_edit.is_some()&&!stop{inp.clicked=false;}
         }
         let p = Paint::from(self.settings.theme);
@@ -833,7 +867,8 @@ impl UiState {
         if self.overlay != Overlay::None {
             cv.controls.clear();
             let modal=InputState{clicked:blocked&&inp.clicked, ..inp};
-            if self.overlay==Overlay::Tools {act=self.tools(cv,p,modal);}
+            if self.overlay==Overlay::CallTest {act=self.call_test(cv,p,snap,modal);}
+            else if self.overlay==Overlay::Tools {act=self.tools(cv,p,modal);}
             else {self.draw_overlay(cv, p, theme_anchor,modal);}
         }
         self.hover_button=cv.controls.iter().any(|r|r.contains(inp.mx,inp.my));
@@ -1000,7 +1035,9 @@ impl UiState {
             calling,
             inp,
         ) {
-            return UiAction::Watch(WatchCmd::CallVibrate(!calling));
+            if let Some(w)=cw.filter(|w|w.call_id.is_some()) { return UiAction::StopCall(w.layout_session); }
+            self.open_call_sheet();
+            return UiAction::None;
         }
 
         // Right Top: Live Open-Meteo Weather & 8-Day Forecast (+ Manual Override)
@@ -2320,7 +2357,7 @@ impl UiState {
         let menu_r = match self.overlay {
             Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 72.0, 366.0, 558.0),
             Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
-            Overlay::Tools|Overlay::None => return,
+            Overlay::CallTest|Overlay::Tools|Overlay::None => return,
         };
         if inp.clicked && !menu_r.contains(inp.mx, inp.my) {
             self.commit_edit();
@@ -2365,7 +2402,7 @@ impl UiState {
                     cv.line(sample.x+12.,sample.y+14.,sample.x+sample.w-12.,sample.y+14.,2.5,cur);
                 }
             }
-            Overlay::Tools|Overlay::None => {}
+            Overlay::CallTest|Overlay::Tools|Overlay::None => {}
         }
     }
 

@@ -94,7 +94,7 @@ fn name_ok(s: &str) -> bool {
 
 impl Target {
     fn capture(w: &ConnectedWatch, video: bool, selected: Option<&str>) -> Option<Self> {
-        if w.layout_session == 0
+        if w.layout_session == 0 || w.call_id.is_some()
             || !matches!(w.transfer, TransferState::Idle)
             || w.contact_device != crate::watch::contact_gate::ContactDevice::CurrentD3
         {

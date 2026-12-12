@@ -65,6 +65,7 @@ pub struct ConnectedWatch {
     pub live_hr_needs_reconnect: bool,
     pub finding: bool,
     pub call_id: Option<u32>,
+    pub call_status: &'static str,
     pub totals: FitnessTotals,
     pub totals_valid: bool,
     pub spo2: Option<u8>,
@@ -185,7 +186,10 @@ pub enum WatchCmd {
         weather_city: String,
     },
     FindWatch(bool),
-    CallVibrate(bool),
+    #[cfg(not(feature="study"))]
+    CallPulse(super::pulse_worker::Request),
+    #[cfg(not(feature="study"))]
+    RetryCallStop(crate::call::timer::CallKey,std::sync::Arc<std::sync::atomic::AtomicBool>),
     SyncTime,
     SetLanguage {
         locale: String,
