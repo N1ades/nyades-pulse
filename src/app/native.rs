@@ -20,7 +20,7 @@ fn opaque(hwnd: H) {
 }
 
 const POPUP: u32 = 0x80000000;
-const CLASS_NAME:&str=if cfg!(feature="study"){"NyadesPulse.FullStudy.03"}else{"NyadesPulse.LiquidSurface"};
+const CLASS_NAME:&str=if cfg!(feature="study"){"NyadesPulse.FullStudy.04"}else{"NyadesPulse.LiquidSurface"};
 const OVER: u32 = 0x01ff0000; // AC_SRC_OVER | flags=0 | ConstantAlpha=255 | AC_SRC_ALPHA
 #[repr(C)]
 struct Info {
@@ -393,7 +393,7 @@ impl Surface {
         let title = wide(if preview {
             "Nyades Pulse · Preview"
         } else {
-            if cfg!(feature="study"){"Nyades Pulse · Full UI 03 · Simulation"}else{"Nyades Pulse"}
+            if cfg!(feature="study"){"Nyades Pulse · Full UI 04 · Simulation"}else{"Nyades Pulse"}
         });
         let x = area.left + (area.right - area.left - w as i32).max(0) / 2;
         let y = area.top + (area.bottom - area.top - h as i32).max(0) / 2;

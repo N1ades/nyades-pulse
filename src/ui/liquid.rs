@@ -2,7 +2,12 @@
 use super::*;
 
 pub(super) fn muted_button(cv: &mut Canvas, p: Paint, r: Rect, label: &str) {
-    cv.rounded(r, r.h * 0.49, p.raised, 255);
+    cv.rounded(
+        r,
+        if cv.origin > 0. { 8. } else { r.h * 0.49 },
+        p.raised,
+        220,
+    );
     cv.text_clip(Font::Semibold, 14., r, p.muted, label, true);
 }
 
@@ -28,9 +33,27 @@ pub(super) fn selection(
     } else {
         r
     };
-    cv.rounded(part, part.h.min(34.) * 0.42, f, 255);
-    if on && (p.solid||cv.origin>0.) {
-        cv.ring(part, part.h.min(34.) * 0.42, 1., p.accent);
+    cv.rounded(
+        part,
+        if cv.origin > 0. {
+            8.
+        } else {
+            part.h.min(34.) * 0.42
+        },
+        f,
+        255,
+    );
+    if on && (p.solid || cv.origin > 0.) {
+        cv.ring(
+            part,
+            if cv.origin > 0. {
+                8.
+            } else {
+                part.h.min(34.) * 0.42
+            },
+            1.,
+            p.accent,
+        );
     }
     let col = theme::legible(if on { p.accent } else { p.fg }, &[f]);
     cv.text_clip(Font::Semibold, 14., part, col, label, true);
@@ -47,14 +70,21 @@ pub(super) fn toggle(
 ) -> bool {
     cv.register(r);
     let hover = r.contains(inp.mx, inp.my);
-    let sw = Rect::new(r.x + r.w - 42., r.y + (r.h - 23.) / 2., 41., 23.);
-    let fill = if on {
-        theme::blend(p.accent, 0, if theme::is_dark(p.bg) { 0.16 } else { 0. })
+    let sw = Rect::new(r.x + r.w - 34., r.y + (r.h - 19.) / 2., 34., 19.);
+    let base = if on {
+        p.accent
     } else if hover {
-        theme::blend(p.panel, p.fg, 0.37)
+        theme::blend(p.panel, p.fg, 0.62)
     } else {
-        theme::blend(p.panel, p.fg, 0.245)
+        theme::blend(p.panel, p.fg, 0.51)
     };
+    let mut fill = base;
+    for i in 1..=16 {
+        if theme::ratio(fill, 0xffffff) >= 3.1 {
+            break;
+        }
+        fill = theme::blend(base, 0, i as f32 / 16.);
+    }
     let label_r = Rect::new(r.x, r.y, r.w - 41., r.h);
     cv.text_clip(
         Font::Semibold,
@@ -64,16 +94,25 @@ pub(super) fn toggle(
         label,
         false,
     );
-    cv.rounded(sw, 11.5, fill, 255);
-    let x = if on { sw.x + sw.w - 11.5 } else { sw.x + 11.5 };
-    cv.dot(x,sw.y+11.5,10.8,theme::ink(fill));
+    cv.rounded(sw, 9.5, fill, 255);
+    let x = if on { sw.x + sw.w - 9.5 } else { sw.x + 9.5 };
     cv.dot(
         x,
-        sw.y + 11.5,
-        if hover && inp.down && !p.still {
-            10.0
+        sw.y + 9.5,
+        8.9,
+        if theme::ratio(fill, 0xffffff) < 3. {
+            theme::ink(fill)
         } else {
-            9.35
+            0xffffff
+        },
+    );
+    cv.dot(
+        x,
+        sw.y + 9.5,
+        if hover && inp.down && !p.still {
+            8.6
+        } else {
+            7.95
         },
         0xffffff,
     );
@@ -91,19 +130,19 @@ pub(super) fn segment(
     let count = labels.len().max(1) as f32;
     let width = (r.w - 6.) / count;
     let mut choice = None;
-    let track = theme::blend(p.panel, p.fg, 0.060);
-    cv.rounded(r, r.h * 0.5, track, 255);
+    let track = theme::blend(p.panel, p.fg, 0.128);
+    cv.rounded(r, 8.5, track, 255);
     for (i, &label) in labels.iter().enumerate() {
         let item = Rect::new(r.x + 3. + width * i as f32, r.y + 2., width, r.h - 4.);
         cv.register(item);
         let hover = item.contains(inp.mx, inp.my);
         let chosen = i == current;
         let fill = if chosen {
-            theme::blend(
-                p.panel,
-                p.accent,
-                if theme::is_dark(p.bg) { 0.22 } else { 0.14 },
-            )
+            if theme::is_dark(p.bg) {
+                theme::blend(p.panel, p.fg, 0.25)
+            } else {
+                0xffffff
+            }
         } else if hover {
             theme::blend(track, p.fg, 0.075)
         } else {
@@ -115,13 +154,34 @@ pub(super) fn segment(
             } else {
                 item
             };
-            cv.rounded(item, item.h * 0.5, fill, 255);
+            cv.rounded(item, 6.6, fill, 255);
             if chosen {
-                cv.ring(item,item.h*0.5,1.15,theme::legible(p.accent,&[fill]));
+                cv.rounded(
+                    Rect::new(
+                        item.x + item.w * 0.35,
+                        item.y + item.h - 2.4,
+                        item.w * 0.3,
+                        1.8,
+                    ),
+                    0.9,
+                    theme::legible(p.accent, &[fill]),
+                    255,
+                );
             }
         }
         let color = theme::legible(if chosen { p.accent } else { p.fg }, &[fill]);
-        cv.text_clip(Font::Semibold, 14., item, color, label, true);
+        cv.text_clip(
+            if chosen {
+                Font::Semibold
+            } else {
+                Font::Regular
+            },
+            13.,
+            item,
+            color,
+            label,
+            true,
+        );
         if hover && inp.clicked {
             choice = Some(i);
         }
@@ -154,7 +214,7 @@ pub(super) fn rail_paint(p: Paint) -> Paint {
     }
 }
 pub(super) fn list_item(cv: &mut Canvas, p: Paint, item: Rect, on: bool, hover: bool) -> u32 {
-    if !p.solid&&cv.origin==0. {
+    if !p.solid && cv.origin == 0. {
         if on {
             cv.lens(item, false);
             return rail_paint(p).fg;
@@ -164,7 +224,9 @@ pub(super) fn list_item(cv: &mut Canvas, p: Paint, item: Rect, on: bool, hover: 
         }
         return rail_paint(p).fg;
     }
-    if cv.origin>0. && !on && !hover{return p.fg;}
+    if cv.origin > 0. && !on && !hover {
+        return p.fg;
+    }
     let fill = if on {
         theme::blend(p.panel, p.accent, 0.135)
     } else if hover {
@@ -300,7 +362,9 @@ pub(super) fn glyph(cv: &mut Canvas, page: Page, x: f32, y: f32, color: u32) {
 
 impl UiState {
     pub(super) fn nav_target(&self) -> f32 {
-        if self.expanded{return shell::center_y(self.page);}
+        if self.expanded {
+            return shell::center_y(self.page, self.rail_folded);
+        }
         match self.page {
             Page::Pulse => 0.,
             Page::Contacts => 1.,

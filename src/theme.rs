@@ -4,7 +4,7 @@ pub const NAMES: [&str; 7] = [
 
 pub const PRESETS: [[u32; 4]; 6] = [
     [0x14_1416, 0x20_2023, 0xf7_f7fa, 0x69_dbda], // Dark · cool slate with a pulse of mint
-    [0xf2_f3f5, 0xff_ffff, 0x20_232b, 0x49_59aa], // Light
+    [0xfa_fafd, 0xff_ffff, 0x18_1920, 0x06_63cd], // Light
     [0x14_0e21, 0x21_172f, 0xf2_eaff, 0xb8_9aff], // Violet
     [0x21_1018, 0x32_1a26, 0xff_eaf2, 0xff_9ac4], // Rose
     [0x0b_1724, 0x14_283b, 0xe6_f4ff, 0x73_caff], // Ocean

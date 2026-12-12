@@ -7,12 +7,16 @@ use crate::rules::{Condition, MAX_RULES, Mapping, Rule, Source, exact_address};
 
 #[derive(Default)]
 pub(super) struct Editor {
-    selected: usize,
+    pub(super) selected: usize,
     draft: Option<Rule>,
     port: Option<u16>,
     result: Option<String>,
 }
 
+pub(super) const LIVE: Rect = Rect::new(34., 87., 234., 34.);
+pub(super) const TEST: Rect = Rect::new(795., 485., 155., 34.);
+pub(super) const ROW_TOP: f32 = 214.;
+pub(super) const ROW_STEP: f32 = 40.;
 impl UiState {
     fn rule(&self) -> Rule {
         let i = self.editor.selected;
@@ -218,35 +222,28 @@ impl UiState {
         &mut self,
         cv: &mut Canvas,
         p: Paint,
-        r: Rect,
+        _r: Rect,
         snap: &AppSnapshot,
         inp: InputState,
     ) -> UiAction {
-        let list = Rect::new(r.x, r.y, 254., r.h);
-        if p.solid {
-            cv.rounded(list, 25., p.panel, 255);
-        }
+        let list = Rect::new(20., 72., 260., 580.);
+        let y = 83.;
+        let x = 34.;
         let orig = p;
         let p = super::liquid::rail_paint(p);
-        let x = list.x + 18.;
-        let y = r.y;
         let rows = self.settings.rules.rows.len();
         let live = self.settings.rules.live;
         let invalid = self.settings.rules.invalid_file;
-        cv.text(Font::Semibold, 19., x, y + 17., p.fg, "Saved rules");
-        cv.text(
-            Font::Regular,
-            14.,
-            list.x + 187.,
-            y + 21.,
-            p.muted,
-            &format!("{rows} of 8"),
-        );
+        cv.fill(Rect::new(298., 70., 1., 580.), p.fg, 34);
         if toggle(
             cv,
             p,
-            Rect::new(x, y + 53., list.w - 36., 39.),
-            if live { "Send rules · On" } else { "Send rules · Off" },
+            LIVE,
+            if live {
+                "Rule output on"
+            } else {
+                "Rule output off"
+            },
             live,
             inp,
         ) {
@@ -265,39 +262,72 @@ impl UiState {
                 return UiAction::Save;
             }
         }
-        cv.fill(Rect::new(x, y + 99., list.w - 36., 1.), p.line, 255);
+        cv.text(Font::Regular, 13., x, 138., p.fg, "Local port");
+        self.input(
+            cv,
+            orig,
+            EditField::RulePort,
+            Rect::new(172., 129., 96., 31.),
+            &self.output_port().to_string(),
+            "9000",
+            inp,
+        );
+        cv.fill(Rect::new(x, 174., 234., 1.), p.fg, 35);
+        cv.text(Font::Semibold, 16., x, 187., p.fg, "Saved rules");
+        cv.text(
+            Font::Regular,
+            13.,
+            217.,
+            190.,
+            p.muted,
+            &format!("{rows} of 8"),
+        );
         let slot = self.editor.selected;
         let new = slot == rows;
+        if new && rows < MAX_RULES {
+            let row = self.rule();
+            let rect = Rect::new(24., ROW_TOP + rows as f32 * ROW_STEP, 252., 36.);
+            if !self.expanded {
+                cv.rounded(rect, 8., p.accent, 255);
+            }
+            cv.text_clip(
+                Font::Semibold,
+                14.,
+                Rect::new(40., rect.y, 142., rect.h),
+                p.on_accent,
+                row.source.label(),
+                false,
+            );
+            cv.text_clip(
+                Font::Regular,
+                13.,
+                Rect::new(193., rect.y, 72., rect.h),
+                p.on_accent,
+                "Draft",
+                true,
+            );
+        }
         if rows == 0 {
-            cv.text(Font::Semibold, 16., x, y + 127., p.fg, "No saved rules");
-            for (i, line) in [
-                "Start with the example.",
-                "Choose a signal and tell",
-                "Pulse what to send.",
-                "",
-                "1.  Test locally.",
-                "2.  Enable and add the rule.",
-                "3.  Switch output on.",
+            for (i, text) in [
+                "Adjust the sample on the right,",
+                "test it, then choose Add rule.",
             ]
             .iter()
             .enumerate()
             {
-                cv.text(
-                    Font::Regular,
-                    14.,
-                    x,
-                    y + 159. + i as f32 * 24.,
-                    p.muted,
-                    line,
-                );
+                cv.text(Font::Regular, 13.5, x, 287. + i as f32 * 21., p.muted, text);
             }
         }
         for n in 0..rows.min(MAX_RULES) {
             let rule = &self.settings.rules.rows[n];
-            let item = Rect::new(list.x + 9., y + 109. + n as f32 * 42., list.w - 18., 38.);
+            let item = Rect::new(list.x + 4., ROW_TOP + n as f32 * ROW_STEP, list.w - 8., 36.);
             cv.register(item);
             let hover = item.contains(inp.mx, inp.my);
-            let fg = super::liquid::list_item(cv, p, item, n == slot, hover);
+            let fg = if n == slot && self.expanded {
+                p.on_accent
+            } else {
+                super::liquid::list_item(cv, p, item, n == slot, hover)
+            };
             let secondary = if n == slot { fg } else { p.muted };
             let name = format!("{}.  {}", n + 1, rule.source.label());
             cv.text_clip(
@@ -341,7 +371,7 @@ impl UiState {
                 return UiAction::None;
             }
         }
-        let add = Rect::new(x, y + 452., list.w - 36., 36.);
+        let add = Rect::new(x, 538., 234., 32.);
         if rows > 0 && rows < MAX_RULES && !new && !invalid {
             if draw_btn(cv, p, add, "+  New rule", false, false, inp) {
                 self.select_rule(rows);
@@ -354,7 +384,7 @@ impl UiState {
         cv.text_clip(
             Font::Regular,
             13.,
-            Rect::new(x, y + 493., list.w - 36., 20.),
+            Rect::new(x, 593., 234., 20.),
             if stats.failed > 0 { p.err } else { p.muted },
             &format!("{} UDP sent  ·  {} errors", stats.sent, stats.failed),
             false,
@@ -362,17 +392,15 @@ impl UiState {
         cv.text_clip(
             Font::Regular,
             13.,
-            Rect::new(x, y + 512., list.w - 36., 20.),
+            Rect::new(x, 616., 234., 20.),
             p.muted,
             &format!("{} active  ·  {} limited", stats.active, stats.limited),
             false,
         );
 
         let p = orig;
-        let panel = Rect::new(list.x + list.w + 12., y, r.w - list.w - 12., r.h);
-        cv.rounded(panel, 25., p.panel, 255);
-        let x = panel.x + 23.;
-        let width = panel.w - 46.;
+        let x = 330.;
+        let width = 620.;
         let right = x + width;
         let before = self.rule();
         let mut row = before.clone();
@@ -381,7 +409,7 @@ impl UiState {
         } else {
             format!("Rule {}", slot + 1)
         };
-        cv.text(Font::Semibold, 24., x, y + 15., p.fg, &title);
+        cv.text(Font::Semibold, 21., x, y + 15., p.fg, &title);
         let dirty = self.changed();
         let status = if invalid {
             "Read error"
@@ -405,7 +433,7 @@ impl UiState {
         if toggle(
             cv,
             p,
-            Rect::new(right - 138., y + 14., 138., 38.),
+            Rect::new(right - 144., y + 10., 144., 34.),
             "Use this rule",
             row.enabled,
             inp,
@@ -415,12 +443,13 @@ impl UiState {
         let label = |cv: &mut Canvas, dx: f32, dy: f32, text: &str| {
             cv.text(Font::Regular, 13.5, x + dx, y + dy, p.muted, text)
         };
-        label(cv, 0., 65., "Input");
-        label(cv, 189., 65., "When");
+        cv.fill(Rect::new(x, 142., width, 1.), p.fg, 30);
+        cv.text(Font::Semibold, 16., x, 160., p.fg, "When");
+
         if draw_btn(
             cv,
             p,
-            Rect::new(x, y + 86., 175., 36.),
+            Rect::new(x + 73., 151., 148., 33.),
             row.source.label(),
             false,
             false,
@@ -431,11 +460,7 @@ impl UiState {
             return UiAction::None;
         }
         cv.polyline(
-            &[
-                (x + 151., y + 102.),
-                (x + 155., y + 106.),
-                (x + 159., y + 102.),
-            ],
+            &[(x + 197., 166.), (x + 201., 170.), (x + 205., 166.)],
             1.7,
             p.fg,
             false,
@@ -443,7 +468,7 @@ impl UiState {
         if let Some(i) = segment(
             cv,
             p,
-            Rect::new(x + 189., y + 86., width - 189., 36.),
+            Rect::new(x + 231., 151., width - 231., 33.),
             &Condition::ALL.map(Condition::label),
             Condition::ALL
                 .iter()
@@ -453,14 +478,18 @@ impl UiState {
         ) {
             row.when = Condition::ALL[i];
         }
-        label(cv, 0., 134., &format!("Threshold (0–{})", row.source.max()));
-        label(cv, 181., 134., "Cooldown (ms)");
-        label(cv, 344., 134., "Output type");
+        label(
+            cv,
+            73.,
+            122.,
+            &format!("Threshold (0–{})", row.source.max()),
+        );
+        label(cv, 359., 122., "Cooldown (ms)");
         self.input(
             cv,
             p,
             EditField::RuleThreshold,
-            Rect::new(x, y + 155., 167., 36.),
+            Rect::new(x + 224., 196., 106., 32.),
             &row.threshold.to_string(),
             "0.65",
             inp,
@@ -469,16 +498,27 @@ impl UiState {
             cv,
             p,
             EditField::RuleCooldown,
-            Rect::new(x + 181., y + 155., 149., 36.),
+            Rect::new(x + 482., 196., 138., 32.),
             &row.cooldown_ms.to_string(),
             "250",
+            inp,
+        );
+        cv.fill(Rect::new(x, 247., width, 1.), p.fg, 30);
+        cv.text(Font::Semibold, 16., x, 270., p.fg, "Send");
+        self.input(
+            cv,
+            p,
+            EditField::RuleAddress,
+            Rect::new(x + 73., 263., width - 73., 33.),
+            &row.address,
+            "/bridge/touch",
             inp,
         );
         let types = [OscParamType::Bool, OscParamType::Int, OscParamType::Float];
         if let Some(i) = segment(
             cv,
             p,
-            Rect::new(x + 344., y + 155., width - 344., 36.),
+            Rect::new(x + 73., 308., 232., 33.),
             &["Bool", "Int", "Float"],
             types
                 .iter()
@@ -494,27 +534,8 @@ impl UiState {
                 row.mapping = Mapping::State;
             }
         }
-        label(cv, 0., 201., "OSC address");
-        label(cv, width - 163., 201., "127.0.0.1  ·  Shared port");
-        self.input(
-            cv,
-            p,
-            EditField::RuleAddress,
-            Rect::new(x, y + 222., width - 177., 36.),
-            &row.address,
-            "/bridge/touch",
-            inp,
-        );
-        self.input(
-            cv,
-            p,
-            EditField::RulePort,
-            Rect::new(right - 163., y + 222., 163., 36.),
-            &self.output_port().to_string(),
-            "9000",
-            inp,
-        );
-        label(cv, 0., 269., "Send");
+        label(cv, 0., 233., "Format");
+        label(cv, 0., 280., "Value");
         let choices = Mapping::ALL.map(Mapping::label);
         let visible = if row.kind == OscParamType::Bool { 2 } else { 3 };
         let chosen = Mapping::ALL
@@ -525,7 +546,7 @@ impl UiState {
         if let Some(i) = segment(
             cv,
             p,
-            Rect::new(x, y + 290., width - 177., 36.),
+            Rect::new(x + 73., 353., width - 73., 33.),
             &choices[..visible],
             chosen,
             inp,
@@ -534,11 +555,11 @@ impl UiState {
         }
         if row.mapping == Mapping::Fixed {
             if row.kind == OscParamType::Bool {
-                label(cv, width - 163., 269., "Value");
+                label(cv, 325., 233., "Constant");
                 if let Some(choice) = segment(
                     cv,
                     p,
-                    Rect::new(right - 163., y + 290., 163., 36.),
+                    Rect::new(right - 194., 308., 194., 33.),
                     &["True", "False"],
                     usize::from(matches!(row.literal.as_str(), "0" | "false")),
                     inp,
@@ -546,23 +567,23 @@ impl UiState {
                     row.literal = if choice == 0 { "1" } else { "0" }.into();
                 }
             } else {
-                label(cv, width - 163., 269., "Value");
+                label(cv, 325., 233., "Constant");
                 self.input(
                     cv,
                     p,
                     EditField::RuleLiteral,
-                    Rect::new(right - 163., y + 290., 163., 36.),
+                    Rect::new(right - 194., 308., 194., 33.),
                     &row.literal,
                     "1",
                     inp,
                 );
             }
         } else {
-            label(cv, width - 163., 269., "Example output");
+            label(cv, 325., 233., "Example");
             cv.text_clip(
                 Font::Semibold,
                 15.,
-                Rect::new(right - 163., y + 290., 163., 36.),
+                Rect::new(right - 194., 308., 194., 33.),
                 p.accent,
                 row.preview().as_deref().unwrap_or("Check value"),
                 false,
@@ -601,12 +622,12 @@ impl UiState {
         cv.text_clip(
             Font::Regular,
             13.5,
-            Rect::new(x, y + 331., width, 28.),
+            Rect::new(x, 393., width, 26.),
             p.muted,
             explain,
             false,
         );
-        cv.fill(Rect::new(x, y + 365., width, 1.), p.line, 255);
+        cv.fill(Rect::new(x, 434., width, 1.), p.line, 255);
         let reason = row.check(&self.settings, slot, self.output_port()).err();
         let demo = if matches!(row.source, Source::Zone(_) | Source::Link | Source::Beat) {
             1.
@@ -628,7 +649,7 @@ impl UiState {
         cv.text_clip(
             Font::Regular,
             13.5,
-            Rect::new(x, y + 374., width, 25.),
+            Rect::new(x, 446., width, 26.),
             if invalid || reason.is_some() {
                 p.warn
             } else {
@@ -637,7 +658,7 @@ impl UiState {
             &preview,
             false,
         );
-        let test = Rect::new(x, y + 406., 155., 37.);
+        let test = TEST;
         if invalid {
             let yes = self.armed("repair-osc", inp.now);
             if draw_btn(
@@ -677,12 +698,16 @@ impl UiState {
         } else if let Some(result) = &self.editor.result {
             format!("{result}   ·   No UDP sent")
         } else {
-            "Preview sample values without sending UDP.".to_owned()
+            format!(
+                "Preview only · no UDP     {}  →  {}",
+                row.source.label(),
+                row.preview().as_deref().unwrap_or("Check value")
+            )
         };
         cv.text_clip(
             Font::Regular,
             13.5,
-            Rect::new(x + 171., test.y, width - 171., test.h),
+            Rect::new(x, test.y, width - 172., test.h),
             p.fg,
             &result,
             false,
@@ -705,7 +730,7 @@ impl UiState {
         cv.text_clip(
             Font::Regular,
             13.,
-            Rect::new(x, y + 450., width, 26.),
+            Rect::new(x, 533., width, 26.),
             if stats.problem.is_some() || stats.last.starts_with("UDP send failed") {
                 p.warn
             } else {
@@ -714,7 +739,8 @@ impl UiState {
             note,
             false,
         );
-        let yy = y + 485.;
+        cv.fill(Rect::new(x, 579., width, 1.), p.fg, 30);
+        let yy = 605.;
         if !new && !invalid {
             let armed = self.armed("delete-osc", inp.now);
             if draw_btn(

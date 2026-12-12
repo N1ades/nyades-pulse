@@ -4,8 +4,8 @@
 use super::*;
 use Font::{Regular as R, Semibold as B};
 
-pub(super) const PLOT: Rect = Rect::new(54., 230., 863., 212.);
-const NAV_Y: [f32; 10] = [100., 145., 190., 235., 350., 395., 440., 485., 538., 583.];
+pub(super) const PLOT: Rect = Rect::new(3., 198., 888., 280.);
+const NAV_Y: [f32; 10] = [105., 141., 177., 213., 294., 330., 366., 402., 483., 519.];
 const NAMES: [&str; 10] = [
     "Pulse",
     "Touch alerts",
@@ -48,11 +48,33 @@ const fn left(x: f32) -> f32 {
 fn index(page: Page) -> usize {
     PAGES.iter().position(|v| *v == page).unwrap_or(0)
 }
-pub(super) fn center_y(page: Page) -> f32 {
-    NAV_Y[index(page)]
+fn group(i: usize) -> usize {
+    (i / 4).min(2)
 }
-fn item(i: usize) -> Rect {
-    Rect::new(left(25.), NAV_Y[i] - 20., 198., 40.)
+fn inset(idx: usize, fold: u8) -> f32 {
+    144. * ((fold & ((1u8 << idx) - 1)).count_ones() as f32)
+}
+fn heading(i: usize, fold: u8) -> Rect {
+    Rect::new(left(26.), 56. + 189. * i as f32 - inset(i, fold), 196., 28.)
+}
+pub(super) fn expand(page: Page, fold: u8) -> u8 {
+    fold & !(1 << group(index(page)))
+}
+pub(super) fn center_y(page: Page, fold: u8) -> f32 {
+    let i = index(page);
+    let sect = group(i);
+    if fold & (1 << sect) != 0 {
+        return heading(sect, fold).y + 14.;
+    }
+    NAV_Y[i] - inset(sect, fold)
+}
+fn item(i: usize, fold: u8) -> Rect {
+    Rect::new(
+        left(25.),
+        NAV_Y[i] - inset(group(i), fold) - 16.5,
+        198.,
+        33.,
+    )
 }
 fn label(cv: &mut Canvas, r: Rect, p: Paint, s: &str, inp: InputState) -> bool {
     cv.register(r);
@@ -77,7 +99,7 @@ fn sy(history: &[(u16, u16)]) -> (u16, u16) {
     (low, step)
 }
 fn line_y(value: u16, low: u16, step: u16) -> f32 {
-    435. - 196. * f32::from(value.saturating_sub(low).min(4 * step)) / f32::from(step * 4)
+    470. - 264. * f32::from(value.saturating_sub(low).min(4 * step)) / f32::from(step * 4)
 }
 fn sample_x(i: usize, n: usize) -> f32 {
     PLOT.x + PLOT.w * (i as f32 / (n.saturating_sub(1)).max(1) as f32)
@@ -120,47 +142,43 @@ fn curve(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
     res.push(pts[pts.len() - 1]);
     res
 }
+fn signal(p: Paint) -> u32 {
+    // Measured heart rate has a semantic color distinct from interactive tint.
+    if theme::is_dark(p.bg) {
+        0xff617e
+    } else {
+        0xde244f
+    }
+}
+fn extend(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    // Mirror just the graph (not dates, values, controls, or credentials).
+    // Only the noninteractive leading gutter and panel get the extension.
+    let mut t = Vec::with_capacity(2 * pts.len());
+    let Some(&(x0, _)) = pts.first() else {
+        return t;
+    };
+    let end = pts
+        .iter()
+        .position(|&(x, _)| 2. * x0 - x < -RAIL - 5.)
+        .map_or(pts.len(), |i| i + 1);
+    for &(x, y) in pts[..end].iter().skip(1).rev() {
+        let mirrored = 2. * x0 - x;
+        t.push((mirrored, y));
+    }
+    t.extend_from_slice(pts);
+    t
+}
 fn underlay(cv: &mut Canvas, p: Paint, snap: &AppSnapshot, home: bool) {
     let points = &snap.hr.history;
-    if points.len() < 2 || !snap.hr.live || snap.watch.link.connected().is_none() {
+    if !home || points.len() < 2 || !snap.hr.live || snap.watch.link.connected().is_none() {
         return;
     }
     let (low, step) = sy(points);
-    let mut trace = Vec::with_capacity(points.len() + 32);
+    let mut trace = Vec::with_capacity(points.len());
     let mut avg = Vec::with_capacity(points.len());
-    // The small trend in the cutout is a compressed view of the same readings,
-    // not a fabricated wallpaper. A separate chart starts at its labelled axis.
-    let n = points.len().min(35);
-    for (i, &(b, _)) in points[points.len() - n..].iter().enumerate() {
-        if b > 0 {
-            trace.push((
-                left(250. * i as f32 / (n - 1) as f32),
-                284. + (line_y(b, low, step) - 337.) * 0.38,
-            ));
-        }
-    }
-    let mini = curve(&trace);
-    cv.polyline(&mini, 9., theme::blend(p.bg, p.accent, 0.12), false);
-    cv.polyline(&mini, 2.7, p.accent, false);
-    for i in 235..252 {
-        cv.fill(
-            Rect::new(left(i as f32), 244., 1., 92.),
-            p.bg,
-            ((i - 235) * 15) as u8,
-        );
-    }
-    if !home {
-        return;
-    }
-    trace.clear();
     for i in 0..5 {
-        let y = 435. - i as f32 * 49.;
-        cv.polyline(
-            &[(PLOT.x, y), (PLOT.x + PLOT.w, y)],
-            0.8,
-            theme::blend(p.bg, p.fg, 0.16),
-            true,
-        );
+        let y = 470. - i as f32 * 66.;
+        cv.fill(Rect::new(0., y, 902., 1.), p.fg, 25);
     }
     for (i, &(b, v)) in points.iter().enumerate() {
         let x = sample_x(i, points.len());
@@ -171,30 +189,32 @@ fn underlay(cv: &mut Canvas, p: Paint, snap: &AppSnapshot, home: bool) {
             avg.push((x, line_y(v, low, step)));
         }
     }
-    let trace = curve(&trace);
-    // A continuous area under the trace, rasterized horizontally, avoids thin
-    // seams at fractional DPI and keeps readings at their original coordinates.
-    cv.chart_area(&trace, 435., p.accent);
-    cv.polyline(&curve(&avg), 2., p.secondary, true);
-    cv.polyline(&trace, 3.35, p.accent, false);
+    let trace = curve(&extend(&trace));
+    let avg = curve(&extend(&avg));
+    cv.chart_area(&trace, 470., signal(p));
+    cv.polyline(&avg, 1.9, p.accent, true);
+    cv.polyline(&trace, 3.8, signal(p), false);
     if let Some(&(x, y)) = trace.last() {
-        cv.dot(x, y, 7., p.bg);
-        cv.dot(x, y, 5., p.accent);
+        cv.dot(x, y, 7.5, p.bg);
+        cv.dot(x, y, 5.25, signal(p));
     }
 }
 impl UiState {
     pub(super) fn prioritize(&self, cv: &mut Canvas) {
         let priority = |r: &Rect| {
-            if *r == item(0) || *r == item(1) || *r == item(2) {
+            if *r == item(0, self.rail_folded)
+                || *r == item(1, self.rail_folded)
+                || *r == item(2, self.rail_folded)
+            {
                 return 0;
             }
             if r.x < 0. {
                 return 4;
             }
-            if self.page == Page::Contacts && (r.y - 506.).abs() < 1. {
+            if self.page == Page::Contacts && (*r == touch::SIM || *r == touch::TEST) {
                 return 1;
             }
-            if self.page == Page::Rules && r.y > 520. && r.x >= 300. && r.x < 570. {
+            if self.page == Page::Rules && *r == rules_view::TEST {
                 return 1;
             }
             2
@@ -211,7 +231,7 @@ impl UiState {
     ) -> (UiAction, Rect) {
         let page = self.page;
         let i = index(page);
-        let y = NAV_Y[i];
+        let y = center_y(page, self.rail_folded);
         let dt = inp
             .now
             .saturating_duration_since(self.lens_at)
@@ -299,9 +319,9 @@ impl UiState {
                     if p.still || p.solid {
                         0.
                     } else if self.read_index.is_some() {
-                        33.
+                        29.
                     } else {
-                        23.
+                        18.
                     },
                 )
             });
@@ -342,54 +362,131 @@ impl UiState {
             0.,
             inp.my,
             inp.mx + RAIL,
+            if page == Page::Pulse
+                && snap.hr.live
+                && snap.watch.link.connected().is_some()
+                && snap.hr.history.len() > 1
+            {
+                1.
+            } else if page == Page::Contacts {
+                2.
+            } else if page == Page::Rules {
+                3.
+            } else {
+                0.
+            },
             0.,
-            0.,
-            0.,
+            if p.still { 0. } else { 1. },
         ];
         underlay(cv, p, snap, page == Page::Pulse);
+        // A selected row has a genuine leading cap that passes under the glass.
+        // Its text and toggle stay in the ink pass and are never displaced.
+        if page == Page::Contacts {
+            cv.rounded(
+                Rect::new(
+                    -16.,
+                    touch::ROW_TOP + self.touch_zone as f32 * touch::ROW_STEP,
+                    527.,
+                    30.,
+                ),
+                15.,
+                p.accent,
+                255,
+            );
+        } else if page == Page::Rules && self.editor.selected < 8 {
+            let y = rules_view::ROW_TOP + self.editor.selected as f32 * rules_view::ROW_STEP;
+            cv.rounded(Rect::new(-16., y, 292., 36.), 18., p.accent, 255);
+        }
         std::mem::swap(&mut cv.content, &mut cv.pixels);
         cv.pixels.resize(wpx * hpx, 0);
         cv.pixels.fill(0);
         let ink = theme_ink(p.bg);
-        liquid::glyph(cv, Page::Pulse, left(41.), 39., p.accent);
-        cv.text(B, 18., left(69.), 39., ink, "Nyades Pulse");
+        let x = left(34.);
+        cv.rounded(Rect::new(x, 28., 26., 26.), 7.5, signal(p), 255);
+        liquid::glyph(cv, Page::Pulse, x + 4., 32., 0xffffff);
+        cv.text(B, 16., x + 35., 32., ink, "Nyades Pulse");
+        let folded = self.rail_folded;
         for (k, target) in PAGES.iter().copied().enumerate() {
-            let r = item(k);
+            let g = group(k);
+            let visible = folded & (1 << g) == 0;
+            if k % 4 == 0 {
+                let h = heading(g, folded);
+                cv.register(h);
+                let hover = h.contains(inp.mx, inp.my);
+                if hover {
+                    cv.rounded(h, 8., ink, if inp.down { 36 } else { 15 });
+                }
+                let head_color = if theme::is_dark(p.bg) {
+                    0xf4f5f8
+                } else {
+                    0x23252d
+                };
+                let title = ["Activity", "Watch", "Personalize"][g];
+                cv.text(B, 12.5, x + 2., h.y + 7., head_color, title);
+                let (cx, cy) = (h.x + h.w - 14., h.y + 14.);
+                if visible {
+                    cv.polyline(
+                        &[(cx - 4., cy - 1.6), (cx, cy + 2.2), (cx + 4., cy - 1.6)],
+                        1.5,
+                        head_color,
+                        false,
+                    );
+                } else {
+                    cv.polyline(
+                        &[(cx - 2., cy - 4.), (cx + 2., cy), (cx - 2., cy + 4.)],
+                        1.5,
+                        head_color,
+                        false,
+                    );
+                }
+                if inp.clicked && hover {
+                    self.rail_folded ^= 1 << g;
+                    self.test_capture = None;
+                    self.confirm = None;
+                }
+            }
+            if !visible {
+                continue;
+            }
+            let r = item(k, folded);
+            let center = r.y + r.h * 0.5;
             let hover = r.contains(inp.mx, inp.my);
             let active = k == i;
             cv.register(r);
-            if hover {
-                cv.rounded(r, 20., ink, if inp.down { 30 } else { 15 });
+            if hover && !active {
+                cv.rounded(r, 10., ink, if inp.down { 32 } else { 16 });
             }
+            let icon = if active {
+                ink
+            } else if theme::is_dark(p.bg) {
+                0xe5f2ff
+            } else {
+                0x233d61
+            };
             if target == Page::Output {
-                let x = left(49.);
-                let y = NAV_Y[k];
+                let x = left(46.);
                 cv.polyline(
-                    &[(x - 7., y), (x + 8., y), (x + 2., y - 6.)],
+                    &[(x - 7., center), (x + 8., center), (x + 2., center - 6.)],
                     1.7,
-                    ink,
+                    icon,
                     false,
                 );
-                cv.line(x + 8., y, x + 2., y + 6., 1.7, ink);
+                cv.line(x + 8., center, x + 2., center + 6., 1.7, icon);
             } else {
-                liquid::glyph(
-                    cv,
-                    target,
-                    left(41.),
-                    NAV_Y[k] - 9.,
-                    if active { p.accent } else { ink },
-                );
+                liquid::glyph(cv, target, left(37.), center - 9., icon);
             }
             cv.text(
                 if active { B } else { R },
-                15.5,
-                left(74.),
-                NAV_Y[k] - 8.,
+                14.5,
+                left(66.),
+                center - 7.5,
                 ink,
                 NAMES[k],
             );
-            if active {
-                cv.dot(left(207.), NAV_Y[k], 3., ink);
+            if (target == Page::Contacts && self.settings.contact.active)
+                || (target == Page::Rules && self.settings.rules.live)
+            {
+                cv.dot(left(207.), center, 3.0, p.ok);
             }
             if hover && inp.clicked && target != page {
                 self.commit_edit();
@@ -398,21 +495,32 @@ impl UiState {
                 }
             }
         }
-        let state = if snap.watch.link.connected().is_some() {
-            if cfg!(feature = "study") {
-                "Demo watch"
-            } else {
+        let status = if snap.watch.link.connected().is_some() {
+            if snap.hr.live {
                 "Connected"
+            } else {
+                "No reading"
             }
         } else if self.connection.phase.busy() {
             "Connecting"
         } else {
             "Offline"
         };
-        cv.fill(Rect::new(left(35.), 618., 176., 1.), ink, 35);
+        cv.fill(Rect::new(left(35.), 608., 178., 1.), ink, 40);
+        let sim = Rect::new(left(25.), 617., 198., 56.);
+        #[cfg(feature = "study")]
+        {
+            cv.register(sim);
+            if sim.contains(inp.mx, inp.my) {
+                cv.rounded(sim, 14., ink, if inp.down { 32 } else { 16 });
+                if inp.clicked {
+                    act = UiAction::StudyCycle;
+                }
+            }
+        }
         cv.dot(
-            left(45.),
-            648.,
+            left(42.),
+            635.,
             4.,
             if snap.watch.link.connected().is_some() {
                 p.ok
@@ -420,44 +528,96 @@ impl UiState {
                 ink
             },
         );
-        cv.text(B, 14., left(61.), 640., ink, state);
-        cv.text(B, 30., 31., 24., ink, TITLES[i]);
-        if page == Page::Rules {
-            cv.text(
-                R,
-                14.5,
-                33.,
-                80.,
-                ink,
-                "Choose a signal, set a condition and test its output before switching on.",
-            );
-        }
-        if page == Page::Output {
-            cv.text(
-                R,
-                14.5,
-                33.,
-                80.,
-                ink,
-                "Built-in heart rate channels and chatbox. These run separately from rules.",
-            );
-        }
-        if !HINTS[i].is_empty() {
-            cv.text(R, 14.5, 33., 80., ink, HINTS[i]);
-        }
-        let start = cv.controls.len();
-        let theme = Rect::new(w - 232., 22., 122., 36.);
-        let tools = Rect::new(w - 326., 22., 89., 36.);
-        let close = Rect::new(w - 53., 22., 36., 36.);
-        let min = Rect::new(w - 94., 22., 36., 36.);
+        cv.text(
+            B,
+            14.,
+            left(55.),
+            627.,
+            ink,
+            if cfg!(feature = "study") {
+                "Simulation"
+            } else {
+                "Watch D3"
+            },
+        );
+        let secondary = if cfg!(feature = "study") {
+            format!("{status}   ·   Change state")
+        } else {
+            status.into()
+        };
+        cv.text(R, 12.5, left(55.), 648., ink, &secondary);
         #[cfg(feature = "study")]
         {
-            let badge = Rect::new(335., 21., 285., 39.);
-            cv.rounded(badge, 19., p.raised, 255);
-            if label(cv, badge, p, "Simulation  ·  Change watch state", inp) {
-                act = UiAction::StudyCycle;
+            let (x, y) = (left(205.), 635.);
+            cv.polyline(
+                &[(x - 3., y - 2.), (x, y - 5.), (x + 3., y - 2.)],
+                1.45,
+                ink,
+                false,
+            );
+            cv.polyline(
+                &[(x - 3., y + 2.), (x, y + 5.), (x + 3., y + 2.)],
+                1.45,
+                ink,
+                false,
+            );
+        }
+        cv.text(B, 22., 32., 24., ink, TITLES[i]);
+        if !HINTS[i].is_empty() {
+            cv.text(R, 14., 33., 74., ink, HINTS[i]);
+        }
+        let start = cv.controls.len();
+        if live {
+            let bat = snap
+                .watch
+                .link
+                .connected()
+                .and_then(|c| c.battery)
+                .map_or_else(
+                    || "Watch details".to_string(),
+                    |b| {
+                        format!(
+                            "{}  ·  {b}% battery   ›",
+                            if cfg!(feature = "study") {
+                                "Demo D3"
+                            } else {
+                                "Watch D3"
+                            }
+                        )
+                    },
+                );
+            if label(cv, Rect::new(445., 18., 201., 35.), p, &bat, inp) {
+                self.go(Page::Device);
             }
         }
+        if let Some((text, next)) = match page {
+            Page::Contacts => Some((
+                if snap.watch.link.connected().is_some() {
+                    if cfg!(feature = "study") {
+                        "Demo D3 connected  ›"
+                    } else {
+                        "Watch connected  ›"
+                    }
+                } else {
+                    "Watch offline  ›"
+                },
+                Page::Device,
+            )),
+            Page::Rules => Some(("VRChat packs & chatbox  ›", Page::Output)),
+            _ => None,
+        } {
+            if label(cv, Rect::new(430., 17., 216., 36.), p, text, inp) {
+                self.commit_edit();
+                if self.active_edit.is_none() {
+                    self.go(next);
+                }
+            }
+        }
+        let theme = Rect::new(w - 229., 17., 115., 36.);
+        let tools = Rect::new(w - 310., 17., 80., 36.);
+        let close = Rect::new(w - 53., 17., 36., 36.);
+        let min = Rect::new(w - 94., 17., 36., 36.);
+        cv.fill(Rect::new(w - 230., 25., 1., 20.), ink, 39);
         if label(cv, theme, p, "Appearance", inp) {
             self.commit_edit();
             if self.active_edit.is_none() {
@@ -475,13 +635,13 @@ impl UiState {
             let hover = r.contains(inp.mx, inp.my);
             let x = r.x + 18.;
             if hover {
-                cv.rounded(r, 18., p.fg, 24);
+                cv.rounded(r, 12., p.fg, 24);
             }
             if r == close {
-                cv.line(x - 5., 35., x + 5., 45., 1.6, ink);
-                cv.line(x - 5., 45., x + 5., 35., 1.6, ink);
+                cv.line(x - 5., 30., x + 5., 40., 1.45, ink);
+                cv.line(x + 5., 30., x - 5., 40., 1.45, ink);
             } else {
-                cv.line(x - 5., 40., x + 5., 40., 1.6, ink);
+                cv.line(x - 5., 35., x + 5., 35., 1.45, ink);
             }
             if hover && inp.clicked {
                 act = if r == close {
@@ -494,7 +654,7 @@ impl UiState {
         self.header_controls = cv.controls.split_off(start);
         if inp.pressed
             && inp.my >= 0.
-            && inp.my < 70.
+            && inp.my < if inp.mx < 0. { 55. } else { 65. }
             && !self
                 .header_controls
                 .iter()
@@ -504,7 +664,6 @@ impl UiState {
         }
         (act, theme)
     }
-
     pub(super) fn overview(
         &mut self,
         cv: &mut Canvas,
@@ -512,102 +671,118 @@ impl UiState {
         snap: &AppSnapshot,
         inp: InputState,
     ) -> UiAction {
+        let _ = inp;
         let hr = &snap.hr;
         let ink = theme_ink(p.bg);
-        let left = 50.;
+        let subtle = if theme::is_dark(p.bg) {
+            0xe0e0e5
+        } else {
+            0x40404a
+        };
+        let left = 36.;
         let selected = self
             .read_index
-            .and_then(|i| hr.history.get(i).map(|v| (i, v.0)));
-        let caption = selected.map_or_else(
-            || "Current pulse".to_owned(),
-            |(k, _)| format!("Reading {} of {}", k + 1, hr.history.len()),
-        );
-        let val = selected.map_or(hr.bpm, |(_, b)| b).to_string();
-        cv.text(B, 14., left, 99., ink, &caption);
-        cv.text(B, 79., left - 3., 120., ink, &val);
-        cv.text(
-            B,
-            20.,
-            left + cv.measure(B, 79., &val) + 10.,
-            172.,
-            p.accent,
-            "BPM",
-        );
-        let bat = snap
-            .watch
-            .link
-            .connected()
-            .and_then(|c| c.battery)
-            .map_or_else(
-                || "Watch details".to_string(),
-                |b| format!("Watch D3  ·  {b}% battery   ›"),
-            );
-        if label(cv, Rect::new(704., 100., 228., 41.), p, &bat, inp) {
-            self.go(Page::Device);
-        }
-        if hr.history.len() > 1 {
+            .and_then(|i| hr.history.get(i).map(|p| (i, p.0)));
+        let val = hr.bpm.to_string();
+        cv.text(B, 76., left - 3., 80., ink, &val);
+        let unit = left + cv.measure(B, 76., &val) + 8.;
+        cv.text(B, 20., unit, 125., signal(p), "BPM");
+        let count = hr.history.len();
+        if count > 1 {
             let (low, step) = sy(&hr.history);
             for j in 0..5 {
                 let n = low + j * step;
-                cv.text(R, 12., 21., line_y(n, low, step) - 6., ink, &n.to_string());
+                cv.text(
+                    R,
+                    12.5,
+                    917.,
+                    line_y(n, low, step) - 6.,
+                    subtle,
+                    &n.to_string(),
+                );
             }
             if let Some((i, b)) = selected {
-                let (x, y) = (sample_x(i, hr.history.len()), line_y(b, low, step));
-                if p.still || p.solid {
-                    cv.line(x, 230., x, 437., 1., ink);
-                }
-                cv.dot(x, y, 5., p.bg);
-                cv.dot(x, y, 3.5, p.accent);
+                let (x, y) = (sample_x(i, count), line_y(b, low, step));
+                cv.fill(Rect::new(x - 0.6, 205., 1.2, 266.), ink, 56);
+                cv.dot(x, y, 6.25, p.bg);
+                cv.dot(x, y, 4.5, signal(p));
+                let tip = Rect::new((x - 77.).clamp(10., 762.), (y - 80.).max(156.), 154., 45.);
+                cv.rounded(tip, 14., p.panel, 255);
+                cv.ring(tip, 14., 1., p.line);
+                cv.text_clip(
+                    B,
+                    14.,
+                    tip,
+                    ink,
+                    &format!("{} BPM   ·   {}/{}", b, i + 1, count),
+                    true,
+                );
             }
-            cv.line(left, 465., left + 24., 465., 3., p.accent);
-            cv.text(R, 14., left + 35., 458., ink, "Pulse");
-            cv.polyline(&[(166., 465.), (191., 465.)], 2., p.secondary, true);
-            cv.text(R, 14., 202., 458., ink, "Rolling average");
-            let hint = if self.pin_index.is_some() {
-                "Esc to unpin"
+            cv.line(616., 136., 638., 136., 3.2, signal(p));
+            cv.text(R, 13., 647., 129., ink, "Pulse");
+            cv.polyline(&[(719., 136.), (746., 136.)], 1.85, p.accent, true);
+            cv.text(R, 13., 754., 129., ink, "Rolling average");
+            let info = if self.pin_index.is_some() {
+                "Press Esc to unpin"
             } else if self.focus.focused(PLOT) {
-                "Arrow keys to browse   ·   Enter to pin"
+                "Use arrows to browse   ·   Enter to pin"
             } else {
                 "Select a reading to inspect it"
             };
-            cv.text(R, 14., 917. - cv.measure(R, 14., hint), 458., ink, hint);
+            cv.text(
+                R,
+                13.,
+                left,
+                486.,
+                subtle,
+                &format!("Last {count} readings"),
+            );
+            cv.text(R, 13., 901. - cv.measure(R, 13., info), 486., subtle, info);
         } else {
             cv.text(
                 R,
-                17.,
+                16.,
                 left,
-                332.,
-                ink,
+                305.,
+                subtle,
                 "Waiting for a second reading to plot the chart.",
             );
         }
-        cv.fill(Rect::new(left, 510., 868., 1.), ink, 32);
+        cv.fill(Rect::new(left, 538., 892., 1.), ink, 29);
         let range = if hr.min_bpm > 0 {
-            format!("{}–{} bpm", hr.min_bpm, hr.max_bpm)
+            format!("{}–{}", hr.min_bpm, hr.max_bpm)
         } else {
             "—".to_string()
         };
-        let hrv = hr
-            .hrv_ms
-            .map_or_else(|| "—".into(), |v| format!("{v:.0} ms"));
+        let hrv = hr.hrv_ms.map_or_else(|| "—".into(), |v| format!("{v:.0}"));
         let spo2 = snap
             .watch
             .link
             .connected()
             .and_then(|c| c.spo2)
-            .map_or_else(|| "—".into(), |v| format!("{v}%"));
-        for (i, (key, value)) in [
-            ("Rolling average", format!("{} bpm", hr.avg_bpm)),
-            ("Session range", range),
-            ("HRV", hrv),
-            ("Blood oxygen", spo2),
+            .map_or_else(|| "—".into(), |v| format!("{v}"));
+        for (i, (key, value, unit)) in [
+            ("Rolling average", hr.avg_bpm.to_string(), "bpm"),
+            ("Session range", range, "bpm"),
+            ("HRV", hrv, "ms"),
+            ("Blood oxygen", spo2, "%"),
         ]
         .iter()
         .enumerate()
         {
-            let x = left + i as f32 * 226.;
-            cv.text(R, 14., x, 545., ink, key);
-            cv.text(B, 25., x, 573., ink, value);
+            let x = left + i as f32 * 234.;
+            cv.text(R, 13.5, x, 568., subtle, key);
+            cv.text(B, 28., x - 1., 590., ink, value);
+            if value != "—" {
+                cv.text(
+                    R,
+                    15.,
+                    x + cv.measure(B, 28., value) + 5.,
+                    602.,
+                    subtle,
+                    unit,
+                );
+            }
         }
         UiAction::None
     }
@@ -770,6 +945,209 @@ mod tests {
         snap.hr.history.remove(0);
         render(&mut u, &mut cv, 1., &snap, neutral());
         assert_eq!(u.pin_index, None);
+    }
+    #[test]
+    fn actual_trace_continues_through_the_sidebar() {
+        let snap = crate::study::Study::new(Default::default()).snapshot();
+        let mut u = UiState::new(Default::default(), false);
+        let mut cv = Canvas::new().unwrap();
+        for scale in [1., 1.25, 1.5] {
+            render(&mut u, &mut cv, scale, &snap, neutral());
+            let (w, _) = cv.size();
+            let x = (234. * scale) as usize;
+            let (lo, s) = sy(&snap.hr.history);
+            let y = line_y(snap.hr.history[0].0, lo, s);
+            let row = (y * scale) as usize;
+            let bg = u.settings.theme.palette()[0];
+            assert!(
+                (x - 5..x + ((50. * scale) as usize)).all(|xx| (row - 100..row + 100).any(|yy| {
+                    let p = cv.content[yy * w + xx] & 0xffffff;
+                    theme::ratio(bg, p) > 2.0
+                })),
+                "lost signal through glass at {scale}"
+            );
+        }
+    }
+    #[test]
+    fn disclosure_hides_noncurrent_rows_and_keyboard_returns_to_destination() {
+        let snap = crate::study::Study::new(Default::default()).snapshot();
+        let mut u = UiState::new(Default::default(), false);
+        let mut cv = Canvas::new().unwrap();
+        render(&mut u, &mut cv, 1., &snap, neutral());
+        let tap = InputState {
+            mx: left(194.),
+            my: 259.,
+            ..neutral()
+        };
+        render(
+            &mut u,
+            &mut cv,
+            1.,
+            &snap,
+            InputState {
+                pressed: true,
+                down: true,
+                ..tap
+            },
+        );
+        render(
+            &mut u,
+            &mut cv,
+            1.,
+            &snap,
+            InputState {
+                clicked: true,
+                ..tap
+            },
+        );
+        render(&mut u, &mut cv, 1., &snap, neutral());
+        assert_eq!(u.page, Page::Pulse);
+        assert!(u.focus.hit(left(100.), 398.).is_none());
+        for _ in 0..4 {
+            u.on_key(Key::NextPage, None);
+        }
+        render(&mut u, &mut cv, 1., &snap, neutral());
+        assert_eq!(u.page, Page::Device);
+        assert_eq!(u.nav_target(), NAV_Y[4]);
+    }
+    #[test]
+    fn inspector_and_global_watch_controls_are_independent() {
+        let snap = crate::study::Study::new(Default::default()).snapshot();
+        let mut cv = Canvas::new().unwrap();
+        for scale in [1., 1.25, 1.5] {
+            let mut u = UiState::new(Default::default(), false);
+            u.page = Page::Contacts;
+            render(&mut u, &mut cv, scale, &snap, neutral());
+            let mut tap = |u: &mut UiState, x: f32, y: f32| {
+                let p = InputState {
+                    mx: x,
+                    my: y,
+                    ..neutral()
+                };
+                render(
+                    u,
+                    &mut cv,
+                    scale,
+                    &snap,
+                    InputState {
+                        pressed: true,
+                        down: true,
+                        ..p
+                    },
+                );
+                render(u, &mut cv, scale, &snap, InputState { clicked: true, ..p })
+            };
+            for i in 0..8 {
+                tap(&mut u, 100., 131. + i as f32 * 32.);
+                assert_eq!(u.touch_zone, i);
+                assert!(!u.settings.contact.active);
+                assert!(u.settings.contact.zones.iter().all(|z| !z.enabled));
+                tap(&mut u, 671., 395.);
+                assert!(u.touch_demo.is_some());
+                assert!(matches!(tap(&mut u,680.,535.),UiAction::TestTouch(k) if k==i));
+            }
+            tap(&mut u, 478., 416.);
+            assert!(u.settings.contact.active);
+            u.begin_edit(EditField::ContactPort, "bad");
+            tap(&mut u, 478., 416.);
+            assert!(!u.settings.contact.active);
+            assert!(u.active_edit.is_some());
+        }
+    }
+    #[test]
+    fn expanded_editor_draft_preview_and_stop_are_separate() {
+        let snap = crate::study::Study::new(Default::default()).snapshot();
+        let mut cv = Canvas::new().unwrap();
+        for scale in [1., 1.25, 1.5] {
+            let mut u = UiState::new(Default::default(), false);
+            u.page = Page::Rules;
+            u.settings.contact.zones[0].enabled = true;
+            render(&mut u, &mut cv, scale, &snap, neutral());
+            let mut tap = |u: &mut UiState, x: f32, y: f32| {
+                let p = InputState {
+                    mx: x,
+                    my: y,
+                    ..neutral()
+                };
+                render(
+                    u,
+                    &mut cv,
+                    scale,
+                    &snap,
+                    InputState {
+                        pressed: true,
+                        down: true,
+                        ..p
+                    },
+                );
+                render(u, &mut cv, scale, &snap, InputState { clicked: true, ..p })
+            };
+            tap(&mut u, 920., 112.);
+            tap(&mut u, 849., 502.);
+            assert!(
+                matches!(u.notice,Notice::Info(ref s)if s.contains("true")&&s.contains("false"))
+            );
+            assert!(u.settings.rules.rows.is_empty() && !u.settings.rules.live);
+            assert!(matches!(tap(&mut u, 892., 623.), UiAction::Save));
+            assert!(u.settings.rules.rows[0].enabled && !u.settings.rules.live);
+            tap(&mut u, 248., 104.);
+            assert!(u.settings.rules.live);
+            u.begin_edit(EditField::RulePort, "0");
+            tap(&mut u, 248., 104.);
+            assert!(!u.settings.rules.live);
+            assert!(u.active_edit.is_some());
+        }
+    }
+    #[test]
+    fn header_watch_button_does_not_drag_the_window() {
+        let snap = crate::study::Study::new(Default::default()).snapshot();
+        let mut cv = Canvas::new().unwrap();
+        let mut u = UiState::new(Default::default(), false);
+        render(&mut u, &mut cv, 1., &snap, neutral());
+        let tap = InputState {
+            mx: 528.,
+            my: 36.,
+            ..neutral()
+        };
+        assert!(matches!(
+            render(
+                &mut u,
+                &mut cv,
+                1.,
+                &snap,
+                InputState {
+                    pressed: true,
+                    down: true,
+                    ..tap
+                }
+            ),
+            UiAction::None
+        ));
+        render(
+            &mut u,
+            &mut cv,
+            1.,
+            &snap,
+            InputState {
+                clicked: true,
+                ..tap
+            },
+        );
+        assert_eq!(u.page, Page::Device);
+    }
+    #[test]
+    fn selected_receiver_and_rule_ink_reach_the_glass_only_in_the_current_row() {
+        let snap = crate::study::Study::new(Default::default()).snapshot();
+        let mut cv = Canvas::new().unwrap();
+        for (page, y) in [(Page::Contacts, 130), (Page::Rules, 232)] {
+            let mut u = UiState::new(Default::default(), false);
+            u.page = page;
+            render(&mut u, &mut cv, 1., &snap, neutral());
+            let col = |x: usize, y: usize| cv.content[y * 1220 + x] & 0xffffff;
+            let surface = Paint::from(u.settings.theme);
+            assert_eq!(col(229, y), surface.accent);
+            assert_eq!(col(229, y + 35), surface.bg);
+        }
     }
     #[test]
     fn geometric_controls() {

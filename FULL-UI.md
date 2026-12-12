@@ -1,3 +1,24 @@
+# Full UI 04 · Design review
+
+This is a **Simulation**, not an update to the installed app. Build the explicitly isolated target with `cargo build --offline --locked --profile study --features study`. The unqualified build is not a simulation and is not an audit tool. Version 04 has its own mutex, class, title and tray. No Bluetooth, startup registration, notification, UDP or owner settings. Light is the starting scenario for the simulation only.
+
+### What changes from 03
+
+- A floating sidebar groups all ten workspaces as Activity, Watch and Personalize, in the same order as keyboard traversal. Groups collapse. The simulation's watch state lives at the foot of the sidebar. A single toolbar material groups related utilities; Windows minimize/close stay separate. The title and contextual watch/output action sit directly over the document.
+- **Pulse:** one main number and one plot. The colored history is extended under the leading panel, not drawn as a second thumbnail. The mirrored extension is decorative; only the real plot has selectable measurements. Use the pointer or focus the graph and use the arrow keys, Enter and Escape. The average is measured in readings, not wall-clock seconds.
+- **Touch:** zone switches and all-zone behavior stay together. The inspector follows the selected zone, with its input path, threshold meter and separate local/D3 tests. The D3 button is a simulation in this target, including cooldown.
+- **OSC:** the output master, port and saved rules stay in the list. The inspector separates condition and typed output. The preview does not apply the draft or send UDP. Add/Apply remains explicit. Stop does not require fixing an invalid draft.
+- Controls retain stable hit targets and focus. Dense inspectors use an opaque reading surface. The exposed perimeter and functional controls are separate layers. Reduce Transparency suppresses optical sampling and desktop transparency; Reduce Motion suppresses interactive movement. Seven palettes and hue shift remain available.
+- **State honesty:** virtual watch and VRChat status, sample-free connection and cancellation, current watch face, reconnect, alarm synchronization and transfers during a missing heart sample have distinct handling. Nothing in this target proves physical vibration, pairing, OS authorization, external OSC delivery or an installed update.
+
+### Sources and limits
+
+[Designing for macOS](https://developer.apple.com/design/human-interface-guidelines/designing-for-macos), [Sidebars](https://developer.apple.com/design/human-interface-guidelines/sidebars), [Toolbars](https://developer.apple.com/design/human-interface-guidelines/toolbars), [Split views](https://developer.apple.com/design/human-interface-guidelines/split-views), [Materials](https://developer.apple.com/design/human-interface-guidelines/materials), [Accessibility](https://developer.apple.com/design/human-interface-guidelines/accessibility), [Meet Liquid Glass](https://developer.apple.com/videos/play/wwdc2025/219/). macOS point sizes and platform conventions inform this Windows UI, not a claim of Apple compliance or an Apple framework.
+
+Use `--audit` only with the verified study executable. The pulse/touch/rules pairs in dark (theme0) and light (theme1) share synthetic data and scale; their 1830×1050 BGRA files are premultiplied and precede Windows composition. The shader traces two interfaces on **app-owned** texture data as described below. The profile never exceeds the small selection/loupe radius. It uses directional shoulder lighting, no independent copy of the plotted curve, and continuous filtering around the sidebar text. UI glyphs are composited last. The Windows host uses blurred material and requests affine regions, not per-pixel access to the desktop. Acceptance of the four regions by the compositor is not an optical measurement; simulated background images do not validate actual host displacement.
+
+---
+
 # Full UI 03 · release boundary
 
 **Dry-run build:** cargo build --profile study --features study --offline --locked.

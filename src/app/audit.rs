@@ -58,7 +58,7 @@ pub(super) fn run() -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(-4);
     }
-    let rt = Runtime::start(Settings::default(), Arc::new(|| {}));
+    let rt = Runtime::start(study_settings(), Arc::new(|| {}));
     let s = rt.snapshot();
     let mut win = native::Surface::new(1830, 1050, &WorkArea::default(), true)?;
     let mut cv = Canvas::new()?;
@@ -124,7 +124,7 @@ pub(super) fn run() -> Result<(), String> {
         render(&mut cv, &mut ui, &s, inp, 1.5, true);
         snap(key, &mut cv, &mut win, true)?;
     }
-    ui.settings.theme = Default::default();
+    ui.settings.theme = study_settings().theme;
     let pages = [
         (Page::Pulse, "pulse"),
         (Page::Contacts, "touch"),
@@ -137,6 +137,14 @@ pub(super) fn run() -> Result<(), String> {
         (Page::Faces, "faces"),
         (Page::Media, "media"),
     ];
+    for (page,name) in [(Page::Pulse,"pulse"),(Page::Contacts,"touch"),(Page::Rules,"rules")] {
+        for id in 0..=1 {
+            ui.page=page;ui.settings.theme.index=id;ui.settings.theme.reduce_motion=true;
+            render(&mut cv,&mut ui,&s,inp,1.5,true);
+            snap(&format!("{name}-theme{id}"), &mut cv,&mut win,true)?;
+        }
+    }
+    ui.settings.theme=study_settings().theme;
     let mut metrics = String::new();
     for scale in [1.0, 1.25, 1.5] {
         let mut times = Vec::new();

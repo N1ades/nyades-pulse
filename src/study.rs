@@ -299,14 +299,14 @@ impl Study {
             self.set_phase(Stage::Live, now);
             self.note("Connected to the sample watch");
         }
-        if !matches!(self.phase, Stage::Live) {
-            return;
+        // A connected watch can finish transfers before its first heart sample.
+        if matches!(self.phase, Stage::Live) {
+            let n = now.saturating_duration_since(self.sampled).as_secs() / 4;
+            for _ in 0..n.min(120) {
+                self.measure();
+            }
+            self.sampled += Duration::from_secs(4 * n);
         }
-        let n = now.saturating_duration_since(self.sampled).as_secs() / 4;
-        for _ in 0..n.min(120) {
-            self.measure();
-        }
-        self.sampled += Duration::from_secs(4 * n);
         if let Some((since, _)) = &self.pending {
             let percent = (now.saturating_duration_since(*since).as_millis() / 40).min(100) as u8;
             if percent == 100 {
@@ -916,6 +916,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn transport_is_not_blocked_by_an_absent_sample() {
+        let mut d = Study::new(Settings::default());
+        for _ in 0..4 {
+            d.cycle();
+        }
+        assert!(!d.snapshot().hr.live);
+        let count = d.device.songs.len();
+        d.watch_cmd(WatchCmd::UploadMusic("not-a-read".into()));
+        d.tick(Instant::now() + Duration::from_secs(5));
+        assert_eq!(d.device.transfer, TransferState::Idle);
+        assert_eq!(d.device.songs.len(), count + 1);
+        assert!(!d.snapshot().hr.live);
+    }
     #[test]
     fn settings_are_in_memory_and_legacy_routes_follow_flags() {
         let mut demo = Study::new(Settings::default());

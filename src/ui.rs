@@ -218,6 +218,7 @@ pub struct UiState {
     focus:focus::Focus,
     header_controls:Vec<Rect>,
     expanded:bool,
+    rail_folded:u8,
     read_index:Option<usize>,
     pin_index:Option<usize>,
     inspected:Vec<(u16,u16)>,
@@ -401,7 +402,7 @@ impl UiState {
             hover_input: false,
             hover_button:false,
             focus:Default::default(),
-            header_controls:Vec::new(),expanded:false,read_index:None,pin_index:None,inspected:Vec::new(),
+            header_controls:Vec::new(),expanded:false,rail_folded:0,read_index:None,pin_index:None,inspected:Vec::new(),
             lens_at:Instant::now(),
             lens_pos:-1.,
             touch_zone:0,
@@ -745,8 +746,8 @@ impl UiState {
             self.commit_edit();
             // An invalid draft must never prevent stopping an active route.
             let stop=self.overlay==Overlay::None && (
-                (self.page==Page::Rules && self.settings.rules.live && Rect::new(34.,167.,218.,39.).contains(inp.mx,inp.my))
-                || (self.page==Page::Contacts && self.settings.contact.active && Rect::new(779.,if self.expanded{289.}else{127.},162.,38.).contains(inp.mx,inp.my)));
+                (self.page==Page::Rules && self.settings.rules.live && rules_view::LIVE.contains(inp.mx,inp.my))
+                || (self.page==Page::Contacts && self.settings.contact.active && touch::ALERT_SWITCH.contains(inp.mx,inp.my)));
             if self.active_edit.is_some()&&!stop{inp.clicked=false;}
         }
         let p = Paint::from(self.settings.theme);
@@ -780,6 +781,9 @@ impl UiState {
 
         // ── 3. Full-Width Open Workspace (1-level flat cards on bg, ZERO boxes-in-boxes) ──
         let work = Rect::new(16.0, 114.0, w - 32.0, (h - 114.0 - 44.0).max(200.0));
+        if !self.expanded && matches!(self.page,Page::Contacts|Page::Rules){
+            cv.rounded(Rect::new(16.,71.,948.,585.),18.,p.bg,255);
+        }
         let work_act = match self.page {
             Page::Pulse => self.page_pulse(cv, p, work, snap, main_inp),
             Page::Device => self.device(cv,p,work,snap,main_inp),
@@ -796,7 +800,7 @@ impl UiState {
             act = work_act;
         }
 
-        if !self.expanded||matches!(self.page,Page::Contacts|Page::Output|Page::Rules){self.page_context(cv,p,main_inp,snap);}
+        if !self.expanded||self.page==Page::Output{self.page_context(cv,p,main_inp,snap);}
         // Commit active text input when clicking outside any text box
         if main_inp.clicked && !self.hover_input && self.active_edit.is_some() {
             self.commit_edit();
@@ -2389,8 +2393,9 @@ impl UiState {
         let active=self.active_edit==Some(field);
         if active{self.focus.edit_rect=Some(r);}
         let invalid=active && self.edit_error(field,&self.edit_buf).is_some();
-        cv.rounded(r,10.,p.bg,255);
-        cv.ring(r,10.,if active{1.6}else{1.},if invalid{p.err}else if active{p.accent}else if hov{p.edge}else{p.line});
+        let paper=if theme::is_dark(p.bg){p.bg}else{p.panel};
+        cv.rounded(r,8.,paper,255);
+        cv.ring(r,8.,if active{1.6}else{1.},if invalid{p.err}else if active{p.accent}else if hov{p.edge}else{theme::blend(paper,p.fg,0.275)});
         let mut text=if active { self.edit_buf.clone() } else if val.is_empty(){placeholder.to_owned()}else{val.to_owned()};
         if field==EditField::AccountId && (active||!val.is_empty()){
             text="\u{2022}".repeat(text.chars().count());
@@ -2473,7 +2478,7 @@ fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, dang
         (f,if hov{p.edge}else{theme::blend(p.raised,p.fg,0.08)},p.fg)
     };
     let rect=if pressed&&!p.still {r.inflate(-0.75)}else{r};
-    let radius=r.h*0.5;
+    let radius=if cv.origin>0.&&r.h<=41.{8.}else{r.h*0.5};
     cv.rounded(rect,radius,fill,255);
     if primary && !p.solid && cv.origin==0.&&r.h>=40. {cv.shoulder(rect,false);}
     if fill!=stroke {cv.ring(rect,radius,1.,stroke);}
@@ -2837,16 +2842,16 @@ mod contact_entrypoint_tests {
             let _=ui.render_and_update(&mut cv,&snap,p);
             ui.render_and_update(&mut cv,&snap,InputState{pressed:false,down:false,clicked:true,..p})
         };
-        let _=click(&mut ui,832.,151.); // draft enabled, not live
-        let _=click(&mut ui,386.,550.); // dry preview
+        let _=click(&mut ui,917.,106.); // draft enabled, not live
+        let _=click(&mut ui,849.,502.); // dry preview
         assert!(ui.settings.rules.rows.is_empty() && !ui.settings.rules.live);
         assert!(matches!(ui.notice,Notice::Info(ref s) if s.contains("true") && s.contains("false")));
         assert!(matches!(click(&mut ui,881.,616.),UiAction::Save));
         assert!(ui.settings.rules.rows[0].enabled && !ui.settings.rules.live);
-        let _=click(&mut ui,228.,190.); // live
+        let _=click(&mut ui,243.,103.); // live
         assert!(ui.settings.rules.live);
         let live=ui.settings.rules.clone();
-        let _=click(&mut ui,430.,344.); // outgoing path
+        let _=click(&mut ui,494.,279.); // outgoing path
         let _=ui.on_key(Key::Paste,Some("/lamp"));
         let _=ui.on_key(Key::Enter,None);
         assert_eq!(live,ui.settings.rules);
@@ -2950,7 +2955,7 @@ mod contact_entrypoint_tests {
         let mut cv=Canvas::new()?;
         cv.begin(980,700,1.,ui.settings.theme.palette()[0]);
         let mut snap=fixture_snapshot(LinkState::default());
-        let press=InputState{mx:820.,my:532.,down:true,pressed:true,clicked:false,wheel:0.,now:Instant::now()};
+        let press=InputState{mx:670.,my:532.,down:true,pressed:true,clicked:false,wheel:0.,now:Instant::now()};
         let _=ui.render_and_update(&mut cv,&snap,press);
         snap.watch.link=LinkState::Connected(Box::new(crate::watch::ConnectedWatch{
             info:crate::proto::ProductInfo{model:"RIV-B10".into(),..Default::default()},..Default::default()
@@ -3030,16 +3035,16 @@ fn minimal_home_and_primary_routes()->Result<(),String>{
         assert_eq!(ui.page, Page::Contacts);
         assert!(!ui.settings.contact.active);
         assert!(ui.settings.contact.zones.iter().all(|r| !r.enabled));
-        let _ = click(&mut ui,&snap, InputState { mx: 893.0, my: 149.0, ..input });
+        let _ = click(&mut ui,&snap, InputState { mx: 478.0, my: 418.0, ..input });
         assert!(ui.settings.contact.active);
-        let _ = click(&mut ui,&snap, InputState { mx: 230.0, my: 190.0, ..input });
+        let _ = click(&mut ui,&snap, InputState { mx: 480.0, my: 131.0, ..input });
         assert!(ui.settings.contact.zones[0].enabled);
         assert!(!ui.settings.contact.zones[1].enabled);
         ui.active_edit = Some(EditField::ContactAddress(0));
         "/avatar/parameters/OnlyThis$Head".clone_into(&mut ui.edit_buf);
         ui.commit_edit();
         assert_eq!(ui.settings.contact.zones[0].address, "/avatar/parameters/OnlyThis$Head");
-        let button = InputState { mx: 820.0, my: 532.0, ..input };
+        let button = InputState { mx: 670.0, my: 532.0, ..input };
         assert!(matches!(click(&mut ui,&snap, button), UiAction::None));
         snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
             info: crate::proto::ProductInfo { model: "RIV-B10".into(), ..Default::default() },

@@ -89,6 +89,7 @@ fn watch_mark(cv: &mut Canvas, p: Paint, x: f32, y: f32) {
 impl UiState {
     pub(super) fn go(&mut self, page: Page) {
         self.page = page;
+        self.rail_folded=shell::expand(page,self.rail_folded);
         self.overlay = Overlay::None;
         self.confirm = None;
         self.test_capture = None;
@@ -226,6 +227,14 @@ impl UiState {
             0x171719
         };
         if let Some(page) = next {
+            if !self.expanded && matches!(self.page,Page::Contacts|Page::Rules){
+                let link=if self.page==Page::Contacts{Rect::new(649.,77.,171.,32.)}else{Rect::new(529.,77.,227.,32.)};
+                if text_action(cv,p,link,label,inp){
+                    self.commit_edit();
+                    if self.active_edit.is_none(){self.go(page);}
+                }
+                return;
+            }
             if text_action(cv, p, Rect::new(724., 77., 226., 32.), label, inp) {
                 self.commit_edit();
                 if self.active_edit.is_none() {

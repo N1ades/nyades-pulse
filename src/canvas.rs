@@ -126,7 +126,7 @@ impl Canvas {
         let s=self.scale;
         let width=self.w as usize;
         let bottom=(baseline*s).round().clamp(0.,self.h as f32)as usize;
-        let fade=(s*158.).max(1.);
+        let fade=(s*225.).max(1.);
         for pair in pts.windows(2){
             let (x0,y0)=pair[0];let(x1,y1)=pair[1];
             let l=(x0+self.origin)*s;
@@ -138,7 +138,7 @@ impl Canvas {
                 let top=((y0+(y1-y0)*t)*s).round().clamp(0.,bottom as f32)as usize;
                 for y in top..bottom{
                     let p=&mut self.pixels[y*width+x];
-                    let a=((bottom-y)as f32/fade*43.).min(43.)as u8;
+                    let a=((bottom-y)as f32/fade*84.).min(95.)as u8;
                     *p=blend_px(*p,rgb,a);
                 }
             }

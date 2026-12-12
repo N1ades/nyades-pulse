@@ -24,7 +24,15 @@ type H = isize;
 #[cfg(not(feature="study"))]
 const CLASS:&str="NyadesPulse.Tray";
 #[cfg(feature="study")]
-const CLASS:&str="NyadesPulse.StudyTray.03";
+const CLASS:&str="NyadesPulse.StudyTray.04";
+
+/// Isolated sample settings. Production still uses Settings::load(), unmodified.
+#[cfg(feature="study")]
+fn study_settings()->Settings {
+    let mut s=Settings::default();
+    s.theme.index=1;
+    s
+}
 #[cfg(feature="study")]mod audit;
 #[cfg(feature="study")]pub fn audit_study()->Result<(),String>{audit::run()}
 const WM_TRAY: u32 = 0x8001;
@@ -278,7 +286,7 @@ pub fn run(background: bool) -> Result<(), String> {
     unsafe { let _ = SetProcessDpiAwarenessContext(-4); } // PerMonitorV2 BEFORE any window!
 
     let cls = wide(CLASS);
-    let mtx = unsafe { CreateMutexW(0, 0, wide(if cfg!(feature="study"){"Local\\Nyades.Pulse.FullStudy03"}else{"Local\\Nyades.Pulse"}).as_ptr()) };
+    let mtx = unsafe { CreateMutexW(0, 0, wide(if cfg!(feature="study"){"Local\\Nyades.Pulse.FullStudy04"}else{"Local\\Nyades.Pulse"}).as_ptr()) };
     if mtx == 0 {
         return Err("Failed to create single-instance mutex".into());
     }
@@ -307,7 +315,7 @@ pub fn run(background: bool) -> Result<(), String> {
 
     let icon = unsafe { LoadImageW(inst, std::ptr::dangling::<u16>().with_addr(1), 1, 16, 16, 0x8000) };
     #[cfg(not(feature="study"))]let settings=Settings::load();
-    #[cfg(feature="study")]let settings=Settings::default();
+    #[cfg(feature="study")]let settings=study_settings();
     let rt = Runtime::start(settings, Arc::new(move || {
         let h = TRAY_HWND.load(Ordering::Relaxed);
         if h != 0 { unsafe { let _ = PostMessageW(h, WM_TIP, 0, 0); } }
