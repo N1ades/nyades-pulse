@@ -235,6 +235,7 @@ pub struct WatchControl {
     tx: mpsc::Sender<WatchCmd>,
     stop: Arc<AtomicBool>,
     cancel_transfer: Arc<AtomicBool>,
+    cancel_connect: Arc<AtomicBool>,
 }
 
 impl WatchControl {
@@ -243,6 +244,11 @@ impl WatchControl {
     }
 
     pub fn send(&self, cmd: WatchCmd) {
+        if matches!(cmd, WatchCmd::Disconnect) {
+            // The queue is serviced by the very worker that may be waiting on
+            // Windows or a D3 reply. Signal cancellation before enqueueing.
+            self.cancel_connect.store(true, Ordering::Release);
+        }
         if matches!(cmd, WatchCmd::CancelTransfer) {
             // Wake any in-flight 0x28 upload immediately (worker thread may be blocked inside upload loop).
             self.cancel_transfer.store(true, Ordering::Relaxed);
@@ -264,12 +270,14 @@ pub fn spawn(
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let cancel_transfer = Arc::new(AtomicBool::new(false));
+    let cancel_connect = Arc::new(AtomicBool::new(false));
+    let pair_cancel = cancel_connect.clone();
     let s2 = stop.clone();
     let c2 = cancel_transfer.clone();
     let _ = thread::Builder::new()
         .name("watch-d3".into())
-        .spawn(move || worker_loop(&rx, &s2, &c2, initial_flags, initial_city, &emit));
-    WatchControl { tx, stop, cancel_transfer }
+        .spawn(move || worker_loop(&rx, &s2, &c2, &pair_cancel, initial_flags, initial_city, &emit));
+    WatchControl { tx, stop, cancel_transfer, cancel_connect }
 }
 
 // ---------------------------------------------------------------------------
@@ -447,11 +455,17 @@ struct Ctx<'a> {
     weather_city: String,
     stop: &'a AtomicBool,
     cancel_transfer: &'a AtomicBool,
+    cancel_connect: &'a AtomicBool,
+    attempt: Option<win::ConnectGate<'a>>,
     emit: &'a Arc<dyn Fn(WatchEvent) + Send + Sync>,
 }
 
 impl Ctx<'_> {
+    fn check_attempt(&self) -> Result<(), String> {
+        self.attempt.map_or(Ok(()), |gate| gate.check())
+    }
     fn push(&self) {
+        if self.check_attempt().is_err() { return; }
         (self.emit)(WatchEvent::State(self.snap.clone()));
     }
     fn notice(&self, msg: impl Into<String>) {
@@ -586,6 +600,7 @@ impl Session {
 
     #[allow(clippy::too_many_arguments)]
     fn request(&mut self, sid: u8, cid: u8, tlv: &Tlv, enc: bool, sliced: bool, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
+        ctx.check_attempt()?;
         self.send(sid, cid, tlv, enc, sliced)?;
         self.wait_for(sid, cid, timeout, ctx)
     }
@@ -603,6 +618,7 @@ impl Session {
     fn wait_for(&mut self, sid: u8, cid: u8, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
+            ctx.check_attempt()?;
             if ctx.stop.load(Ordering::Relaxed) {
                 return Err("Stopped".into());
             }
@@ -909,9 +925,18 @@ impl Session {
     }
 
     fn run_fresh_hichain_pair(&mut self, ctx: &mut Ctx<'_>) -> Result<(Vec<u8>, Vec<u8>), String> {
-        ctx.snap.link = LinkState::Pairing("Tap ✔ on Watch D3 to confirm pairing…".into());
+        ctx.check_attempt()?;
+        if ctx.attempt.is_some_and(|gate| gate.deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(60)) {
+            return Err("Connection took too long before watch confirmation. Choose Pair watch to retry.".into());
+        }
+        ctx.snap.link = watch_prompt_after_send(self.send(0x01, 0x2C, &Tlv::new().empty(1), false, false))?;
         ctx.push();
-        let pin_pkt = self.request(0x01, 0x2C, &Tlv::new().empty(1), false, false, Duration::from_secs(60), ctx)?;
+        log_wire("D3 CONFIRM: 01/2C sent; awaiting watch reply");
+        let pin_pkt = self.wait_for(0x01, 0x2C, Duration::from_secs(60), ctx)
+            .map_err(|e| if e == "Timeout waiting for watch reply 01/2C" { WATCH_TIMEOUT.to_owned() } else { e })?;
+        ctx.check_attempt()?;
+        ctx.snap.link = LinkState::Connecting("Checking Watch D3 confirmation.".into());
+        ctx.push();
         let pt = pin_pkt.tlv.as_ref().ok_or("PIN reply malformed")?;
         let (ep, iv) = (pt.get(1).ok_or("No PIN")?, pt.get(2).ok_or("No PIN IV")?);
         let pk = proto::digest_secret(self.link.auth_version);
@@ -936,16 +961,21 @@ impl Session {
             sn = sn.u8(0x0D, 1);
         }
         let _ = self.request(0x01, 0x33, &sn, false, false, Duration::from_secs(8), ctx)?;
+        ctx.check_attempt()?;
 
         let (tok, session_key) = if let Some(t) = store.get_token(&self.mac_str) {
             match self.run_hichain(2, &t, ctx) {
                 Ok(k) => (t, k),
-                Err(e) if !force_pair => return Err(e),
-                Err(_) => self.run_fresh_hichain_pair(ctx)?,
+                Err(e) if allow_fresh(force_pair, Some(&e)) => self.run_fresh_hichain_pair(ctx)?,
+                Err(e) if allow_fresh(true, Some(&e)) => return Err(PAIR_REQUIRED.into()),
+                Err(e) => return Err(e),
             }
-        } else {
+        } else if allow_fresh(force_pair, None) {
             self.run_fresh_hichain_pair(ctx)?
+        } else {
+            return Err(PAIR_REQUIRED.into());
         };
+        ctx.check_attempt()?;
         self.key = Some(session_key);
         if store.get_token(&self.mac_str).as_deref() != Some(tok.as_slice()) {
             store.set_token(&self.mac_str, &self.name, &tok);
@@ -2090,30 +2120,78 @@ impl Session {
 // Worker Main Loop & Command Dispatch
 // ---------------------------------------------------------------------------
 
-fn resolve_watch(store: &SessionStore) -> Option<(u64, String)> {
-    if let Some(m) = parse_mac(&store.last_addr) {
+fn resolve_watch(store: &SessionStore, gate: win::ConnectGate<'_>) -> Result<(u64, String), String> {
+    if !store.last_addr.is_empty() {
+        let mac = parse_mac(&store.last_addr).filter(|m| *m != 0)
+            .ok_or("Windows pairing failed: check the saved Watch D3 in Bluetooth settings.")?;
         let name = if store.last_name.is_empty() { "HUAWEI WATCH D3".into() } else { store.last_name.clone() };
-        return Some((m, name));
+        return Ok((mac, name));
     }
-    win::find_paired_huawei_watches().into_iter().next()
+    win::find_paired_d3(gate)
 }
 
-fn connect_watch(store: &mut SessionStore, force_pair: bool, ctx: &mut Ctx<'_>) -> Result<Session, String> {
-    let (mac, name) = resolve_watch(store).ok_or("No paired Huawei Watch found. Pair Watch D3 in Windows first.")?;
-    if force_pair {
-        ctx.snap.link = LinkState::Pairing(format!("Classic BT pairing {name} — tap ✔ on watch…"));
+fn retry_transport(error: &str) -> bool {
+    // Restore an out-of-range connection, but never loop on an auth/link
+    // failure, a declined prompt, or an interrupted pairing ceremony.
+    error.contains("WSA 10060") || error.contains("WSA 10054")
+}
+
+fn allow_fresh(explicit: bool, error: Option<&str>) -> bool {
+    explicit && error.is_none_or(|e| e.starts_with("Pairing token expired") || e.starts_with("HiChain rejected ("))
+}
+
+fn watch_prompt_after_send(write: Result<(), String>) -> Result<LinkState, String> {
+    write?;
+    Ok(LinkState::Pairing(AWAIT_WATCH.into()))
+}
+
+fn connect_watch(store: &mut SessionStore, explicit_pair: bool, ctx: &mut Ctx<'_>) -> Result<Session, String> {
+    let gate = win::ConnectGate {
+        stop: ctx.stop,
+        cancelled: ctx.cancel_connect,
+        // Per-operation limits below are shorter. Bound the complete attempt
+        // too, including discovery, authentication and the initial refresh.
+        deadline: Instant::now() + Duration::from_secs(if explicit_pair { 150 } else { 45 }),
+    };
+    gate.check()?;
+    ctx.attempt = Some(gate);
+    let result = open_watch(store, explicit_pair, ctx, gate);
+    ctx.attempt = None;
+    result
+}
+
+fn open_watch(
+    store: &mut SessionStore, explicit_pair: bool, ctx: &mut Ctx<'_>, gate: win::ConnectGate<'_>,
+) -> Result<Session, String> {
+    ctx.snap.link = LinkState::Connecting("Checking Windows Bluetooth for Watch D3.".into());
+    ctx.push();
+    let (mac, name) = resolve_watch(store, gate)?;
+    let pairing = win::ensure_os_paired(mac, explicit_pair, gate, || {
+        ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
         ctx.push();
-        match win::ensure_os_paired(mac) {
-            Ok(info) => log_wire(&format!("OS PAIR OK: {info}")),
-            Err(e) => log_wire(&format!("OS PAIR WARN: {e}")),
+        log_wire("OS PAIR: waiting for Windows consent");
+    });
+    match pairing {
+        Ok(info) => log_wire(&format!("OS PAIR OK: {info}")),
+        Err(e) => {
+            log_wire(&format!("OS PAIR STOP: {e}"));
+            return Err(e);
         }
     }
-    ctx.snap.link = LinkState::Connecting(format!("Connecting RFCOMM to {name}…"));
+    if !explicit_pair && store.get_token(&format_mac(mac)).is_none() {
+        return Err(PAIR_REQUIRED.into());
+    }
+    gate.check()?;
+    ctx.snap.link = LinkState::Connecting("Opening RFCOMM.".into());
     ctx.push();
-    let stream = RfcommStream::connect(mac)?;
+    let stream = RfcommStream::connect(mac, gate)?;
     let mut sess = Session::new(stream, &store.device_id, mac, name);
-    sess.handshake(store, force_pair, ctx)?;
+    ctx.snap.link = LinkState::Connecting("Checking the saved Pulse connection.".into());
+    ctx.push();
+    sess.handshake(store, explicit_pair, ctx)?;
+    gate.check()?;
     sess.refresh_all(ctx);
+    gate.check()?;
     Ok(sess)
 }
 
@@ -2122,6 +2200,7 @@ fn worker_loop(
     rx: &mpsc::Receiver<WatchCmd>,
     stop: &AtomicBool,
     cancel_transfer: &AtomicBool,
+    cancel_connect: &AtomicBool,
     initial_flags: WatchFlags,
     initial_city: String,
     emit: &Arc<dyn Fn(WatchEvent) + Send + Sync>,
@@ -2133,6 +2212,8 @@ fn worker_loop(
         weather_city: initial_city,
         stop,
         cancel_transfer,
+        cancel_connect,
+        attempt: None,
         emit,
     };
     ctx.push();
@@ -2182,6 +2263,7 @@ fn worker_loop(
                 }
                 WatchCmd::Disconnect => {
                     auto = false;
+                    ctx.cancel_connect.store(false, Ordering::Release);
                     if let Some(s) = active.take() {
                         match s.hr_mode {
                             HrStreamMode::ActiveRri => { let _ = s.send(0x19, 0x01, &Tlv::new().u8(1, 4), true, false); }
@@ -2190,7 +2272,7 @@ fn worker_loop(
                         }
                         s.rfcomm.close_now();
                     }
-                    ctx.snap.link = LinkState::Disconnected("Disconnected · Click Connect".into());
+                    ctx.snap.link = LinkState::Disconnected("Disconnected. Choose Connect watch to retry.".into());
                     ctx.push();
                 }
                 WatchCmd::Connect => {
@@ -2211,7 +2293,7 @@ fn worker_loop(
                             ctx.snap.link = LinkState::Disconnected(format!("Pair failed: {e}"));
                             ctx.push();
                             ctx.notice(format!("Pair failed: {e}"));
-                            next_try = Instant::now() + Duration::from_secs(10);
+                            auto = false; // no hidden retries after an explicit pairing attempt
                         }
                     }
                 }
@@ -2259,6 +2341,7 @@ fn worker_loop(
                         ctx.notice("Watch D3 connected via RFCOMM — streaming live HR.");
                     }
                     Err(e) => {
+                        auto = retry_transport(&e);
                         ctx.snap.link = LinkState::Disconnected(format!("Watch idle ({e})"));
                         ctx.push();
                         next_try = Instant::now() + Duration::from_secs(8);
@@ -2498,6 +2581,8 @@ pub fn run_live_selftest(video_path: &str, audio_path: &str) -> Result<(), Strin
         weather_city: "Moscow".into(),
         stop: &stop,
         cancel_transfer: &cancel,
+        cancel_connect: &cancel,
+        attempt: None,
         emit: &emit,
     };
     let mut report = String::new();
@@ -2582,5 +2667,47 @@ mod pairing_status_tests {
             assert_eq!(LinkState::Disconnected(msg.into()).prompt(), Some(expected));
         }
         assert_eq!(LinkState::Disconnected("Cancelled.".into()).prompt(), None);
+    }
+}
+
+#[cfg(test)]
+mod pairing_flow_tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_reaches_a_blocked_worker_before_it_reads_its_queue() {
+        let (tx,rx)=mpsc::channel();
+        let control=WatchControl { tx, stop:Arc::default(), cancel_transfer:Arc::default(), cancel_connect:Arc::default() };
+        control.send(WatchCmd::Disconnect);
+        assert!(control.cancel_connect.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(),Ok(WatchCmd::Disconnect)));
+        assert!(!control.cancel_transfer.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn no_watch_prompt_until_write_succeeds() {
+        assert!(watch_prompt_after_send(Err("RFCOMM failed".into())).is_err());
+        assert_eq!(watch_prompt_after_send(Ok(())).map(|s|s.prompt()), Ok(Some(WatchPrompt::AwaitConfirmation)));
+    }
+
+    #[test]
+    fn fresh_authorization_requires_explicit_intent_and_no_transport_error() {
+        assert!(!allow_fresh(false,None));
+        assert!(!allow_fresh(false,Some("Pairing token expired - click Pair Watch")));
+        assert!(allow_fresh(true,None));
+        assert!(allow_fresh(true,Some("Pairing token expired - click Pair Watch")));
+        for err in ["Timeout waiting for watch reply 01/28","RFCOMM connect failed (WSA 10051)",
+                    "HiChain watch token mismatch","Connection cancelled.","HiChain malformed"] {
+            assert!(!allow_fresh(true,Some(err)));
+        }
+    }
+
+    #[test]
+    fn no_silent_retry_after_user_or_security_failure() {
+        assert!(!retry_transport("Windows pairing failed: authentication failed (9)."));
+        assert!(!retry_transport("RFCOMM connect failed (WSA 10051)"));
+        assert!(!retry_transport(PAIR_REQUIRED));
+        assert!(!retry_transport(WATCH_TIMEOUT));
+        assert!(retry_transport("RFCOMM connect failed (WSA 10060)"));
     }
 }

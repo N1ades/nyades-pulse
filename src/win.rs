@@ -5,12 +5,12 @@ use std::ffi::c_void;
 use std::fs;
 use std::mem::zeroed;
 use std::path::Path;
-use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use windows::Devices::Bluetooth::BluetoothDevice;
 use windows::Devices::Enumeration::{
-    DeviceInformation, DevicePairingKinds, DevicePairingProtectionLevel,
-    DevicePairingRequestedEventArgs, DevicePairingResultStatus,
+    DeviceInformation, DevicePairingProtectionLevel, DevicePairingResultStatus,
 };
-use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -57,6 +57,10 @@ struct SockAddrBth {
 unsafe extern "system" {
     fn WSAStartup(ver: u16, data: *mut WsaData) -> i32;
     fn WSAGetLastError() -> i32;
+    fn WSACleanup() -> i32;
+    fn ioctlsocket(s: usize, cmd: i32, arg: *mut u32) -> i32;
+    fn getsockopt(s: usize, level: i32, opt: i32, val: *mut c_void, len: *mut i32) -> i32;
+    fn select(n: i32, read: *mut SocketSet, write: *mut SocketSet, except: *mut SocketSet, timeout: *const TimeVal) -> i32;
     fn socket(af: i32, ty: i32, proto: i32) -> usize;
     fn connect(s: usize, name: *const c_void, namelen: i32) -> i32;
     fn send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32;
@@ -65,31 +69,122 @@ unsafe extern "system" {
     fn closesocket(s: usize) -> i32;
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectGate<'a> {
+    pub stop: &'a AtomicBool,
+    pub cancelled: &'a AtomicBool,
+    pub deadline: Instant,
+}
+
+impl ConnectGate<'_> {
+    pub fn check(&self) -> Result<(), String> {
+        if self.stop.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire) {
+            return Err("Connection cancelled.".into());
+        }
+        if Instant::now() >= self.deadline {
+            return Err("Connection timed out. No pairing was removed.".into());
+        }
+        Ok(())
+    }
+
+    fn wait(&self, budget: Duration, stage: &str, mut ready: impl FnMut() -> Result<bool, String>) -> Result<(), String> {
+        let until = Instant::now() + budget;
+        loop {
+            self.check()?;
+            if Instant::now() >= until {
+                return Err(format!("{stage}: timed out."));
+            }
+            if ready()? {
+                return self.check();
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+fn transport_error(code: i32) -> String {
+    let detail = match code {
+        10013 => "Windows rejected Bluetooth authentication",
+        10051 => "Bluetooth radio or link failed before the watch prompt",
+        10054 => "the peer closed the connection",
+        10060 => "the radio did not respond in time",
+        _ => "Windows could not open the watch connection",
+    };
+    format!("RFCOMM connect failed (WSA {code}): {detail}.")
+}
+
+// Winsock fd_set and timeval on Windows. Do not close a socket from another
+// thread while connect is in flight: poll it nonblocking and drop the owner once.
+#[repr(C)]
+struct SocketSet {
+    count: u32,
+    sockets: [usize; 64],
+}
+#[repr(C)]
+struct TimeVal {
+    seconds: i32,
+    micros: i32,
+}
+
+fn wait_for_socket(s: usize, gate: ConnectGate<'_>) -> Result<(), String> {
+    gate.wait(Duration::from_secs(15), "RFCOMM connection", || {
+        let mut writable = SocketSet { count: 1, sockets: [s; 64] };
+        let mut failed = SocketSet { count: 1, sockets: [s; 64] };
+        let timeout = TimeVal { seconds: 0, micros: 60_000 };
+        let n = unsafe { select(0, std::ptr::null_mut(), &raw mut writable, &raw mut failed, &raw const timeout) };
+        if n < 0 {
+            return Err(transport_error(unsafe { WSAGetLastError() }));
+        }
+        if n == 0 { return Ok(false); }
+        // Winsock reports a completed nonblocking connect in writefds and
+        // a failure in exceptfds. Query SO_ERROR only for the latter.
+        if failed.count == 0 && writable.count == 1 { return Ok(true); }
+        let mut code = 0i32;
+        let mut len = size_of::<i32>() as i32;
+        if unsafe { getsockopt(s, SOL_SOCKET, 0x1007, (&raw mut code).cast(), &raw mut len) } != 0 {
+            return Err(transport_error(unsafe { WSAGetLastError() }));
+        }
+        Err(transport_error(code))
+    })
+}
+
 pub struct RfcommStream {
     sock: usize,
 }
 
 impl RfcommStream {
-    pub fn connect(mac: u64) -> Result<Self, String> {
+    pub fn connect(mac: u64, gate: ConnectGate<'_>) -> Result<Self, String> {
+        gate.check()?;
         unsafe {
             let mut wsa: WsaData = zeroed();
-            let _ = WSAStartup(0x0202, &raw mut wsa);
+            let init = WSAStartup(0x0202, &raw mut wsa);
+            if init != 0 { return Err(transport_error(init)); }
             let s = socket(i32::from(AF_BTH), SOCK_STREAM, BTHPROTO_RFCOMM);
-            if s == INVALID_SOCKET {
-                return Err(format!("RFCOMM socket failed (WSA {})", WSAGetLastError()));
+            let stream = Self { sock: s };
+            if s == INVALID_SOCKET { return Err(transport_error(WSAGetLastError())); }
+
+            const FIONBIO: i32 = 0x8004_667e_u32 as i32;
+            let mut nonblocking = 1u32;
+            if ioctlsocket(s, FIONBIO, &raw mut nonblocking) != 0 {
+                return Err(transport_error(WSAGetLastError()));
             }
             let addr = SockAddrBth { af: AF_BTH, bt_addr: mac, service_id: HUAWEI_RFCOMM_GUID, port: 0 };
             if connect(s, (&raw const addr).cast(), size_of::<SockAddrBth>() as i32) != 0 {
-                let err = WSAGetLastError();
-                closesocket(s);
-                if err == 10051 {
-                    return Err("BT auth mismatch (WSA 10051) · Click Pair Watch".into());
-                }
-                return Err(format!("RFCOMM connect failed (WSA {err})"));
+                let code = WSAGetLastError();
+                if code != 10035 { return Err(transport_error(code)); } // WSAEWOULDBLOCK
+                wait_for_socket(s, gate)?;
             }
-            let ms: i32 = 250;
-            let _ = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (&raw const ms).cast(), 4);
-            Ok(Self { sock: s })
+            gate.check()?;
+            nonblocking = 0;
+            if ioctlsocket(s, FIONBIO, &raw mut nonblocking) != 0 {
+                return Err(transport_error(WSAGetLastError()));
+            }
+            for (option, ms) in [(SO_RCVTIMEO, 250i32), (0x1005, 1_000i32)] {
+                if setsockopt(s, SOL_SOCKET, option, (&raw const ms).cast(), 4) != 0 {
+                    return Err(transport_error(WSAGetLastError()));
+                }
+            }
+            Ok(stream)
         }
     }
 
@@ -120,128 +215,132 @@ impl RfcommStream {
         }
     }
 
-    pub fn close_now(&self) {
-        unsafe {
-            let _ = closesocket(self.sock);
-        }
+    pub fn close_now(self) {
+        drop(self);
     }
 }
 
 impl Drop for RfcommStream {
     fn drop(&mut self) {
-        self.close_now();
+        unsafe {
+            if self.sock != INVALID_SOCKET { let _ = closesocket(self.sock); }
+            let _ = WSACleanup();
+        }
     }
 }
 
-pub fn find_paired_huawei_watches() -> Vec<(u64, String)> {
-    let mut out = Vec::new();
-    let Ok(sel) = BluetoothDevice::GetDeviceSelectorFromPairingState(true) else { return out };
-    let Ok(op) = DeviceInformation::FindAllAsyncAqsFilter(&sel) else { return out };
-    let Ok(list) = op.join() else { return out };
-    for i in 0..list.Size().unwrap_or(0) {
-        let Ok(info) = list.GetAt(i) else { continue };
-        let name = info.Name().map(|s| s.to_string()).unwrap_or_default();
-        let low = name.to_ascii_lowercase();
-        if !low.contains("huawei") && !low.contains("honor") && !low.contains("watch") {
-            continue;
-        }
-        let Ok(id) = info.Id() else { continue };
-        let Ok(dop) = BluetoothDevice::FromIdAsync(&id) else { continue };
-        if let Ok(dev) = dop.join()
-            && let Ok(mac) = dev.BluetoothAddress()
-            && mac != 0
-            && !out.iter().any(|(m, _)| *m == mac)
-        {
-            out.push((mac, name));
-        }
-    }
-    out
+fn windows_error(e: windows::core::Error) -> String {
+    // Don't put arbitrary device names, identities or keys into logs.
+    format!("Windows pairing failed: Bluetooth operation 0x{:08X}.", e.code().0)
 }
 
-/// Unpairs any stale BLE (`BTHLE`) CTKD bond and broken Classic bond, then pairs Watch D3
-/// cleanly as pure Classic BR/EDR (`BTHENUM` SSP) so out-of-range reconnects never hit `BTHUSB #16`.
-pub fn ensure_os_paired(mac: u64) -> Result<String, String> {
-    let mut notes = Vec::new();
-    let mut did_unpair = false;
-
-    // 1. Always remove any BLE (BTHLE) bond for this MAC — Nyades Pulse uses pure Classic RFCOMM,
-    //    and a dual-mode BTHLE + BTHENUM CTKD bond triggers Windows 11 BTHUSB Event 16 on reconnect.
-    if let Ok(op) = BluetoothLEDevice::FromBluetoothAddressAsync(mac)
-        && let Ok(le_dev) = op.join()
-        && let Ok(le_info) = le_dev.DeviceInformation()
-        && let Ok(le_pair) = le_info.Pairing()
-        && le_pair.IsPaired().unwrap_or(false)
-        && let Ok(uop) = le_pair.UnpairAsync()
-    {
-        let _ = uop.join();
-        did_unpair = true;
-        notes.push("unpaired BLE");
-    }
-
-    // 2. Remove any existing Classic (BTHENUM) bond so Windows creates a fresh BR/EDR SSP Link Key.
-    if let Ok(op) = BluetoothDevice::FromBluetoothAddressAsync(mac)
-        && let Ok(br_dev) = op.join()
-        && let Ok(br_info) = br_dev.DeviceInformation()
-        && let Ok(br_pair) = br_info.Pairing()
-        && br_pair.IsPaired().unwrap_or(false)
-        && let Ok(uop) = br_pair.UnpairAsync()
-    {
-        let _ = uop.join();
-        did_unpair = true;
-        notes.push("unpaired Classic");
-    }
-
-    if did_unpair {
-        std::thread::sleep(std::time::Duration::from_millis(1200));
-    }
-
-    // 3. Pair strictly as Classic BR/EDR (BTHENUM) with SSP encryption & authentication.
-    let mut last_err = "Windows Bluetooth could not reach Watch D3 for Classic pairing".to_owned();
-    for attempt in 0..4u8 {
-        let Ok(op) = BluetoothDevice::FromBluetoothAddressAsync(mac) else {
-            std::thread::sleep(std::time::Duration::from_millis(700));
-            continue;
-        };
-        let Ok(dev) = op.join() else {
-            std::thread::sleep(std::time::Duration::from_millis(700));
-            continue;
-        };
-        let pairing = dev.DeviceInformation().map_err(|e| e.to_string())?.Pairing().map_err(|e| e.to_string())?;
-        if pairing.IsPaired().unwrap_or(false) {
-            notes.push("Classic already paired");
-            return Ok(notes.join(", "));
-        }
-        if !pairing.CanPair().unwrap_or(false) {
-            last_err = format!("Classic CanPair=false (attempt {})", attempt + 1);
-            std::thread::sleep(std::time::Duration::from_millis(800));
-            continue;
-        }
-        let custom = pairing.Custom().map_err(|e| e.to_string())?;
-        let handler = TypedEventHandler::new(|_, args: windows::core::Ref<DevicePairingRequestedEventArgs>| {
-            if let Some(a) = args.as_ref() {
-                let _ = a.Accept();
-            }
-            Ok(())
+// windows-future is transitive. All generated IAsyncOperation<T> handles
+// expose Status, Cancel and GetResults, without a blocking join or helpers.
+macro_rules! windows_result {
+    ($gate:expr, $operation:expr, $seconds:expr) => {{
+        $gate.check()?;
+        let op = $operation.map_err(windows_error)?;
+        let wait = $gate.wait(Duration::from_secs($seconds), "Windows pairing failed", || {
+            // Windows.Foundation.AsyncStatus.Started == 0.
+            op.Status().map(|status| status.0 != 0).map_err(windows_error)
         });
-        let tok = custom.PairingRequested(&handler).map_err(|e| e.to_string())?;
-        let res = custom
-            .PairWithProtectionLevelAsync(
-                DevicePairingKinds::ConfirmPinMatch | DevicePairingKinds::ConfirmOnly,
-                DevicePairingProtectionLevel::EncryptionAndAuthentication,
-            )
-            .map_err(|e| e.to_string())?
-            .join();
-        let _ = custom.RemovePairingRequested(tok);
-        let r = res.map_err(|e| e.to_string())?;
-        let st = r.Status().map_err(|e| e.to_string())?;
-        if st == DevicePairingResultStatus::Paired || st == DevicePairingResultStatus::AlreadyPaired {
-            notes.push("paired pure Classic BR/EDR SSP");
-            return Ok(notes.join(", "));
+        if let Err(e) = wait {
+            let _ = op.Cancel();
+            return Err(e);
         }
-        last_err = format!("Classic pair status: {st:?}");
-        std::thread::sleep(std::time::Duration::from_millis(800));
+        op.GetResults().map_err(windows_error)?
+    }};
+}
+
+fn is_watch_d3(name: &str) -> bool {
+    let normalized = name.to_ascii_lowercase();
+    normalized.split_once("watch d3").is_some_and(|(_, rest)| {
+        !rest.starts_with(|c: char| c.is_ascii_alphanumeric())
+    })
+}
+
+pub fn find_paired_d3(gate: ConnectGate<'_>) -> Result<(u64, String), String> {
+    let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true).map_err(windows_error)?;
+    let list = windows_result!(gate, DeviceInformation::FindAllAsyncAqsFilter(&selector), 6);
+    let mut target = None;
+    for i in 0..list.Size().map_err(windows_error)? {
+        let info = list.GetAt(i).map_err(windows_error)?;
+        let name = info.Name().map_err(windows_error)?.to_string();
+        if !is_watch_d3(&name) { continue; }
+        let id = info.Id().map_err(windows_error)?;
+        let device = windows_result!(gate, BluetoothDevice::FromIdAsync(&id), 6);
+        let mac = device.BluetoothAddress().map_err(windows_error)?;
+        if mac == 0 { continue; }
+        if let Some((other, _)) = &target && *other != mac {
+            return Err("Windows pairing failed: more than one Watch D3. Select the intended D3 in Windows.".into());
+        }
+        target = Some((mac, name));
     }
-    Err(last_err)
+    target.ok_or_else(|| "Windows pairing failed: no Watch D3. Add it in Windows Bluetooth first.".into())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BondRoute { Reuse, AskWindows, NeedsUser, Unavailable }
+
+fn bond_route(paired: bool, can_pair: bool, explicit: bool) -> BondRoute {
+    match (paired, can_pair, explicit) {
+        (true, _, _) => BondRoute::Reuse,
+        (false, _, false) => BondRoute::NeedsUser,
+        (false, true, true) => BondRoute::AskWindows,
+        (false, false, true) => BondRoute::Unavailable,
+    }
+}
+
+fn pair_error(status: DevicePairingResultStatus) -> String {
+    use DevicePairingResultStatus as S;
+    let hint = match status {
+        S::AuthenticationFailure => "authentication failed",
+        S::AuthenticationTimeout => "confirmation timed out",
+        S::PairingCanceled => "cancelled in Windows",
+        S::TooManyConnections | S::RemoteDeviceHasAssociation => "another connection is active; check the watch or phone",
+        S::OperationAlreadyInProgress => "another request is already in progress",
+        S::AccessDenied => "Bluetooth access was denied",
+        S::ConnectionRejected => "the watch rejected the connection",
+        S::NotReadyToPair => "the watch is not ready",
+        _ => "check the watch in Windows Bluetooth settings",
+    };
+    format!("Windows pairing failed: {hint} ({}).", status.0)
+}
+
+/// Classic is required for RFCOMM. A BLE bond is neither proof of Classic
+/// pairing nor a reason to remove either bond. Only Windows obtains consent.
+pub fn ensure_os_paired(
+    mac: u64, explicit: bool, gate: ConnectGate<'_>, on_windows_pair: impl FnOnce(),
+) -> Result<&'static str, String> {
+    let device = windows_result!(gate, BluetoothDevice::FromBluetoothAddressAsync(mac), 8);
+    if device.BluetoothAddress().map_err(windows_error)? != mac {
+        return Err("Windows pairing failed: the selected D3 is unavailable.".into());
+    }
+    let info = device.DeviceInformation().map_err(windows_error)?;
+    let pairing = info.Pairing().map_err(windows_error)?;
+    let paired = pairing.IsPaired().map_err(windows_error)?;
+    let can_pair = !paired && explicit && pairing.CanPair().map_err(windows_error)?;
+    match bond_route(paired, can_pair, explicit) {
+        BondRoute::Reuse => return Ok("existing Classic pairing preserved"),
+        BondRoute::NeedsUser => return Err("Windows pairing failed: D3 is not paired. Choose Pair watch.".into()),
+        BondRoute::Unavailable => return Err("Windows pairing failed: add Watch D3 in Windows Bluetooth first.".into()),
+        BondRoute::AskWindows => {}
+    }
+    gate.check()?;
+    // Basic pairing lets the OS present the real consent/PIN ceremony.
+    if !is_watch_d3(&info.Name().map_err(windows_error)?.to_string()) {
+        return Err("Windows pairing failed: select Watch D3 in Windows Bluetooth first.".into());
+    }
+    let result = windows_result!(gate, {
+        let pending = pairing.PairWithProtectionLevelAsync(DevicePairingProtectionLevel::EncryptionAndAuthentication);
+        if pending.is_ok() { on_windows_pair(); }
+        pending
+    }, 35);
+    let status = result.Status().map_err(windows_error)?;
+    if status != DevicePairingResultStatus::Paired && status != DevicePairingResultStatus::AlreadyPaired {
+        return Err(pair_error(status));
+    }
+    Ok("Classic pairing confirmed by Windows")
 }
 
 // ---------------------------------------------------------------------------
@@ -2073,5 +2172,73 @@ mod tests {
         // Live read-only winsqlite3.dll smoke test (seeds watermark with 0 replayed toasts)
         let mut w = WindowsNotifWatcher::default();
         assert!(w.poll().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pairing_backend_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn existing_classic_is_preserved_and_ble_is_never_a_substitute() {
+        for explicit in [false, true] {
+            for can_pair in [false, true] {
+                assert_eq!(bond_route(true, can_pair, explicit), BondRoute::Reuse);
+            }
+        }
+        // BLE-only and unpaired devices both lack Classic. Never use BLE as RFCOMM auth.
+        assert_eq!(bond_route(false, true, false), BondRoute::NeedsUser);
+        assert_eq!(bond_route(false, false, false), BondRoute::NeedsUser);
+        assert_eq!(bond_route(false, true, true), BondRoute::AskWindows);
+        assert_eq!(bond_route(false, false, true), BondRoute::Unavailable);
+    }
+
+    #[test]
+    fn exact_target_or_none() {
+        assert!(is_watch_d3("HUAWEI WATCH D3-abc"));
+        assert!(!is_watch_d3("HUAWEI WATCH D2"));
+        assert!(!is_watch_d3("HUAWEI WATCH D30"));
+        assert!(!is_watch_d3("HONOR Watch"));
+    }
+
+    #[test]
+    fn bounded_windows_wait_handles_cancel_deadline_and_completion() {
+        let cancelled = AtomicBool::new(false);
+        let stopped = AtomicBool::new(false);
+        let gate = ConnectGate { stop: &stopped, cancelled: &cancelled, deadline: Instant::now()+Duration::from_secs(2) };
+        let mut polls = 0;
+        assert!(gate.wait(Duration::from_secs(1), "OS", || { polls += 1; Ok(true) }).is_ok());
+        assert_eq!(polls,1);
+        assert!(gate.wait(Duration::ZERO,"OS",|| Ok(false)).is_err());
+        cancelled.store(true,Ordering::Release);
+        assert!(gate.wait(Duration::from_secs(1),"OS",|| { polls += 1; Ok(true) }).is_err());
+        assert_eq!(polls,1);
+        cancelled.store(false,Ordering::Release);
+        let expired=ConnectGate { deadline: Instant::now(), ..gate };
+        assert!(expired.check().is_err());
+        stopped.store(true,Ordering::Release);
+        assert!(gate.check().is_err());
+    }
+
+    #[test]
+    fn cancellation_during_windows_operation_prevents_a_late_success() {
+        let cancelled = AtomicBool::new(false);
+        let stopped = AtomicBool::new(false);
+        let gate = ConnectGate { stop: &stopped, cancelled: &cancelled, deadline: Instant::now()+Duration::from_secs(2) };
+        let res = gate.wait(Duration::from_secs(1), "OS", || {
+            cancelled.store(true,Ordering::Release);
+            Ok(true)
+        });
+        assert_eq!(res,Err("Connection cancelled.".to_owned()));
+    }
+
+    #[test]
+    fn transport_and_windows_errors_are_not_interchangeable() {
+        assert!(!transport_error(10051).to_ascii_lowercase().contains("auth"));
+        assert!(transport_error(10051).contains("10051"));
+        assert!(transport_error(10013).to_ascii_lowercase().contains("auth"));
+        assert!(pair_error(DevicePairingResultStatus::AuthenticationFailure).contains("(9)"));
+        assert!(pair_error(DevicePairingResultStatus::TooManyConnections).contains("phone"));
     }
 }
