@@ -54,6 +54,12 @@ impl Default for ContactSettings {
 }
 
 impl ContactSettings {
+    pub fn ambiguous(&self, index: usize) -> bool {
+        self.zones.get(index).is_none_or(|zone| {
+            self.zones.iter().enumerate().any(|(i, other)| i != index && other.address == zone.address)
+        })
+    }
+
     pub fn set_address(&mut self, index: usize, address: &str) -> bool {
         if !valid_address(address)
             || self
@@ -72,7 +78,7 @@ impl ContactSettings {
     }
 }
 
-fn valid_address(path: &str) -> bool {
+pub fn valid_address(path: &str) -> bool {
     path.len() <= 140
         && path.strip_prefix(PREFIX).is_some_and(|tail| {
             !tail.is_empty()
@@ -212,6 +218,8 @@ fn decode<'a>(
     *limit -= 1;
     let (address, mut tail) = osc_str(raw)?;
     if address == "#bundle" {
+        // Pulse is real-time, not a scheduler. Never play a future timetag early.
+        if raw.get(8..16)? != 1u64.to_be_bytes() { return None; }
         tail = tail.get(8..)?;
         while !tail.is_empty() {
             let bytes = u32::from_be_bytes(tail.get(..4)?.try_into().ok()?) as usize;
@@ -556,6 +564,14 @@ mod config_and_sink_tests {
         let saved = Settings::parse(&cfg.serialize());
         assert_eq!(saved.contact, cfg.contact);
         assert_eq!(saved.osc.port, 9020);
+    }
+
+    #[test]
+    fn reject_future_timetags_in_live_input() {
+        let mut raw = b"#bundle\0".to_vec();
+        raw.extend(0xF5FF_FFFF_0000_0000u64.to_be_bytes());
+        let mut limit = MESSAGE_MAX;
+        assert!(decode(&raw, 0, &mut limit, &mut Vec::new()).is_none());
     }
 
     #[test]

@@ -3,6 +3,38 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    #[test]
+    fn swapping_two_receivers_preserves_all_28_pairs() {
+        for a in 0..8 {
+            for b in a+1..8 {
+                let mut s=Settings::default();
+                s.contact.zones.swap(a,b);
+                s.contact.zones[a].enabled=true;
+                s.contact.zones[b].enabled=true;
+                assert_eq!(Settings::parse(&s.serialize()).contact, s.contact);
+            }
+        }
+    }
+
+    #[test]
+    fn duplicated_receivers_are_not_armed() {
+        let s=Settings::parse("contact_active=1\ncontact_zone=0|1|/avatar/parameters/Test\ncontact_zone=1|1|/avatar/parameters/Test\n");
+        assert!(!s.contact.zones[0].enabled && !s.contact.zones[1].enabled);
+    }
+
+    #[test]
+    fn port_change_never_waits_for_discovery() {
+        let mut d=crate::osc::OscDiscovery::default();
+        d.poll(9000,false);
+        d.poll(9234,false);
+        assert_eq!(d.osc_port,9234);
+    }
+}
+
 pub const BPM_SCALE_MIN: u16 = 30;
 pub const BPM_SCALE_MAX: u16 = 220;
 pub const WATCH_LOCALES: [&str; 6] = ["en-US", "ru-RU", "ja-JP", "zh-CN", "de-DE", "es-ES"];
@@ -421,6 +453,13 @@ impl Settings {
                 }
             }
         }
+        // Validate the final map, not partial rows against still-unread defaults.
+        // Keep ambiguous text visible for correction, but never arm either side.
+        for i in 0..cfg.contact.zones.len() {
+            if cfg.contact.ambiguous(i) {
+                if let Some(zone) = cfg.contact.zones.get_mut(i) { zone.enabled = false; }
+            }
+        }
         if !saw_win_notifs {
             cfg.watch.flags.0 |= WatchFlags::WIN_NOTIFS;
         }
@@ -444,9 +483,10 @@ impl Settings {
                     && let Ok(i) = index.parse::<usize>()
                     && let Some((enabled, address)) = tail.split_once('|')
                     && matches!(enabled, "0" | "1")
-                    && self.contact.set_address(i, address)
+                    && crate::contact::valid_address(address)
                     && let Some(zone) = self.contact.zones.get_mut(i)
                 {
+                    address.clone_into(&mut zone.address);
                     zone.enabled = enabled == "1";
                 }
             }

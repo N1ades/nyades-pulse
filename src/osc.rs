@@ -88,18 +88,25 @@ impl Default for OscDiscovery {
     }
 }
 
+#[test]
+fn spaced_oscquery_keys_do_not_defeat_auto_filter() {
+    let json = r#"{"FULL_PATH": "/avatar/parameters/Test", "sub":{"FULL_PATH" : "/avatar/parameters/Other"}}"#;
+    assert_eq!(parse_param_paths(json).len(), 2);
+}
+
 impl OscDiscovery {
     pub fn poll(&mut self, fallback_port: u16, use_query: bool) {
-        if self.last_poll.elapsed() < Duration::from_secs(2) {
-            return;
-        }
-        self.last_poll = Instant::now();
         self.osc_port = fallback_port;
         if !use_query {
             self.vrchat_running = false;
             self.avatar_params.clear();
+            self.avatar_id.clear();
             return;
         }
+        if self.last_poll.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_poll = Instant::now();
         // Probe standard VRChat OSCQuery HTTP ports (9001 and nearby ephemeral ports)
         for port in [9001u16, 9002, 9003] {
             if let Some(body) = http_get_local(port, "/avatar/parameters") {
@@ -131,19 +138,13 @@ fn http_get_local(port: u16, path: &str) -> Option<String> {
 
 fn parse_param_paths(json: &str) -> HashSet<String> {
     let mut set = HashSet::new();
-    let needle = "\"FULL_PATH\":\"";
-    let mut rest = json;
-    while let Some(i) = rest.find(needle) {
-        let after = rest.get(i + needle.len()..).unwrap_or("");
-        if let Some(end) = after.find('"') {
-            if let Some(p) = after.get(..end)
-                && p.starts_with("/avatar/parameters/")
-            {
-                set.insert(p.to_owned());
-            }
-            rest = after.get(end + 1..).unwrap_or("");
-        } else {
-            break;
+    for suffix in json.split("\"FULL_PATH\"").skip(1) {
+        if let Some(path) = suffix.trim_start().strip_prefix(':')
+            .and_then(|v| v.trim_start().strip_prefix('"'))
+            .and_then(|v| v.split_once('"').map(|(path, _)| path))
+            && path.starts_with("/avatar/parameters/")
+        {
+            set.insert(path.to_owned());
         }
     }
     set
@@ -191,7 +192,7 @@ impl OscEngine {
     }
 
     pub fn tick(&mut self, cfg: &OscSettings, disc: &OscDiscovery, t: Telemetry) {
-        let dest = format!("{}:{}", cfg.host, disc.osc_port);
+        let dest = format!("{}:{}", cfg.host, cfg.port);
         let bpm_f = if t.smoothed_bpm > 1.0 { t.smoothed_bpm } else { f32::from(t.bpm) };
         let cal_bpm = (bpm_f * cfg.cal_scale + cfg.cal_offset).clamp(0.0, 255.0);
         let cal_i = cal_bpm.round() as i32;
