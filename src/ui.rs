@@ -1,0 +1,2758 @@
+//! Stillmirror-grade frameless `HiDPI` UI for Nyades Pulse.
+//! Zero boxes-in-boxes (max 1 surface nesting level), integrated 54px draggable studio titlebar,
+//! generous readable typography (13.5–14px body, 20px Brand headlines), strict discriminated unions.
+
+use crate::canvas::{Canvas, Font, Rect};
+use crate::config::{OscFlags, RouteMode, Settings, WATCH_LOCALES, WatchFlags};
+use crate::contact::{BODY_ZONES, ContactStatus};
+use crate::proto::{GalleryWidget, NotifStyle, WatchAlarm, WatchFaceLayout};
+use crate::runtime::AppSnapshot;
+use crate::studio::{self, BgKind, COLOR_SWATCHES, FrameKind, ScreenDesign, ScreenMode};
+use crate::theme::{self, NAMES, PRESETS};
+use crate::watch::{LinkState, TransferState, WatchCmd};
+use crate::win::{CropSpec, HwtPreview};
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
+
+pub const LOGICAL_W: f32 = 980.0;
+pub const LOGICAL_H: f32 = 700.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Pulse,
+    Contacts,
+    Alerts,
+    Health,
+    Studio,
+    Faces,
+    Media,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudioTab {
+    Bg,
+    Clock,
+    Widgets,
+    Layers,
+    Wear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditField {
+    OscDest,
+    ContactPort,
+    ContactCooldown,
+    ContactThreshold,
+    ContactAddress(usize),
+    ChatboxTpl,
+    NotifTitle,
+    NotifBody,
+    WeatherCity,
+    AlarmTime,
+    AlarmLabel,
+    AccountId,
+    CustomHex,
+    ScreenName,
+    ClockHex,
+    StudioText,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overlay {
+    None,
+    ThemeMenu,
+    ColorPicker(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceTab {
+    Photo,
+    Video,
+}
+
+#[derive(Clone, Debug)]
+pub enum UiAction {
+    None,
+    DragWindow,
+    Minimize,
+    Hide,
+    Quit,
+    Save,
+    ToggleStartup,
+    ResetStats,
+    OpenFolder,
+    PickStudioImage,
+    PickStudioVideo,
+    PickStudioSticker,
+    PickHwt,
+    PickMusic,
+    PickApp,
+    Watch(WatchCmd),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Backspace,
+    Enter,
+    Escape,
+    Tab,
+    Paste,
+    AudioSpeaker,
+    AudioMic,
+    AudioRefresh,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct InputState {
+    pub mx: f32,
+    pub my: f32,
+    pub down: bool,
+    pub pressed: bool,
+    pub clicked: bool,
+    pub wheel: f32,
+    pub now: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct Paint {
+    bg: u32,
+    panel: u32,
+    raised: u32,
+    fg: u32,
+    muted: u32,
+    accent: u32,
+    on_accent: u32,
+    secondary: u32,
+    line: u32,
+    edge: u32,
+    ok: u32,
+    warn: u32,
+    err: u32,
+}
+
+impl From<theme::Theme> for Paint {
+    fn from(t: theme::Theme) -> Self {
+        let [bg, panel, fg, accent] = t.palette();
+        let dark = theme::is_dark(bg);
+        Self {
+            bg,
+            panel,
+            raised: theme::blend(panel, fg, 0.06),
+            fg,
+            muted: theme::blend(panel, fg, 0.60),
+            accent,
+            on_accent: if theme::is_dark(accent) { 0xFF_FFFF } else { 0x00_0000 },
+            secondary: t.secondary(),
+            line: theme::blend(panel, fg, 0.16),
+            edge: theme::blend(panel, fg, 0.36),
+            ok: if dark { 0x4A_DE80 } else { 0x16_A34A },
+            warn: if dark { 0xFB_BF24 } else { 0xD9_7706 },
+            err: if dark { 0xF8_7171 } else { 0xDC_2626 },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum Notice {
+    #[default]
+    Idle,
+    Info(String),
+    Ok(String),
+    Err(String),
+}
+
+pub struct UiState {
+    pub page: Page,
+    pub settings: Settings,
+    pub startup: bool,
+    pub overlay: Overlay,
+    audio: crate::audio::Panel,
+    pub active_edit: Option<EditField>,
+    pub edit_buf: String,
+    pub hover_input: bool,
+    pub notice: Notice,
+    pub last_notice_seq: u64,
+    pub confirm: Option<(String, Instant)>,
+
+    // Draft fields
+    pub notif_style: NotifStyle,
+    pub notif_title: String,
+    pub notif_body: String,
+    pub alarm_time: String,
+    pub alarm_label: String,
+    pub alarm_repeat: u8,
+    pub alarms_local: Vec<WatchAlarm>,
+    pub alarms_dirty: bool,
+    pub selected_face: usize,
+    pub face_tab: FaceTab,
+    pub presets: Vec<ScreenDesign>,
+    pub preset_idx: usize,
+    pub studio: ScreenDesign,
+    pub studio_tab: StudioTab,
+    wear: crate::wear_layout::Design,
+    pub studio_corner: usize, // 0=TL, 1=TR, 2=BL, 3=BR
+    pub studio_media_src: (String, u32, u32, Vec<Vec<u8>>),
+    pub studio_sticker_src: (String, u32, u32, Vec<u8>),
+    pub studio_preview: (u64, usize, Vec<u8>),
+    pub anim_start: Instant,
+    pub hwt_path: String,
+    pub hwt_preview: (String, Option<HwtPreview>),
+    pub account_draft: String,
+
+    // Scroll & pointer state
+    pub face_scroll: i32,
+    pub gallery_scroll: i32,
+    pub music_scroll: i32,
+    pub app_scroll: i32,
+    pub drag_slider: Option<&'static str>,
+    pub drag_crop: Option<(f32, f32, f32, f32)>,
+}
+
+impl UiState {
+    pub fn set_info(&mut self, msg: impl Into<String>) {
+        self.notice = Notice::Info(msg.into());
+    }
+    pub fn set_ok(&mut self, msg: impl Into<String>) {
+        self.notice = Notice::Ok(msg.into());
+    }
+    pub fn set_err(&mut self, msg: impl Into<String>) {
+        self.notice = Notice::Err(msg.into());
+    }
+
+    pub fn set_studio_image(&mut self, path: String) {
+        self.studio.mode = ScreenMode::Photo;
+        self.studio.bg_kind = BgKind::Image;
+        self.studio.bg_path = path;
+        self.studio.crop = CropSpec::default();
+        self.studio_preview.0 = 0;
+    }
+
+    pub fn set_studio_video(&mut self, path: String) {
+        self.studio.mode = ScreenMode::Video;
+        self.studio.bg_kind = BgKind::Video;
+        self.studio.bg_path = path;
+        self.studio.crop = CropSpec::default();
+        self.studio_preview.0 = 0;
+    }
+
+    pub fn set_studio_sticker(&mut self, path: String) {
+        self.studio.sticker.path = path;
+        self.studio_preview.0 = 0;
+    }
+
+    fn studio_render_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.studio.bg_kind.key().hash(&mut h);
+        self.studio.bg_path.hash(&mut h);
+        self.studio.bg_color_a.hash(&mut h);
+        self.studio.bg_color_b.hash(&mut h);
+        self.studio.bg_dim.hash(&mut h);
+        self.studio.crop.zoom.to_bits().hash(&mut h);
+        self.studio.crop.pan_x.to_bits().hash(&mut h);
+        self.studio.crop.pan_y.to_bits().hash(&mut h);
+        self.studio.frame_kind.key().hash(&mut h);
+        self.studio.frame_color.hash(&mut h);
+        self.studio.text.text.hash(&mut h);
+        self.studio.text.brand_font.hash(&mut h);
+        self.studio.text.size.hash(&mut h);
+        self.studio.text.x_pct.hash(&mut h);
+        self.studio.text.y_pct.hash(&mut h);
+        self.studio.text.color.hash(&mut h);
+        self.studio.text.shadow.hash(&mut h);
+        self.studio.sticker.path.hash(&mut h);
+        self.studio.sticker.scale_pct.hash(&mut h);
+        self.studio.sticker.x_pct.hash(&mut h);
+        self.studio.sticker.y_pct.hash(&mut h);
+        h.finish().max(1)
+    }
+
+    fn ensure_studio_preview(&mut self, now: Instant) {
+        if matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video) && !self.studio.bg_path.is_empty() {
+            if self.studio_media_src.0 != self.studio.bg_path || self.studio_media_src.3.is_empty() {
+                let is_anim = self.studio.bg_kind == BgKind::Video
+                    || std::path::Path::new(&self.studio.bg_path)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+                let loaded = if is_anim {
+                    crate::win::extract_animated_frames_bgra(std::path::Path::new(&self.studio.bg_path))
+                } else {
+                    crate::win::load_image_bgra_source(std::path::Path::new(&self.studio.bg_path))
+                        .map(|(w, h, b)| (w, h, vec![b]))
+                };
+                let (sw, sh, frames) = loaded.unwrap_or_else(|_| (408, 480, vec![crate::win::generate_nyades_bgra(408, 480)]));
+                self.studio_media_src = (self.studio.bg_path.clone(), sw, sh, frames);
+                self.studio_preview.0 = 0;
+                self.anim_start = now;
+            }
+        } else if !self.studio_media_src.0.is_empty() {
+            self.studio_media_src = (String::new(), 0, 0, Vec::new());
+        }
+
+        if !self.studio.sticker.path.is_empty() {
+            if self.studio_sticker_src.0 != self.studio.sticker.path {
+                let (sw, sh, raw) = crate::win::load_image_bgra_source(std::path::Path::new(&self.studio.sticker.path))
+                    .unwrap_or_else(|_| (0, 0, Vec::new()));
+                self.studio_sticker_src = (self.studio.sticker.path.clone(), sw, sh, raw);
+                self.studio_preview.0 = 0;
+            }
+        } else if !self.studio_sticker_src.0.is_empty() {
+            self.studio_sticker_src = (String::new(), 0, 0, Vec::new());
+        }
+
+        let fcnt = self.studio_media_src.3.len().max(1);
+        let fidx = if matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video) && fcnt > 1 {
+            ((now.saturating_duration_since(self.anim_start).as_millis() / 125) as usize) % fcnt
+        } else {
+            0
+        };
+        let hash = self.studio_render_hash();
+        if self.studio_preview.0 == hash && self.studio_preview.1 == fidx && !self.studio_preview.2.is_empty() {
+            return;
+        }
+        let media = self.studio_media_src.3.get(fidx).map(|b| (self.studio_media_src.1, self.studio_media_src.2, b.as_slice()));
+        let sticker = (!self.studio_sticker_src.3.is_empty())
+            .then_some((self.studio_sticker_src.1, self.studio_sticker_src.2, self.studio_sticker_src.3.as_slice()));
+        let bgra = studio::render_screen_bgra(&self.studio, media, sticker, 238, 280);
+        self.studio_preview = (hash, fidx, bgra);
+    }
+
+    fn ensure_hwt_preview(&mut self) {
+        if self.hwt_preview.0 == self.hwt_path {
+            return;
+        }
+        let prev = if self.hwt_path.is_empty() {
+            None
+        } else {
+            crate::win::extract_hwt_preview(std::path::Path::new(&self.hwt_path))
+        };
+        self.hwt_preview = (self.hwt_path.clone(), prev);
+    }
+
+    pub fn new(settings: Settings, startup: bool) -> Self {
+        let presets = studio::load_presets();
+        let studio = presets.first().cloned().unwrap_or_default();
+        Self {
+            page: Page::Pulse,
+            settings,
+            startup,
+            overlay: Overlay::None,
+            audio: crate::audio::Panel::default(),
+            active_edit: None,
+            edit_buf: String::new(),
+            hover_input: false,
+            notice: Notice::Idle,
+            last_notice_seq: 0,
+            confirm: None,
+            notif_style: NotifStyle::App,
+            notif_title: "Nyades Pulse".into(),
+            notif_body: String::new(),
+            alarm_time: "08:00".into(),
+            alarm_label: "Alarm".into(),
+            alarm_repeat: 0x1F,
+            alarms_local: Vec::new(),
+            alarms_dirty: false,
+            selected_face: 0,
+            face_tab: FaceTab::Photo,
+            presets,
+            preset_idx: 0,
+            studio,
+            studio_tab: StudioTab::Bg,
+            wear: crate::wear_layout::Design::default(),
+            studio_corner: 0,
+            studio_media_src: (String::new(), 0, 0, Vec::new()),
+            studio_sticker_src: (String::new(), 0, 0, Vec::new()),
+            studio_preview: (0, 0, Vec::new()),
+            anim_start: Instant::now(),
+            hwt_path: String::new(),
+            hwt_preview: (String::new(), None),
+            account_draft: String::new(),
+            face_scroll: 0,
+            gallery_scroll: 0,
+            music_scroll: 0,
+            app_scroll: 0,
+            drag_slider: None,
+            drag_crop: None,
+        }
+    }
+
+    pub fn sync(&mut self, snap: &AppSnapshot) {
+        if snap.notice_seq != self.last_notice_seq && !snap.notice.is_empty() {
+            self.last_notice_seq = snap.notice_seq;
+            self.notice = if snap.notice.contains("error") || snap.notice.contains("failed") {
+                Notice::Err(snap.notice.clone())
+            } else if snap.notice.contains("confirmed") || snap.notice.contains("Delivered") || snap.notice.contains("saved") {
+                Notice::Ok(snap.notice.clone())
+            } else {
+                Notice::Info(snap.notice.clone())
+            };
+        }
+        if let Some(w) = snap.watch.link.connected() {
+            if !self.alarms_dirty {
+                self.alarms_local.clone_from(&w.alarms);
+            }
+            if !w.faces.is_empty() && self.selected_face >= w.faces.len() {
+                self.selected_face = 0;
+            }
+        }
+    }
+
+    pub fn on_char(&mut self, ch: char) {
+        let Some(field) = self.active_edit else { return };
+        if ch.is_control() {
+            return;
+        }
+        let ok = match field {
+            EditField::CustomHex | EditField::ClockHex => ch.is_ascii_hexdigit() || (ch == '#' && self.edit_buf.is_empty()),
+            EditField::OscDest => ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '-'),
+            EditField::ContactPort | EditField::ContactCooldown | EditField::ContactThreshold => ch.is_ascii_digit(),
+            EditField::ContactAddress(_) => ch.is_ascii(),
+            EditField::AlarmTime => ch.is_ascii_digit() || ch == ':',
+            EditField::AccountId => ch.is_ascii_digit(),
+            _ => true,
+        };
+        let max_len = match field {
+            EditField::CustomHex | EditField::ClockHex => 7,
+            EditField::AlarmTime => 5,
+            EditField::AlarmLabel | EditField::ScreenName => 24,
+            EditField::AccountId | EditField::StudioText => 32,
+            EditField::NotifTitle | EditField::WeatherCity => 40,
+            EditField::OscDest => 48,
+            EditField::ContactPort | EditField::ContactCooldown => 5,
+            EditField::ContactThreshold => 2,
+            _ => 140,
+        };
+        if ok && self.edit_buf.chars().count() < max_len {
+            let c = if matches!(field, EditField::CustomHex | EditField::ClockHex) { ch.to_ascii_uppercase() } else { ch };
+            self.edit_buf.push(c);
+        }
+    }
+
+    pub fn on_key(&mut self, key: Key, clip: Option<&str>) -> UiAction {
+        if self.page==Page::Media && self.overlay==Overlay::None && self.active_edit.is_none() {
+            match key {
+                Key::AudioSpeaker=>self.audio_request(crate::audio::Direction::Speaker, Instant::now()),
+                Key::AudioMic=>self.audio_request(crate::audio::Direction::Mic, Instant::now()),
+                Key::AudioRefresh=>self.audio.run(None), _=>{}
+            }
+        }
+        match key {
+            Key::Escape => {
+                if self.active_edit.is_some() {
+                    self.active_edit = None;
+                    self.edit_buf.clear();
+                } else if self.overlay != Overlay::None {
+                    self.overlay = Overlay::None;
+                } else {
+                    return UiAction::Hide;
+                }
+            }
+            Key::Enter => self.commit_edit(),
+            Key::Backspace if self.active_edit.is_some() => {
+                self.edit_buf.pop();
+            }
+            Key::Paste if self.active_edit.is_some() => {
+                if let Some(txt) = clip {
+                    for ch in txt.chars() {
+                        self.on_char(ch);
+                    }
+                }
+            }
+            Key::Tab => {
+                self.commit_edit();
+                self.page = match self.page {
+                    Page::Pulse => Page::Alerts,
+                    Page::Alerts => Page::Health,
+                    Page::Health => Page::Studio,
+                    Page::Studio => Page::Faces,
+                    Page::Faces => Page::Media,
+                    Page::Media => Page::Contacts,
+                    Page::Contacts => Page::Pulse,
+                };
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn begin_edit(&mut self, field: EditField, current: &str) {
+        if self.active_edit == Some(field) {
+            return;
+        }
+        self.commit_edit();
+        self.active_edit = Some(field);
+        current.clone_into(&mut self.edit_buf);
+    }
+
+    pub fn commit_edit(&mut self) {
+        let Some(field) = self.active_edit.take() else { return };
+        let val = std::mem::take(&mut self.edit_buf);
+        match field {
+            EditField::OscDest => {
+                if let Some((h, p)) = val.trim().rsplit_once(':')
+                    && let Ok(port) = p.parse::<u16>()
+                    && port > 0
+                {
+                    if !h.is_empty() { h.clone_into(&mut self.settings.osc.host); }
+                    self.settings.osc.port = port;
+                }
+            }
+            EditField::ContactPort => match val.parse::<u16>() {
+                Ok(port @ 1..) => self.settings.contact.port = port,
+                _ => self.set_err("Enter an OSC port from 1 to 65535."),
+            },
+            EditField::ContactCooldown => match val.parse::<u16>() {
+                Ok(ms @ 1000..=15000) => self.settings.contact.cooldown_ms = ms,
+                _ => self.set_err("Enter a cooldown from 1000 to 15000 ms."),
+            },
+            EditField::ContactThreshold => match val.parse::<u8>() {
+                Ok(pct @ 25..=90) => self.settings.contact.threshold_pct = pct,
+                _ => self.set_err("Enter a contact threshold from 25 to 90%."),
+            },
+            EditField::ContactAddress(i) => {
+                if !self.settings.contact.set_address(i, val.trim()) {
+                    self.set_err("Use a unique, exact /avatar/parameters/... address.");
+                }
+            }
+            EditField::ChatboxTpl if !val.trim().is_empty() => self.settings.osc.chatbox_tpl = val,
+            EditField::NotifTitle => self.notif_title = val,
+            EditField::NotifBody => self.notif_body = val,
+            EditField::WeatherCity if !val.trim().is_empty() => val.trim().clone_into(&mut self.settings.watch.weather_city),
+            EditField::AlarmTime => self.alarm_time = val,
+            EditField::AlarmLabel => self.alarm_label = val,
+            EditField::AccountId => self.account_draft = val,
+            EditField::CustomHex => {
+                if let Overlay::ColorPicker(slot) = self.overlay
+                    && let Ok(c) = u32::from_str_radix(val.trim().trim_start_matches('#'), 16)
+                    && let Some(dst) = self.settings.theme.custom.get_mut(slot)
+                {
+                    *dst = c & 0x00FF_FFFF;
+                    self.settings.theme.index = 6;
+                }
+            }
+            EditField::ScreenName if !val.trim().is_empty() => val.trim().clone_into(&mut self.studio.name),
+            EditField::ClockHex => {
+                if let Ok(c) = u32::from_str_radix(val.trim().trim_start_matches('#'), 16) {
+                    self.studio.set_clock_rgb(c & 0x00FF_FFFF);
+                }
+            }
+            EditField::StudioText => {
+                self.studio.text.text = val.trim().to_owned();
+            }
+            _ => {}
+        }
+    }
+
+    fn arm(&mut self, key: &str, prompt: &str, now: Instant) -> bool {
+        if self.confirm.as_ref().is_some_and(|(k, until)| k == key && now < *until) {
+            self.confirm = None;
+            true
+        } else {
+            self.confirm = Some((key.to_owned(), now + Duration::from_secs(4)));
+            self.set_info(prompt);
+            false
+        }
+    }
+
+    fn armed(&self, key: &str, now: Instant) -> bool {
+        self.confirm.as_ref().is_some_and(|(k, until)| k == key && now < *until)
+    }
+
+    pub fn render_and_update(&mut self, cv: &mut Canvas, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        let p = Paint::from(self.settings.theme);
+        let (w, h) = cv.logical_size();
+        if !inp.down {
+            self.drag_slider = None;
+            self.drag_crop = None;
+        }
+        self.hover_input = false;
+        let blocked = self.overlay != Overlay::None;
+        let main_inp = InputState {
+            clicked: inp.clicked && !blocked,
+            pressed: inp.pressed && !blocked,
+            down: inp.down && !blocked,
+            ..inp
+        };
+        let mut act = UiAction::None;
+
+        // 1px outer frame border around true-borderless window
+        cv.border(Rect::new(0.0, 0.0, w, h), p.line);
+
+        // ── 1. Custom Integrated 54px Frameless Header Bar (Stillmirror style) ──
+        let (header_act, theme_anchor) = self.draw_header(cv, p, w, snap, main_inp);
+        if !matches!(header_act, UiAction::None) {
+            act = header_act;
+        }
+
+        // ── 2. Full-Width Flat Horizontal Tab Bar (directly on bg — NO fake sidebar!) ──
+        let tab_r = Rect::new(16.0, 66.0, w - 32.0, 36.0);
+        self.draw_tabs(cv, p, tab_r, snap, main_inp);
+
+        // ── 3. Full-Width Open Workspace (1-level flat cards on bg, ZERO boxes-in-boxes) ──
+        let work = Rect::new(16.0, 114.0, w - 32.0, (h - 114.0 - 44.0).max(200.0));
+        let work_act = match self.page {
+            Page::Pulse => self.page_pulse(cv, p, work, snap, main_inp),
+            Page::Contacts => self.page_contacts(cv, p, work, snap, main_inp),
+            Page::Alerts => self.page_alerts(cv, p, work, snap, main_inp),
+            Page::Health => self.page_health(cv, p, work, snap, main_inp),
+            Page::Studio => self.page_studio(cv, p, work, snap, main_inp),
+            Page::Faces => self.page_faces(cv, p, work, snap, main_inp),
+            Page::Media => self.page_media(cv, p, work, snap, main_inp),
+        };
+        if !matches!(work_act, UiAction::None) {
+            act = work_act;
+        }
+
+        // Commit active text input when clicking outside any text box
+        if main_inp.clicked && !self.hover_input && self.active_edit.is_some() {
+            self.commit_edit();
+        }
+
+        // ── 4. Quiet Bottom Footer Strip (status/live transfer progress left, utility actions right) ──
+        cv.fill(Rect::new(16.0, h - 38.0, w - 32.0, 1.0), p.line, 255);
+        let xfer = snap.watch.link.connected().and_then(|c| match &c.transfer {
+            TransferState::Running { label, pct } => Some((label.as_str(), *pct)),
+            TransferState::Idle => None,
+        });
+        if let Some((xlbl, xpct)) = xfer {
+            let pr = Rect::new(18.0, h - 32.0, (w - 376.0).max(160.0), 26.0);
+            cv.surface(pr, p.raised, p.line);
+            cv.fill(Rect::new(pr.x, pr.y, pr.w * f32::from(xpct) / 100.0, pr.h), p.accent, 140);
+            cv.text_clip(Font::Semibold, 12.5, pr, p.fg, &format!("{xlbl} {xpct}%"), true);
+            if draw_btn(cv, p, Rect::new(w - 344.0, h - 32.0, 128.0, 26.0), "Cancel Transfer", false, true, main_inp) {
+                act = UiAction::Watch(WatchCmd::CancelTransfer);
+            }
+        } else {
+            let (ft_txt, ft_col) = match &self.notice {
+                Notice::Idle => ("Esc hides to tray · Watch D3 stays linked in background", p.muted),
+                Notice::Info(s) => (s.as_str(), p.fg),
+                Notice::Ok(s) => (s.as_str(), p.ok),
+                Notice::Err(s) => (s.as_str(), p.err),
+            };
+            cv.text_clip(Font::Regular, 12.5, Rect::new(18.0, h - 34.0, w - 236.0, 28.0), ft_col, ft_txt, false);
+        }
+        if draw_btn(cv, p, Rect::new(w - 208.0, h - 32.0, 98.0, 26.0), "Data folder", false, false, main_inp) {
+            act = UiAction::OpenFolder;
+        }
+        if draw_btn(cv, p, Rect::new(w - 102.0, h - 32.0, 86.0, 26.0), "Stop app", false, true, main_inp) {
+            act = UiAction::Quit;
+        }
+
+        // ── 5. Theme / Color Picker Overlay ──
+        if self.overlay != Overlay::None {
+            self.draw_overlay(cv, p, theme_anchor, inp);
+        }
+
+        act
+    }
+
+    // -----------------------------------------------------------------------
+    // Integrated 54px Frameless Studio Header Bar
+    // -----------------------------------------------------------------------
+
+    fn draw_header(&mut self, cv: &mut Canvas, p: Paint, w: f32, snap: &AppSnapshot, inp: InputState) -> (UiAction, Rect) {
+        let top_h = 54.0;
+        cv.fill(Rect::new(1.0, 1.0, w - 2.0, top_h - 1.0), p.panel, 255);
+        cv.fill(Rect::new(1.0, top_h - 1.0, w - 2.0, 1.0), p.line, 255);
+
+        // Minimalist vector ECG pulse mark
+        cv.polyline(
+            &[(16.0, 28.0), (21.0, 28.0), (24.0, 21.0), (27.0, 34.0), (30.0, 18.0), (33.0, 31.0), (36.0, 28.0), (40.0, 28.0)],
+            2.0,
+            p.fg,
+            false,
+        );
+        let brand_x = 48.0;
+        cv.text(Font::Brand, 18.0, brand_x, 18.0, p.fg, "NYADES PULSE");
+
+        // Live status pill (green when streaming, amber when linked, muted when idle)
+        let (dot_col, pill_txt) = match &snap.watch.link {
+            LinkState::Connected(cw) => {
+                let mut s = String::new();
+                if snap.hr.live && snap.hr.bpm > 0 {
+                    let _ = write!(s, "{} BPM", snap.hr.bpm);
+                } else {
+                    s.push_str("Linked");
+                }
+                if let Some(b) = cw.battery {
+                    let _ = write!(s, " · {b}%");
+                }
+                (if snap.hr.live { p.ok } else { p.warn }, s)
+            }
+            LinkState::Connecting(_) | LinkState::Pairing(_) => (p.warn, "Connecting…".into()),
+            LinkState::Disconnected(_) => (p.muted, "Watch offline".into()),
+        };
+        let pill_x = brand_x + cv.measure(Font::Brand, 18.0, "NYADES PULSE") + 14.0;
+        let pill_w = cv.measure(Font::Regular, 12.5, &pill_txt) + 34.0;
+        let pill = Rect::new(pill_x, 13.0, pill_w, 28.0);
+        cv.surface(pill, p.raised, p.line);
+        cv.dot(pill.x + 12.0, pill.y + 14.0, 4.0, dot_col);
+        cv.text(Font::Regular, 12.5, pill.x + 23.0, pill.y + 7.5, p.muted, &pill_txt);
+
+        // Right-side controls: Theme | Startup | divider | [—] [×]
+        let close_r = Rect::new(w - 44.0, 12.0, 30.0, 30.0);
+        let close_hov = close_r.contains(inp.mx, inp.my);
+        cv.surface(close_r, if close_hov { p.err } else { p.panel }, if close_hov { p.err } else { p.line });
+        let xc = if close_hov { 0xFF_FFFF } else { p.muted };
+        cv.line(close_r.x + 10.0, close_r.y + 10.0, close_r.x + 20.0, close_r.y + 20.0, 1.5, xc);
+        cv.line(close_r.x + 20.0, close_r.y + 10.0, close_r.x + 10.0, close_r.y + 20.0, 1.5, xc);
+
+        let min_r = Rect::new(w - 80.0, 12.0, 30.0, 30.0);
+        let min_hov = min_r.contains(inp.mx, inp.my);
+        cv.surface(min_r, if min_hov { p.raised } else { p.panel }, if min_hov { p.edge } else { p.line });
+        cv.fill(Rect::new(min_r.x + 10.0, min_r.y + 15.0, 10.0, 1.5), if min_hov { p.fg } else { p.muted }, 255);
+
+        cv.fill(Rect::new(w - 92.0, 15.0, 1.0, 24.0), p.line, 255);
+
+        let start_r = Rect::new(w - 214.0, 12.0, 110.0, 30.0);
+        let start_clicked = draw_btn(cv, p, start_r, if self.startup { "Startup · On" } else { "Startup · Off" }, false, false, inp);
+
+        let theme_r = Rect::new(w - 374.0, 12.0, 152.0, 30.0);
+        let theme_clicked = draw_btn(cv, p, theme_r, &format!("Theme · {}", self.settings.theme.name()), false, false, inp);
+
+        let act = if inp.clicked && close_hov {
+            UiAction::Hide
+        } else if inp.clicked && min_hov {
+            UiAction::Minimize
+        } else if start_clicked {
+            UiAction::ToggleStartup
+        } else if theme_clicked {
+            self.commit_edit();
+            self.overlay = if self.overlay == Overlay::None { Overlay::ThemeMenu } else { Overlay::None };
+            UiAction::None
+        } else if inp.pressed
+            && Rect::new(0.0, 0.0, w, top_h).contains(inp.mx, inp.my)
+            && !close_r.contains(inp.mx, inp.my)
+            && !min_r.contains(inp.mx, inp.my)
+            && !start_r.contains(inp.mx, inp.my)
+            && !theme_r.contains(inp.mx, inp.my)
+        {
+            UiAction::DragWindow
+        } else {
+            UiAction::None
+        };
+        (act, theme_r)
+    }
+
+    // -----------------------------------------------------------------------
+    // Full-Width Horizontal Navigation Strip (purpose-built for Nyades Pulse)
+    // -----------------------------------------------------------------------
+
+    fn draw_tabs(&mut self, cv: &mut Canvas, p: Paint, r: Rect, snap: &AppSnapshot, inp: InputState) {
+        let cw = snap.watch.link.connected();
+        let faces_lbl = cw.map_or("Faces".into(), |w| format!("Faces ({})", w.faces.len()));
+        let tabs = [
+            (Page::Pulse, "Live Pulse".to_owned()),
+            (Page::Alerts, "Alerts & Weather".to_owned()),
+            (Page::Health, "Health & Alarms".to_owned()),
+            (Page::Studio, "Screen Studio".to_owned()),
+            (Page::Faces, faces_lbl),
+            (Page::Media, "Music & Apps".to_owned()),
+            (Page::Contacts, "VRChat Touch".to_owned()),
+        ];
+        let gap = 8.0;
+        let n = tabs.len() as f32;
+        let tw = (r.w - gap * (n - 1.0)) / n;
+        for (i, (pg, lbl)) in tabs.into_iter().enumerate() {
+            let tr = Rect::new(r.x + (i as f32) * (tw + gap), r.y, tw, r.h);
+            let active = self.page == pg;
+            let hov = tr.contains(inp.mx, inp.my);
+            let (fill, stroke, fg) = if active {
+                (p.accent, p.accent, p.on_accent)
+            } else if hov {
+                (p.raised, p.edge, p.fg)
+            } else {
+                (p.panel, p.line, p.muted)
+            };
+            cv.surface(tr, fill, stroke);
+            cv.text_clip(Font::Semibold, 13.0, tr, fg, &lbl, true);
+            if inp.clicked && hov {
+                self.commit_edit();
+                self.page = pg;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Page 1: Live Pulse Instrument & VRChat OSC (full 948px width!)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn page_pulse(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        let cw = snap.watch.link.connected();
+
+        // Row 1: Single Hero Telemetry Band across full width (NO nested boxes!)
+        let hero = Rect::new(w.x, w.y, w.w, 114.0);
+        cv.surface(hero, p.panel, p.line);
+
+        // Left: Giant live BPM focal point + Watch link subtitle
+        let (pdot, bpm_big) = if snap.hr.live && snap.hr.bpm > 0 {
+            (p.ok, snap.hr.bpm.to_string())
+        } else if cw.is_some() {
+            (p.warn, "—".into())
+        } else {
+            (p.muted, "—".into())
+        };
+        cv.dot(hero.x + 22.0, hero.y + 42.0, 5.5, pdot);
+        let bpm_col = if snap.hr.beat_pulse { p.accent } else { p.fg };
+        cv.text(Font::Semibold, 46.0, hero.x + 38.0, hero.y + 15.0, bpm_col, &bpm_big);
+        let bw_txt = cv.measure(Font::Semibold, 46.0, &bpm_big);
+        cv.text(Font::Semibold, 14.0, hero.x + 44.0 + bw_txt, hero.y + 42.0, p.muted, "BPM");
+        let sub = cw.map_or_else(
+            || snap.watch.link.status_text().to_owned(),
+            |c| format!("{} · {} · {}", c.name, if c.info.firmware.is_empty() { "Watch D3" } else { &c.info.firmware }, c.cipher),
+        );
+        cv.text_clip(Font::Regular, 12.5, Rect::new(hero.x + 18.0, hero.y + 78.0, 232.0, 22.0), p.muted, &sub, false);
+
+        // Center: 4 hairline-divided live stats directly inside hero band
+        let avg_s = if snap.hr.avg_bpm > 0 { format!("{} bpm", snap.hr.avg_bpm) } else { "—".into() };
+        let rng_s = if snap.hr.min_bpm > 0 { format!("{}–{}", snap.hr.min_bpm, snap.hr.max_bpm) } else { "—".into() };
+        let hrv_s = snap.hr.hrv_ms.map_or_else(|| "—".into(), |h| format!("{h:.0} ms"));
+        let spo2_s = cw.and_then(|c| c.spo2).map_or_else(|| "—".into(), |s| format!("{s}%"));
+        let stat_x0 = hero.x + 258.0;
+        let stat_w = 102.0;
+        for (i, (k, v)) in [("30S AVG", avg_s), ("MIN / MAX", rng_s), ("HRV", hrv_s), ("SPO2", spo2_s)].into_iter().enumerate() {
+            let sx = stat_x0 + (i as f32) * stat_w;
+            cv.fill(Rect::new(sx, hero.y + 20.0, 1.0, hero.h - 40.0), p.line, 200);
+            cv.text(Font::Semibold, 11.0, sx + 12.0, hero.y + 26.0, p.muted, k);
+            cv.text_clip(Font::Semibold, 16.5, Rect::new(sx + 12.0, hero.y + 47.0, stat_w - 14.0, 28.0), p.fg, &v, false);
+        }
+
+        // Right: Clean 2x2 quick action buttons
+        let ax = hero.x + hero.w - 278.0;
+        let qbw = 126.0;
+        if draw_btn(cv, p, Rect::new(ax, hero.y + 16.0, qbw, 36.0), if cw.is_some() { "Reconnect" } else { "Connect" }, true, false, inp) {
+            return UiAction::Watch(WatchCmd::Connect);
+        }
+        if draw_btn(cv, p, Rect::new(ax + qbw + 10.0, hero.y + 16.0, qbw, 36.0), "Sync Time", false, false, inp) {
+            return UiAction::Watch(WatchCmd::SyncTime);
+        }
+        let finding = cw.is_some_and(|c| c.finding);
+        if draw_btn(cv, p, Rect::new(ax, hero.y + 62.0, qbw, 36.0), if finding { "Stop Ring" } else { "Find Watch" }, finding, false, inp) {
+            return UiAction::Watch(WatchCmd::FindWatch(!finding));
+        }
+        if draw_btn(cv, p, Rect::new(ax + qbw + 10.0, hero.y + 62.0, qbw, 36.0), "Reset Stats", false, false, inp) {
+            return UiAction::ResetStats;
+        }
+
+        // Row 2: Full-width 948px Live Pulse ECG Waveform directly on bg
+        let chart_r = Rect::new(w.x, hero.y + hero.h + 14.0, w.w, 184.0);
+        draw_chart(cv, p, chart_r, &snap.hr.history);
+
+        // Row 3: 2-Column Flat Split directly on bg (VRChat OSC left | Live Stream & Chatbox right)
+        let oy = chart_r.y + chart_r.h + 14.0;
+        let oh = (w.y + w.h - oy).max(188.0);
+        self.draw_pulse_osc(cv, p, Rect::new(w.x, oy, w.w, oh), snap, inp)
+    }
+
+    fn page_contacts(&mut self, cv: &mut Canvas, p: Paint, r: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        cv.surface(r, p.panel, p.line);
+        let x = r.x + 18.0;
+        let y = r.y;
+        cv.text(Font::Semibold, 17.0, x, y + 14.0, p.fg, "VRChat touch alerts on Watch D3");
+        let status = match snap.contact_status {
+            ContactStatus::Disabled => "Off",
+            ContactStatus::NoZones => "Choose at least one zone",
+            ContactStatus::PortUnavailable => "Port unavailable: choose a free local port",
+            ContactStatus::WatchOffline => "Watch D3 unavailable or busy; contacts are not queued",
+            ContactStatus::Listening => "Listening on this PC; waiting for matching VRChat contacts",
+        };
+        cv.text(Font::Regular, 13.0, x, y + 37.0, p.muted, status);
+        let active = self.settings.contact.active;
+        if draw_btn(cv, p, Rect::new(x, y + 58.0, 110.0, 39.0),
+            if active { "Alerts on" } else { "Alerts off" }, active, false, inp) {
+            self.settings.contact.active = !active;
+        }
+
+        for (ox, label, field, value) in [
+            (130.0, "UDP port", EditField::ContactPort, self.settings.contact.port.to_string()),
+            (253.0, "Cooldown (ms)", EditField::ContactCooldown, self.settings.contact.cooldown_ms.to_string()),
+            (383.0, "Threshold (%)", EditField::ContactThreshold, self.settings.contact.threshold_pct.to_string()),
+        ] {
+            cv.text(Font::Regular, 11.5, x + ox, y + 57.0, p.muted, label);
+            self.input(cv, p, field, Rect::new(x + ox, y + 73.0, 103.0, 24.0), &value, label, inp);
+        }
+        let ready = snap.watch.link.connected().is_some_and(crate::watch::ConnectedWatch::ready_for_contact_alert);
+        let test_inp = InputState { clicked: inp.clicked && ready, ..inp };
+        if draw_btn(cv, p, Rect::new(x + 665.0, y + 58.0, 165.0, 39.0),
+            if ready { "Test watch alert" } else { "Watch D3 unavailable" }, false, false, test_inp) {
+            return UiAction::Watch(WatchCmd::SendNotification {
+                style: NotifStyle::App, title: "VRChat touch test".into(), text: "Nyades Pulse test alert".into(),
+            });
+        }
+        if draw_btn(cv, p, Rect::new(x + 840.0, y + 58.0, 72.0, 39.0), "Save", true, false, inp) {
+            self.commit_edit();
+            return UiAction::Save;
+        }
+
+        cv.text(Font::Regular, 13.0, x, y + 110.0, p.muted,
+            "Enable OSC in VRChat. Copy the output address from each avatar Contact Receiver. 127.0.0.1 only.");
+        cv.text(Font::Regular, 13.0, x, y + 132.0, p.muted,
+            "Use a free UDP port and match VRChat's output port. Changes apply now; Save keeps them after restart.");
+        for (i, (label, _)) in BODY_ZONES.iter().enumerate() {
+            let Some(route) = self.settings.contact.zones.get(i) else { continue };
+            let enabled = route.enabled;
+            let address = route.address.clone();
+            let ry = y + 164.0 + i as f32 * 36.0;
+            cv.text_clip(Font::Semibold, 13.0, Rect::new(x, ry, 80.0, 32.0), p.fg, label, false);
+            if draw_btn(cv, p, Rect::new(x + 88.0, ry, 62.0, 32.0),
+                if enabled { "On" } else { "Off" }, enabled, false, inp)
+                && let Some(route) = self.settings.contact.zones.get_mut(i) {
+                route.enabled = !enabled;
+            }
+            self.input(cv, p, EditField::ContactAddress(i), Rect::new(x + 163.0, ry, r.w - 199.0, 32.0),
+                &address, "/avatar/parameters/...", inp);
+        }
+        cv.text(Font::Regular, 13.0, x, y + 474.0, p.muted,
+            "One alert per new touch after release. Watch notification, wear and Do Not Disturb settings decide vibration.");
+        UiAction::None
+    }
+
+    fn draw_pulse_osc(&mut self, cv: &mut Canvas, p: Paint, r: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        let lw = 574.0;
+        let osc_r = Rect::new(r.x, r.y, lw, r.h);
+        cv.surface(osc_r, p.panel, p.line);
+        cv.text(Font::Semibold, 12.0, osc_r.x + 18.0, osc_r.y + 14.0, p.muted, "VRCHAT OSC OUTPUT");
+
+        let pw = (osc_r.w - 36.0 - 40.0) / 5.0;
+        for (i, (lbl, bit)) in [
+            ("VRCOSC", OscFlags::VRCOSC),
+            ("Nyades", OscFlags::NYADES),
+            ("Classic", OscFlags::CLASSIC),
+            ("Digits", OscFlags::DIGITS),
+            ("Chatbox", OscFlags::CHATBOX),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if draw_btn(cv, p, Rect::new(osc_r.x + 18.0 + (i as f32) * (pw + 10.0), osc_r.y + 42.0, pw, 36.0), lbl, self.settings.osc.flags.has(bit), false, inp) {
+                self.settings.osc.flags.toggle(bit);
+            }
+        }
+
+        let dest = format!("{}:{}", self.settings.osc.host, self.settings.osc.port);
+        self.input(cv, p, EditField::OscDest, Rect::new(osc_r.x + 18.0, osc_r.y + 90.0, 174.0, 36.0), &dest, "127.0.0.1:9000", inp);
+        let q_on = self.settings.osc.flags.has(OscFlags::OSCQUERY);
+        if draw_btn(cv, p, Rect::new(osc_r.x + 202.0, osc_r.y + 90.0, 136.0, 36.0), if q_on { "OSCQuery · On" } else { "OSCQuery · Off" }, q_on, false, inp) {
+            self.settings.osc.flags.toggle(OscFlags::OSCQUERY);
+        }
+        let is_auto = self.settings.osc.mode == RouteMode::Auto;
+        if draw_btn(cv, p, Rect::new(osc_r.x + 348.0, osc_r.y + 90.0, 120.0, 36.0), if is_auto { "Mode · Auto" } else { "Mode · All" }, false, false, inp) {
+            self.settings.osc.mode = if is_auto { RouteMode::All } else { RouteMode::Auto };
+        }
+        if draw_btn(cv, p, Rect::new(osc_r.x + 478.0, osc_r.y + 90.0, osc_r.w - 496.0, 36.0), "Save", true, false, inp) {
+            self.commit_edit();
+            return UiAction::Save;
+        }
+
+        let half = (osc_r.w - 46.0) * 0.5;
+        let mut nm = f32::from(self.settings.osc.norm_max);
+        if self.slider(cv, p, "norm", Rect::new(osc_r.x + 18.0, osc_r.y + 140.0, half, 36.0), "Norm max", &format!("{} BPM", self.settings.osc.norm_max), &mut nm, 120.0, 260.0, inp) {
+            self.settings.osc.norm_max = nm.round() as u16;
+        }
+        let mut sm = f32::from(self.settings.osc.smooth_pct);
+        if self.slider(cv, p, "smooth", Rect::new(osc_r.x + 28.0 + half, osc_r.y + 140.0, half, 36.0), "Smoothing", &format!("{}%", self.settings.osc.smooth_pct), &mut sm, 0.0, 85.0, inp) {
+            self.settings.osc.smooth_pct = sm.round() as u8;
+        }
+
+        // Right Card: Live Stream telemetry + Chatbox template (hairline rows, zero nested boxes!)
+        let st_r = Rect::new(osc_r.x + osc_r.w + 14.0, r.y, r.w - lw - 14.0, r.h);
+        cv.surface(st_r, p.panel, p.line);
+        let active_n = snap.channels.iter().filter(|c| c.active).count();
+        cv.text(Font::Semibold, 12.0, st_r.x + 18.0, st_r.y + 14.0, p.muted, "LIVE STREAM & CHATBOX");
+        let rate_s = format!("{active_n} ch · {:.1} pkt/s", snap.pkt_per_sec);
+        let rtw = cv.measure(Font::Regular, 12.0, &rate_s);
+        cv.text(Font::Regular, 12.0, st_r.x + st_r.w - rtw - 18.0, st_r.y + 14.0, if snap.vrchat_running { p.ok } else { p.muted }, &rate_s);
+
+        let tpl = self.settings.osc.chatbox_tpl.clone();
+        self.input(cv, p, EditField::ChatboxTpl, Rect::new(st_r.x + 18.0, st_r.y + 42.0, st_r.w - 36.0, 34.0), &tpl, "Chatbox template", inp);
+
+        let norm = if snap.hr.live && self.settings.osc.norm_max > 0 {
+            format!("{:.3}", (snap.hr.smoothed_bpm / f32::from(self.settings.osc.norm_max)).clamp(0.0, 1.0))
+        } else {
+            "0.000".into()
+        };
+        let vrc_st = if snap.vrchat_running { "VRChat Live" } else { "Standby (UDP)" };
+        let mode_s = if is_auto { "Auto (OSCQuery)" } else { "Broadcast All" };
+        for (i, (k, v)) in [("VRChat", vrc_st), ("HRPercent", norm.as_str()), ("Routing", mode_s)].into_iter().enumerate() {
+            let ry = st_r.y + 90.0 + (i as f32) * 32.0;
+            if i > 0 {
+                cv.fill(Rect::new(st_r.x + 18.0, ry - 4.0, st_r.w - 36.0, 1.0), p.line, 150);
+            }
+            cv.text_clip(Font::Regular, 12.5, Rect::new(st_r.x + 18.0, ry, 92.0, 24.0), p.muted, k, false);
+            let col = if i == 0 && snap.vrchat_running { p.ok } else { p.fg };
+            cv.text_clip(Font::Semibold, 13.0, Rect::new(st_r.x + 114.0, ry, st_r.w - 132.0, 24.0), col, v, false);
+        }
+
+        UiAction::None
+    }
+
+    // -----------------------------------------------------------------------
+    // Page 2: Alerts, Weather, Find & PC Bridge (clean 2-column full width)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn page_alerts(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        let cw = snap.watch.link.connected();
+        let col_w = (w.w - 14.0) * 0.5;
+        let lx = w.x;
+        let rx = w.x + col_w + 14.0;
+
+        // Left Top: Watch D3 Connection & Quick Actions
+        let c1 = Rect::new(lx, w.y, col_w, 174.0);
+        cv.surface(c1, p.panel, p.line);
+        cv.text(Font::Semibold, 12.0, c1.x + 18.0, c1.y + 15.0, p.muted, "WATCH D3 LINK");
+        draw_status_pill(cv, p, Rect::new(c1.x + c1.w - 142.0, c1.y + 10.0, 124.0, 26.0), if cw.is_some() { p.ok } else { p.muted }, if cw.is_some() { "Connected" } else { "Offline" });
+        let meta = cw.map_or_else(
+            || snap.watch.link.status_text().to_owned(),
+            |c| format!("{} · {} · {}", c.info.model, c.info.firmware, c.wear.label()),
+        );
+        cv.text_clip(Font::Regular, 13.5, Rect::new(c1.x + 18.0, c1.y + 44.0, c1.w - 36.0, 24.0), p.fg, &meta, false);
+
+        let hw = (c1.w - 46.0) * 0.5;
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 78.0, hw, 36.0), if cw.is_some() { "Disconnect" } else { "Connect" }, cw.is_none(), cw.is_some(), inp) {
+            return UiAction::Watch(if cw.is_some() { WatchCmd::Disconnect } else { WatchCmd::Connect });
+        }
+        if draw_btn(cv, p, Rect::new(c1.x + 28.0 + hw, c1.y + 78.0, hw, 36.0), "Pair Watch", false, false, inp) {
+            return UiAction::Watch(WatchCmd::PairWatch);
+        }
+        let finding = cw.is_some_and(|c| c.finding);
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 124.0, hw, 36.0), if finding { "Stop Ring" } else { "Find Watch" }, finding, false, inp) {
+            return UiAction::Watch(WatchCmd::FindWatch(!finding));
+        }
+        if draw_btn(cv, p, Rect::new(c1.x + 28.0 + hw, c1.y + 124.0, hw, 36.0), "Refresh All", false, false, inp) {
+            return UiAction::Watch(WatchCmd::RefreshAll);
+        }
+
+        // Left Bottom: Send Notification (10 Watch D3 Native App Icons)
+        let c2 = Rect::new(lx, c1.y + c1.h + 14.0, col_w, w.h - c1.h - 14.0);
+        cv.surface(c2, p.panel, p.line);
+        cv.text(Font::Semibold, 12.0, c2.x + 18.0, c2.y + 15.0, p.muted, "SEND NOTIFICATION TO WATCH");
+        let sw = (c2.w - 36.0 - 24.0) / 5.0;
+        for (i, st) in NotifStyle::ALL.into_iter().enumerate() {
+            let col = (i % 5) as f32;
+            let row = (i / 5) as f32;
+            let r = Rect::new(c2.x + 18.0 + col * (sw + 6.0), c2.y + 42.0 + row * 36.0, sw, 30.0);
+            if draw_btn(cv, p, r, st.label(), self.notif_style == st, false, inp) {
+                self.notif_style = st;
+            }
+        }
+        let nt = self.notif_title.clone();
+        let nb = self.notif_body.clone();
+        self.input(cv, p, EditField::NotifTitle, Rect::new(c2.x + 18.0, c2.y + 124.0, c2.w - 36.0, 38.0), &nt, "Title (e.g. Nyades Pulse)", inp);
+        self.input(cv, p, EditField::NotifBody, Rect::new(c2.x + 18.0, c2.y + 174.0, c2.w - 36.0, 38.0), &nb, "Type message to send to watch wrist…", inp);
+
+        if draw_btn(cv, p, Rect::new(c2.x + 18.0, c2.y + 228.0, c2.w - 36.0, 42.0), "Send Notification to Watch", true, false, inp) {
+            self.commit_edit();
+            if self.notif_body.trim().is_empty() {
+                self.set_err("Type a notification message first.");
+            } else {
+                let title = self.notif_title.clone();
+                let text = std::mem::take(&mut self.notif_body);
+                return UiAction::Watch(WatchCmd::SendNotification { style: self.notif_style, title, text });
+            }
+        }
+        cv.text_clip(Font::Regular, 12.0, Rect::new(c2.x + 18.0, c2.y + 284.0, c2.w - 36.0, 22.0), p.muted, "Native watch icon selected by app · SMS pops full banner.", false);
+        let calling = cw.is_some_and(|c| c.call_id.is_some());
+        if draw_btn(
+            cv,
+            p,
+            Rect::new(c2.x + 18.0, c2.y + 312.0, c2.w - 36.0, 36.0),
+            if calling { "Stop Call Vibrate" } else { "Test Call Vibrate" },
+            calling,
+            calling,
+            inp,
+        ) {
+            return UiAction::Watch(WatchCmd::CallVibrate(!calling));
+        }
+
+        // Right Top: Live Open-Meteo Weather & 8-Day Forecast (+ Manual Override)
+        let c3 = Rect::new(rx, w.y, col_w, 274.0);
+        cv.surface(c3, p.panel, p.line);
+        cv.text(Font::Semibold, 12.0, c3.x + 18.0, c3.y + 15.0, p.muted, "WEATHER & 8-DAY FORECAST");
+        let aw = self.settings.watch.flags.has(WatchFlags::AUTO_WEATHER);
+        if draw_btn(cv, p, Rect::new(c3.x + c3.w - 130.0, c3.y + 8.0, 112.0, 28.0), if aw { "Auto 30m · On" } else { "Auto 30m · Off" }, aw, false, inp) {
+            self.settings.watch.flags.toggle(WatchFlags::AUTO_WEATHER);
+        }
+        let wc = self.settings.watch.weather_city.clone();
+        self.input(cv, p, EditField::WeatherCity, Rect::new(c3.x + 18.0, c3.y + 44.0, c3.w - 36.0, 36.0), &wc, "City (Москва, Moscow, Tokyo…)", inp);
+        if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 90.0, c3.w - 36.0, 38.0), "Fetch Live Weather & Push to Watch D3", true, false, inp) {
+            self.commit_edit();
+            return UiAction::Watch(WatchCmd::FetchLiveWeather(self.settings.watch.weather_city.clone()));
+        }
+        cv.fill(Rect::new(c3.x + 18.0, c3.y + 138.0, c3.w - 36.0, 1.0), p.line, 160);
+        let mut wt = f32::from(self.settings.watch.weather_temp_c);
+        if self.slider(cv, p, "wtemp", Rect::new(c3.x + 18.0, c3.y + 148.0, c3.w - 168.0, 34.0), "Manual", &format!("{}°C", self.settings.watch.weather_temp_c), &mut wt, -35.0, 45.0, inp) {
+            self.settings.watch.weather_temp_c = wt.round() as i8;
+        }
+        if draw_btn(cv, p, Rect::new(c3.x + c3.w - 142.0, c3.y + 148.0, 124.0, 34.0), self.settings.watch.weather_cond.label(), false, false, inp) {
+            self.settings.watch.weather_cond = self.settings.watch.weather_cond.next();
+        }
+        if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 190.0, c3.w - 36.0, 34.0), "Push Manual Override", false, false, inp) {
+            self.commit_edit();
+            return UiAction::Watch(WatchCmd::PushWeather {
+                city: self.settings.watch.weather_city.clone(),
+                temp_c: self.settings.watch.weather_temp_c,
+                icon: self.settings.watch.weather_cond.icon_code(),
+            });
+        }
+        let winfo = cw.map_or("Live 24h hourly & 8-day forecast via Open-Meteo.", |c| {
+            if c.last_weather.is_empty() { "Live 24h hourly & 8-day forecast via Open-Meteo." } else { &c.last_weather }
+        });
+        cv.text_clip(Font::Regular, 12.0, Rect::new(c3.x + 18.0, c3.y + 234.0, c3.w - 36.0, 24.0), p.muted, winfo, false);
+
+        // Right Bottom: PC Media Bridge, Windows Notifications Mirror, Find-PC & Watch Locale
+        let c4 = Rect::new(rx, c3.y + c3.h + 14.0, col_w, w.h - c3.h - 14.0);
+        self.alerts_pc_bridge(cv, p, c4, hw, cw, inp)
+    }
+
+    fn alerts_pc_bridge(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        c4: Rect,
+        hw: f32,
+        cw: Option<&crate::watch::ConnectedWatch>,
+        inp: InputState,
+    ) -> UiAction {
+        cv.surface(c4, p.panel, p.line);
+        cv.text(Font::Semibold, 12.0, c4.x + 18.0, c4.y + 15.0, p.muted, "PC BRIDGE & WATCH SETTINGS");
+        let wn_on = self.settings.watch.flags.has(WatchFlags::WIN_NOTIFS);
+        if draw_btn(cv, p, Rect::new(c4.x + c4.w - 150.0, c4.y + 8.0, 132.0, 28.0), if wn_on { "Win Notifs · On" } else { "Win Notifs · Off" }, wn_on, false, inp) {
+            self.settings.watch.flags.toggle(WatchFlags::WIN_NOTIFS);
+        }
+        let mb = self.settings.watch.flags.has(WatchFlags::MEDIA_BRIDGE);
+        let fp = self.settings.watch.flags.has(WatchFlags::FIND_PC);
+        let imp = self.settings.watch.flags.has(WatchFlags::IMPERIAL);
+        if draw_btn(cv, p, Rect::new(c4.x + 18.0, c4.y + 44.0, hw, 34.0), if mb { "Media Remote · On" } else { "Media Remote · Off" }, mb, false, inp) {
+            self.settings.watch.flags.toggle(WatchFlags::MEDIA_BRIDGE);
+        }
+        if draw_btn(cv, p, Rect::new(c4.x + 28.0 + hw, c4.y + 44.0, hw, 34.0), if fp { "Find-PC · On" } else { "Find-PC · Off" }, fp, false, inp) {
+            self.settings.watch.flags.toggle(WatchFlags::FIND_PC);
+        }
+        if draw_btn(cv, p, Rect::new(c4.x + 18.0, c4.y + 86.0, hw, 34.0), &format!("Lang · {}", self.settings.watch.locale), false, false, inp) {
+            let idx = WATCH_LOCALES.iter().position(|&l| l == self.settings.watch.locale).unwrap_or(0);
+            let next = *WATCH_LOCALES.get((idx + 1) % WATCH_LOCALES.len()).unwrap_or(&"en-US");
+            next.clone_into(&mut self.settings.watch.locale);
+            return UiAction::Watch(WatchCmd::SetLanguage { locale: self.settings.watch.locale.clone(), imperial: imp });
+        }
+        if draw_btn(cv, p, Rect::new(c4.x + 28.0 + hw, c4.y + 86.0, hw, 34.0), if imp { "Units · Imperial" } else { "Units · Metric" }, false, false, inp) {
+            self.settings.watch.flags.toggle(WatchFlags::IMPERIAL);
+            return UiAction::Watch(WatchCmd::SetLanguage { locale: self.settings.watch.locale.clone(), imperial: !imp });
+        }
+        cv.fill(Rect::new(c4.x + 18.0, c4.y + 128.0, c4.w - 36.0, 1.0), p.line, 200);
+        cv.text(Font::Semibold, 11.5, c4.x + 18.0, c4.y + 138.0, p.muted, "NOW PLAYING ON PC (SYNCED TO WATCH)");
+        let np = cw.map_or("Idle", |c| if c.now_playing.is_empty() { "Idle" } else { &c.now_playing });
+        cv.text_clip(Font::Regular, 13.0, Rect::new(c4.x + 18.0, c4.y + 156.0, c4.w - 36.0, 24.0), p.fg, np, false);
+        cv.text(Font::Semibold, 11.5, c4.x + 18.0, c4.y + 188.0, p.muted, "WINDOWS NOTIFICATIONS → WATCH");
+        let wn_status = if wn_on {
+            cw.map_or("Waiting for Watch D3 connection…", |c| {
+                if c.last_win_notif.is_empty() { "Listening for Windows toasts…" } else { &c.last_win_notif }
+            })
+        } else {
+            "Off · enable Win Notifs above to mirror PC toasts"
+        };
+        cv.text_clip(Font::Regular, 13.0, Rect::new(c4.x + 18.0, c4.y + 206.0, c4.w - 36.0, 24.0), if wn_on { p.fg } else { p.muted }, wn_status, false);
+
+        UiAction::None
+    }
+
+    // -----------------------------------------------------------------------
+    // Page 3: Health, Sensors & Watch Alarms (top 4 KPIs + 2 clean columns)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    fn page_health(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        let cw = snap.watch.link.connected();
+        let tot = cw.map_or(crate::proto::FitnessTotals::default(), |c| c.totals);
+        let steps_s = tot.steps.to_string();
+        let kcal_s = format!("{} kcal", tot.calories);
+        let dist_s = if tot.distance_m >= 1000 { format!("{:.1} km", tot.distance_m as f32 / 1000.0) } else { format!("{} m", tot.distance_m) };
+        let (l4, v4) = cw.and_then(|c| c.spo2).map_or_else(
+            || ("REST HR", cw.and_then(|c| c.rest_hr).map_or_else(|| "—".into(), |r| format!("{r} bpm"))),
+            |sp| ("SPO2", format!("{sp}%")),
+        );
+        draw_metric_tiles(cv, p, Rect::new(w.x, w.y, w.w, 72.0), &[("STEPS", &steps_s, p.fg), ("CALORIES", &kcal_s, p.fg), ("DISTANCE", &dist_s, p.fg), (l4, &v4, p.fg)]);
+
+        let by = w.y + 86.0;
+        let bh = w.h - 86.0;
+        let lw = 434.0;
+
+        // Left Card: Sensors & Goals
+        let c1 = Rect::new(w.x, by, lw, bh);
+        cv.surface(c1, p.panel, p.line);
+        cv.text(Font::Semibold, 12.0, c1.x + 18.0, c1.y + 16.0, p.muted, "SENSORS & HEALTH GOALS");
+        if draw_btn(cv, p, Rect::new(c1.x + c1.w - 118.0, c1.y + 9.0, 100.0, 28.0), "Sync Health", false, false, inp) {
+            return UiAction::Watch(WatchCmd::SyncHealth);
+        }
+        cv.fill(Rect::new(c1.x + 16.0, c1.y + 46.0, c1.w - 32.0, 1.0), p.line, 255);
+
+        let sensor_rows = [
+            ("HRV Mode (Watch UI)", "Raw RR beats for HRV · shows \"Measuring…\" on watch", WatchFlags::HRV_RRI),
+            ("Continuous HR", "24/7 automatic optical heart-rate monitoring", WatchFlags::AUTO_HR),
+            ("TruSleep", "Automatic sleep stages & breathing quality tracking", WatchFlags::TRUSLEEP),
+            ("Auto SpO2", "Periodic blood oxygen saturation measurement", WatchFlags::AUTO_SPO2),
+        ];
+        for (i, (title, desc, bit)) in sensor_rows.into_iter().enumerate() {
+            let ry = c1.y + 52.0 + (i as f32) * 46.0;
+            if i > 0 {
+                cv.fill(Rect::new(c1.x + 18.0, ry - 3.0, c1.w - 36.0, 1.0), p.line, 160);
+            }
+            let on = self.settings.watch.flags.has(bit);
+            cv.text_clip(Font::Semibold, 13.5, Rect::new(c1.x + 18.0, ry, c1.w - 114.0, 20.0), p.fg, title, false);
+            cv.text_clip(Font::Regular, 11.5, Rect::new(c1.x + 18.0, ry + 20.0, c1.w - 114.0, 18.0), p.muted, desc, false);
+            if draw_btn(cv, p, Rect::new(c1.x + c1.w - 86.0, ry + 4.0, 68.0, 30.0), if on { "On" } else { "Off" }, on, false, inp) {
+                self.settings.watch.flags.toggle(bit);
+            }
+        }
+        cv.fill(Rect::new(c1.x + 18.0, c1.y + 238.0, c1.w - 36.0, 1.0), p.line, 180);
+
+        let hi_on = self.settings.watch.flags.has(WatchFlags::HIGH_HR);
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 248.0, 132.0, 34.0), if hi_on { "High HR · On" } else { "High HR · Off" }, hi_on, false, inp) {
+            self.settings.watch.flags.toggle(WatchFlags::HIGH_HR);
+        }
+        let mut hiv = f32::from(self.settings.watch.high_hr_bpm);
+        if self.slider(cv, p, "hihr", Rect::new(c1.x + 160.0, c1.y + 248.0, c1.w - 178.0, 34.0), "Alert above", &format!("{} BPM", self.settings.watch.high_hr_bpm), &mut hiv, 100.0, 180.0, inp) {
+            self.settings.watch.high_hr_bpm = hiv.round() as u8;
+        }
+        let lo_on = self.settings.watch.flags.has(WatchFlags::LOW_HR);
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 290.0, 132.0, 34.0), if lo_on { "Low HR · On" } else { "Low HR · Off" }, lo_on, false, inp) {
+            self.settings.watch.flags.toggle(WatchFlags::LOW_HR);
+        }
+        let mut lov = f32::from(self.settings.watch.low_hr_bpm);
+        if self.slider(cv, p, "lohr", Rect::new(c1.x + 160.0, c1.y + 290.0, c1.w - 178.0, 34.0), "Alert below", &format!("{} BPM", self.settings.watch.low_hr_bpm), &mut lov, 40.0, 70.0, inp) {
+            self.settings.watch.low_hr_bpm = lov.round() as u8;
+        }
+        let mut goal = self.settings.watch.step_goal as f32;
+        if self.slider(cv, p, "goal", Rect::new(c1.x + 18.0, c1.y + 332.0, c1.w - 36.0, 34.0), "Daily step goal", &format!("{} steps", self.settings.watch.step_goal), &mut goal, 1000.0, 30_000.0, inp) {
+            self.settings.watch.step_goal = ((goal / 500.0).round() as u32) * 500;
+        }
+
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + c1.h - 54.0, c1.w - 36.0, 40.0), "Apply Sensor Settings to Watch D3", true, false, inp) {
+            return UiAction::Watch(WatchCmd::ApplySensors {
+                flags: self.settings.watch.flags,
+                high_hr: self.settings.watch.high_hr_bpm,
+                low_hr: self.settings.watch.low_hr_bpm,
+                step_goal: self.settings.watch.step_goal,
+            });
+        }
+
+        // Right Card: Watch Alarms (flat hairline rows — NO inner box!)
+        let c2 = Rect::new(w.x + lw + 14.0, by, w.w - lw - 14.0, bh);
+        cv.surface(c2, p.panel, p.line);
+        cv.text(Font::Semibold, 12.0, c2.x + 18.0, c2.y + 16.0, p.muted, "WATCH ALARMS (MAX 5)");
+        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 208.0, c2.y + 9.0, 86.0, 28.0), "Refresh", false, false, inp) {
+            self.alarms_dirty = false;
+            return UiAction::Watch(WatchCmd::RefreshAlarms);
+        }
+        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 114.0, c2.y + 9.0, 96.0, 28.0), "Save Alarms", self.alarms_dirty, false, inp) {
+            self.alarms_dirty = false;
+            return UiAction::Watch(WatchCmd::SaveAlarms(self.alarms_local.clone()));
+        }
+        cv.fill(Rect::new(c2.x + 16.0, c2.y + 46.0, c2.w - 32.0, 1.0), p.line, 255);
+
+        if self.alarms_local.is_empty() {
+            cv.text(Font::Regular, 13.5, c2.x + 18.0, c2.y + 64.0, p.muted, "No alarms on Watch D3 · Add one below and click Save Alarms.");
+        } else {
+            let mut rem = None;
+            for (i, a) in self.alarms_local.iter_mut().take(5).enumerate() {
+                let row = Rect::new(c2.x + 18.0, c2.y + 56.0 + (i as f32) * 44.0, c2.w - 36.0, 38.0);
+                if i > 0 {
+                    cv.fill(Rect::new(row.x, row.y - 3.0, row.w, 1.0), p.line, 180);
+                }
+                if draw_btn(cv, p, Rect::new(row.x + row.w - 32.0, row.y + 4.0, 30.0, 28.0), "×", false, true, inp) {
+                    rem = Some(i);
+                } else if inp.clicked && row.contains(inp.mx, inp.my) {
+                    a.enabled = !a.enabled;
+                    self.alarms_dirty = true;
+                }
+                cv.dot(row.x + 8.0, row.y + 19.0, 4.0, if a.enabled { p.ok } else { p.muted });
+                let fg = if a.enabled { p.fg } else { p.muted };
+                cv.text_clip(Font::Semibold, 14.5, Rect::new(row.x + 22.0, row.y, 70.0, row.h), fg, &format!("{:02}:{:02}", a.hour, a.minute), false);
+                cv.text_clip(Font::Regular, 13.5, Rect::new(row.x + 96.0, row.y, row.w - 220.0, row.h), fg, if a.name.is_empty() { "Alarm" } else { &a.name }, false);
+                cv.text_clip(Font::Regular, 12.5, Rect::new(row.x + row.w - 118.0, row.y, 76.0, row.h), p.muted, repeat_label(a.repeat), false);
+            }
+            if let Some(i) = rem {
+                self.alarms_local.remove(i);
+                self.alarms_dirty = true;
+            }
+        }
+
+        let ay = c2.y + c2.h - 54.0;
+        let at = self.alarm_time.clone();
+        let al = self.alarm_label.clone();
+        self.input(cv, p, EditField::AlarmTime, Rect::new(c2.x + 18.0, ay, 82.0, 38.0), &at, "08:00", inp);
+        self.input(cv, p, EditField::AlarmLabel, Rect::new(c2.x + 108.0, ay, c2.w - 306.0, 38.0), &al, "Alarm label", inp);
+        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 190.0, ay, 82.0, 38.0), repeat_label(self.alarm_repeat), false, false, inp) {
+            self.alarm_repeat = match self.alarm_repeat { 0x1F => 0x7F, 0x7F => 0x60, 0x60 => 0x00, _ => 0x1F };
+        }
+        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 100.0, ay, 82.0, 38.0), "+ Add", false, false, inp) {
+            self.commit_edit();
+            if self.alarms_local.len() < 5 {
+                let (h, m) = parse_hm(&self.alarm_time);
+                self.alarms_local.push(WatchAlarm {
+                    index: (self.alarms_local.len() + 1) as u8,
+                    enabled: true,
+                    hour: h,
+                    minute: m,
+                    repeat: self.alarm_repeat,
+                    name: self.alarm_label.trim().to_owned(),
+                });
+                self.alarms_dirty = true;
+                self.set_info("Alarm added · click Save Alarms to sync to Watch D3.");
+            }
+        }
+
+        UiAction::None
+    }
+
+    // -----------------------------------------------------------------------
+    // Page 4: Screen Studio — Custom Watch D3 Screen Constructor
+    // -----------------------------------------------------------------------
+
+    fn studio_preset_bar(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) {
+        let count = self.presets.len().max(1);
+        if draw_btn(cv, p, Rect::new(r.x, r.y, 26.0, r.h), "<", false, false, inp) {
+            self.commit_edit();
+            self.preset_idx = (self.preset_idx + count - 1) % count;
+            if let Some(d) = self.presets.get(self.preset_idx).cloned() {
+                self.studio = d;
+                self.studio_preview.0 = 0;
+            }
+        }
+        let name_val = self.studio.name.clone();
+        self.input(cv, p, EditField::ScreenName, Rect::new(r.x + 30.0, r.y, 142.0, r.h), &name_val, "Screen name", inp);
+        if draw_btn(cv, p, Rect::new(r.x + 176.0, r.y, 26.0, r.h), ">", false, false, inp) {
+            self.commit_edit();
+            self.preset_idx = (self.preset_idx + 1) % count;
+            if let Some(d) = self.presets.get(self.preset_idx).cloned() {
+                self.studio = d;
+                self.studio_preview.0 = 0;
+            }
+        }
+        if draw_btn(cv, p, Rect::new(r.x + 208.0, r.y, 52.0, r.h), "Save", false, false, inp) {
+            self.commit_edit();
+            if self.studio.name.trim().is_empty() {
+                self.studio.name = format!("Screen #{}", self.preset_idx + 1);
+            }
+            if let Some(slot) = self.presets.get_mut(self.preset_idx) {
+                *slot = self.studio.clone();
+            } else {
+                self.presets.push(self.studio.clone());
+                self.preset_idx = self.presets.len().saturating_sub(1);
+            }
+            if let Err(e) = studio::save_presets(&self.presets) {
+                self.set_err(format!("Preset save failed: {e}"));
+            } else {
+                self.set_ok(format!("Saved preset '{}'.", self.studio.name));
+            }
+        }
+        if draw_btn(cv, p, Rect::new(r.x + 264.0, r.y, 26.0, r.h), "+", false, false, inp) {
+            self.commit_edit();
+            let mut copy = self.studio.clone();
+            copy.name = format!("Custom #{}", self.presets.len() + 1);
+            self.presets.push(copy.clone());
+            self.preset_idx = self.presets.len().saturating_sub(1);
+            self.studio = copy;
+            let _ = studio::save_presets(&self.presets);
+            self.set_ok(format!("Created preset '{}'.", self.studio.name));
+        }
+        let can_del = self.presets.len() > 1;
+        if draw_btn(cv, p, Rect::new(r.x + 294.0, r.y, 26.0, r.h), "×", false, can_del, inp) && can_del {
+            self.commit_edit();
+            if self.preset_idx < self.presets.len() {
+                self.presets.remove(self.preset_idx);
+            }
+            self.preset_idx = self.preset_idx.min(self.presets.len().saturating_sub(1));
+            if let Some(d) = self.presets.get(self.preset_idx).cloned() {
+                self.studio = d;
+                self.studio_preview.0 = 0;
+            }
+            let _ = studio::save_presets(&self.presets);
+            self.set_info("Removed screen preset.");
+        }
+    }
+
+    fn draw_studio_clock_and_corners(&mut self, cv: &mut Canvas, p: Paint, prev_r: Rect, inp: InputState) -> bool {
+        let lay = self.studio.layout.normalized();
+        let clk_col = self.studio.clock_rgb();
+        let font = match lay.font {
+            3 | 4 | 6 | 7 => Font::Brand,
+            _ => Font::Semibold,
+        };
+        let sz = match lay.size {
+            1 => 30.0,
+            2 => 38.0,
+            _ => 46.0,
+        };
+
+        let draw_sh = |cv: &mut Canvas, f: Font, s: f32, r: Rect, txt: &str| {
+            cv.text_clip(f, s, Rect::new(r.x + 1.5, r.y + 1.5, r.w, r.h), 0x00_0000, txt, true);
+            cv.text_clip(f, s, r, clk_col, txt, true);
+        };
+
+        match lay.style {
+            1 | 8 | 9 => {
+                let x = if lay.pos == 4 { prev_r.x + prev_r.w - 86.0 } else { prev_r.x + 12.0 };
+                let cy = prev_r.y + prev_r.h * 0.5;
+                let step = sz * 0.96;
+                draw_sh(cv, font, sz, Rect::new(x, cy - step, 74.0, step), "08");
+                draw_sh(cv, font, sz, Rect::new(x, cy + 2.0, 74.0, step), "00");
+            }
+            3 | 4 => {
+                let w_box = 112.0;
+                let h_box = if lay.style == 4 { sz * 1.75 } else { sz + 8.0 };
+                let x = if matches!(lay.pos, 7 | 9) { prev_r.x + prev_r.w - w_box - 10.0 } else { prev_r.x + 10.0 };
+                let y = if matches!(lay.pos, 8 | 9) { prev_r.y + prev_r.h - h_box - 38.0 } else { prev_r.y + 38.0 };
+                if lay.style == 4 {
+                    let half = h_box * 0.5;
+                    draw_sh(cv, font, sz * 0.88, Rect::new(x, y, w_box, half), "08");
+                    draw_sh(cv, font, sz * 0.88, Rect::new(x, y + half - 2.0, w_box, half), "00");
+                } else {
+                    draw_sh(cv, font, sz * 0.84, Rect::new(x, y, w_box, h_box), "08:00");
+                }
+            }
+            _ => {
+                let h_box = sz + 10.0;
+                let y = if lay.pos == 2 { prev_r.y + prev_r.h - h_box - 42.0 } else { prev_r.y + 42.0 };
+                let txt = match lay.style {
+                    5 => "08 : 00",
+                    10 => "08·00",
+                    _ => "08:00",
+                };
+                draw_sh(cv, font, sz, Rect::new(prev_r.x + 8.0, y, prev_r.w - 16.0, h_box), txt);
+            }
+        }
+
+        // 4 clickable Watch D3 corner complication zones (TL, TR, BL, BR)
+        let cw = 96.0;
+        let ch = 26.0;
+        let corners = [
+            (Rect::new(prev_r.x + 8.0, prev_r.y + 8.0, cw, ch), "TL"),
+            (Rect::new(prev_r.x + prev_r.w - cw - 8.0, prev_r.y + 8.0, cw, ch), "TR"),
+            (Rect::new(prev_r.x + 8.0, prev_r.y + prev_r.h - ch - 8.0, cw, ch), "BL"),
+            (Rect::new(prev_r.x + prev_r.w - cw - 8.0, prev_r.y + prev_r.h - ch - 8.0, cw, ch), "BR"),
+        ];
+        let mut hit_corner = false;
+        for (i, &(cr, tag)) in corners.iter().enumerate() {
+            let hov = cr.contains(inp.mx, inp.my);
+            let active = self.studio_tab == StudioTab::Widgets && self.studio_corner == i;
+            if hov && (inp.pressed || inp.clicked) {
+                hit_corner = true;
+            }
+            if hov && inp.clicked {
+                self.studio_corner = i;
+                self.studio_tab = StudioTab::Widgets;
+            }
+            let wdg = lay.widgets.get(i).copied().unwrap_or(GalleryWidget::None);
+            let txt = wdg.preview();
+            if active || hov {
+                cv.fill(cr, p.accent, if active { 46 } else { 26 });
+                cv.border(cr, p.accent);
+            }
+            if !txt.is_empty() {
+                cv.text_clip(Font::Semibold, 12.0, Rect::new(cr.x + 1.0, cr.y + 1.0, cr.w, cr.h), 0x00_0000, txt, true);
+                cv.text_clip(Font::Semibold, 12.0, cr, 0xF5_F7FA, txt, true);
+            } else if active || hov || self.studio_tab == StudioTab::Widgets {
+                cv.text_clip(Font::Semibold, 10.5, cr, p.muted, &format!("+ {tag}"), true);
+            }
+        }
+        hit_corner
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn draw_studio_stage(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        c1: Rect,
+        cw: Option<&crate::watch::ConnectedWatch>,
+        inp: InputState,
+    ) -> UiAction {
+        cv.surface(c1, p.panel, p.line);
+
+        // Mode selector: Photo Screen (2183837713) vs Video Screen (2183837673)
+        let mw = (c1.w - 44.0) * 0.5;
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 12.0, mw, 30.0), "Photo Screen", self.studio.mode == ScreenMode::Photo, false, inp) {
+            self.studio.mode = ScreenMode::Photo;
+            if self.studio.bg_kind == BgKind::Video {
+                self.studio.bg_kind = BgKind::StudioGrid;
+                self.studio_preview.0 = 0;
+            }
+        }
+        if draw_btn(cv, p, Rect::new(c1.x + 26.0 + mw, c1.y + 12.0, mw, 30.0), "Video Screen", self.studio.mode == ScreenMode::Video, false, inp) {
+            self.studio.mode = ScreenMode::Video;
+            if !self.studio.bg_path.is_empty() {
+                self.studio.bg_kind = BgKind::Video;
+                self.studio_preview.0 = 0;
+            }
+        }
+
+        // Preset selector + rename + save/new/delete
+        self.studio_preset_bar(cv, p, Rect::new(c1.x + 18.0, c1.y + 50.0, c1.w - 36.0, 28.0), inp);
+
+        // Centered 238×280 (exact 408:480) Watch D3 WYSIWYG stage + subtle side crown accent
+        let prev_r = Rect::new(c1.x + (c1.w - 238.0) * 0.5, c1.y + 88.0, 238.0, 280.0);
+        self.ensure_studio_preview(inp.now);
+        cv.blit_bgra(prev_r, 238, 280, &self.studio_preview.2);
+        let hit_corner = self.draw_studio_clock_and_corners(cv, p, prev_r, inp);
+
+        // Interactive crop pan & scroll zoom for Photo/Video backgrounds
+        if !hit_corner && matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video) {
+            if prev_r.contains(inp.mx, inp.my) && inp.wheel.abs() > 0.1 {
+                self.studio.crop.zoom = (self.studio.crop.zoom + inp.wheel * 0.15).clamp(1.0, 3.0);
+            }
+            if inp.pressed && prev_r.contains(inp.mx, inp.my) && self.drag_slider.is_none() {
+                self.drag_crop = Some((inp.mx, inp.my, self.studio.crop.pan_x, self.studio.crop.pan_y));
+            }
+            if inp.down
+                && let Some((sx, sy, px0, py0)) = self.drag_crop
+            {
+                let sens = 2.0 / prev_r.w.max(1.0);
+                self.studio.crop.pan_x = (px0 - (inp.mx - sx) * sens).clamp(-1.0, 1.0);
+                self.studio.crop.pan_y = (py0 - (inp.my - sy) * sens).clamp(-1.0, 1.0);
+            }
+        }
+
+        // Crisp 0px studio bezel frame + hardware side crown ticks
+        cv.border(prev_r, if self.drag_crop.is_some() { p.accent } else { p.edge });
+        cv.fill(Rect::new(prev_r.x + prev_r.w + 1.0, prev_r.y + 72.0, 4.0, 40.0), p.edge, 255);
+        cv.fill(Rect::new(prev_r.x + prev_r.w + 1.0, prev_r.y + 170.0, 3.0, 28.0), p.line, 255);
+
+        let hint = if matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video) {
+            "408×480 · Drag/scroll crop · Click corners for widgets"
+        } else {
+            "408×480 live preview · Click any corner to assign widget"
+        };
+        cv.text_clip(Font::Regular, 11.5, Rect::new(c1.x + 12.0, c1.y + 372.0, c1.w - 24.0, 18.0), p.muted, hint, true);
+        cv.fill(Rect::new(c1.x + 18.0, c1.y + 396.0, c1.w - 36.0, 1.0), p.line, 255);
+
+        // Primary Push CTA / Cancel
+        let running = cw.and_then(|c| match &c.transfer {
+            TransferState::Running { label, pct } => Some((label.as_str(), *pct)),
+            TransferState::Idle => None,
+        });
+        let py = c1.y + 406.0;
+        if let Some((label, pct)) = running {
+            if draw_btn(cv, p, Rect::new(c1.x + 18.0, py, c1.w - 36.0, 38.0), &format!("Cancel ({label} {pct}%)"), false, true, inp) {
+                return UiAction::Watch(WatchCmd::CancelTransfer);
+            }
+        } else {
+            let cta = match self.studio.mode {
+                ScreenMode::Photo => "Push Photo Screen to Watch D3",
+                ScreenMode::Video => "Push Video Screen to Watch D3",
+            };
+            if draw_btn(cv, p, Rect::new(c1.x + 18.0, py, c1.w - 36.0, 38.0), cta, true, false, inp) {
+                self.commit_edit();
+                return match self.studio.mode {
+                    ScreenMode::Photo => UiAction::Watch(WatchCmd::PushStudioPhoto(Box::new(self.studio.clone()))),
+                    ScreenMode::Video => {
+                        if self.studio.bg_path.is_empty() {
+                            self.studio_tab = StudioTab::Bg;
+                            self.set_err("Choose a video (.mp4 / .gif / .webm) in Background first.");
+                            UiAction::None
+                        } else {
+                            UiAction::Watch(WatchCmd::PushStudioVideo(Box::new(self.studio.clone())))
+                        }
+                    }
+                };
+            }
+        }
+
+        // Instant <1s layout sync + Load from Watch
+        let qy = c1.y + 452.0;
+        let qw = (c1.w - 44.0) * 0.5;
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, qy, qw, 34.0), "Apply Layout (<1s)", false, false, inp) {
+            self.commit_edit();
+            return UiAction::Watch(WatchCmd::ApplyStudioLayout {
+                is_video: self.studio.mode == ScreenMode::Video,
+                layout: Box::new(self.studio.layout.normalized()),
+            });
+        }
+        if draw_btn(cv, p, Rect::new(c1.x + 26.0 + qw, qy, qw, 34.0), "Load from Watch", false, false, inp) {
+            if let Some(w) = cw {
+                self.studio.layout = match self.studio.mode {
+                    ScreenMode::Photo => w.gallery_layout.normalized(),
+                    ScreenMode::Video => w.video_layout.normalized(),
+                };
+                self.set_ok("Loaded active clock & 4-widget layout from Watch D3.");
+            } else {
+                self.set_err("Connect Watch D3 first to load its live layout.");
+            }
+        }
+
+        // Slot summary + quick jump to Faces manager
+        let sy = c1.y + 494.0;
+        let slot_txt = match self.studio.mode {
+            ScreenMode::Photo => {
+                let n = cw.map_or(0, |c| c.gallery_photos.len());
+                let m = cw.map_or(20, |c| c.gallery_max.max(1));
+                format!("Photo {n}/{m} · {}", WatchFaceLayout::style_name(self.studio.layout.style))
+            }
+            ScreenMode::Video => {
+                let n = cw.map_or(0, |c| c.gallery_videos.iter().filter(|v| v.is_custom()).count());
+                let m = cw.map_or(11, |c| c.video_max.max(1));
+                format!("Video {n}/{m} · {}", WatchFaceLayout::style_name(self.studio.layout.style))
+            }
+        };
+        cv.text_clip(Font::Regular, 12.5, Rect::new(c1.x + 18.0, sy, c1.w - 148.0, 32.0), p.muted, &slot_txt, false);
+        if draw_btn(cv, p, Rect::new(c1.x + c1.w - 122.0, sy, 104.0, 32.0), "Manage Slots", false, false, inp) {
+            self.face_tab = if self.studio.mode == ScreenMode::Video { FaceTab::Video } else { FaceTab::Photo };
+            self.page = Page::Faces;
+        }
+
+        UiAction::None
+    }
+
+    fn draw_studio_bg_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) -> UiAction {
+        cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, "BACKDROP SOURCE");
+        let bw = (r.w - 16.0) / 3.0;
+        let is_proc = !matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video);
+        if draw_btn(cv, p, Rect::new(r.x, r.y + 22.0, bw, 34.0), "Photo / GIF…", self.studio.bg_kind == BgKind::Image, false, inp) {
+            return UiAction::PickStudioImage;
+        }
+        if draw_btn(cv, p, Rect::new(r.x + bw + 8.0, r.y + 22.0, bw, 34.0), "Video / GIF…", self.studio.bg_kind == BgKind::Video, false, inp) {
+            return UiAction::PickStudioVideo;
+        }
+        if draw_btn(cv, p, Rect::new(r.x + (bw + 8.0) * 2.0, r.y + 22.0, bw, 34.0), "Procedural", is_proc, false, inp) && !is_proc {
+            self.studio.mode = ScreenMode::Photo;
+            self.studio.bg_kind = BgKind::StudioGrid;
+            self.studio_preview.0 = 0;
+        }
+
+        if is_proc {
+            cv.text(Font::Semibold, 11.5, r.x, r.y + 72.0, p.muted, "PROCEDURAL PATTERN (7 GENERATORS)");
+            let gw = (r.w - 24.0) * 0.25;
+            for (i, &kind) in BgKind::PROCEDURAL.iter().enumerate() {
+                let col = (i % 4) as f32;
+                let row = (i / 4) as f32;
+                let br = Rect::new(r.x + col * (gw + 8.0), r.y + 94.0 + row * 40.0, gw, 32.0);
+                if draw_btn(cv, p, br, kind.label(), self.studio.bg_kind == kind, false, inp) {
+                    self.studio.mode = ScreenMode::Photo;
+                    self.studio.bg_kind = kind;
+                }
+            }
+            cv.text(Font::Semibold, 11.5, r.x, r.y + 188.0, p.muted, "PRIMARY COLOR (BASE / TOP)");
+            if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 210.0, r.w, 30.0), self.studio.bg_color_a, inp) {
+                self.studio.bg_color_a = c;
+            }
+            cv.text(Font::Semibold, 11.5, r.x, r.y + 256.0, p.muted, "ACCENT / SECONDARY COLOR");
+            if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 278.0, r.w, 30.0), self.studio.bg_color_b, inp) {
+                self.studio.bg_color_b = c;
+            }
+            cv.text(Font::Semibold, 11.5, r.x, r.y + 324.0, p.muted, "CONTRAST SCRIM (DARKEN FOR CLOCK READABILITY)");
+            let mut dim = f32::from(self.studio.bg_dim);
+            if self.slider(cv, p, "st_dim", Rect::new(r.x, r.y + 346.0, r.w, 32.0), "Backdrop dim", &format!("{}%", dim.round() as u8), &mut dim, 0.0, 85.0, inp) {
+                self.studio.bg_dim = dim.round() as u8;
+            }
+            cv.text_clip(Font::Regular, 12.5, Rect::new(r.x, r.y + 394.0, r.w, 24.0), p.muted, "Renders at native 408×480 · Combine with HUD frames, text & stickers in Layers.", false);
+        } else {
+            let fname = if self.studio.bg_path.is_empty() {
+                "No media selected yet · click Choose Photo or Choose Video above.".to_owned()
+            } else {
+                let base = std::path::Path::new(&self.studio.bg_path).file_name().map_or_else(|| self.studio.bg_path.clone(), |s| s.to_string_lossy().into_owned());
+                format!("Media: {base}")
+            };
+            cv.text(Font::Semibold, 11.5, r.x, r.y + 72.0, p.muted, "MEDIA FRAMING & SCRIM");
+            cv.text_clip(Font::Semibold, 13.0, Rect::new(r.x, r.y + 94.0, r.w - 110.0, 30.0), p.fg, &fname, false);
+            if draw_btn(cv, p, Rect::new(r.x + r.w - 102.0, r.y + 94.0, 102.0, 30.0), "Reset Crop", false, false, inp) {
+                self.studio.crop = CropSpec::default();
+            }
+            let mut z = self.studio.crop.zoom;
+            if self.slider(cv, p, "st_zoom", Rect::new(r.x, r.y + 136.0, r.w, 32.0), "Zoom (or scroll preview)", &format!("{z:.2}×"), &mut z, 1.0, 3.0, inp) {
+                self.studio.crop.zoom = z;
+            }
+            let mut px = self.studio.crop.pan_x;
+            if self.slider(cv, p, "st_panx", Rect::new(r.x, r.y + 178.0, r.w, 32.0), "Horizontal pan", &format!("{:+.0}%", px * 100.0), &mut px, -1.0, 1.0, inp) {
+                self.studio.crop.pan_x = px;
+            }
+            let mut py = self.studio.crop.pan_y;
+            if self.slider(cv, p, "st_pany", Rect::new(r.x, r.y + 220.0, r.w, 32.0), "Vertical pan", &format!("{:+.0}%", py * 100.0), &mut py, -1.0, 1.0, inp) {
+                self.studio.crop.pan_y = py;
+            }
+            let mut dim = f32::from(self.studio.bg_dim);
+            if self.slider(cv, p, "st_dim2", Rect::new(r.x, r.y + 262.0, r.w, 32.0), "Darken scrim", &format!("{}%", dim.round() as u8), &mut dim, 0.0, 85.0, inp) {
+                self.studio.bg_dim = dim.round() as u8;
+            }
+            if self.studio.mode == ScreenMode::Video {
+                cv.text(Font::Semibold, 11.5, r.x, r.y + 312.0, p.muted, "VIDEO CLIP DURATION (30 FPS H.264)");
+                let dw = (r.w - 24.0) * 0.25;
+                for (i, &secs) in [3u8, 4, 6, 8].iter().enumerate() {
+                    let dr = Rect::new(r.x + (i as f32) * (dw + 8.0), r.y + 334.0, dw, 32.0);
+                    if draw_btn(cv, p, dr, &format!("{secs} sec"), self.studio.clip_secs == secs, false, inp) {
+                        self.studio.clip_secs = secs;
+                    }
+                }
+                cv.text_clip(Font::Regular, 12.5, Rect::new(r.x, r.y + 382.0, r.w, 24.0), p.muted, "HUD frames, custom text & PNG stickers bake directly onto your Watch D3 video.", false);
+            } else {
+                cv.text_clip(Font::Regular, 12.5, Rect::new(r.x, r.y + 316.0, r.w, 24.0), p.muted, "Drag on watch preview to frame · Switch to Video Screen for animated MP4/GIF.", false);
+            }
+        }
+        UiAction::None
+    }
+
+    fn draw_studio_clock_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) {
+        cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, "CLOCK STYLE (10 OFFICIAL WATCH D3 STYLES)");
+        let sw = (r.w - 32.0) / 5.0;
+        for style in 1u8..=10 {
+            let idx = usize::from(style - 1);
+            let col = (idx % 5) as f32;
+            let row = (idx / 5) as f32;
+            let br = Rect::new(r.x + col * (sw + 8.0), r.y + 22.0 + row * 38.0, sw, 30.0);
+            if draw_btn(cv, p, br, WatchFaceLayout::style_name(style), self.studio.layout.style == style, false, inp) {
+                self.studio.layout.style = style;
+                self.studio.layout = self.studio.layout.normalized();
+            }
+        }
+
+        cv.text(Font::Semibold, 11.5, r.x, r.y + 106.0, p.muted, "NATIVE WATCH FONT (1–8)");
+        let fw = (r.w - 42.0) / 8.0;
+        for f in 1u8..=8 {
+            let fr = Rect::new(r.x + f32::from(f - 1) * (fw + 6.0), r.y + 128.0, fw, 30.0);
+            if draw_btn(cv, p, fr, &format!("Font {f}"), self.studio.layout.font == f, false, inp) {
+                self.studio.layout.font = f;
+            }
+        }
+
+        let left_w = 236.0;
+        let right_x = r.x + left_w + 18.0;
+        let right_w = r.w - left_w - 18.0;
+        cv.text(Font::Semibold, 11.5, r.x, r.y + 174.0, p.muted, "CLOCK SIZE");
+        cv.text(Font::Semibold, 11.5, right_x, r.y + 174.0, p.muted, "CLOCK POSITION");
+
+        let valid_sizes = WatchFaceLayout::valid_sizes(self.studio.layout.style);
+        let sz_w = (left_w - 8.0 * (valid_sizes.len().saturating_sub(1) as f32)) / (valid_sizes.len().max(1) as f32);
+        for (i, &sz) in valid_sizes.iter().enumerate() {
+            let lbl = match sz { 1 => "Small", 2 => "Medium", _ => "Large" };
+            let sr = Rect::new(r.x + (i as f32) * (sz_w + 8.0), r.y + 196.0, sz_w, 32.0);
+            if draw_btn(cv, p, sr, lbl, self.studio.layout.size == sz, false, inp) {
+                self.studio.layout.size = sz;
+            }
+        }
+
+        let valid_pos = WatchFaceLayout::valid_positions(self.studio.layout.style);
+        let pos_w = (right_w - 8.0 * (valid_pos.len().saturating_sub(1) as f32)) / (valid_pos.len().max(1) as f32);
+        for (i, &pos) in valid_pos.iter().enumerate() {
+            let pr = Rect::new(right_x + (i as f32) * (pos_w + 8.0), r.y + 196.0, pos_w, 32.0);
+            if draw_btn(cv, p, pr, WatchFaceLayout::pos_name(pos), self.studio.layout.pos == pos, false, inp) {
+                self.studio.layout.pos = pos;
+            }
+        }
+
+        cv.text(Font::Semibold, 11.5, r.x, r.y + 244.0, p.muted, "CLOCK COLOR (#FFRRGGBB)");
+        let rgb = self.studio.clock_rgb();
+        if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 266.0, r.w, 30.0), rgb, inp) {
+            self.studio.set_clock_rgb(c);
+        }
+        let hex_str = format!("#{rgb:06X}");
+        self.input(cv, p, EditField::ClockHex, Rect::new(r.x, r.y + 306.0, 146.0, 34.0), &hex_str, "#FFFFFF", inp);
+        cv.surface(Rect::new(r.x + 154.0, r.y + 306.0, 42.0, 34.0), rgb, p.line);
+        if draw_btn(cv, p, Rect::new(r.x + 204.0, r.y + 306.0, 112.0, 34.0), "Reset White", false, false, inp) {
+            self.studio.set_clock_rgb(0xFF_FFFF);
+        }
+
+        cv.text(Font::Semibold, 11.5, r.x, r.y + 356.0, p.muted, "WRIST GESTURE");
+        let w_on = self.studio.layout.wrist_switch;
+        if draw_btn(cv, p, Rect::new(r.x, r.y + 378.0, 240.0, 34.0), if w_on { "Wrist-Raise Switch · On" } else { "Wrist-Raise Switch · Off" }, w_on, false, inp) {
+            self.studio.layout.wrist_switch = !w_on;
+        }
+        cv.text_clip(Font::Regular, 12.5, Rect::new(r.x + 254.0, r.y + 378.0, r.w - 254.0, 34.0), p.muted, "Apply Layout (<1s) syncs clock & widgets live.", false);
+    }
+
+    fn draw_studio_widgets_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) {
+        cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, "CORNER SLOT (OR CLICK DIRECTLY ON WATCH PREVIEW)");
+        let cw = (r.w - 24.0) * 0.25;
+        let corner_short = ["TL", "TR", "BL", "BR"];
+        let corner_full = ["TOP-LEFT (C1)", "TOP-RIGHT (C2)", "BOTTOM-LEFT (C3)", "BOTTOM-RIGHT (C4)"];
+        for (i, &tag) in corner_short.iter().enumerate() {
+            let cur = self.studio.layout.widgets.get(i).copied().unwrap_or(GalleryWidget::None);
+            let cr = Rect::new(r.x + (i as f32) * (cw + 8.0), r.y + 22.0, cw, 36.0);
+            if draw_btn(cv, p, cr, &format!("{tag} · {}", cur.short_label()), self.studio_corner == i, false, inp) {
+                self.studio_corner = i;
+            }
+        }
+
+        let cname = corner_full.get(self.studio_corner).copied().unwrap_or("CORNER");
+        cv.text(Font::Semibold, 11.5, r.x, r.y + 74.0, p.muted, &format!("HARDWARE COMPLICATION FOR {cname}"));
+        let active_w = self.studio.layout.widgets.get(self.studio_corner).copied().unwrap_or(GalleryWidget::None);
+        for (i, &wdg) in GalleryWidget::ALL.iter().enumerate() {
+            let col = (i % 4) as f32;
+            let row = (i / 4) as f32;
+            let wr = Rect::new(r.x + col * (cw + 8.0), r.y + 96.0 + row * 40.0, cw, 32.0);
+            if draw_btn(cv, p, wr, wdg.short_label(), active_w == wdg, false, inp)
+                && let Some(slot) = self.studio.layout.widgets.get_mut(self.studio_corner)
+            {
+                *slot = wdg;
+            }
+        }
+
+        cv.text(Font::Semibold, 11.5, r.x, r.y + 232.0, p.muted, "ONE-CLICK 4-CORNER PRESETS");
+        let presets: [(&str, [GalleryWidget; 4]); 4] = [
+            ("Health Quad", [GalleryWidget::HeartRate, GalleryWidget::Battery, GalleryWidget::Steps, GalleryWidget::Weather]),
+            ("Vitals Pro", [GalleryWidget::HeartRate, GalleryWidget::SpO2, GalleryWidget::BloodPressure, GalleryWidget::Stress]),
+            ("Clean Minimal", [GalleryWidget::Date, GalleryWidget::Battery, GalleryWidget::None, GalleryWidget::None]),
+            ("Clear All", [GalleryWidget::None; 4]),
+        ];
+        for (i, &(lbl, arr)) in presets.iter().enumerate() {
+            let pr = Rect::new(r.x + (i as f32) * (cw + 8.0), r.y + 254.0, cw, 34.0);
+            if draw_btn(cv, p, pr, lbl, self.studio.layout.widgets == arr, false, inp) {
+                self.studio.layout.widgets = arr;
+            }
+        }
+
+        // Clean 2×2 flat readout (hairline rules only — zero boxes-in-boxes)
+        cv.fill(Rect::new(r.x, r.y + 306.0, r.w, 1.0), p.line, 255);
+        cv.text(Font::Semibold, 11.5, r.x, r.y + 318.0, p.muted, "ACTIVE WATCH D3 CORNER MAP");
+        let half_w = (r.w - 16.0) * 0.5;
+        for (i, &tag) in corner_full.iter().enumerate() {
+            let col = (i % 2) as f32;
+            let row = (i / 2) as f32;
+            let rx = r.x + col * (half_w + 16.0);
+            let ry = r.y + 342.0 + row * 38.0;
+            let wdg = self.studio.layout.widgets.get(i).copied().unwrap_or(GalleryWidget::None);
+            let preview = if wdg == GalleryWidget::None { "Empty" } else { wdg.preview() };
+            cv.text(Font::Semibold, 11.5, rx, ry, if self.studio_corner == i { p.accent } else { p.muted }, tag);
+            cv.text_clip(Font::Semibold, 13.5, Rect::new(rx, ry + 15.0, half_w, 20.0), p.fg, &format!("{}  ·  {preview}", wdg.short_label()), false);
+        }
+        cv.text_clip(Font::Regular, 12.0, Rect::new(r.x, r.y + 426.0, r.w, 20.0), p.muted, "Real Watch D3 hardware widgets · Apply Layout (<1s) updates all 4 corners live.", false);
+    }
+
+    fn draw_studio_layers_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) -> UiAction {
+        // 1. Baked HUD Frame
+        cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, "HUD FRAME OVERLAY (BAKED AT 408×480)");
+        let fw = (r.w - 30.0) / 6.0;
+        let frame_short = ["None", "Hairline", "Brackets", "Reticle", "Scrim", "Split"];
+        for (i, &fk) in FrameKind::ALL.iter().enumerate() {
+            let lbl = frame_short.get(i).copied().unwrap_or(fk.label());
+            let fr = Rect::new(r.x + (i as f32) * (fw + 6.0), r.y + 20.0, fw, 30.0);
+            if draw_btn(cv, p, fr, lbl, self.studio.frame_kind == fk, false, inp) {
+                self.studio.frame_kind = fk;
+            }
+        }
+        if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 58.0, r.w, 24.0), self.studio.frame_color, inp) {
+            self.studio.frame_color = c;
+        }
+
+        cv.fill(Rect::new(r.x, r.y + 94.0, r.w, 1.0), p.line, 255);
+
+        // 2. Custom Cyrillic/Latin Text / Watermark Layer
+        cv.text(Font::Semibold, 11.5, r.x, r.y + 106.0, p.muted, "CUSTOM TEXT / WATERMARK (CYRILLIC & LATIN)");
+        let txt_val = self.studio.text.text.clone();
+        self.input(cv, p, EditField::StudioText, Rect::new(r.x, r.y + 128.0, 242.0, 34.0), &txt_val, "Type badge / title…", inp);
+        let brand = self.studio.text.brand_font;
+        if draw_btn(cv, p, Rect::new(r.x + 250.0, r.y + 128.0, 126.0, 34.0), if brand { "Font · Brand" } else { "Font · Clean" }, brand, false, inp) {
+            self.studio.text.brand_font = !brand;
+        }
+        let sh = self.studio.text.shadow;
+        if draw_btn(cv, p, Rect::new(r.x + 384.0, r.y + 128.0, 108.0, 34.0), if sh { "Shadow · On" } else { "Shadow · Off" }, sh, false, inp) {
+            self.studio.text.shadow = !sh;
+        }
+        if draw_btn(cv, p, Rect::new(r.x + 500.0, r.y + 128.0, 38.0, 34.0), "×", false, !self.studio.text.text.is_empty(), inp) {
+            self.studio.text.text.clear();
+        }
+        if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 170.0, r.w, 24.0), self.studio.text.color, inp) {
+            self.studio.text.color = c;
+        }
+        let sw3 = (r.w - 16.0) / 3.0;
+        let mut tsz = f32::from(self.studio.text.size);
+        if self.slider(cv, p, "st_tsz", Rect::new(r.x, r.y + 204.0, sw3, 30.0), "Size", &format!("{}px", tsz.round() as u16), &mut tsz, 14.0, 48.0, inp) {
+            self.studio.text.size = tsz.round() as u16;
+        }
+        let mut tx = f32::from(self.studio.text.x_pct);
+        if self.slider(cv, p, "st_tx", Rect::new(r.x + sw3 + 8.0, r.y + 204.0, sw3, 30.0), "Pos X", &format!("{:+}%", tx.round() as i8), &mut tx, -80.0, 80.0, inp) {
+            self.studio.text.x_pct = tx.round() as i8;
+        }
+        let mut ty = f32::from(self.studio.text.y_pct);
+        if self.slider(cv, p, "st_ty", Rect::new(r.x + (sw3 + 8.0) * 2.0, r.y + 204.0, sw3, 30.0), "Pos Y", &format!("{:+}%", ty.round() as i8), &mut ty, -80.0, 80.0, inp) {
+            self.studio.text.y_pct = ty.round() as i8;
+        }
+
+        cv.fill(Rect::new(r.x, r.y + 248.0, r.w, 1.0), p.line, 255);
+
+        // 3. Alpha PNG Sticker / Logo Layer
+        cv.text(Font::Semibold, 11.5, r.x, r.y + 260.0, p.muted, "ALPHA PNG STICKER / LOGO LAYER");
+        if draw_btn(cv, p, Rect::new(r.x, r.y + 282.0, 176.0, 34.0), "Choose PNG Sticker…", !self.studio.sticker.path.is_empty(), false, inp) {
+            return UiAction::PickStudioSticker;
+        }
+        if draw_btn(cv, p, Rect::new(r.x + 184.0, r.y + 282.0, 114.0, 34.0), "Clear Sticker", false, !self.studio.sticker.path.is_empty(), inp) {
+            self.studio.sticker.path.clear();
+            self.studio_preview.0 = 0;
+        }
+        let st_lbl = if self.studio.sticker.path.is_empty() {
+            "No PNG sticker selected".to_owned()
+        } else {
+            std::path::Path::new(&self.studio.sticker.path).file_name().map_or_else(|| self.studio.sticker.path.clone(), |s| s.to_string_lossy().into_owned())
+        };
+        cv.text_clip(Font::Regular, 12.5, Rect::new(r.x + 308.0, r.y + 282.0, r.w - 308.0, 34.0), p.muted, &st_lbl, false);
+
+        let mut sc = f32::from(self.studio.sticker.scale_pct);
+        if self.slider(cv, p, "st_sc", Rect::new(r.x, r.y + 326.0, sw3, 30.0), "Scale", &format!("{}%", sc.round() as u8), &mut sc, 15.0, 100.0, inp) {
+            self.studio.sticker.scale_pct = sc.round() as u8;
+        }
+        let mut sx = f32::from(self.studio.sticker.x_pct);
+        if self.slider(cv, p, "st_sx", Rect::new(r.x + sw3 + 8.0, r.y + 326.0, sw3, 30.0), "Pos X", &format!("{:+}%", sx.round() as i8), &mut sx, -80.0, 80.0, inp) {
+            self.studio.sticker.x_pct = sx.round() as i8;
+        }
+        let mut sy = f32::from(self.studio.sticker.y_pct);
+        if self.slider(cv, p, "st_sy", Rect::new(r.x + (sw3 + 8.0) * 2.0, r.y + 326.0, sw3, 30.0), "Pos Y", &format!("{:+}%", sy.round() as i8), &mut sy, -80.0, 80.0, inp) {
+            self.studio.sticker.y_pct = sy.round() as i8;
+        }
+
+        cv.text_clip(Font::Regular, 12.0, Rect::new(r.x, r.y + 374.0, r.w, 22.0), p.muted, "HUD frames, text & PNG stickers bake onto both Photo (.bin) & Video (.mp4) screens.", false);
+        UiAction::None
+    }
+
+    fn wear_preview(&self,cv:&mut Canvas,p:Paint,r:Rect) {
+        use crate::wear_layout::Style;
+        cv.surface(r,p.panel,p.line);
+        cv.text(Font::Semibold,12.0,r.x+20.0,r.y+15.0,p.muted,"LOCAL LAYOUT PREVIEW");
+        let body=Rect::new(r.x+(r.w-246.)*0.5,r.y+65.,246.,289.);
+        cv.surface(body,p.bg,p.edge);
+        let vibrant=self.wear.style==Style::Vibrant;
+        let small=if vibrant {p.accent}else{p.muted};
+        if vibrant{ cv.text(Font::Semibold,12.,body.x+12.,body.y+14.,small,"STEPS"); }
+        cv.text_clip(Font::Semibold,46.,Rect::new(body.x+8.,body.y+40.,body.w-16.,66.),p.fg,"10:08",true);
+        let metric=Rect::new(body.x+10.,body.y+146.,136.,130.);
+        cv.surface(metric,p.raised,small);cv.text_clip(Font::Semibold,15.,metric,p.fg,self.wear.large_name(),true);
+        for (i,s) in ["Steps","Workout"].iter().enumerate(){
+            let b=Rect::new(body.x+153.,body.y+146.+i as f32*68.,82.,62.);
+            cv.surface(b,p.raised,p.line);cv.text_clip(Font::Regular,13.,b,p.fg,s,true);
+        }
+        cv.text_clip(Font::Semibold,15.,Rect::new(r.x+12.,body.y+302.,r.w-24.,32.),p.fg,self.wear.style.label(),true);
+        cv.text_clip(Font::Regular,12.,Rect::new(r.x+12.,body.y+339.,r.w-24.,24.),p.muted,"Schematic layout, not a watch screenshot.",true);
+    }
+    fn wear_controls(&mut self,cv:&mut Canvas,p:Paint,r:Rect,inp:InputState) {
+        use crate::wear_layout::Style;
+        cv.text(Font::Semibold,21.,r.x,r.y+3.,p.fg,"Native templates");
+        cv.text(Font::Regular,13.,r.x,r.y+35.,p.muted,"Configure a documented Huawei Wear Engine layout.");
+        for (i,style) in [Style::Classic,Style::Vibrant].into_iter().enumerate(){
+            let b=Rect::new(r.x+i as f32*(r.w/2.+2.),r.y+78.,(r.w-8.)/2.,36.);
+            if draw_btn(cv,p,b,style.label(),self.wear.style==style,false,inp){self.wear.style=style;}
+        }
+        cv.text(Font::Semibold,12.,r.x,r.y+142.,p.muted,"LARGE WIDGET / LOWER LEFT");
+        if draw_btn(cv,p,Rect::new(r.x,r.y+165.,r.w,36.),&format!("{}  /  change widget",self.wear.large_name()),false,false,inp) {self.wear.cycle_large();}
+        cv.text_clip(Font::Regular,13.,Rect::new(r.x,r.y+220.,r.w,26.),p.fg,"The export is a configuration for a compatible HarmonyOS app.",false);
+        cv.text_clip(Font::Regular,13.,Rect::new(r.x,r.y+248.,r.w,26.),p.muted,"Windows cannot install this JSON. No existing watch face is changed.",false);
+        if draw_btn(cv,p,Rect::new(r.x,r.y+306.,175.,36.),"Export config (.json)",true,false,inp){
+            match crate::config::data_dir().and_then(|p|self.wear.export(&p.join("WearLayouts"))){
+                Ok(path)=>self.set_ok(format!("Exported {}",path.file_name().unwrap_or_default().to_string_lossy())),
+                Err(e)=>self.set_err(format!("Export failed: {e}")),
+            }
+        }
+        if draw_btn(cv,p,Rect::new(r.x+185.,r.y+306.,140.,36.),"Open exports",false,false,inp){
+            if let Err(e)=crate::config::data_dir().and_then(|p|{let d=p.join("WearLayouts");std::fs::create_dir_all(&d).map_err(|e|e.to_string())?;
+                std::process::Command::new("explorer.exe").arg(d).spawn().map(|_|()).map_err(|e|e.to_string())}){self.set_err(e)}
+        }
+        cv.text_clip(Font::Regular,12.,Rect::new(r.x,r.y+355.,r.w,26.),p.muted,"%LOCALAPPDATA% / NyadesPulse / WearLayouts",false);
+    }
+
+    fn page_studio(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        let cw = snap.watch.link.connected();
+        let lw = 356.0;
+
+        // Left Card: Interactive 408×480 Watch D3 Stage & Quick Sync
+        let stage = Rect::new(w.x, w.y, lw, w.h);
+        let stage_act = if self.studio_tab == StudioTab::Wear { self.wear_preview(cv,p,stage); UiAction::None } else { self.draw_studio_stage(cv,p,stage,cw,inp) };
+        if !matches!(stage_act, UiAction::None) {
+            return stage_act;
+        }
+
+        // Right Card: 4-Tab Layer Inspector (Background / Clock / Widgets / Layers)
+        let c2 = Rect::new(w.x + lw + 14.0, w.y, w.w - lw - 14.0, w.h);
+        cv.surface(c2, p.panel, p.line);
+
+        let tabs = [
+            (StudioTab::Bg, "Background"),
+            (StudioTab::Clock, "Clock"),
+            (StudioTab::Widgets, "Widgets (4)"),
+            (StudioTab::Layers, "Layers"),
+            (StudioTab::Wear, "Wear Engine"),
+        ];
+        let tw = (c2.w - 40.0 - 32.0) / 5.0;
+        for (i, &(tab, lbl)) in tabs.iter().enumerate() {
+            let tr = Rect::new(c2.x + 20.0 + (i as f32) * (tw + 8.0), c2.y + 12.0, tw, 30.0);
+            if draw_btn(cv, p, tr, lbl, self.studio_tab == tab, false, inp) {
+                self.studio_tab = tab;
+            }
+        }
+        cv.fill(Rect::new(c2.x + 18.0, c2.y + 50.0, c2.w - 36.0, 1.0), p.line, 255);
+
+        let body = Rect::new(c2.x + 20.0, c2.y + 62.0, c2.w - 40.0, c2.h - 74.0);
+        match self.studio_tab {
+            StudioTab::Bg => self.draw_studio_bg_tab(cv, p, body, inp),
+            StudioTab::Clock => {
+                self.draw_studio_clock_tab(cv, p, body, inp);
+                UiAction::None
+            }
+            StudioTab::Widgets => {
+                self.draw_studio_widgets_tab(cv, p, body, inp);
+                UiAction::None
+            }
+            StudioTab::Layers => self.draw_studio_layers_tab(cv, p, body, inp),
+            StudioTab::Wear => { self.wear_controls(cv,p,body,inp); UiAction::None },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Page 5: Watch Faces — On-Watch Photo/Video Slots + Installed .hwt Faces
+    // -----------------------------------------------------------------------
+
+    fn page_faces(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        let cw = snap.watch.link.connected();
+        let lw = 438.0;
+
+        // Left Card: On-Watch Photo & Video Slot Manager (Reorder ↑/↓, Delete ×, Built-in Toggle)
+        let c1 = Rect::new(w.x, w.y, lw, w.h);
+        cv.surface(c1, p.panel, p.line);
+
+        let p_cnt = cw.map_or(0, |c| c.gallery_photos.len());
+        let p_max = cw.map_or(20, |c| c.gallery_max.max(1));
+        let v_cnt = cw.map_or(0, |c| c.gallery_videos.iter().filter(|v| v.is_custom()).count());
+        let v_max = cw.map_or(11, |c| c.video_max.max(1));
+        let tw = (c1.w - 44.0) * 0.5;
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 12.0, tw, 30.0), &format!("Photo Slots ({p_cnt}/{p_max})"), self.face_tab == FaceTab::Photo, false, inp) {
+            self.face_tab = FaceTab::Photo;
+            self.gallery_scroll = 0;
+        }
+        if draw_btn(cv, p, Rect::new(c1.x + 26.0 + tw, c1.y + 12.0, tw, 30.0), &format!("Video Slots ({v_cnt}/{v_max})"), self.face_tab == FaceTab::Video, false, inp) {
+            self.face_tab = FaceTab::Video;
+            self.gallery_scroll = 0;
+        }
+        cv.fill(Rect::new(c1.x + 16.0, c1.y + 50.0, c1.w - 32.0, 1.0), p.line, 255);
+
+        // Quick action bar: jump to Screen Studio + Built-in video toggle / Refresh
+        let ay = c1.y + 60.0;
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, ay, 198.0, 34.0), "Open Screen Studio →", true, false, inp) {
+            self.studio.mode = if self.face_tab == FaceTab::Video { ScreenMode::Video } else { ScreenMode::Photo };
+            self.page = Page::Studio;
+        }
+        match self.face_tab {
+            FaceTab::Photo => {
+                if draw_btn(cv, p, Rect::new(c1.x + 224.0, ay, c1.w - 242.0, 34.0), "Refresh Slots", false, false, inp) {
+                    return UiAction::Watch(WatchCmd::RefreshFaces);
+                }
+            }
+            FaceTab::Video => {
+                let shown = cw.is_some_and(|c| c.presets_visible);
+                let lbl = if shown { "Built-in Videos · Shown" } else { "Built-in Videos · Hidden" };
+                if draw_btn(cv, p, Rect::new(c1.x + 224.0, ay, c1.w - 242.0, 34.0), lbl, shown, false, inp) {
+                    return UiAction::Watch(WatchCmd::TogglePresetVideos(!shown));
+                }
+            }
+        }
+        cv.fill(Rect::new(c1.x + 16.0, c1.y + 104.0, c1.w - 32.0, 1.0), p.line, 255);
+
+        let slot_act = self.draw_gallery_slots(cv, p, Rect::new(c1.x + 18.0, c1.y + 114.0, c1.w - 36.0, (c1.h - 156.0).max(80.0)), cw, inp);
+        if !matches!(slot_act, UiAction::None) {
+            return slot_act;
+        }
+        cv.text_clip(Font::Regular, 12.0, Rect::new(c1.x + 18.0, c1.y + c1.h - 32.0, c1.w - 36.0, 20.0), p.muted, "Tap watch to cycle slots · Design new screens in Screen Studio.", false);
+
+        // Right Card: Installed Watch Faces + .hwt Preview & Installer
+        self.draw_installed_faces(cv, p, Rect::new(w.x + lw + 14.0, w.y, w.w - lw - 14.0, w.h), cw, inp)
+    }
+
+    fn draw_gallery_slots(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        r: Rect,
+        cw: Option<&crate::watch::ConnectedWatch>,
+        inp: InputState,
+    ) -> UiAction {
+        match self.face_tab {
+            FaceTab::Photo => {
+                let photos = cw.map_or(&[][..], |c| c.gallery_photos.as_slice());
+                let p_max = cw.map_or(20, |c| c.gallery_max.max(1));
+                cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, &format!("ON-WATCH PHOTOS ({}/{p_max} · reorder or remove)", photos.len()));
+                let lr = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(38.0));
+                if lr.contains(inp.mx, inp.my) && inp.wheel.abs() > 0.1 {
+                    let max_s = ((photos.len() as i32) * 38 - lr.h as i32).max(0);
+                    self.gallery_scroll = (self.gallery_scroll - (inp.wheel * 38.0) as i32).clamp(0, max_s);
+                }
+                let st = (self.gallery_scroll / 38) as usize;
+                let vis = (lr.h / 38.0).max(1.0) as usize;
+                if photos.is_empty() {
+                    cv.text(Font::Regular, 13.5, lr.x, lr.y + 8.0, p.muted, "No photos synced yet · Open Screen Studio to push one.");
+                }
+                let can_del = photos.len() > 1;
+                for (vi, ph) in photos.iter().enumerate().skip(st).take(vis) {
+                    let row = Rect::new(lr.x, lr.y + ((vi - st) as f32) * 38.0, lr.w, 34.0);
+                    if vi > st {
+                        cv.fill(Rect::new(row.x, row.y - 2.0, row.w, 1.0), p.line, 150);
+                    }
+                    cv.text_clip(Font::Regular, 13.0, Rect::new(row.x, row.y, row.w - 108.0, row.h), p.fg, &format!("#{} · {}", vi + 1, ph.name), false);
+                    if vi > 0 && draw_btn(cv, p, Rect::new(row.x + row.w - 98.0, row.y + 3.0, 28.0, 28.0), "↑", false, false, inp) {
+                        return UiAction::Watch(WatchCmd::ReorderGalleryPhoto { name: ph.name.clone(), up: true });
+                    }
+                    if vi + 1 < photos.len() && draw_btn(cv, p, Rect::new(row.x + row.w - 66.0, row.y + 3.0, 28.0, 28.0), "↓", false, false, inp) {
+                        return UiAction::Watch(WatchCmd::ReorderGalleryPhoto { name: ph.name.clone(), up: false });
+                    }
+                    if can_del && draw_btn(cv, p, Rect::new(row.x + row.w - 30.0, row.y + 3.0, 28.0, 28.0), "×", false, true, inp) {
+                        return UiAction::Watch(WatchCmd::DeleteGalleryPhoto(ph.name.clone()));
+                    }
+                }
+            }
+            FaceTab::Video => {
+                let videos = cw.map_or(&[][..], |c| c.gallery_videos.as_slice());
+                let presets = videos.iter().filter(|v| !v.is_custom()).count();
+                let custom: Vec<_> = videos.iter().filter(|v| v.is_custom()).collect();
+                cv.text(Font::Semibold, 11.5, r.x, r.y, p.muted, &format!("CUSTOM VIDEOS ({} custom · {presets} built-in)", custom.len()));
+                let lr = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(38.0));
+                if lr.contains(inp.mx, inp.my) && inp.wheel.abs() > 0.1 {
+                    let max_s = ((custom.len() as i32) * 38 - lr.h as i32).max(0);
+                    self.gallery_scroll = (self.gallery_scroll - (inp.wheel * 38.0) as i32).clamp(0, max_s);
+                }
+                let st = (self.gallery_scroll / 38) as usize;
+                let vis = (lr.h / 38.0).max(1.0) as usize;
+                if custom.is_empty() {
+                    cv.text(Font::Regular, 13.5, lr.x, lr.y + 8.0, p.muted, "No custom videos yet · Open Screen Studio to push MP4/GIF.");
+                }
+                for (vi, v) in custom.iter().enumerate().skip(st).take(vis) {
+                    let row = Rect::new(lr.x, lr.y + ((vi - st) as f32) * 38.0, lr.w, 34.0);
+                    if vi > st {
+                        cv.fill(Rect::new(row.x, row.y - 2.0, row.w, 1.0), p.line, 150);
+                    }
+                    cv.text_clip(Font::Regular, 13.0, Rect::new(row.x, row.y, row.w - 108.0, row.h), p.fg, &format!("#{} · {}", vi + 1, v.mp4), false);
+                    if vi > 0 && draw_btn(cv, p, Rect::new(row.x + row.w - 98.0, row.y + 3.0, 28.0, 28.0), "↑", false, false, inp) {
+                        return UiAction::Watch(WatchCmd::ReorderGalleryVideo { mp4: v.mp4.clone(), up: true });
+                    }
+                    if vi + 1 < custom.len() && draw_btn(cv, p, Rect::new(row.x + row.w - 66.0, row.y + 3.0, 28.0, 28.0), "↓", false, false, inp) {
+                        return UiAction::Watch(WatchCmd::ReorderGalleryVideo { mp4: v.mp4.clone(), up: false });
+                    }
+                    if draw_btn(cv, p, Rect::new(row.x + row.w - 30.0, row.y + 3.0, 28.0, 28.0), "×", false, true, inp) {
+                        return UiAction::Watch(WatchCmd::DeleteGalleryVideo(v.mp4.clone()));
+                    }
+                }
+            }
+        }
+        UiAction::None
+    }
+
+    fn draw_installed_faces(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        c2: Rect,
+        cw: Option<&crate::watch::ConnectedWatch>,
+        inp: InputState,
+    ) -> UiAction {
+        cv.surface(c2, p.panel, p.line);
+        let faces = cw.map_or(&[][..], |c| c.faces.as_slice());
+        cv.text(Font::Semibold, 12.0, c2.x + 18.0, c2.y + 15.0, p.muted, &format!("INSTALLED WATCH FACES ({})", faces.len()));
+        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 104.0, c2.y + 8.0, 86.0, 28.0), "Refresh", false, false, inp) {
+            return UiAction::Watch(WatchCmd::RefreshFaces);
+        }
+        cv.fill(Rect::new(c2.x + 16.0, c2.y + 44.0, c2.w - 32.0, 1.0), p.line, 255);
+
+        self.ensure_hwt_preview();
+        let has_hwt = !self.hwt_path.is_empty();
+        let hwt_h = if has_hwt { 98.0 } else { 0.0 };
+        let list_r = Rect::new(c2.x + 18.0, c2.y + 52.0, c2.w - 36.0, (c2.h - 116.0 - hwt_h).max(110.0));
+        if list_r.contains(inp.mx, inp.my) && inp.wheel.abs() > 0.1 {
+            let max_s = ((faces.len() as i32) * 38 - list_r.h as i32).max(0);
+            self.face_scroll = (self.face_scroll - (inp.wheel * 38.0) as i32).clamp(0, max_s);
+        }
+        let start = (self.face_scroll / 38) as usize;
+        let vis_rows = (list_r.h / 38.0).max(1.0) as usize;
+        if faces.is_empty() {
+            cv.text(Font::Regular, 13.5, list_r.x, list_r.y + 8.0, p.muted, "No watch faces loaded yet · Click Refresh.");
+        }
+        for (vi, f) in faces.iter().enumerate().skip(start).take(vis_rows) {
+            let row = Rect::new(list_r.x, list_r.y + ((vi - start) as f32) * 38.0, list_r.w, 34.0);
+            let sel = vi == self.selected_face;
+            if sel {
+                cv.surface(row, theme::blend(p.panel, p.accent, 0.14), p.accent);
+            } else if vi > start {
+                cv.fill(Rect::new(row.x, row.y - 2.0, row.w, 1.0), p.line, 150);
+            }
+            if inp.clicked && row.contains(inp.mx, inp.my) {
+                self.selected_face = vi;
+            }
+            cv.text_clip(Font::Semibold, 13.5, Rect::new(row.x + 10.0, row.y, row.w - 104.0, row.h), p.fg, f.display_name(), false);
+            cv.text_clip(Font::Semibold, 11.5, Rect::new(row.x + row.w - 86.0, row.y, 78.0, row.h), if f.is_current() { p.ok } else { p.muted }, f.badge(), true);
+        }
+
+        // Inline .hwt Watch Face Preview Strip (cover thumbnail + title + resolution)
+        if has_hwt {
+            let hy = c2.y + c2.h - 52.0 - hwt_h;
+            cv.fill(Rect::new(c2.x + 16.0, hy, c2.w - 32.0, 1.0), p.line, 255);
+            let thumb = Rect::new(c2.x + 18.0, hy + 10.0, 68.0, 80.0);
+            let (title, screen) = if let Some(hp) = &self.hwt_preview.1 {
+                cv.blit_bgra(thumb, 68, 80, &hp.bgra);
+                (hp.title.clone(), hp.screen.clone())
+            } else {
+                cv.fill(thumb, p.raised, 255);
+                let stem = std::path::Path::new(&self.hwt_path).file_name().map_or_else(|| self.hwt_path.clone(), |s| s.to_string_lossy().into_owned());
+                (stem, String::new())
+            };
+            cv.border(thumb, p.edge);
+            let tx = thumb.x + thumb.w + 14.0;
+            let tw = c2.x + c2.w - tx - 52.0;
+            cv.text(Font::Semibold, 11.0, tx, hy + 12.0, p.muted, "SELECTED .HWT PACKAGE");
+            cv.text_clip(Font::Semibold, 14.0, Rect::new(tx, hy + 30.0, tw, 22.0), p.fg, &title, false);
+            let meta = if screen.is_empty() {
+                "Click Replace Slot to install over a store face".into()
+            } else {
+                format!("Screen: {screen} · ready for Replace Slot")
+            };
+            cv.text_clip(Font::Regular, 12.0, Rect::new(tx, hy + 56.0, tw, 20.0), p.muted, &meta, false);
+            if draw_btn(cv, p, Rect::new(c2.x + c2.w - 48.0, hy + 12.0, 30.0, 28.0), "×", false, true, inp) {
+                self.hwt_path.clear();
+            }
+        }
+
+        let fy = c2.y + c2.h - 52.0;
+        let fw = (c2.w - 36.0 - 30.0) * 0.25;
+        if draw_btn(cv, p, Rect::new(c2.x + 18.0, fy, fw, 36.0), "Activate", true, false, inp)
+            && let Some(f) = faces.get(self.selected_face)
+        {
+            return UiAction::Watch(WatchCmd::ActivateFace { name: f.name.clone(), version: f.version.clone() });
+        }
+        let dk = faces.get(self.selected_face).map_or_else(String::new, |f| format!("del_face:{}", f.name));
+        if draw_btn(cv, p, Rect::new(c2.x + 18.0 + fw + 10.0, fy, fw, 36.0), if self.armed(&dk, inp.now) { "Confirm?" } else { "Delete" }, false, true, inp)
+            && let Some(f) = faces.get(self.selected_face)
+            && self.arm(&dk, "Click Delete again within 4s to remove watch face.", inp.now)
+        {
+            return UiAction::Watch(WatchCmd::DeleteFace { name: f.name.clone(), version: f.version.clone() });
+        }
+        if draw_btn(cv, p, Rect::new(c2.x + 18.0 + (fw + 10.0) * 2.0, fy, fw, 36.0), "Pick .hwt…", false, false, inp) {
+            return UiAction::PickHwt;
+        }
+        if draw_btn(cv, p, Rect::new(c2.x + 18.0 + (fw + 10.0) * 3.0, fy, fw, 36.0), "Replace Slot", has_hwt, false, inp) {
+            if self.hwt_path.is_empty() {
+                self.set_err("Pick a .hwt file first.");
+            } else {
+                return UiAction::Watch(WatchCmd::InstallHwt { path: self.hwt_path.clone(), replace: true });
+            }
+        }
+        UiAction::None
+    }
+
+    // -----------------------------------------------------------------------
+    // Page 5: Watch Music, Apps & Security (side-by-side + bottom security)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn audio_request(&mut self, dir: crate::audio::Direction, now: Instant) {
+        if self.audio.busy() {return}
+        let route=self.audio.routes.get(dir);
+        let Some(on)=route.intent() else { return };
+        let key=format!("audio:{dir:?}:{route:?}");
+        if self.arm(&key, if on {"Confirm to let Windows apps use this endpoint."} else {"Confirm to stop this watch endpoint, including active calls using it."}, now){
+            self.audio.run(Some(dir));
+        }
+    }
+
+    fn draw_audio(&mut self,cv:&mut Canvas,p:Paint,r:Rect,inp:InputState,connected:bool){
+        use crate::audio::Direction;
+        cv.surface(r,p.panel,p.line);
+        cv.text(Font::Semibold,12.0,r.x+18.0,r.y+12.0,p.muted,"WATCH AUDIO  /  THIS PC");
+        let bw=(r.w-162.0)*0.5;
+        for (i,(direction,title,shortcut)) in [(Direction::Speaker,"Sound to watch","1"),(Direction::Mic,"Watch microphone","2")].into_iter().enumerate(){
+            let slot=Rect::new(r.x+18.0+i as f32*(bw+8.0),r.y+33.0,bw,34.0);
+            let route=self.audio.routes.get(direction);
+            let label=if self.armed(&format!("audio:{direction:?}:{route:?}"),inp.now) {
+                format!("Confirm {}: {title}", if route.intent()==Some(true){"enable"}else{"disable"})
+            }else{format!("{shortcut}   {title}: {}",route.label())};
+            if !self.audio.busy() && connected && route.intent().is_some() {
+                if draw_btn(cv,p,slot,&label,false,false,inp){self.audio_request(direction,inp.now);}
+            }else{
+                cv.border(slot,p.line);cv.text_clip(Font::Regular,13.5,slot,p.muted,&label,true);
+            }
+        }
+        let refresh=Rect::new(r.x+r.w-110.0,r.y+33.0,92.0,34.0);
+        if connected && !self.audio.busy() {
+            if draw_btn(cv,p,refresh,"Refresh (R)",false,false,inp){self.audio.run(None);}
+        }else{cv.text_clip(Font::Regular,12.0,refresh,p.muted,if self.audio.busy(){"Checking..."}else{"Offline"},true);}
+        let hint=if !connected{"Connect the watch to manage its Windows audio devices."}else if self.audio.note.is_empty(){"Disabling a direction stops apps using it. Other headphones and watch health data are separate."}else{&self.audio.note};
+        cv.text_clip(Font::Regular,12.0,Rect::new(r.x+13.0,r.y+68.0,r.w-26.0,23.0),p.muted,hint,false);
+    }
+
+    fn page_media(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        let cw = snap.watch.link.connected();
+        let col_w = (w.w - 14.0) * 0.5;
+        self.audio.sync(cw.map(|v|v.mac_str.as_str()));
+        let top_h = w.h - 252.0;
+
+        // Top Left: Watch Music Storage
+        let c1 = Rect::new(w.x, w.y, col_w, top_h);
+        cv.surface(c1, p.panel, p.line);
+        let mhdr = cw.map_or("WATCH MUSIC".into(), |c| format!("WATCH MUSIC ({} · {} MB free)", c.songs.len(), c.music_free_mb));
+        cv.text(Font::Semibold, 12.0, c1.x + 18.0, c1.y + 15.0, p.muted, &mhdr);
+        let running = cw.and_then(|c| match &c.transfer {
+            TransferState::Running { label, pct } => Some((label.as_str(), *pct)),
+            TransferState::Idle => None,
+        });
+        if draw_btn(cv, p, Rect::new(c1.x + c1.w - 224.0, c1.y + 8.0, 76.0, 28.0), "Refresh", false, false, inp) {
+            return UiAction::Watch(WatchCmd::RefreshMusic);
+        }
+        if running.is_some() {
+            if draw_btn(cv, p, Rect::new(c1.x + c1.w - 140.0, c1.y + 8.0, 122.0, 28.0), "Cancel", false, true, inp) {
+                return UiAction::Watch(WatchCmd::CancelTransfer);
+            }
+        } else if draw_btn(cv, p, Rect::new(c1.x + c1.w - 140.0, c1.y + 8.0, 122.0, 28.0), "+ Upload Audio", true, false, inp) {
+            return UiAction::PickMusic;
+        }
+        cv.fill(Rect::new(c1.x + 16.0, c1.y + 44.0, c1.w - 32.0, 1.0), p.line, 255);
+        let mut list_top = c1.y + 52.0;
+        if let Some((xlbl, xpct)) = running {
+            let pr = Rect::new(c1.x + 18.0, c1.y + 52.0, c1.w - 36.0, 26.0);
+            cv.surface(pr, p.raised, p.line);
+            cv.fill(Rect::new(pr.x, pr.y, pr.w * f32::from(xpct) / 100.0, pr.h), p.accent, 140);
+            cv.text_clip(Font::Semibold, 12.5, pr, p.fg, &format!("{xlbl} {xpct}%"), true);
+            list_top = c1.y + 86.0;
+        }
+        let songs = cw.map_or(&[][..], |c| c.songs.as_slice());
+        let ml = Rect::new(c1.x + 18.0, list_top, c1.w - 36.0, (c1.y + c1.h - 10.0 - list_top).max(40.0));
+        if ml.contains(inp.mx, inp.my) && inp.wheel.abs() > 0.1 {
+            let max_s = ((songs.len() as i32) * 38 - ml.h as i32).max(0);
+            self.music_scroll = (self.music_scroll - (inp.wheel * 38.0) as i32).clamp(0, max_s);
+        }
+        let ms = (self.music_scroll / 38) as usize;
+        if songs.is_empty() {
+            cv.text(Font::Regular, 13.5, ml.x, ml.y + 8.0, p.muted, "No tracks on Watch D3 yet · Click + Upload Audio.");
+        }
+        for (vi, s) in songs.iter().enumerate().skip(ms).take((ml.h / 38.0).max(1.0) as usize) {
+            let row = Rect::new(ml.x, ml.y + ((vi - ms) as f32) * 38.0, ml.w, 34.0);
+            if vi > ms {
+                cv.fill(Rect::new(row.x, row.y - 2.0, row.w, 1.0), p.line, 150);
+            }
+            let txt = if s.artist.is_empty() { s.title.clone() } else { format!("{} — {}", s.artist, s.title) };
+            cv.text_clip(Font::Regular, 13.5, Rect::new(row.x + 4.0, row.y, row.w - 46.0, row.h), p.fg, &txt, false);
+            let dk = format!("del_song:{}", s.id);
+            if draw_btn(cv, p, Rect::new(row.x + row.w - 34.0, row.y + 2.0, 32.0, 28.0), if self.armed(&dk, inp.now) { "!" } else { "×" }, false, true, inp)
+                && self.arm(&dk, "Click × again within 4s to delete track.", inp.now)
+            {
+                return UiAction::Watch(WatchCmd::DeleteMusic(s.id));
+            }
+        }
+
+        // Top Right: Watch Apps
+        let c2 = Rect::new(w.x + col_w + 14.0, w.y, col_w, top_h);
+        cv.surface(c2, p.panel, p.line);
+        let ahdr = cw.map_or("WATCH APPS".into(), |c| {
+            if c.app_os_info.is_empty() { "WATCH APPS".into() } else { format!("WATCH APPS · {}", c.app_os_info) }
+        });
+        cv.text_clip(Font::Semibold, 12.0, Rect::new(c2.x + 18.0, c2.y + 10.0, c2.w - 236.0, 24.0), p.muted, &ahdr, false);
+        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 210.0, c2.y + 8.0, 76.0, 28.0), "Refresh", false, false, inp) {
+            return UiAction::Watch(WatchCmd::RefreshApps);
+        }
+        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 126.0, c2.y + 8.0, 108.0, 28.0), "+ Install .hap", false, false, inp) {
+            return UiAction::PickApp;
+        }
+        cv.fill(Rect::new(c2.x + 16.0, c2.y + 44.0, c2.w - 32.0, 1.0), p.line, 255);
+        let apps = cw.map_or(&[][..], |c| c.apps.as_slice());
+        let al = Rect::new(c2.x + 18.0, c2.y + 52.0, c2.w - 36.0, c2.h - 62.0);
+        if al.contains(inp.mx, inp.my) && inp.wheel.abs() > 0.1 {
+            let max_s = ((apps.len() as i32) * 38 - al.h as i32).max(0);
+            self.app_scroll = (self.app_scroll - (inp.wheel * 38.0) as i32).clamp(0, max_s);
+        }
+        let ast = (self.app_scroll / 38) as usize;
+        if apps.is_empty() {
+            cv.text(Font::Regular, 13.5, al.x, al.y + 8.0, p.muted, "No watch apps loaded yet · Click Refresh.");
+        }
+        for (vi, a) in apps.iter().enumerate().skip(ast).take((al.h / 38.0).max(1.0) as usize) {
+            let row = Rect::new(al.x, al.y + ((vi - ast) as f32) * 38.0, al.w, 34.0);
+            if vi > ast {
+                cv.fill(Rect::new(row.x, row.y - 2.0, row.w, 1.0), p.line, 150);
+            }
+            let lbl = if a.name.is_empty() { format!("{} ({})", a.package, a.version) } else { format!("{} · {}", a.name, a.version) };
+            cv.text_clip(Font::Regular, 13.5, Rect::new(row.x + 4.0, row.y, row.w - 46.0, row.h), p.fg, &lbl, false);
+            let dk = format!("del_app:{}", a.package);
+            if draw_btn(cv, p, Rect::new(row.x + row.w - 34.0, row.y + 2.0, 32.0, 28.0), if self.armed(&dk, inp.now) { "!" } else { "×" }, false, true, inp)
+                && self.arm(&dk, "Click × again within 4s to uninstall app.", inp.now)
+            {
+                return UiAction::Watch(WatchCmd::DeleteApp(a.package.clone()));
+            }
+        }
+
+        self.draw_audio(cv,p,Rect::new(w.x,w.y+top_h+14.0,w.w,94.0),inp,cw.is_some());
+        // Bottom Full-Width Strip: Security & Account ID
+        let c3 = Rect::new(w.x, w.y + top_h + 122.0, w.w, 130.0);
+        cv.surface(c3, p.panel, p.line);
+        let shdr = if snap.watch.account_linked { format!("SECURITY · Account {}", snap.watch.account_hint) } else { "SECURITY · No Huawei Account ID".into() };
+        cv.text(Font::Semibold, 12.0, c3.x + 18.0, c3.y + 14.0, p.muted, &shdr);
+        let ad = self.account_draft.clone();
+        self.input(cv, p, EditField::AccountId, Rect::new(c3.x + 18.0, c3.y + 42.0, c3.w - 314.0, 36.0), &ad, "Huawei numeric Account ID (local only)", inp);
+        if draw_btn(cv, p, Rect::new(c3.x + c3.w - 286.0, c3.y + 42.0, 100.0, 36.0), "Save ID", false, false, inp) {
+            self.commit_edit();
+            let id = std::mem::take(&mut self.account_draft);
+            return UiAction::Watch(WatchCmd::SaveAccountId(id));
+        }
+        let fk = "forget_tok";
+        if draw_btn(cv, p, Rect::new(c3.x + c3.w - 176.0, c3.y + 42.0, 158.0, 36.0), if self.armed(fk, inp.now) { "Confirm Forget?" } else { "Forget Pairing" }, false, true, inp)
+            && self.arm(fk, "Click Forget Pairing again within 4s to clear token.", inp.now)
+        {
+            return UiAction::Watch(WatchCmd::ForgetSession);
+        }
+        cv.text_clip(Font::Regular, 12.0, Rect::new(c3.x + 18.0, c3.y + 92.0, c3.w - 36.0, 22.0), p.muted, "Saved locally in %LOCALAPPDATA%\\NyadesPulse · Account-reset prompts (1A/06) blocked.", false);
+
+        UiAction::None
+    }
+
+    // -----------------------------------------------------------------------
+    // Theme & Custom 4-Color Picker Popover
+    // -----------------------------------------------------------------------
+
+    fn draw_overlay(&mut self, cv: &mut Canvas, p: Paint, anchor: Rect, inp: InputState) {
+        let menu_r = match self.overlay {
+            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 186.0, anchor.y + anchor.h + 6.0, 186.0, 278.0),
+            Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
+            Overlay::None => return,
+        };
+        if inp.clicked && !menu_r.contains(inp.mx, inp.my) && !anchor.contains(inp.mx, inp.my) {
+            self.commit_edit();
+            self.overlay = Overlay::None;
+            return;
+        }
+        cv.surface(menu_r, p.panel, p.accent);
+
+        match self.overlay {
+            Overlay::ThemeMenu => {
+                for (i, &name) in NAMES.iter().enumerate() {
+                    let row = Rect::new(menu_r.x + 8.0, menu_r.y + 8.0 + (i as f32) * 28.0, menu_r.w - 16.0, 26.0);
+                    if usize::from(self.settings.theme.index) == i {
+                        cv.fill(row, p.accent, 42);
+                    }
+                    let pal = PRESETS.get(i).copied().unwrap_or(self.settings.theme.custom);
+                    cv.fill(Rect::new(row.x + 6.0, row.y + 6.0, 10.0, 14.0), pal[0], 255);
+                    cv.fill(Rect::new(row.x + 16.0, row.y + 6.0, 10.0, 14.0), pal[3], 255);
+                    cv.border(Rect::new(row.x + 6.0, row.y + 6.0, 20.0, 14.0), p.line);
+                    cv.text_clip(Font::Regular, 13.0, Rect::new(row.x + 34.0, row.y, row.w - 40.0, row.h), p.fg, name, false);
+                    if inp.clicked && row.contains(inp.mx, inp.my) {
+                        self.settings.theme.index = i as u8;
+                        if i < 6 { self.overlay = Overlay::None; }
+                    }
+                }
+                let sy = menu_r.y + 210.0;
+                cv.text(Font::Semibold, 11.0, menu_r.x + 10.0, sy, p.muted, "CUSTOM COLORS");
+                for (s, lbl) in [(0, "BG"), (1, "PNL"), (2, "TXT"), (3, "ACC")] {
+                    let sw = Rect::new(menu_r.x + 10.0 + (s as f32) * 42.0, sy + 20.0, 38.0, 36.0);
+                    let c = self.settings.theme.custom.get(s).copied().unwrap_or(0);
+                    cv.surface(sw, c, p.line);
+                    cv.text_clip(Font::Semibold, 10.5, sw, if theme::is_dark(c) { 0xFF_FFFF } else { 0x00_0000 }, lbl, true);
+                    if inp.clicked && sw.contains(inp.mx, inp.my) {
+                        self.overlay = Overlay::ColorPicker(s);
+                    }
+                }
+            }
+            Overlay::ColorPicker(slot) => {
+                let lbl = ["Background", "Panel", "Text", "Accent"].get(slot).copied().unwrap_or("Color");
+                cv.text(Font::Semibold, 13.0, menu_r.x + 12.0, menu_r.y + 12.0, p.fg, lbl);
+                if draw_btn(cv, p, Rect::new(menu_r.x + menu_r.w - 64.0, menu_r.y + 8.0, 54.0, 24.0), "Back", false, false, inp) {
+                    self.commit_edit();
+                    self.overlay = Overlay::ThemeMenu;
+                    return;
+                }
+                let mut cur = self.settings.theme.custom.get(slot).copied().unwrap_or(0);
+                let mut r = f32::from(((cur >> 16) & 0xFF) as u8);
+                let mut g = f32::from(((cur >> 8) & 0xFF) as u8);
+                let mut b = f32::from((cur & 0xFF) as u8);
+                let mut ch = false;
+                ch |= self.slider(cv, p, "cr", Rect::new(menu_r.x + 12.0, menu_r.y + 42.0, menu_r.w - 24.0, 28.0), "R", &format!("{}", r as u8), &mut r, 0.0, 255.0, inp);
+                ch |= self.slider(cv, p, "cg", Rect::new(menu_r.x + 12.0, menu_r.y + 78.0, menu_r.w - 24.0, 28.0), "G", &format!("{}", g as u8), &mut g, 0.0, 255.0, inp);
+                ch |= self.slider(cv, p, "cb", Rect::new(menu_r.x + 12.0, menu_r.y + 114.0, menu_r.w - 24.0, 28.0), "B", &format!("{}", b as u8), &mut b, 0.0, 255.0, inp);
+                if ch {
+                    cur = ((r.round() as u32) << 16) | ((g.round() as u32) << 8) | (b.round() as u32);
+                    if let Some(dst) = self.settings.theme.custom.get_mut(slot) { *dst = cur; }
+                    self.settings.theme.index = 6;
+                }
+                let hex = format!("#{cur:06X}");
+                self.input(cv, p, EditField::CustomHex, Rect::new(menu_r.x + 12.0, menu_r.y + 152.0, menu_r.w - 24.0, 32.0), &hex, "#RRGGBB", inp);
+                cv.surface(Rect::new(menu_r.x + 12.0, menu_r.y + 194.0, menu_r.w - 24.0, 28.0), cur, p.line);
+            }
+            Overlay::None => {}
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Readable Controls (`input`, `slider`)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn input(&mut self, cv: &mut Canvas, p: Paint, field: EditField, r: Rect, val: &str, placeholder: &str, inp: InputState) {
+        let active = self.active_edit == Some(field);
+        let hov = r.contains(inp.mx, inp.my);
+        if hov {
+            self.hover_input = true;
+        }
+        if inp.clicked && hov {
+            self.begin_edit(field, val);
+        }
+        cv.surface(r, p.bg, if active { p.accent } else if hov { p.edge } else { p.line });
+        let text = if active { format!("{}|", self.edit_buf) } else if val.is_empty() { placeholder.to_owned() } else { val.to_owned() };
+        let fg = if active || !val.is_empty() { p.fg } else { p.muted };
+        cv.text_clip(Font::Regular, 13.5, Rect::new(r.x + 10.0, r.y, r.w - 20.0, r.h), fg, &text, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn slider(&mut self, cv: &mut Canvas, p: Paint, id: &'static str, r: Rect, label: &str, val_lbl: &str, val: &mut f32, min: f32, max: f32, inp: InputState) -> bool {
+        let mut changed = false;
+        if inp.down && (self.drag_slider == Some(id) || (self.drag_slider.is_none() && r.contains(inp.mx, inp.my))) {
+            self.drag_slider = Some(id);
+            let frac = ((inp.mx - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+            let next = min + frac * (max - min);
+            if (next - *val).abs() > 1e-4 {
+                *val = next;
+                changed = true;
+            }
+        }
+        let frac = ((*val - min) / (max - min).max(1e-4)).clamp(0.0, 1.0);
+        cv.fill(r, p.raised, 255);
+        cv.fill(Rect::new(r.x, r.y, r.w * frac, r.h), p.accent, 78);
+        cv.border(r, if self.drag_slider == Some(id) { p.accent } else { p.line });
+        cv.text_clip(Font::Regular, 13.0, Rect::new(r.x + 10.0, r.y, r.w * 0.55, r.h), p.fg, label, false);
+        let vw = cv.measure(Font::Semibold, 13.0, val_lbl);
+        cv.text(Font::Semibold, 13.0, r.x + r.w - 10.0 - vw, r.y + (r.h - 13.0) * 0.5 - 1.0, p.fg, val_lbl);
+        changed
+    }
+}
+
+fn draw_color_swatches(cv: &mut Canvas, p: Paint, r: Rect, current: u32, inp: InputState) -> Option<u32> {
+    let gap = 6.0;
+    let n = COLOR_SWATCHES.len() as f32;
+    let sw = (r.w - gap * (n - 1.0)) / n;
+    let mut picked = None;
+    for (i, &c) in COLOR_SWATCHES.iter().enumerate() {
+        let sr = Rect::new(r.x + (i as f32) * (sw + gap), r.y, sw, r.h);
+        let sel = (current & 0xFF_FFFF) == (c & 0xFF_FFFF);
+        let hov = sr.contains(inp.mx, inp.my);
+        cv.surface(sr, c, if sel { p.accent } else if hov { p.fg } else { p.line });
+        if sel {
+            cv.border(Rect::new(sr.x + 1.0, sr.y + 1.0, sr.w - 2.0, sr.h - 2.0), p.accent);
+        }
+        if inp.clicked && hov {
+            picked = Some(c);
+        }
+    }
+    picked
+}
+
+fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, danger: bool, inp: InputState) -> bool {
+    let hov = r.contains(inp.mx, inp.my);
+    let (fill, stroke, fg) = if primary {
+        let f = if hov { theme::blend(p.accent, p.bg, 0.14) } else { p.accent };
+        (f, f, p.on_accent)
+    } else if danger {
+        let f = if hov { theme::blend(p.panel, p.err, 0.25) } else { p.raised };
+        (f, p.err, p.err)
+    } else {
+        let f = if hov { theme::blend(p.panel, p.fg, 0.12) } else { p.raised };
+        let s = if hov { p.edge } else { p.line };
+        (f, s, p.fg)
+    };
+    cv.surface(r, fill, stroke);
+    cv.text_clip(Font::Semibold, 13.5, r, fg, label, true);
+    inp.clicked && hov
+}
+
+fn draw_status_pill(cv: &mut Canvas, p: Paint, r: Rect, dot: u32, text: &str) {
+    cv.surface(r, p.raised, dot);
+    cv.dot(r.x + 12.0, r.y + r.h * 0.5, 4.0, dot);
+    cv.text_clip(Font::Semibold, 12.5, Rect::new(r.x + 22.0, r.y, r.w - 28.0, r.h), dot, text, false);
+}
+
+fn draw_metric_tiles(cv: &mut Canvas, p: Paint, r: Rect, items: &[(&str, &str, u32)]) {
+    let n = items.len().max(1) as f32;
+    let gap = 12.0;
+    let tw = (r.w - gap * (n - 1.0)) / n;
+    for (i, &(k, v, col)) in items.iter().enumerate() {
+        let tr = Rect::new(r.x + (i as f32) * (tw + gap), r.y, tw, r.h);
+        cv.surface(tr, p.panel, p.line);
+        cv.text(Font::Semibold, 11.0, tr.x + 14.0, tr.y + 11.0, p.muted, k);
+        cv.text_clip(Font::Semibold, 18.0, Rect::new(tr.x + 14.0, tr.y + 28.0, tr.w - 24.0, 32.0), col, v, false);
+    }
+}
+
+fn draw_chart(cv: &mut Canvas, p: Paint, r: Rect, history: &[(u16, u16)]) {
+    cv.surface(r, p.panel, p.line);
+    for g in [60u16, 100, 140, 180] {
+        let frac = 1.0 - (f32::from(g - 40) / 160.0);
+        let y = r.y + r.h * frac;
+        cv.fill(Rect::new(r.x + 1.0, y, r.w - 2.0, 1.0), p.line, 110);
+        cv.text(Font::Regular, 11.5, r.x + 10.0, y - 14.0, p.muted, &g.to_string());
+    }
+    if history.len() < 2 {
+        cv.text_clip(Font::Regular, 13.5, r, p.muted, "Waiting for live heart rate samples…", true);
+        return;
+    }
+    let map = |idx: usize, bpm: u16| -> (f32, f32) {
+        let x = r.x + 42.0 + (idx as f32 / (history.len() - 1).max(1) as f32) * (r.w - 56.0);
+        let frac = 1.0 - ((f32::from(bpm.clamp(40, 200)) - 40.0) / 160.0);
+        (x, r.y + 12.0 + frac * (r.h - 24.0))
+    };
+    let avg_pts: Vec<_> = history.iter().enumerate().map(|(i, &(_, a))| map(i, a)).collect();
+    let bpm_pts: Vec<_> = history.iter().enumerate().map(|(i, &(b, _))| map(i, b)).collect();
+    cv.polyline(&avg_pts, 1.5, p.secondary, true);
+    cv.polyline(&bpm_pts, 2.2, p.accent, false);
+    if let Some(&(lx, ly)) = bpm_pts.last() {
+        cv.dot(lx, ly, 4.0, p.accent);
+    }
+}
+
+fn repeat_label(r: u8) -> &'static str {
+    match r {
+        0x7F => "Daily",
+        0x1F => "Wkday",
+        0x60 => "Wkend",
+        0x00 => "Once",
+        _ => "Custom",
+    }
+}
+
+fn parse_hm(s: &str) -> (u8, u8) {
+    let (h, m) = s.trim().split_once(':').unwrap_or(("8", "0"));
+    (h.parse::<u8>().unwrap_or(8).min(23), m.parse::<u8>().unwrap_or(0).min(59))
+}
+
+/// Renders `HiDPI` (1.25×) offscreen visual-audit BMPs for all pages + all 4 Screen Studio tabs (`--audit`).
+pub fn render_audit_bmps() -> Result<(), String> {
+    let mut cv = Canvas::new()?;
+    let mut snap = AppSnapshot::default();
+    snap.hr.live = true;
+    snap.hr.bpm = 78;
+    snap.hr.avg_bpm = 76;
+    snap.hr.min_bpm = 68;
+    snap.hr.max_bpm = 92;
+    snap.hr.hrv_ms = Some(54.0);
+    snap.hr.history = (0..60).map(|i| (72 + ((i * 7) % 15) as u16, 76)).collect();
+    snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
+        name: "HUAWEI WATCH D3".into(),
+        cipher: "AES-GCM",
+        battery: Some(92),
+        wear: crate::watch::WearState::OnWrist,
+        bg_hr_active: true,
+        info: crate::proto::ProductInfo { model: "Riva-B10".into(), firmware: "7.0.0.109".into(), ..Default::default() },
+        screen: (408, 480),
+        now_playing: "Playing · Delacey — Dream It Possible".into(),
+        last_win_notif: "Telegram · Alice".into(),
+        last_weather: "Москва · 0°C (live)".into(),
+        gallery_max: 20,
+        gallery_photos: vec![
+            crate::proto::GalleryPhoto { index: 0, name: "1796708601850.png".into(), layout: 3, color: "#01FFFFFF".into() },
+            crate::proto::GalleryPhoto { index: 1, name: "1796708745946.png".into(), layout: 3, color: "#01FFFFFF".into() },
+        ],
+        video_max: 11,
+        faces: vec![
+            crate::proto::InstalledFace { name: "2183837673".into(), version: "2.10.9014".into(), face_type: 0x1A, expand_type: 0, title: String::new() },
+            crate::proto::InstalledFace { name: "2183837713".into(), version: "2.10.9014".into(), face_type: 0x2B, expand_type: 0, title: String::new() },
+        ],
+        ..Default::default()
+    }));
+    let inp = InputState { mx: -1.0, my: -1.0, down: false, pressed: false, clicked: false, wheel: 0.0, now: Instant::now() };
+    let out_dir = std::path::Path::new("target/audit");
+    let scale = 1.25f32;
+    let pw = (LOGICAL_W * scale).round() as u32;
+    let ph = (LOGICAL_H * scale).round() as u32;
+    let pages: &[(Page, StudioTab, &str)] = &[
+        (Page::Pulse, StudioTab::Bg, "pulse"),
+        (Page::Alerts, StudioTab::Bg, "alerts"),
+        (Page::Health, StudioTab::Bg, "health"),
+        (Page::Studio, StudioTab::Bg, "studio-bg"),
+        (Page::Studio, StudioTab::Clock, "studio-clock"),
+        (Page::Studio, StudioTab::Widgets, "studio-widgets"),
+        (Page::Studio, StudioTab::Layers, "studio-layers"),
+        (Page::Studio, StudioTab::Wear, "studio-wear"),
+        (Page::Faces, StudioTab::Bg, "faces"),
+        (Page::Media, StudioTab::Bg, "media"),
+        (Page::Contacts, StudioTab::Bg, "contacts"),
+    ];
+    for &(pg, stab, label) in pages {
+        let mut st = UiState::new(Settings::default(), true);
+        st.page = pg;
+        st.studio_tab = stab;
+        cv.begin(pw, ph, scale, st.settings.theme.palette()[0]);
+        let _ = st.render_and_update(&mut cv, &snap, inp);
+        cv.save_bmp(&out_dir.join(format!("still-{label}.bmp")))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod audio_entrypoint_test {
+    use super::*;
+    #[test]
+    #[ignore="read-only live UI audit; set NYADES_D3_TEST_ADDRESS"]
+    fn music_apps_detects_routes_and_arms_before_applying() -> Result<(),String> {
+        let mac=std::env::var("NYADES_D3_TEST_ADDRESS").map_err(|e|e.to_string())?;
+        let mut snap=AppSnapshot::default();
+        snap.watch.link=LinkState::Connected(Box::new(crate::watch::ConnectedWatch{mac_str:mac,..Default::default()}));
+        let mut ui=UiState::new(Settings::default(),false);ui.page=Page::Media;
+        let mut cv=Canvas::new()?;
+        let inp=InputState{mx:-1.,my:-1.,down:false,pressed:false,clicked:false,wheel:0.,now:Instant::now()};
+        cv.begin(980,700,1.0,ui.settings.theme.palette()[0]);
+        for _ in 0..50 {
+            let _=ui.render_and_update(&mut cv,&snap,inp);
+            if !ui.audio.busy(){break}
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let sr=ui.audio.routes.get(crate::audio::Direction::Speaker).intent();
+        let mr=ui.audio.routes.get(crate::audio::Direction::Mic).intent();
+        assert!(sr.is_some() && mr.is_some());
+        // First click on speaker button must only arm, never change the hardware.
+        let hit=InputState{mx:225.,my:465.,clicked:true,..inp};
+        let _=ui.render_and_update(&mut cv,&snap,hit);
+        assert!(ui.confirm.as_ref().is_some_and(|(key,_)|key.starts_with("audio:Speaker:")));
+        assert!(!ui.audio.busy());
+        let _=ui.on_key(Key::AudioMic,None); // switches confirmation, still no native write
+        assert!(ui.confirm.as_ref().is_some_and(|(key,_)|key.starts_with("audio:Mic:")));
+        assert!(!ui.audio.busy());
+        ui.confirm=None; ui.notice=Notice::Idle; snap.watch.account_linked=false; snap.watch.account_hint.clear();
+        let _=ui.render_and_update(&mut cv,&snap,inp);
+        cv.save_bmp(std::path::Path::new("target/audit/watch-audio.bmp"))?;
+        snap.watch.link=LinkState::Disconnected("test".into());
+        let _=ui.render_and_update(&mut cv,&snap,inp);
+        assert!(ui.audio.routes.get(crate::audio::Direction::Mic).intent().is_none());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod contact_entrypoint_tests {
+    use super::*;
+
+    fn fixture_snapshot(link: LinkState) -> AppSnapshot {
+        AppSnapshot {
+            hr: Default::default(),
+            watch: crate::watch::WatchSnapshot { link, account_linked: false, account_hint: String::new() },
+            vrchat_running: false,
+            contact_status: crate::contact::ContactStatus::Disabled,
+            pkt_per_sec: 0.0,
+            channels: Vec::new(),
+            notice_seq: 0,
+            notice: String::new(),
+        }
+    }
+
+    #[test]
+    fn contact_tab_selects_zone_edits_exact_path_and_only_tests_watch_on_click() -> Result<(), String> {
+        let mut ui = UiState::new(Settings::default(), false);
+        let mut cv = Canvas::new()?;
+        let mut snap = fixture_snapshot(LinkState::Disconnected("fixture".into()));
+        let now = Instant::now();
+        let input = InputState { mx: 895.0, my: 85.0, down: false, pressed: false, clicked: true, wheel: 0.0, now };
+        cv.begin(980, 700, 1.0, ui.settings.theme.palette()[0]);
+        assert!(matches!(ui.render_and_update(&mut cv, &snap, input), UiAction::None));
+        assert_eq!(ui.page, Page::Contacts);
+        assert!(!ui.settings.contact.active);
+        assert!(ui.settings.contact.zones.iter().all(|r| !r.enabled));
+        let _ = ui.render_and_update(&mut cv, &snap, InputState { mx: 70.0, my: 190.0, ..input });
+        assert!(ui.settings.contact.active);
+        let _ = ui.render_and_update(&mut cv, &snap, InputState { mx: 151.0, my: 295.0, ..input });
+        assert!(ui.settings.contact.zones[0].enabled);
+        assert!(!ui.settings.contact.zones[1].enabled);
+        ui.active_edit = Some(EditField::ContactAddress(0));
+        "/avatar/parameters/OnlyThis$Head".clone_into(&mut ui.edit_buf);
+        ui.commit_edit();
+        assert_eq!(ui.settings.contact.zones[0].address, "/avatar/parameters/OnlyThis$Head");
+        let button = InputState { mx: 779.0, my: 190.0, ..input };
+        assert!(matches!(ui.render_and_update(&mut cv, &snap, button), UiAction::None));
+        snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
+            info: crate::proto::ProductInfo { model: "RIV-B10".into(), ..Default::default() },
+            ..Default::default()
+        }));
+        assert!(matches!(ui.render_and_update(&mut cv, &snap, button), UiAction::Watch(WatchCmd::SendNotification { style: NotifStyle::App, .. })));
+        Ok(())
+    }
+}

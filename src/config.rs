@@ -1,0 +1,505 @@
+use crate::theme::Theme;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+
+pub const BPM_SCALE_MIN: u16 = 30;
+pub const BPM_SCALE_MAX: u16 = 220;
+pub const WATCH_LOCALES: [&str; 6] = ["en-US", "ru-RU", "ja-JP", "zh-CN", "de-DE", "es-ES"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteMode {
+    Auto,
+    All,
+}
+
+impl RouteMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::All => "all",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        if s.trim() == "all" { Self::All } else { Self::Auto }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeatherCond {
+    Sunny,
+    Cloudy,
+    Overcast,
+    Rain,
+    Snow,
+    Storm,
+}
+
+impl WeatherCond {
+    pub const ALL: [Self; 6] = [
+        Self::Sunny,
+        Self::Cloudy,
+        Self::Overcast,
+        Self::Rain,
+        Self::Snow,
+        Self::Storm,
+    ];
+
+    pub fn icon_code(self) -> u8 {
+        match self {
+            Self::Sunny => 0x00,
+            Self::Cloudy => 0x01,
+            Self::Overcast => 0x02,
+            Self::Storm => 0x04,
+            Self::Rain => 0x08,
+            Self::Snow => 0x0F,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|c| c.icon_code() == code)
+            .unwrap_or(Self::Sunny)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sunny => "Sunny",
+            Self::Cloudy => "Cloudy",
+            Self::Overcast => "Overcast",
+            Self::Rain => "Rain",
+            Self::Snow => "Snow",
+            Self::Storm => "Storm",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&c| c == self).unwrap_or(0);
+        *Self::ALL.get((i + 1) % Self::ALL.len()).unwrap_or(&Self::Sunny)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetricSource {
+    BpmRaw,
+    BpmNormalised,
+    BpmRange,
+    BpmSigned,
+    AvgRaw,
+    BeatPulse,
+    BeatToggle,
+    Connected,
+    BatteryNorm,
+    BatteryPct,
+    HrvMs,
+    Steps,
+    Calories,
+}
+
+impl MetricSource {
+    pub const ALL: [Self; 13] = [
+        Self::BpmNormalised,
+        Self::BpmRange,
+        Self::BpmRaw,
+        Self::BpmSigned,
+        Self::AvgRaw,
+        Self::BeatPulse,
+        Self::BeatToggle,
+        Self::Connected,
+        Self::BatteryNorm,
+        Self::BatteryPct,
+        Self::HrvMs,
+        Self::Steps,
+        Self::Calories,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::BpmRaw => "bpm",
+            Self::BpmNormalised => "norm",
+            Self::BpmRange => "range",
+            Self::BpmSigned => "signed",
+            Self::AvgRaw => "avg",
+            Self::BeatPulse => "beat",
+            Self::BeatToggle => "toggle",
+            Self::Connected => "conn",
+            Self::BatteryNorm => "bat_norm",
+            Self::BatteryPct => "bat_pct",
+            Self::HrvMs => "hrv",
+            Self::Steps => "steps",
+            Self::Calories => "kcal",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.key() == k.trim())
+            .unwrap_or(Self::BpmNormalised)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OscParamType {
+    Float,
+    Int,
+    Bool,
+}
+
+impl OscParamType {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Float => "f",
+            Self::Int => "i",
+            Self::Bool => "b",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Self {
+        match k.trim() {
+            "i" | "Int" => Self::Int,
+            "b" | "Bool" => Self::Bool,
+            _ => Self::Float,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomRoute {
+    pub address: String,
+    pub source: MetricSource,
+    pub param_type: OscParamType,
+    pub enabled: bool,
+}
+
+impl CustomRoute {
+    pub fn normalized_address(&self) -> String {
+        let t = self.address.trim();
+        if t.is_empty() {
+            String::new()
+        } else if t.starts_with('/') {
+            t.to_owned()
+        } else {
+            format!("/avatar/parameters/{t}")
+        }
+    }
+}
+
+/// Compact bitmask for OSC output packs & UI visibility (replaces 7 loose booleans).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OscFlags(pub u16);
+
+impl OscFlags {
+    pub const OSCQUERY: u16 = 1 << 0;
+    pub const VRCOSC: u16 = 1 << 1;
+    pub const NYADES: u16 = 1 << 2;
+    pub const CLASSIC: u16 = 1 << 3;
+    pub const DIGITS: u16 = 1 << 4;
+    pub const CHATBOX: u16 = 1 << 5;
+
+    pub const DEFAULT: Self = Self(Self::OSCQUERY | Self::VRCOSC | Self::NYADES | Self::CLASSIC);
+
+    pub fn has(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    pub fn toggle(&mut self, bit: u16) {
+        self.0 ^= bit;
+    }
+}
+
+/// Compact bitmask for Watch D3 sensors & PC bridge switches (replaces 9 loose booleans).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchFlags(pub u16);
+
+impl WatchFlags {
+    /// Opt-in active `19/01 {01:03}` RRI/HRV stream (shows "Measuring..." on watch screen).
+    /// OFF by default: silent passive `19/03` live HR runs with zero watch-screen banner!
+    pub const HRV_RRI: u16 = 1 << 9;
+    pub const MEDIA_BRIDGE: u16 = 1 << 1;
+    pub const FIND_PC: u16 = 1 << 2;
+    pub const IMPERIAL: u16 = 1 << 3;
+    pub const AUTO_HR: u16 = 1 << 4;
+    pub const TRUSLEEP: u16 = 1 << 5;
+    pub const AUTO_SPO2: u16 = 1 << 6;
+    pub const HIGH_HR: u16 = 1 << 7;
+    pub const LOW_HR: u16 = 1 << 8;
+    pub const AUTO_WEATHER: u16 = 1 << 10;
+    pub const WIN_NOTIFS: u16 = 1 << 11;
+
+    pub const DEFAULT: Self = Self(
+        Self::MEDIA_BRIDGE
+            | Self::FIND_PC
+            | Self::AUTO_HR
+            | Self::TRUSLEEP
+            | Self::AUTO_SPO2
+            | Self::WIN_NOTIFS,
+    );
+
+    pub fn has(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    pub fn toggle(&mut self, bit: u16) {
+        self.0 ^= bit;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OscSettings {
+    pub host: String,
+    pub port: u16,
+    pub mode: RouteMode,
+    pub flags: OscFlags,
+    pub bpm_min: u16,
+    pub bpm_max: u16,
+    pub norm_max: u16,
+    pub smooth_pct: u8,
+    pub cal_scale: f32,
+    pub cal_offset: f32,
+    pub chatbox_tpl: String,
+    pub chatbox_interval_ms: u16,
+    pub custom_routes: Vec<CustomRoute>,
+}
+
+impl Default for OscSettings {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port: 9000,
+            mode: RouteMode::Auto,
+            flags: OscFlags::DEFAULT,
+            bpm_min: 55,
+            bpm_max: 195,
+            norm_max: 200,
+            smooth_pct: 15,
+            cal_scale: 1.0,
+            cal_offset: 0.0,
+            chatbox_tpl: "{beat} {bpm} BPM · AVG {avg} · BAT {bat}%".into(),
+            chatbox_interval_ms: 2500,
+            custom_routes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchSettings {
+    pub flags: WatchFlags,
+    pub locale: String,
+    pub weather_city: String,
+    pub weather_temp_c: i8,
+    pub weather_cond: WeatherCond,
+    pub high_hr_bpm: u8,
+    pub low_hr_bpm: u8,
+    pub step_goal: u32,
+}
+
+impl Default for WatchSettings {
+    fn default() -> Self {
+        Self {
+            flags: WatchFlags::DEFAULT,
+            locale: "en-US".into(),
+            weather_city: "Moscow".into(),
+            weather_temp_c: 18,
+            weather_cond: WeatherCond::Sunny,
+            high_hr_bpm: 150,
+            low_hr_bpm: 45,
+            step_goal: 10_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settings {
+    pub contact: crate::contact::ContactSettings,
+    pub theme: Theme,
+    pub osc: OscSettings,
+    pub watch: WatchSettings,
+}
+
+pub fn data_dir() -> Result<PathBuf, String> {
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|base| PathBuf::from(base).join("NyadesPulse"))
+        .ok_or_else(|| "Could not determine LocalAppData directory".to_owned())
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let Ok(dir) = data_dir() else {
+            return Self::default();
+        };
+        let Ok(raw) = fs::read_to_string(dir.join("settings.ini")) else {
+            return Self::default();
+        };
+        Self::parse(&raw)
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let dir = data_dir()?;
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join("settings.ini");
+        let tmp = dir.join("settings.ini.tmp");
+        fs::write(&tmp, self.serialize()).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+
+    pub fn serialize(&self) -> String {
+        let o = &self.osc;
+        let w = &self.watch;
+        let mut s = format!(
+            "theme={}\ncustom={:06X},{:06X},{:06X},{:06X}\n\
+             osc_host={}\nosc_port={}\nmode={}\nosc_flags={}\n\
+             bpm_min={}\nbpm_max={}\nnorm_max={}\nsmooth={}\n\
+             cal_scale={:.6}\ncal_offset={:.4}\nchatbox_tpl={}\nchatbox_ms={}\n\
+             watch_flags={}\nwin_notifs={}\nwatch_locale={}\nweather_city={}\nweather_temp={}\nweather_icon={}\n\
+             high_hr={}\nlow_hr={}\nstep_goal={}\n",
+            self.theme.index,
+            self.theme.custom[0],
+            self.theme.custom[1],
+            self.theme.custom[2],
+            self.theme.custom[3],
+            o.host,
+            o.port,
+            o.mode.as_str(),
+            o.flags.0,
+            o.bpm_min,
+            o.bpm_max,
+            o.norm_max,
+            o.smooth_pct,
+            o.cal_scale,
+            o.cal_offset,
+            o.chatbox_tpl.replace(['\r', '\n'], " "),
+            o.chatbox_interval_ms,
+            w.flags.0,
+            u8::from(w.flags.has(WatchFlags::WIN_NOTIFS)),
+            w.locale,
+            w.weather_city.replace(['\r', '\n'], " "),
+            w.weather_temp_c,
+            w.weather_cond.icon_code(),
+            w.high_hr_bpm,
+            w.low_hr_bpm,
+            w.step_goal,
+        );
+        for r in &o.custom_routes {
+            let _ = writeln!(
+                s,
+                "route={}|{}|{}|{}",
+                r.address.replace(['|', '\r', '\n'], ""),
+                r.source.key(),
+                r.param_type.key(),
+                u8::from(r.enabled)
+            );
+        }
+        let c = &self.contact;
+        let _ = writeln!(s, "contact_active={}\ncontact_port={}\ncontact_cooldown_ms={}\ncontact_threshold_pct={}",
+            u8::from(c.active), c.port, c.cooldown_ms, c.threshold_pct);
+        for (i, zone) in c.zones.iter().enumerate() {
+            let _ = writeln!(s, "contact_zone={i}|{}|{}", u8::from(zone.enabled), zone.address);
+        }
+        s
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        let mut cfg = Self::default();
+        let mut saw_win_notifs = false;
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let kt = k.trim();
+                let vt = v.trim();
+                if kt == "win_notifs" {
+                    saw_win_notifs = true;
+                    if vt == "0" {
+                        cfg.watch.flags.0 &= !WatchFlags::WIN_NOTIFS;
+                    } else {
+                        cfg.watch.flags.0 |= WatchFlags::WIN_NOTIFS;
+                    }
+                } else {
+                    cfg.apply_kv(kt, vt);
+                }
+            }
+        }
+        if !saw_win_notifs {
+            cfg.watch.flags.0 |= WatchFlags::WIN_NOTIFS;
+        }
+        if cfg.osc.bpm_min + 10 > cfg.osc.bpm_max {
+            cfg.osc.bpm_max = (cfg.osc.bpm_min + 10).min(BPM_SCALE_MAX);
+        }
+        cfg
+    }
+
+    fn apply_kv(&mut self, k: &str, v: &str) {
+        if self.apply_osc_kv(k, v) {
+            return;
+        }
+        match k {
+            "contact_active" => self.contact.active = v == "1",
+            "contact_port" => if let Ok(port) = v.parse::<u16>() && port > 0 { self.contact.port = port; },
+            "contact_cooldown_ms" => if let Ok(ms) = v.parse::<u16>() { self.contact.cooldown_ms = ms.clamp(1000, 15_000); },
+            "contact_threshold_pct" => if let Ok(n) = v.parse::<u8>() { self.contact.threshold_pct = n.clamp(25, 90); },
+            "contact_zone" => {
+                if let Some((index, tail)) = v.split_once('|')
+                    && let Ok(i) = index.parse::<usize>()
+                    && let Some((enabled, address)) = tail.split_once('|')
+                    && matches!(enabled, "0" | "1")
+                    && self.contact.set_address(i, address)
+                    && let Some(zone) = self.contact.zones.get_mut(i)
+                {
+                    zone.enabled = enabled == "1";
+                }
+            }
+            "theme" => if let Ok(i) = v.parse::<u8>() { self.theme.index = i.min(6); },
+            "custom" => {
+                for (slot, hex) in self.theme.custom.iter_mut().zip(v.split(',')) {
+                    if let Ok(c) = u32::from_str_radix(hex.trim().trim_start_matches('#'), 16) {
+                        *slot = c & 0x00FF_FFFF;
+                    }
+                }
+            }
+            "watch_flags" => if let Ok(f) = v.parse::<u16>() { self.watch.flags = WatchFlags(f); },
+            "watch_locale" if !v.is_empty() => v.clone_into(&mut self.watch.locale),
+            "weather_city" if !v.is_empty() => v.clone_into(&mut self.watch.weather_city),
+            "weather_temp" => if let Ok(t) = v.parse::<i8>() { self.watch.weather_temp_c = t.clamp(-40, 50); },
+            "weather_icon" => if let Ok(ic) = v.parse::<u8>() { self.watch.weather_cond = WeatherCond::from_code(ic); },
+            "high_hr" => if let Ok(h) = v.parse::<u8>() { self.watch.high_hr_bpm = h.clamp(100, 180); },
+            "low_hr" => if let Ok(l) = v.parse::<u8>() { self.watch.low_hr_bpm = l.clamp(40, 70); },
+            "step_goal" => if let Ok(g) = v.parse::<u32>() { self.watch.step_goal = g.clamp(1000, 50_000); },
+            _ => {}
+        }
+    }
+
+    fn apply_osc_kv(&mut self, k: &str, v: &str) -> bool {
+        match k {
+            "osc_host" if !v.is_empty() => v.clone_into(&mut self.osc.host),
+            "osc_port" => if let Ok(p) = v.parse::<u16>() && p > 0 { self.osc.port = p; },
+            "mode" | "route_mode" => self.osc.mode = RouteMode::parse(v),
+            "osc_flags" => if let Ok(f) = v.parse::<u16>() { self.osc.flags = OscFlags(f); },
+            "bpm_min" => if let Ok(n) = v.parse::<u16>() { self.osc.bpm_min = n.clamp(BPM_SCALE_MIN, BPM_SCALE_MAX - 10); },
+            "bpm_max" => if let Ok(n) = v.parse::<u16>() { self.osc.bpm_max = n.clamp(BPM_SCALE_MIN + 10, BPM_SCALE_MAX); },
+            "norm_max" => if let Ok(n) = v.parse::<u16>() { self.osc.norm_max = n.clamp(120, 260); },
+            "smooth" | "smoothing" => if let Ok(n) = v.parse::<u8>() { self.osc.smooth_pct = n.min(85); },
+            "cal_scale" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { self.osc.cal_scale = f.clamp(0.1, 10.0); },
+            "cal_offset" => if let Ok(f) = v.parse::<f32>() && f.is_finite() { self.osc.cal_offset = f.clamp(-100.0, 100.0); },
+            "chatbox_tpl" if !v.is_empty() => v.clone_into(&mut self.osc.chatbox_tpl),
+            "chatbox_ms" => if let Ok(ms) = v.parse::<u16>() { self.osc.chatbox_interval_ms = ms.clamp(1500, 10_000); },
+            "route" => {
+                let parts: Vec<&str> = v.split('|').collect();
+                if let (Some(&addr), Some(&src), Some(&ty), Some(&en)) =
+                    (parts.first(), parts.get(1), parts.get(2), parts.get(3))
+                    && !addr.trim().is_empty()
+                {
+                    self.osc.custom_routes.push(CustomRoute {
+                        address: addr.trim().to_owned(),
+                        source: MetricSource::from_key(src),
+                        param_type: OscParamType::from_key(ty),
+                        enabled: en != "0",
+                    });
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}

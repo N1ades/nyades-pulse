@@ -1,0 +1,568 @@
+//! HiDPI-aware 0px-radius `tiny-skia` + `ab_glyph` canvas (Stillmirror standard).
+
+use ab_glyph::{Font as _, FontRef, FontVec, GlyphId, ScaleFont, point};
+use std::collections::HashMap;
+use tiny_skia::{FillRule, Paint, PathBuilder, PixmapMut, Stroke, StrokeDash, Transform};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Font {
+    Regular = 0,
+    Semibold = 1,
+    Brand = 2,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+struct Glyph {
+    left: i32,
+    top: i32,
+    w: usize,
+    alpha: Vec<u8>,
+}
+
+pub struct Canvas {
+    w: u32,
+    h: u32,
+    scale: f32,
+    pixels: Vec<u32>,
+    fonts: [FontRef<'static>; 4],
+    fallback: Option<FontVec>,
+    glyphs: HashMap<(usize, u32, GlyphId), Glyph>,
+}
+
+fn em<F: ab_glyph::Font>(face: &F, px: f32) -> f32 {
+    px * face.height_unscaled() / face.units_per_em().unwrap_or(1000.0)
+}
+
+fn load_system_fallback() -> Option<FontVec> {
+    for path in [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path)
+            && let Ok(fv) = FontVec::try_from_vec(bytes)
+        {
+            return Some(fv);
+        }
+    }
+    None
+}
+
+pub(crate) const FONT_REGULAR: &[u8] = include_bytes!("../assets/realtimetextroundedtest-regular.otf");
+pub(crate) const FONT_SEMIBOLD: &[u8] = include_bytes!("../assets/realtimetextroundedtest-semibold.otf");
+pub(crate) const FONT_BRAND: &[u8] = include_bytes!("../assets/NEMESYS-Regular.ttf");
+pub(crate) const FONT_SYMBOLS: &[u8] = include_bytes!("../assets/BeyondSymbols.ttf");
+
+impl Canvas {
+    pub fn new() -> Result<Self, String> {
+        let load = |bytes: &'static [u8]| FontRef::try_from_slice(bytes).map_err(|e| format!("Font load: {e}"));
+        Ok(Self {
+            w: 1,
+            h: 1,
+            scale: 1.0,
+            pixels: vec![0],
+            fonts: [
+                load(FONT_REGULAR)?,
+                load(FONT_SEMIBOLD)?,
+                load(FONT_BRAND)?,
+                load(FONT_SYMBOLS)?,
+            ],
+            fallback: load_system_fallback(),
+            glyphs: HashMap::new(),
+        })
+    }
+
+    pub fn begin(&mut self, w: u32, h: u32, scale: f32, bg: u32) {
+        self.w = w.max(1);
+        self.h = h.max(1);
+        let sc = scale.clamp(0.75, 3.0);
+        if (sc - self.scale).abs() > 0.01 {
+            self.scale = sc;
+            self.glyphs.clear();
+        }
+        let len = (self.w as usize) * (self.h as usize);
+        if self.pixels.len() != len {
+            self.pixels.resize(len, bg | 0xFF00_0000);
+        }
+        self.pixels.fill(bg | 0xFF00_0000);
+    }
+
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.w as usize, self.h as usize)
+    }
+
+    pub fn logical_size(&self) -> (f32, f32) {
+        (self.w as f32 / self.scale, self.h as f32 / self.scale)
+    }
+
+    fn sx(&self, v: f32) -> i32 {
+        (v * self.scale).round() as i32
+    }
+
+    pub fn fill(&mut self, r: Rect, rgb: u32, alpha: u8) {
+        if r.w <= 0.0 || r.h <= 0.0 || alpha == 0 {
+            return;
+        }
+        let x0 = self.sx(r.x).clamp(0, self.w as i32) as usize;
+        let y0 = self.sx(r.y).clamp(0, self.h as i32) as usize;
+        let x1 = self.sx(r.x + r.w).clamp(0, self.w as i32) as usize;
+        let y1 = self.sx(r.y + r.h).clamp(0, self.h as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let w = self.w as usize;
+        if alpha == 255 {
+            for y in y0..y1 {
+                if let Some(row) = self.pixels.get_mut(y * w + x0..y * w + x1) {
+                    row.fill(rgb | 0xFF00_0000);
+                }
+            }
+        } else {
+            for y in y0..y1 {
+                if let Some(row) = self.pixels.get_mut(y * w + x0..y * w + x1) {
+                    for px in row {
+                        *px = blend_px(*px, rgb, alpha);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn border(&mut self, r: Rect, rgb: u32) {
+        self.fill(Rect::new(r.x, r.y, r.w, 1.0), rgb, 255);
+        self.fill(Rect::new(r.x, r.y + r.h - 1.0, r.w, 1.0), rgb, 255);
+        self.fill(Rect::new(r.x, r.y, 1.0, r.h), rgb, 255);
+        self.fill(Rect::new(r.x + r.w - 1.0, r.y, 1.0, r.h), rgb, 255);
+    }
+
+    pub fn surface(&mut self, r: Rect, fill: u32, stroke: u32) {
+        self.fill(r, fill, 255);
+        self.border(r, stroke);
+    }
+
+    /// Blits an opaque/alpha `BGRA8` image scaled cleanly into logical rect `r`.
+    pub fn blit_bgra(&mut self, r: Rect, src_w: u32, src_h: u32, bgra: &[u8]) {
+        if r.w <= 0.0 || r.h <= 0.0 || src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize) * (src_h as usize) * 4 {
+            return;
+        }
+        let x0 = self.sx(r.x).clamp(0, self.w as i32) as usize;
+        let y0 = self.sx(r.y).clamp(0, self.h as i32) as usize;
+        let x1 = self.sx(r.x + r.w).clamp(0, self.w as i32) as usize;
+        let y1 = self.sx(r.y + r.h).clamp(0, self.h as i32) as usize;
+        let dw = x1.saturating_sub(x0);
+        let dh = y1.saturating_sub(y0);
+        if dw == 0 || dh == 0 {
+            return;
+        }
+        let cw = self.w as usize;
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        for dy in 0..dh {
+            let sy = (dy * sh) / dh;
+            let dst_row = (y0 + dy) * cw + x0;
+            for dx in 0..dw {
+                let sx = (dx * sw) / dw;
+                let si = (sy * sw + sx) * 4;
+                if let (Some(&b), Some(&g), Some(&rr), Some(&a), Some(dst)) = (
+                    bgra.get(si),
+                    bgra.get(si + 1),
+                    bgra.get(si + 2),
+                    bgra.get(si + 3),
+                    self.pixels.get_mut(dst_row + dx),
+                ) {
+                    let rgb = (u32::from(rr) << 16) | (u32::from(g) << 8) | u32::from(b);
+                    *dst = if a == 255 { rgb | 0xFF00_0000 } else { blend_px(*dst, rgb, a) };
+                }
+            }
+        }
+    }
+
+    pub fn dot(&mut self, cx: f32, cy: f32, radius: f32, rgb: u32) {
+        let mut pb = PathBuilder::new();
+        pb.push_circle(cx * self.scale, cy * self.scale, radius * self.scale);
+        let Some(path) = pb.finish() else { return };
+        self.skia_draw(|pm| {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8, 255);
+            paint.anti_alias = true;
+            pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        });
+    }
+
+    pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, rgb: u32) {
+        self.polyline(&[(x1, y1), (x2, y2)], width, rgb, false);
+    }
+
+    pub fn polyline(&mut self, pts: &[(f32, f32)], width: f32, rgb: u32, dashed: bool) {
+        let Some(&(x0, y0)) = pts.first() else { return };
+        if pts.len() < 2 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0 * self.scale, y0 * self.scale);
+        for &(x, y) in pts.iter().skip(1) {
+            pb.line_to(x * self.scale, y * self.scale);
+        }
+        let Some(path) = pb.finish() else { return };
+        let sc = self.scale;
+        self.skia_draw(|pm| {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8, 255);
+            paint.anti_alias = true;
+            let mut stroke = Stroke { width: width * sc, ..Stroke::default() };
+            if dashed {
+                stroke.dash = StrokeDash::new(vec![4.0 * sc, 3.0 * sc], 0.0);
+            }
+            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        });
+    }
+
+    fn skia_draw(&mut self, f: impl FnOnce(&mut PixmapMut<'_>)) {
+        let mut rgba = vec![0u8; self.pixels.len() * 4];
+        if let Some(mut pm) = PixmapMut::from_bytes(&mut rgba, self.w, self.h) {
+            f(&mut pm);
+            let (chunks, _) = rgba.as_chunks::<4>();
+            for (dst, &[r, g, b, a]) in self.pixels.iter_mut().zip(chunks.iter()) {
+                if a == 0 {
+                    continue;
+                }
+                let rgb = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                *dst = if a == 255 { rgb | 0xFF00_0000 } else { blend_px(*dst, rgb, a) };
+            }
+        }
+    }
+
+    pub fn measure(&self, font: Font, px: f32, text: &str) -> f32 {
+        let spx = px * self.scale;
+        let f_main = self.fonts.get(font as usize).unwrap_or(&self.fonts[0]);
+        let f_sym = &self.fonts[3];
+        let primary = f_main.as_scaled(em(f_main, spx));
+        let symbols = f_sym.as_scaled(em(f_sym, spx));
+        let fallback = self.fallback.as_ref().map(|f| f.as_scaled(em(f, spx)));
+        let mut cursor = 0.0f32;
+        for ch in text.chars() {
+            let gid = primary.glyph_id(ch);
+            cursor += if gid.0 != 0 {
+                primary.h_advance(gid)
+            } else {
+                let sg = symbols.glyph_id(ch);
+                if sg.0 != 0 {
+                    symbols.h_advance(sg)
+                } else if let Some(fb) = &fallback
+                    && fb.glyph_id(ch).0 != 0
+                {
+                    fb.h_advance(fb.glyph_id(ch))
+                } else {
+                    primary.h_advance(primary.glyph_id(' '))
+                }
+            };
+        }
+        cursor / self.scale
+    }
+
+    pub fn text(&mut self, font: Font, px: f32, x: f32, y: f32, rgb: u32, text: &str) {
+        let spx = px * self.scale;
+        let key_px = (spx * 16.0).round() as u32;
+        let main = font as usize;
+        let f_main = self.fonts.get(main).unwrap_or(&self.fonts[0]);
+        let f_sym = &self.fonts[3];
+        let primary = f_main.as_scaled(em(f_main, spx));
+        let symbols = f_sym.as_scaled(em(f_sym, spx));
+        let fb_scaled = self.fallback.as_ref().map(|f| f.as_scaled(em(f, spx)));
+        let baseline = (y * self.scale + (spx + primary.ascent() + primary.descent()) * 0.5).round() as i32;
+        let mut cx = x * self.scale;
+
+        for ch in text.chars() {
+            let gid = primary.glyph_id(ch);
+            let (fidx, use_gid, adv) = if gid.0 != 0 {
+                (main, gid, primary.h_advance(gid))
+            } else {
+                let sg = symbols.glyph_id(ch);
+                if sg.0 != 0 {
+                    (3, sg, symbols.h_advance(sg))
+                } else if let Some(fb) = &fb_scaled
+                    && fb.glyph_id(ch).0 != 0
+                {
+                    let fg = fb.glyph_id(ch);
+                    (4, fg, fb.h_advance(fg))
+                } else {
+                    let fb = primary.glyph_id(if matches!(ch, '♥' | '♡') { '*' } else { ' ' });
+                    (main, fb, primary.h_advance(fb))
+                }
+            };
+            let g = self.glyphs.entry((fidx, key_px, use_gid)).or_insert_with(|| {
+                if fidx == 4
+                    && let Some(fb_font) = &self.fallback
+                {
+                    rasterize_glyph(fb_font, use_gid, spx)
+                } else {
+                    let fref = self.fonts.get(fidx).unwrap_or(&self.fonts[0]);
+                    rasterize_glyph(fref, use_gid, spx)
+                }
+            });
+            if let Some(gh) = g.alpha.len().checked_div(g.w) {
+                let gx0 = cx.round() as i32 + g.left;
+                let gy0 = baseline + g.top;
+                let cw = self.w as i32;
+                let ch_i = self.h as i32;
+                for row in 0..gh {
+                    let py = gy0 + row as i32;
+                    if py < 0 || py >= ch_i { continue; }
+                    let dst_row = (py as usize) * (self.w as usize);
+                    let src_row = row * g.w;
+                    for col in 0..g.w {
+                        let px_i = gx0 + col as i32;
+                        if px_i < 0 || px_i >= cw { continue; }
+                        if let (Some(&a), Some(dst)) = (g.alpha.get(src_row + col), self.pixels.get_mut(dst_row + px_i as usize))
+                            && a > 0
+                        {
+                            *dst = if a == 255 { rgb | 0xFF00_0000 } else { blend_px(*dst, rgb, a) };
+                        }
+                    }
+                }
+            }
+            cx += adv;
+        }
+    }
+
+    pub fn text_clip(&mut self, font: Font, px: f32, r: Rect, rgb: u32, text: &str, center: bool) {
+        let mut shown = text.to_owned();
+        let max_w = (r.w - 10.0).max(8.0);
+        if self.measure(font, px, &shown) > max_w {
+            while shown.chars().count() > 1 && self.measure(font, px, &format!("{shown}…")) > max_w {
+                shown.pop();
+            }
+            shown.push('…');
+        }
+        let tw = self.measure(font, px, &shown);
+        let x = if center { r.x + ((r.w - tw) * 0.5).max(4.0) } else { r.x };
+        let y = r.y + (r.h - px) * 0.5 - 1.0;
+        self.text(font, px, x, y, rgb, &shown);
+    }
+
+    pub fn save_bmp(&self, path: &std::path::Path) -> Result<(), String> {
+        let (w, h) = (self.w, self.h);
+        let row_bytes = (w as usize) * 3;
+        let pad = (4 - (row_bytes % 4)) % 4;
+        let img_size = ((row_bytes + pad) * h as usize) as u32;
+        let mut out = Vec::with_capacity(54 + img_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(54 + img_size).to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&[0u8; 24]);
+        for y in (0..h as usize).rev() {
+            for x in 0..w as usize {
+                let p = self.pixels.get(y * w as usize + x).copied().unwrap_or(0);
+                out.push((p & 0xFF) as u8);
+                out.push(((p >> 8) & 0xFF) as u8);
+                out.push(((p >> 16) & 0xFF) as u8);
+            }
+            out.extend(std::iter::repeat_n(0u8, pad));
+        }
+        if let Some(par) = path.parent() {
+            let _ = std::fs::create_dir_all(par);
+        }
+        std::fs::write(path, out).map_err(|e| e.to_string())
+    }
+}
+
+fn rasterize_glyph<F: ab_glyph::Font>(fref: &F, use_gid: GlyphId, spx: f32) -> Glyph {
+    let face = fref.as_scaled(em(fref, spx));
+    let glyph = use_gid.with_scale_and_position(face.scale(), point(0.0, 0.0));
+    if let Some(og) = fref.outline_glyph(glyph) {
+        let bb = og.px_bounds();
+        let gw = (bb.width().ceil() as usize).max(1);
+        let gh = (bb.height().ceil() as usize).max(1);
+        let mut alpha = vec![0u8; gw * gh];
+        og.draw(|gx, gy, cov| {
+            if let Some(slot) = alpha.get_mut((gy as usize) * gw + (gx as usize)) {
+                *slot = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        });
+        Glyph { left: bb.min.x.floor() as i32, top: bb.min.y.floor() as i32, w: gw, alpha }
+    } else {
+        Glyph { left: 0, top: 0, w: 0, alpha: Vec::new() }
+    }
+}
+
+fn blend_px(bg: u32, fg: u32, alpha: u8) -> u32 {
+    let a = u32::from(alpha);
+    let inv = 255 - a;
+    let r = (((bg >> 16) & 0xFF) * inv + ((fg >> 16) & 0xFF) * a) / 255;
+    let g = (((bg >> 8) & 0xFF) * inv + ((fg >> 8) & 0xFF) * a) / 255;
+    let b = ((bg & 0xFF) * inv + ((fg & 0xFF) * a)) / 255;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+fn cached_fallback_font() -> Option<&'static FontVec> {
+    static FALLBACK: std::sync::OnceLock<Option<FontVec>> = std::sync::OnceLock::new();
+    FALLBACK.get_or_init(load_system_fallback).as_ref()
+}
+
+/// Blends anti-aliased centered Cyrillic/Latin text onto an arbitrary `w × h` straight-alpha `BGRA8` buffer
+/// (works on both opaque Watch D3 photo canvases and transparent PNG video overlay layers).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_onto_bgra(
+    bgra: &mut [u8],
+    w: u32,
+    h: u32,
+    brand_font: bool,
+    px: f32,
+    center_x: f32,
+    center_y: f32,
+    rgb: u32,
+    shadow: bool,
+    text: &str,
+) {
+    if text.is_empty() || w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return;
+    }
+    let Ok(f_main) = FontRef::try_from_slice(if brand_font { FONT_BRAND } else { FONT_SEMIBOLD }) else {
+        return;
+    };
+    let Ok(f_sym) = FontRef::try_from_slice(FONT_SYMBOLS) else {
+        return;
+    };
+    let primary = f_main.as_scaled(em(&f_main, px));
+    let symbols = f_sym.as_scaled(em(&f_sym, px));
+    let fb_font = cached_fallback_font();
+    let fb_scaled = fb_font.map(|f| f.as_scaled(em(f, px)));
+
+    let mut total_w = 0.0f32;
+    let mut plan: Vec<(u8, GlyphId, f32)> = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let gid = primary.glyph_id(ch);
+        let (kind, use_gid, adv) = if gid.0 != 0 {
+            (0u8, gid, primary.h_advance(gid))
+        } else {
+            let sg = symbols.glyph_id(ch);
+            if sg.0 != 0 {
+                (1, sg, symbols.h_advance(sg))
+            } else if let Some(fb) = &fb_scaled
+                && fb.glyph_id(ch).0 != 0
+            {
+                let fg = fb.glyph_id(ch);
+                (2, fg, fb.h_advance(fg))
+            } else {
+                let sp = primary.glyph_id(' ');
+                (0, sp, primary.h_advance(sp))
+            }
+        };
+        total_w += adv;
+        plan.push((kind, use_gid, adv));
+    }
+
+    let start_x = center_x - total_w * 0.5;
+    let baseline = (center_y + f32::midpoint(primary.ascent(), primary.descent())).round() as i32;
+    let passes: [(i32, i32, u32, u8); 2] = if shadow {
+        let sh = (px * 0.07).round().clamp(1.0, 4.0) as i32;
+        [(sh, sh, 0x00_0000, 195), (0, 0, rgb, 255)]
+    } else {
+        [(0, 0, 0, 0), (0, 0, rgb, 255)]
+    };
+
+    for (ox, oy, col, max_a) in passes {
+        if max_a == 0 {
+            continue;
+        }
+        let (sr, sg, sb) = (((col >> 16) & 0xFF) as u8, ((col >> 8) & 0xFF) as u8, (col & 0xFF) as u8);
+        let mut cx = start_x;
+        for &(kind, gid, adv) in &plan {
+            let g = match kind {
+                1 => rasterize_glyph(&f_sym, gid, px),
+                2 => {
+                    if let Some(fb) = fb_font {
+                        rasterize_glyph(fb, gid, px)
+                    } else {
+                        rasterize_glyph(&f_main, gid, px)
+                    }
+                }
+                _ => rasterize_glyph(&f_main, gid, px),
+            };
+            if let Some(gh) = g.alpha.len().checked_div(g.w) {
+                let gx0 = cx.round() as i32 + g.left + ox;
+                let gy0 = baseline + g.top + oy;
+                for row in 0..gh {
+                    let py = gy0 + row as i32;
+                    if py < 0 || py >= h as i32 {
+                        continue;
+                    }
+                    let dst_row = (py as usize) * (w as usize) * 4;
+                    let src_row = row * g.w;
+                    for col_i in 0..g.w {
+                        let px_i = gx0 + col_i as i32;
+                        if px_i < 0 || px_i >= w as i32 {
+                            continue;
+                        }
+                        if let Some(&cov) = g.alpha.get(src_row + col_i)
+                            && cov > 0
+                        {
+                            let sa = ((u16::from(cov) * u16::from(max_a)) / 255) as u8;
+                            let idx = dst_row + (px_i as usize) * 4;
+                            if let Some(dst) = bgra.get_mut(idx..idx + 4) {
+                                blend_bgra_over(dst, sb, sg, sr, sa);
+                            }
+                        }
+                    }
+                }
+            }
+            cx += adv;
+        }
+    }
+}
+
+/// Porter-Duff source-over alpha composite onto straight-alpha `BGRA8`.
+pub fn blend_bgra_over(dst: &mut [u8], sb: u8, sg: u8, sr: u8, sa: u8) {
+    if sa == 0 {
+        return;
+    }
+    let Some([db, dg, dr, da_ref]) = dst.first_chunk_mut::<4>() else {
+        return;
+    };
+    if sa == 255 {
+        *db = sb;
+        *dg = sg;
+        *dr = sr;
+        *da_ref = 255;
+        return;
+    }
+    let da = u32::from(*da_ref);
+    let sa32 = u32::from(sa);
+    let inv = 255 - sa32;
+    let out_a = sa32 + (da * inv) / 255;
+    if out_a == 0 {
+        return;
+    }
+    let denom = out_a * 255;
+    *db = ((u32::from(sb) * sa32 * 255 + u32::from(*db) * da * inv) / denom).min(255) as u8;
+    *dg = ((u32::from(sg) * sa32 * 255 + u32::from(*dg) * da * inv) / denom).min(255) as u8;
+    *dr = ((u32::from(sr) * sa32 * 255 + u32::from(*dr) * da * inv) / denom).min(255) as u8;
+    *da_ref = out_a.min(255) as u8;
+}

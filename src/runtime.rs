@@ -1,0 +1,402 @@
+//! Single-process Runtime connecting Watch D3 RFCOMM worker, live HR/HRV stats,
+//! `VRChat` OSC output, and the UI window directly (zero child-process IPC!).
+
+use crate::config::{OscFlags, Settings};
+use crate::contact::{ContactInput, ContactStatus};
+use crate::osc::{ChannelView, OscDiscovery, OscEngine, Telemetry};
+use crate::watch::{self, WatchCmd, WatchControl, WatchEvent, WatchSnapshot};
+use std::collections::VecDeque;
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Default)]
+pub struct HrSnapshot {
+    pub live: bool,
+    pub bpm: u16,
+    pub smoothed_bpm: f32,
+    pub avg_bpm: u16,
+    pub min_bpm: u16,
+    pub max_bpm: u16,
+    pub hrv_ms: Option<f32>,
+    pub beat_pulse: bool,
+    pub history: Vec<(u16, u16)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AppSnapshot {
+    pub hr: HrSnapshot,
+    pub watch: WatchSnapshot,
+    pub vrchat_running: bool,
+    pub contact_status: ContactStatus,
+    pub pkt_per_sec: f32,
+    pub channels: Vec<ChannelView>,
+    pub notice_seq: u64,
+    pub notice: String,
+}
+
+impl AppSnapshot {
+    pub fn tray_tooltip(&self) -> String {
+        let bat = self
+            .watch
+            .link
+            .connected()
+            .and_then(|w| w.battery)
+            .map_or_else(String::new, |b| format!(" · Bat {b}%"));
+        if self.hr.live && self.hr.bpm > 0 {
+            let vrc = if self.vrchat_running { " · VRChat" } else { "" };
+            format!("Nyades Pulse — {} BPM{bat}{vrc}", self.hr.bpm)
+        } else if self.watch.link.connected().is_some() {
+            format!("Nyades Pulse — Watch D3 linked{bat}")
+        } else {
+            "Nyades Pulse — Waiting for Watch D3".into()
+        }
+    }
+}
+
+struct HrTracker {
+    live: bool,
+    bpm: u16,
+    smoothed: f32,
+    min_bpm: u16,
+    max_bpm: u16,
+    rr_ring: VecDeque<f32>,
+    hrv_ms: Option<f32>,
+    avg_win: VecDeque<u16>,
+    history: VecDeque<(u16, u16)>,
+    last_beat: Option<Instant>,
+    last_hist: Option<Instant>,
+}
+
+impl Default for HrTracker {
+    fn default() -> Self {
+        Self {
+            live: false,
+            bpm: 0,
+            smoothed: 0.0,
+            min_bpm: 0,
+            max_bpm: 0,
+            rr_ring: VecDeque::with_capacity(24),
+            hrv_ms: None,
+            avg_win: VecDeque::with_capacity(32),
+            history: VecDeque::with_capacity(124),
+            last_beat: None,
+            last_hist: None,
+        }
+    }
+}
+
+impl HrTracker {
+    fn avg(&self) -> u16 {
+        if self.avg_win.is_empty() {
+            return self.bpm;
+        }
+        let sum: u32 = self.avg_win.iter().map(|&v| u32::from(v)).sum();
+        (sum / self.avg_win.len() as u32) as u16
+    }
+
+    fn ingest(&mut self, bpm: u16, rr_ms: u16, smooth_pct: u8) {
+        if bpm == 0 {
+            return;
+        }
+        self.live = true;
+        self.bpm = bpm;
+        self.last_beat = Some(Instant::now());
+        let alpha = 1.0 - (f32::from(smooth_pct) / 100.0).clamp(0.0, 0.85);
+        self.smoothed = if self.smoothed <= 1.0 {
+            f32::from(bpm)
+        } else {
+            self.smoothed + (f32::from(bpm) - self.smoothed) * alpha
+        };
+        if self.min_bpm == 0 || bpm < self.min_bpm {
+            self.min_bpm = bpm;
+        }
+        if bpm > self.max_bpm {
+            self.max_bpm = bpm;
+        }
+        let now = Instant::now();
+        if self.last_hist.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(850)) {
+            self.last_hist = Some(now);
+            self.avg_win.push_back(bpm);
+            while self.avg_win.len() > 30 {
+                self.avg_win.pop_front();
+            }
+            self.history.push_back((bpm, self.avg()));
+            while self.history.len() > 120 {
+                self.history.pop_front();
+            }
+        }
+        let rr = f32::from(rr_ms);
+        if (350.0..=1500.0).contains(&rr) {
+            self.rr_ring.push_back(rr);
+            while self.rr_ring.len() > 20 {
+                self.rr_ring.pop_front();
+            }
+            if self.rr_ring.len() >= 4 {
+                let mut sum_sq = 0.0f32;
+                let mut prev = None;
+                let mut cnt = 0u32;
+                for &v in &self.rr_ring {
+                    if let Some(p) = prev {
+                        let d: f32 = v - p;
+                        // Reject missed-PPG double-beat artifacts (> 250 ms jump) from RMSSD.
+                        if d.abs() <= 250.0 {
+                            sum_sq += d * d;
+                            cnt += 1;
+                        }
+                    }
+                    prev = Some(v);
+                }
+                if cnt >= 2 {
+                    self.hrv_ms = Some((sum_sq / cnt as f32).sqrt());
+                }
+            }
+        }
+    }
+
+    fn check_stale(&mut self) {
+        if self.live && self.last_beat.is_some_and(|t| t.elapsed() >= Duration::from_secs(40)) {
+            self.live = false;
+            self.bpm = 0;
+            self.smoothed = 0.0;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.min_bpm = if self.live { self.bpm } else { 0 };
+        self.max_bpm = self.min_bpm;
+        self.history.clear();
+        self.avg_win.clear();
+        self.rr_ring.clear();
+        self.hrv_ms = None;
+    }
+
+    fn snapshot(&self, beat_pulse: bool) -> HrSnapshot {
+        HrSnapshot {
+            live: self.live,
+            bpm: self.bpm,
+            smoothed_bpm: self.smoothed,
+            avg_bpm: self.avg(),
+            min_bpm: self.min_bpm,
+            max_bpm: self.max_bpm,
+            hrv_ms: self.hrv_ms,
+            beat_pulse,
+            history: self.history.iter().copied().collect(),
+        }
+    }
+}
+
+pub struct Runtime {
+    settings: RwLock<Settings>,
+    hr: Mutex<HrTracker>,
+    watch_snap: Mutex<(WatchSnapshot, u64, String)>,
+    app_snap: Mutex<AppSnapshot>,
+    watch_ctrl: WatchControl,
+    reset_osc: AtomicBool,
+    stopping: AtomicBool,
+    contact_epoch: Arc<AtomicU64>,
+}
+
+impl Runtime {
+    pub fn start(initial: Settings, on_tip: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        let initial_flags = initial.watch.flags;
+        let initial_city = initial.watch.weather_city.clone();
+        let hr = Mutex::new(HrTracker::default());
+        let watch_snap = Mutex::new((WatchSnapshot::default(), 0u64, String::new()));
+
+        let rt = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
+            let weak_cb = weak.clone();
+            let emit = Arc::new(move |ev: WatchEvent| {
+                if let Some(this) = weak_cb.upgrade() {
+                    this.on_watch_event(ev);
+                }
+            });
+            let watch_ctrl = watch::spawn(initial_flags, initial_city, emit);
+            Self {
+                settings: RwLock::new(initial),
+                hr,
+                watch_snap,
+                app_snap: Mutex::new(AppSnapshot::default()),
+                watch_ctrl,
+                reset_osc: AtomicBool::new(false),
+                stopping: AtomicBool::new(false),
+                contact_epoch: Arc::new(AtomicU64::new(0)),
+            }
+        });
+
+        let r2 = rt.clone();
+        let _ = thread::Builder::new()
+            .name("osc-loop".into())
+            .spawn(move || r2.osc_loop(&on_tip));
+        rt
+    }
+
+    fn on_watch_event(&self, ev: WatchEvent) {
+        match ev {
+            WatchEvent::State(snap) => {
+                if let Ok(mut g) = self.watch_snap.lock() {
+                    g.0 = snap;
+                }
+            }
+            WatchEvent::LiveBeat { bpm, rr_ms } => {
+                let smooth = self.settings.read().map_or(15, |s| s.osc.smooth_pct);
+                if let Ok(mut h) = self.hr.lock() {
+                    h.ingest(bpm, rr_ms, smooth);
+                }
+            }
+            WatchEvent::LiveWeather { city, temp_c, icon } => {
+                if let Ok(mut g) = self.settings.write() {
+                    g.watch.weather_city = city;
+                    g.watch.weather_temp_c = temp_c;
+                    g.watch.weather_cond = crate::config::WeatherCond::from_code(icon);
+                }
+            }
+            WatchEvent::Notice(msg) => {
+                if let Ok(mut g) = self.watch_snap.lock() {
+                    g.1 = g.1.wrapping_add(1);
+                    g.2 = msg;
+                }
+            }
+        }
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn update_settings(&self, next: Settings) {
+        let wflags = next.watch.flags;
+        let wcity = next.watch.weather_city.clone();
+        let Ok(mut g) = self.settings.write() else { return };
+        let changed_osc = g.osc != next.osc;
+        let changed_watch = g.watch.flags != wflags || g.watch.weather_city != wcity;
+        if g.contact != next.contact {
+            self.contact_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        *g = next;
+        drop(g);
+        if changed_osc {
+            self.reset_osc.store(true, Ordering::Relaxed);
+        }
+        if changed_watch {
+            self.watch_ctrl.send(WatchCmd::SetWatchPrefs { flags: wflags, weather_city: wcity });
+        }
+    }
+
+    pub fn watch_cmd(&self, cmd: WatchCmd) {
+        self.watch_ctrl.send(cmd);
+    }
+
+    pub fn reset_stats(&self) {
+        if let Ok(mut h) = self.hr.lock() {
+            h.reset();
+        }
+    }
+
+    pub fn snapshot(&self) -> AppSnapshot {
+        self.app_snap.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        self.contact_epoch.fetch_add(1, Ordering::AcqRel);
+        self.watch_ctrl.stop();
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    fn osc_loop(&self, on_tip: &Arc<dyn Fn() + Send + Sync>) {
+        let Ok(mut osc) = OscEngine::new() else { return };
+        let mut disc = OscDiscovery::default();
+        let mut contact = ContactInput::with_epoch(Arc::clone(&self.contact_epoch));
+        let mut beat_phase = 0.0f32;
+        let mut beat_toggle = false;
+        let mut last_tick = Instant::now();
+        let mut last_tip = String::new();
+
+        while !self.stopping.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            let dt = (now - last_tick).as_secs_f32().clamp(0.001, 0.25);
+            last_tick = now;
+
+            let cfg = self.settings();
+            if self.reset_osc.swap(false, Ordering::Relaxed) {
+                osc.reset_cache();
+            }
+
+            let (watch_snap, notice_seq, notice) = self
+                .watch_snap
+                .lock()
+                .map(|g| (g.0.clone(), g.1, g.2.clone()))
+                .unwrap_or_default();
+
+            let ready = watch_snap.link.connected().is_some_and(watch::ConnectedWatch::ready_for_contact_alert);
+            let contact_status = self.settings.read().map_or(ContactStatus::Disabled, |cfg| {
+                contact.poll(&cfg.contact, ready, Instant::now(), |event| {
+                    self.watch_ctrl.send(WatchCmd::VrchatTouch(event));
+                })
+            });
+            disc.poll(cfg.osc.port, cfg.osc.flags.has(OscFlags::OSCQUERY));
+
+            let hr_snap = if let Ok(mut h) = self.hr.lock() {
+                h.check_stale();
+                if h.live && h.bpm > 0 {
+                    beat_phase += dt * (f32::from(h.bpm) / 60.0);
+                    if beat_phase >= 1.0 {
+                        beat_phase -= beat_phase.floor();
+                        beat_toggle = !beat_toggle;
+                    }
+                } else {
+                    beat_phase = 0.0;
+                }
+                h.snapshot(h.live && beat_phase < 0.22)
+            } else {
+                HrSnapshot::default()
+            };
+
+            let (bat, totals) = watch_snap
+                .link
+                .connected()
+                .map_or((None, crate::proto::FitnessTotals::default()), |w| (w.battery, w.totals));
+
+            osc.tick(
+                &cfg.osc,
+                &disc,
+                Telemetry {
+                    connected: hr_snap.live,
+                    bpm: hr_snap.bpm,
+                    smoothed_bpm: hr_snap.smoothed_bpm,
+                    avg_bpm: hr_snap.avg_bpm,
+                    battery: bat,
+                    hrv_ms: hr_snap.hrv_ms,
+                    steps: totals.steps,
+                    calories: totals.calories,
+                    beat_pulse: hr_snap.beat_pulse,
+                    beat_toggle,
+                },
+            );
+
+            let snap = AppSnapshot {
+                hr: hr_snap,
+                watch: watch_snap,
+                vrchat_running: disc.vrchat_running,
+                contact_status,
+                pkt_per_sec: osc.pkt_per_sec,
+                channels: osc.channels.clone(),
+                notice_seq,
+                notice,
+            };
+            let tip = snap.tray_tooltip();
+            if let Ok(mut g) = self.app_snap.lock() {
+                *g = snap;
+            }
+            if tip != last_tip {
+                last_tip = tip;
+                on_tip();
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}

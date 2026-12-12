@@ -1,0 +1,61 @@
+[package]
+name = "nyades-pulse"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package."*"]
+opt-level = "z"
+
+[dependencies]
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+arboard = { version = "3", default-features = false }
+minifb = { version = "0.29.0", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+windows = { version = "0.62.2", default-features = false, features = [
+    "Devices_Bluetooth",
+    "Devices_Enumeration",
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Media_Audio", "Win32_UI_Shell", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading",
+] }
+
+# Strict Rust & AI-code linting rules: enforce simplicity, zero panics,
+# discriminated unions over boolean soup, and safe bounds checking.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "warn"
+struct_excessive_bools = "warn"
+too_many_arguments = "warn"
+type_complexity = "warn"
+large_enum_variant = "warn"
+enum_variant_names = "warn"
+cognitive_complexity = "warn"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
