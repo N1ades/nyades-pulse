@@ -2289,6 +2289,9 @@ fn worker_loop(
                             active = Some(s);
                             ctx.notice("Watch D3 paired and connected!");
                         }
+                        Err(_) if ctx.cancel_connect.load(Ordering::Acquire) || stop.load(Ordering::Acquire) => {
+                            auto = false; // Disconnect publishes the final state; cancellation is not a failure.
+                        }
                         Err(e) => {
                             ctx.snap.link = LinkState::Disconnected(format!("Pair failed: {e}"));
                             ctx.push();
@@ -2339,6 +2342,9 @@ fn worker_loop(
                         s.maintain_bg_hr(&mut ctx);
                         active = Some(s);
                         ctx.notice("Watch D3 connected via RFCOMM — streaming live HR.");
+                    }
+                    Err(_) if ctx.cancel_connect.load(Ordering::Acquire) || stop.load(Ordering::Acquire) => {
+                        auto = false; // Disconnect publishes the final state; cancellation is not a failure.
                     }
                     Err(e) => {
                         auto = retry_transport(&e);

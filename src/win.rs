@@ -34,7 +34,6 @@ const AF_BTH: u16 = 32;
 const SOCK_STREAM: i32 = 1;
 const BTHPROTO_RFCOMM: i32 = 3;
 const SOL_SOCKET: i32 = 0xFFFF;
-const SO_RCVTIMEO: i32 = 0x1006;
 const INVALID_SOCKET: usize = usize::MAX;
 const WSAETIMEDOUT: i32 = 10060;
 
@@ -65,7 +64,6 @@ unsafe extern "system" {
     fn connect(s: usize, name: *const c_void, namelen: i32) -> i32;
     fn send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32;
     fn recv(s: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
-    fn setsockopt(s: usize, lvl: i32, opt: i32, val: *const c_void, len: i32) -> i32;
     fn closesocket(s: usize) -> i32;
 }
 
@@ -148,6 +146,49 @@ fn wait_for_socket(s: usize, gate: ConnectGate<'_>) -> Result<(), String> {
     })
 }
 
+// Keep Bluetooth sockets nonblocking for their lifetime. The RFCOMM provider
+// need not implement SOL_SOCKET send/receive timeout options.
+fn bounded_io(
+    writing: bool,
+    mut transfer: impl FnMut() -> Result<usize, i32>,
+    mut wait: impl FnMut(Duration) -> Result<bool, String>,
+) -> Result<usize, String> {
+    let end = Instant::now() + Duration::from_millis(if writing { 1_000 } else { 250 });
+    loop {
+        match transfer() {
+            Ok(0) => return Err("Watch closed RFCOMM link".into()),
+            Ok(n) => return Ok(n),
+            Err(10035) => {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() || !wait(left)? {
+                    return if writing { Err("RFCOMM send timed out".into()) } else { Ok(0) };
+                }
+            }
+            Err(WSAETIMEDOUT) if !writing => return Ok(0),
+            Err(code) => {
+                let action = if writing { "send" } else { "recv" };
+                return Err(format!("RFCOMM {action} failed (WSA {code})"));
+            }
+        }
+    }
+}
+
+fn socket_ready(s: usize, writing: bool, budget: Duration) -> Result<bool, String> {
+    let mut set = SocketSet { count: 1, sockets: [s; 64] };
+    let null = std::ptr::null_mut();
+    let (read, write) = if writing { (null, &raw mut set) } else { (&raw mut set, null) };
+    let timeout = TimeVal { seconds: budget.as_secs() as i32, micros: budget.subsec_micros() as i32 };
+    let n = unsafe { select(0, read, write, null, &raw const timeout) };
+    if n < 0 {
+        return Err(format!("RFCOMM I/O failed (WSA {})", unsafe { WSAGetLastError() }));
+    }
+    Ok(n > 0)
+}
+
+fn transfer_count(n: i32) -> Result<usize, i32> {
+    if n < 0 { Err(unsafe { WSAGetLastError() }) } else { Ok(n as usize) }
+}
+
 pub struct RfcommStream {
     sock: usize,
 }
@@ -175,44 +216,28 @@ impl RfcommStream {
                 wait_for_socket(s, gate)?;
             }
             gate.check()?;
-            nonblocking = 0;
-            if ioctlsocket(s, FIONBIO, &raw mut nonblocking) != 0 {
-                return Err(transport_error(WSAGetLastError()));
-            }
-            for (option, ms) in [(SO_RCVTIMEO, 250i32), (0x1005, 1_000i32)] {
-                if setsockopt(s, SOL_SOCKET, option, (&raw const ms).cast(), 4) != 0 {
-                    return Err(transport_error(WSAGetLastError()));
-                }
-            }
             Ok(stream)
         }
     }
 
     pub fn write_all(&self, mut data: &[u8]) -> Result<(), String> {
         while !data.is_empty() {
-            let n = unsafe { send(self.sock, data.as_ptr(), data.len().min(4096) as i32, 0) };
-            if n <= 0 {
-                return Err(format!("RFCOMM send failed (WSA {})", unsafe { WSAGetLastError() }));
-            }
-            data = data.get(n as usize..).unwrap_or(&[]);
+            let n = bounded_io(
+                true,
+                || transfer_count(unsafe { send(self.sock, data.as_ptr(), data.len().min(4096) as i32, 0) }),
+                |budget| socket_ready(self.sock, true, budget),
+            )?;
+            data = data.get(n..).unwrap_or(&[]);
         }
         Ok(())
     }
 
     pub fn read_chunk(&self, buf: &mut [u8]) -> Result<usize, String> {
-        let n = unsafe { recv(self.sock, buf.as_mut_ptr(), buf.len() as i32, 0) };
-        match n.cmp(&0) {
-            std::cmp::Ordering::Greater => Ok(n as usize),
-            std::cmp::Ordering::Equal => Err("Watch closed RFCOMM link".into()),
-            std::cmp::Ordering::Less => {
-                let err = unsafe { WSAGetLastError() };
-                if err == WSAETIMEDOUT {
-                    Ok(0)
-                } else {
-                    Err(format!("RFCOMM recv failed (WSA {err})"))
-                }
-            }
-        }
+        bounded_io(
+            false,
+            || transfer_count(unsafe { recv(self.sock, buf.as_mut_ptr(), buf.len() as i32, 0) }),
+            |budget| socket_ready(self.sock, false, budget),
+        )
     }
 
     pub fn close_now(self) {
@@ -2231,6 +2256,24 @@ mod pairing_backend_tests {
             Ok(true)
         });
         assert_eq!(res,Err("Connection cancelled.".to_owned()));
+    }
+
+
+    #[test]
+    fn would_block_is_bounded_even_if_socket_timeout_options_are_unsupported() {
+        let mut calls = 0;
+        let result = bounded_io(false, || {
+            calls += 1;
+            if calls == 1 { Err(10035) } else { Ok(7) }
+        }, |budget| {
+            assert!(budget <= Duration::from_millis(250));
+            Ok(true)
+        });
+        assert_eq!(result, Ok(7));
+        assert_eq!(bounded_io(false, || Err(10035), |_| Ok(false)), Ok(0));
+        assert!(bounded_io(true, || Err(10035), |_| Ok(false)).is_err());
+        assert!(bounded_io(false, || Ok(0), |_| Ok(false)).is_err());
+        assert!(bounded_io(true, || Err(10054), |_| Ok(true)).is_err());
     }
 
     #[test]
