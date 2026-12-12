@@ -4,6 +4,7 @@
 
 mod account;
 mod studio_sync;
+use crate::history::{Batch, Metric, Source};
 use account::{AccountEdit,format_account_hint,persist_account_id};
 use crate::config::{self, WatchFlags};
 use crate::crypto::{self, aes_cbc_decrypt, aes_gcm_decrypt, aes_gcm_encrypt, hkdf_sha256, hmac_sha256, sha256};
@@ -55,7 +56,9 @@ impl Default for WatchSnapshot {
 #[derive(Clone, Debug)]
 pub enum WatchEvent {
     State(WatchSnapshot),
-    LiveBeat { bpm: u16, rr_ms: u16, ticket: u64 },
+    LiveBeat { bpm: Option<u16>, intervals: Vec<u16>, ticket: u64, readings: Batch },
+    WithoutRequest { epoch: u64, readings: Batch },
+    Readings(Batch),
     LiveWeather { city: String, temp_c: i8, icon: u8 },
     Notice(String),
 }
@@ -266,6 +269,7 @@ struct Session {
     registered_pkgs: HashSet<String>,
     synced_icon_pkgs: HashSet<String>,
     hr_stream: live::Stream,
+    passive_epoch: Option<u64>,
     hr_ticket: Option<u64>,
     reset_link: bool,
     last_hr_open: Option<Instant>,
@@ -303,6 +307,7 @@ impl Session {
             registered_pkgs: HashSet::new(),
             synced_icon_pkgs: HashSet::new(),
             hr_stream: live::Stream::default(),
+            passive_epoch: None,
             hr_ticket: None,
             reset_link: false,
             last_hr_open: None,
@@ -431,6 +436,20 @@ impl Session {
             }
             // 1A/06 Account reset prompt -> NEVER confirm!
             (0x1A, 0x06) => ctx.notice("Safety: ignored watch account-reset prompt (1A/06)."),
+            // Archive a direct unsolicited reading only with immutable proof
+            // that this authenticated link began Off and never requested HR.
+            (0x19, 0x03) if self.authenticated_d3_endpoint && !self.negotiating && !self.reset_link
+                && ctx.live_hr.accepts_unrequested(self.passive_epoch) => {
+                if let Some(epoch) = self.passive_epoch
+                    && !pkt.is_encrypted() && d3::check_d3_code(&pkt).is_ok()
+                    && let Some(data) = pkt.tlv.as_ref() {
+                    let mut readings = Batch::new(&self.mac_str);
+                    for bpm in proto::hr_readings(data) {
+                        readings.push(Metric::Bpm, i64::from(bpm), Source::WithoutRequest);
+                    }
+                    if !readings.is_empty() { (ctx.emit)(WatchEvent::WithoutRequest { epoch, readings }); }
+                }
+            }
             // A packet from an earlier request is not a new reading after pause.
             (0x19, 0x03 | 0x05) if self.hr_ticket.is_none_or(|t| !ctx.live_hr.accepts(t)) => {
                 // An unsolicited report alone does not mean Pulse opened a
@@ -440,16 +459,22 @@ impl Session {
             // 19/03 Live Watch-Filtered BPM push (every ~5s; Watch D3 streams continuously without ACK)
             (0x19, 0x03) => {
                 if let Some(ticket) = self.hr_ticket
-                    && let Some(bpm) = pkt.tlv.as_ref().and_then(proto::parse_hr_bpm) {
-                    let now = Instant::now();
-                    self.last_hr_beat = Some(now);
-                    self.last_bpm_03 = Some((bpm, now));
-                    (ctx.emit)(WatchEvent::LiveBeat { bpm, rr_ms: 0, ticket });
+                    && !pkt.is_encrypted() && d3::check_d3_code(&pkt).is_ok()
+                    && let Some(data) = pkt.tlv.as_ref() {
+                    let values = proto::hr_readings(data);
+                    if let Some(&bpm) = values.first() {
+                        let now = Instant::now();
+                        self.last_hr_beat = Some(now);
+                        self.last_bpm_03 = Some((bpm, now));
+                        let readings = Batch::direct(&self.mac_str, &values);
+                        (ctx.emit)(WatchEvent::LiveBeat { bpm: Some(bpm), intervals: Vec::new(), ticket, readings });
+                    }
                 }
             }
             // 19/05 Live Background Heart Rate + RR intervals (every ~4s)
             (0x19, 0x05) => {
-                if let Some(tlv) = &pkt.tlv {
+                if !pkt.is_encrypted() && d3::check_d3_code(&pkt).is_ok()
+                    && let Some(tlv) = &pkt.tlv {
                     self.on_hr_rri(tlv, ctx);
                 }
             }
@@ -511,6 +536,9 @@ impl Session {
                         && src.contains("BatteryEventMgr")
                         && let Some(w) = ctx.snap.link.connected_mut()
                     {
+                        if self.authenticated_d3_endpoint && !self.negotiating && !self.reset_link {
+                            (ctx.emit)(WatchEvent::Readings(Batch::power(&self.mac_str, data)));
+                        }
                         if let Some(pv) = proto::json_i64(data, "powerValue")
                             && (0..=100).contains(&pv)
                         {
@@ -541,11 +569,11 @@ impl Session {
 
     fn on_hr_rri(&mut self, tlv: &Tlv, ctx: &mut Ctx<'_>) {
         let Some(ticket) = self.hr_ticket else { return };
-        let mut valid: Vec<u16> = proto::parse_hr_beats(tlv)
-            .into_iter()
-            .filter_map(|(rr, sqi)| (sqi >= 50 && (350..=1500).contains(&rr)).then_some(rr))
-            .collect();
+        let (mut readings, mut valid) = Batch::intervals(&self.mac_str, &proto::parse_hr_beats(tlv));
         if valid.is_empty() {
+            if !readings.is_empty() {
+                (ctx.emit)(WatchEvent::LiveBeat { bpm: None, intervals: valid, ticket, readings });
+            }
             return;
         }
         self.last_hr_beat = Some(Instant::now());
@@ -556,9 +584,12 @@ impl Session {
             Some((b03, ts)) if ts.elapsed() <= Duration::from_secs(12) && b03.abs_diff(raw_bpm) > 15 => b03,
             _ => raw_bpm,
         };
-        for rr in valid {
-            (ctx.emit)(WatchEvent::LiveBeat { bpm, rr_ms: rr, ticket });
+        // One derived estimate per batch. Do not copy a cached 19/03
+        // fallback into the timeline as a second fresh measurement.
+        if bpm == raw_bpm {
+            readings.push(Metric::Bpm, i64::from(raw_bpm), Source::Calculated);
         }
+        (ctx.emit)(WatchEvent::LiveBeat { bpm: Some(bpm), intervals: valid, ticket, readings });
     }
 
     // -----------------------------------------------------------------------
@@ -804,9 +835,13 @@ impl Session {
             ..ConnectedWatch::default()
         };
         if let Ok(p) = self.request(0x01, 0x08, &Tlv::new().empty(1), true, false, Duration::from_secs(4), ctx)
-            && let Some(b) = p.tlv.as_ref().and_then(|t| t.get_u64(1))
+            && !p.is_encrypted() && d3::check_d3_code(&p).is_ok()
+            && let Some(b) = p.tlv.as_ref().and_then(|t| t.get_u64(1)).filter(|n| *n <= 100)
         {
-            w.battery = Some(b.min(100) as u8);
+            w.battery = Some(b as u8);
+            let mut readings = Batch::new(&self.mac_str);
+            readings.push(Metric::Battery, b as i64, Source::Battery);
+            (ctx.emit)(WatchEvent::Readings(readings));
         }
         w.info = self.verified_info.clone();
         if !w.info.name.is_empty() && !w.info.name.starts_with("com.") {w.name.clone_from(&w.info.name);}
@@ -829,25 +864,35 @@ impl Session {
 
     fn refresh_health(&mut self, ctx: &mut Ctx<'_>) {
         if let Ok(p) = self.request(0x07, 0x03, &Tlv::new().empty(1), true, false, Duration::from_secs(4), ctx)
+            && !p.is_encrypted() && d3::check_d3_code(&p).is_ok()
             && let (Some(t), Some(w)) = (&p.tlv, ctx.snap.link.connected_mut())
         {
             w.totals_valid = t.get(0x81).and_then(Tlv::parse).is_some_and(|rows| {
                 rows.items.iter().any(|(id,data)| *id==0x83 && Tlv::parse(data).is_some_and(|row| row.get_u64(5).is_some() && row.get_u64(6).is_some()))
             });
-            if w.totals_valid { w.totals = proto::parse_fitness_totals(t); }
+            let (readings, [steps, calories, distance]) = Batch::totals(&self.mac_str, t);
+            if w.totals_valid {
+                w.totals = FitnessTotals {
+                    steps: steps.unwrap_or_default(), calories: calories.unwrap_or_default(),
+                    distance_m: distance.unwrap_or_default(),
+                };
+            }
+            (ctx.emit)(WatchEvent::Readings(readings));
         }
         let now = unix_secs() as u32;
         let cnt_req = Tlv::new().empty(0x81).u32(3, now.saturating_sub(86_400)).u32(4, now);
         if let Ok(p) = self.request(0x07, 0x0A, &cnt_req, true, false, Duration::from_secs(4), ctx)
             && let Some(cnt) = p.tlv.as_ref().and_then(|t| t.get(0x81)).and_then(Tlv::parse).and_then(|c| c.get_u64(2))
-            && cnt > 0
+            && cnt > 0 && cnt <= u64::from(u16::MAX) + 1
         {
             for idx in cnt.saturating_sub(3)..cnt {
                 let sreq = Tlv::new().sub(0x81, &Tlv::new().u16(2, idx as u16));
                 if let Ok(sp) = self.request(0x07, 0x0B, &sreq, true, false, Duration::from_secs(4), ctx)
+                    && !sp.is_encrypted() && d3::check_d3_code(&sp).is_ok()
                     && let (Some(st), Some(w)) = (&sp.tlv, ctx.snap.link.connected_mut())
                 {
-                    let (spo2, rhr) = proto::parse_health_samples(st);
+                    let (readings, (spo2, rhr)) = Batch::archive(&self.mac_str, idx as u16, st);
+                    (ctx.emit)(WatchEvent::Readings(readings));
                     if spo2.is_some() { w.spo2 = spo2; }
                     if rhr.is_some() { w.rest_hr = rhr; }
                 }
@@ -1023,6 +1068,7 @@ impl Session {
         };
         let gate = ctx.live_hr;
         let Some(result) = gate.open(ticket, want, |sid, cid, body| {
+            self.passive_epoch = None;
             self.last_hr_attempt = Some(Instant::now());
             self.request_ok(sid, cid, body, false, Duration::from_secs(4), ctx)
         }) else { return };
@@ -1931,6 +1977,9 @@ fn open_watch(
     // Re-use that evidence only after the encrypted handshake and account checks.
     // A user-facing name is not a second transport authorization.
     sess.authenticated_d3_endpoint=true;
+    // A report on a fresh link that never requested a stream is not a
+    // report from a link that started live HR and then turned it off.
+    sess.passive_epoch = ctx.live_hr.off_generation();
     sess.refresh_all(ctx);
     gate.check()?;
     Ok(sess)
