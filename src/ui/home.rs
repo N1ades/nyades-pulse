@@ -705,6 +705,8 @@ impl UiState {
             0,
             33,
         );
+        #[cfg(feature="rust-glass-study")]
+        {cv.in_popup=true;cv.cut_ink(menu);}
         cv.rounded(menu, 21., p.panel, 255);
         cv.ring(menu, 21., 0.9, p.line);
         let x = menu.x + 11.;

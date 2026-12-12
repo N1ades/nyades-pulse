@@ -37,6 +37,7 @@ fn buttons_are_paint_intents_not_additional_actions() {
     cv.start_workspace(true);
     cv.glass[21] = 2.;
     cv.glass[23] = 1.;
+    cv.glass[4] = 0.7;
     let r = crate::canvas::Rect::new(570., 377., 151., 34.);
     assert!(cv.mirror(Control::Button { r, primary: false }));
     assert_eq!(cv.mirrors.len(), 1);
@@ -46,8 +47,17 @@ fn buttons_are_paint_intents_not_additional_actions() {
     cv.start_workspace(true);
     cv.glass[21] = 2.;
     cv.glass[23] = 0.;
+    cv.glass[4] = 1.;
+    assert!(cv.mirror(Control::Button { r, primary: false }));
+    cv.rg_blocked = true;
+    assert!(cv.mirror(Control::Button { r, primary: false }));
+    cv.in_popup = true;
+    assert!(!cv.mirror(Control::Button { r, primary: false }));
+    cv.in_popup = false;
+    cv.glass[4] = 0.;
     assert!(!cv.mirror(Control::Button { r, primary: false }));
     cv.glass[23] = 1.;
     cv.glass[4] = 1.;
+    cv.glass[18] = 1.;
     assert!(!cv.mirror(Control::Button { r, primary: false }));
 }

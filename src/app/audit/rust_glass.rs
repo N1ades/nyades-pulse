@@ -114,6 +114,19 @@ pub(super) fn run() -> Result<(), String> {
                 render(&mut cv, &mut ui, &s, inp, scale, true);
                 let n = settle(&mut win, &cv)?;
                 snap(&k, &mut cv, &mut win, true)?;
+                // Check the actual lower compositor layer too; it isn't
+                // represented in the premultiplied swap-chain readback.
+                for (j,a) in [20,0,20,100,0].into_iter().enumerate() {
+                    ui.settings.theme.background_opacity=a;
+                    render(&mut cv,&mut ui,&s,inp,scale,true);
+                    if matches!(j,0|1|3){
+                        snap(&format!("{k}-a{a}"), &mut cv,&mut win,true)?;
+                    }else{win.probe(&cv,false)?;}
+                    if j==1 && scale==1.5 && id==1 {bgra(&format!("{name}-ink-a0"),cv.pixels())?;}
+                    let host=win.host_status()?;
+                    if id==0 && page==Page::Pulse {let _=writeln!(metrics,"{k} a{a}: {host}");}
+                }
+                ui.settings.theme.background_opacity=70;
                 if scale == 1.5 && matches!(page, Page::Contacts | Page::Rules) {
                     let before = ui.settings.clone();
                     for state in 0..=2 {
@@ -131,6 +144,13 @@ pub(super) fn run() -> Result<(), String> {
                             }
                             let phase = if state == 0 { "hover" } else { "down" };
                             snap(&format!("{k}-{phase}"), &mut cv, &mut win, true)?;
+                            for a in [0,20] {
+                                ui.settings.theme.background_opacity=a;
+                                render(&mut cv,&mut ui,&s,InputState{pressed:false,..test},scale,true);
+                                snap(&format!("{k}-{phase}-a{a}"), &mut cv, &mut win,true)?;
+                                win.host_status()?;
+                            }
+                            ui.settings.theme.background_opacity=70;
                         }
                     }
                     ui.window_blur();
@@ -141,10 +161,17 @@ pub(super) fn run() -> Result<(), String> {
                 if id == 1 {
                     let _ = writeln!(metrics, "{k} settle={n} {}", win.material_stats());
                 }
+                ui.settings.theme.background_opacity=0;
                 ui.settings.theme.reduce_transparency = true;
                 render(&mut cv, &mut ui, &s, inp, scale, true);
                 snap(&format!("{k}-solid"), &mut cv, &mut win, true)?;
+                let host=win.host_status()?;
                 ui.settings.theme.reduce_transparency = false;
+                render(&mut cv,&mut ui,&s,inp,scale,true);
+                win.probe(&cv,false)?;
+                let clear=win.host_status()?;
+                if id==0 && page==Page::Pulse {let _=writeln!(metrics,"{k} Solid a0: {host}, restored a0: {clear}");}
+                ui.settings.theme.background_opacity=70;
             }
         }
         // Render original Win32-controller input transitions on the first
@@ -169,6 +196,14 @@ pub(super) fn run() -> Result<(), String> {
             if ui.settings.contact.zones[0].enabled != (before ^ (n >= 9)) {
                 return Err(format!("toggle activation: {n}"));
             }
+            if scale==1.5 && matches!(n,0|7) {
+                ui.settings.theme.background_opacity=0;
+                render(&mut cv,&mut ui,&s,press,scale,true);
+                snap(if n==0{"hover-a0"}else{"press-a0"}, &mut cv, &mut win,true)?;
+                win.host_status()?;
+                ui.settings.theme.background_opacity=70;
+                render(&mut cv,&mut ui,&s,press,scale,true);
+            }
             if n == 7 {
                 snap(&format!("pressed-{factor}"), &mut cv, &mut win, true)?;
             }
@@ -188,6 +223,11 @@ pub(super) fn run() -> Result<(), String> {
                 settle(&mut win, &cv)?;
                 if scale == 1.5 {
                     snap(name, &mut cv, &mut win, false)?;
+                    ui.settings.theme.background_opacity=0;
+                    render(&mut cv,&mut ui,&s,inp,scale,true);
+                    snap(&format!("{name}-a0"), &mut cv, &mut win,true)?;
+                    win.host_status()?;
+                    ui.settings.theme.background_opacity=70;
                 }
             } else {
                 time.push(at.elapsed().as_secs_f64() * 1000.);
@@ -240,6 +280,23 @@ pub(super) fn run() -> Result<(), String> {
         render(&mut cv, &mut ui, &s, inp, 1.5, true);
         snap(name, &mut cv, &mut win, false)?;
     }
+    ui.settings.theme.reduce_motion=false;
+    ui.settings.theme.background_opacity=0;
+    for (page,over,name) in [
+        (Page::Pulse,Overlay::ThemeMenu,"appearance-a0"),
+        (Page::Pulse,Overlay::Tools,"options-a0"),
+        (Page::Pulse,Overlay::ColorPicker(3),"picker-a0"),
+        (Page::Rules,Overlay::RuleSource,"source-menu-a0"),
+    ]{
+        ui.page=page;
+        ui.overlay=over;
+        render(&mut cv,&mut ui,&s,inp,1.5,true);
+        snap(name,&mut cv,&mut win,true)?;
+        win.host_status()?;
+        bgra(&format!("{name}-ink"),cv.pixels())?;
+    }
+    ui.page=Page::Pulse;
+    ui.settings.theme=study_settings().theme;
     ui.overlay = Overlay::None;
     rt.cycle();
     let idle_snap = rt.snapshot();

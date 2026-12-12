@@ -16,6 +16,22 @@ fn bgra(name: &str, data: &[u32]) -> Result<(), String> {
 }
 fn snap(name: &str, cv: &mut Canvas, win: &mut native::Surface, raw: bool) -> Result<(), String> {
     let mut px = win.probe(cv, true)?;
+    #[cfg(feature="rust-glass-study")]
+    {
+        let expected=(cv.glass[4]*255.).round() as u32;
+        let mut bare=0;
+        for (i,&v) in px.iter().enumerate() {
+            let a=v>>24;
+            if [v&255,v>>8&255,v>>16&255].iter().any(|&v|v>a){
+                return Err(format!("{name}: not premultiplied at {i}"));
+            }
+            if a==expected || ((1..255).contains(&expected) && a.abs_diff(expected)==1) {bare+=1;}
+            if (expected==255 && a!=255) || (expected==0 && cv.pixels()[i]>>24==0 && a==255){
+                return Err(format!("{name}: opaque matte or invalid endpoint at {i}"));
+            }
+        }
+        if bare < px.len()/4 {return Err(format!("{name}: unexpected matte {bare}/{} at alpha={expected}",px.len()));}
+    }
     if raw {
         bgra(name, &px)?;
     }

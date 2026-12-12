@@ -20,7 +20,7 @@ fn opaque(hwnd: H) {
 }
 
 const POPUP: u32 = 0x80000000;
-const CLASS_NAME:&str=if cfg!(feature="rust-glass-study"){"NyadesPulse.RustGlass.05"}else if cfg!(feature="study"){"NyadesPulse.FullStudy.04"}else{"NyadesPulse.LiquidSurface"};
+const CLASS_NAME:&str=if cfg!(feature="rust-glass-study"){"NyadesPulse.RustGlass.06"}else if cfg!(feature="study"){"NyadesPulse.FullStudy.04"}else{"NyadesPulse.LiquidSurface"};
 const OVER: u32 = 0x01ff0000; // AC_SRC_OVER | flags=0 | ConstantAlpha=255 | AC_SRC_ALPHA
 #[repr(C)]
 struct Info {
@@ -253,6 +253,8 @@ fn key(v: usize, ctrl: bool, shift: bool, repeat: bool) -> Option<Key> {
         13 => Key::Enter,
         27 => Key::Escape,
         32 => Key::Space,
+        35 => Key::End,
+        36 => Key::Home,
         37 => Key::Left,
         39 => Key::Right,
         49 => Key::AudioSpeaker,
@@ -393,7 +395,7 @@ impl Surface {
         let title = wide(if preview {
             "Nyades Pulse · Preview"
         } else {
-            if cfg!(feature="rust-glass-study"){"Nyades Pulse · rust-glass 05 · Simulation"}else if cfg!(feature="study"){"Nyades Pulse · Full UI 04 · Simulation"}else{"Nyades Pulse"}
+            if cfg!(feature="rust-glass-study"){"Nyades Pulse · rust-glass 06 · Simulation"}else if cfg!(feature="study"){"Nyades Pulse · Full UI 04 · Simulation"}else{"Nyades Pulse"}
         });
         let x = area.left + (area.right - area.left - w as i32).max(0) / 2;
         let y = area.top + (area.bottom - area.top - h as i32).max(0) / 2;
@@ -476,6 +478,9 @@ impl Surface {
     }
     #[cfg(feature="rust-glass-study")] pub(super) fn material_ready(&self)->bool { self.scene.is_some() }
     #[cfg(feature="rust-glass-study")] pub(super) fn material_motion(&self)->bool { self.scene.as_ref().is_some_and(|s|s.glass.repaint) }
+    #[cfg(feature="rust-glass-study")] pub(super) fn host_status(&self)-> Result<String,String>{
+        self.scene.as_ref().ok_or("GPU compositor unavailable")?.host_status().map_err(|e|e.to_string())
+    }
     #[cfg(feature="rust-glass-study")] pub(super) fn material_stats(&self)->String {
         self.scene.as_ref().map_or_else(||"No renderer".into(),|s|{
             let g=&s.glass;

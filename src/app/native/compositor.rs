@@ -77,6 +77,8 @@ pub(super) struct Scene {
     pub(super) glass: crate::rust_layer::Engine,
     pub presents: usize,
     bands: Vec<SpriteVisual>,
+    #[cfg(feature = "rust-glass-study")]
+    host_strength: f32,
 }
 fn request(host: H) -> Result<()> {
     let yes = 1u32;
@@ -158,6 +160,8 @@ impl Scene {
             #[cfg(feature = "rust-glass-study")]
             glass: Default::default(),
             bands,
+            #[cfg(feature = "rust-glass-study")]
+            host_strength: -1.,
             presents: 0,
             target,
             layer,
@@ -216,6 +220,22 @@ impl Scene {
         self.focus = rect;
         Ok(())
     }
+    #[cfg(feature = "rust-glass-study")]
+    pub(super) fn host_status(&self) -> Result<String> {
+        let (mut visible,mut opacity) = (0,0.0f32);
+        for b in &self.bands {
+            visible += usize::from(b.IsVisible()?);
+            opacity=opacity.max(b.Opacity()?);
+        }
+        let bg=self.backdrop.IsVisible()?;
+        let lens=self.lens.IsVisible()?;
+        let bg_op=self.backdrop.Opacity()?;
+        let lens_op=self.lens.Opacity()?;
+        if self.host_strength<=0. && (bg||lens||visible>0||bg_op!=0.||lens_op!=0.||opacity!=0.) {
+            return Err(Error::new(E_FAIL,"Hidden host still active"));
+        }
+        Ok(format!("host={bg}/{bg_op:.4} lens={lens}/{lens_op:.4} bands={visible}/{opacity:.4}"))
+    }
     pub(super) fn frame(
         &mut self,
         back: &[u32],
@@ -241,7 +261,22 @@ impl Scene {
             self.size = (w, h);
         }
         let sc = params[2];
-        self.aperture((params[4] < 1.).then_some(Rect::new(
+        // Never keep a cached host tint at 1%, or a host brush at either endpoint.
+        // Opacity changes independently of the geometric aperture.
+        #[cfg(feature = "rust-glass-study")]
+        let active = {
+            let k = if params[4] > 0. && params[4] < 1. && params[18] < 0.5 { params[4] } else { 0. };
+            if self.host_strength != k {
+                self.backdrop.SetOpacity(0.64*k)?;
+                self.lens.SetOpacity(0.72*k)?;
+                for band in &self.bands { band.SetOpacity(0.82*k)?; }
+                self.host_strength=k;
+            }
+            k>0.
+        };
+        #[cfg(not(feature = "rust-glass-study"))]
+        let active=params[4]<1.;
+        self.aperture(active.then_some(Rect::new(
             14. * sc,
             14. * sc,
             220. * sc,
@@ -313,7 +348,9 @@ fn compile(entry: &'static [u8], target: &'static [u8]) -> Result<Vec<u8>> {
 struct Textures {
     back: ID3D11Texture2D,
     ink: ID3D11Texture2D,
-    views: [Option<ID3D11ShaderResourceView>; 2],
+    #[cfg(feature = "rust-glass-study")]
+    fills: ID3D11Texture2D,
+    views: [Option<ID3D11ShaderResourceView>; 3],
 }
 fn texture(dev: &ID3D11Device, w: u32, h: u32, staging: bool) -> Result<ID3D11Texture2D> {
     let d = D3D11_TEXTURE2D_DESC {
@@ -353,12 +390,19 @@ impl Textures {
     fn new(dev: &ID3D11Device, w: u32, h: u32) -> Result<Self> {
         let back = texture(dev, w, h, false)?;
         let ink = texture(dev, w, h, false)?;
-        let mut views = [None, None];
+        #[cfg(feature = "rust-glass-study")]
+        let fills = texture(dev,w,h,false)?;
+        let mut views = [None, None, None];
         unsafe {
             dev.CreateShaderResourceView(&back, None, Some(&raw mut views[0]))?;
             dev.CreateShaderResourceView(&ink, None, Some(&raw mut views[1]))?;
+            #[cfg(feature = "rust-glass-study")]
+            dev.CreateShaderResourceView(&fills,None,Some(&raw mut views[2]))?;
         }
-        Ok(Self { back, ink, views })
+        Ok(Self { back, ink, views,
+            #[cfg(feature = "rust-glass-study")]
+            fills
+        })
     }
 }
 struct Pass {
@@ -424,6 +468,11 @@ impl Pass {
             let t = &self.textures;
             ctx.UpdateSubresource(&t.back, 0, None, back.as_ptr().cast(), w * 4, 0);
             ctx.UpdateSubresource(&t.ink, 0, None, ink.pixels().as_ptr().cast(), w * 4, 0);
+            #[cfg(feature = "rust-glass-study")]
+            {
+                if ink.surfaces.len()!=w as usize*h as usize {return Err(Error::new(E_FAIL,"Fill plane size"));}
+                ctx.UpdateSubresource(&t.fills, 0, None, ink.surfaces.as_ptr().cast(), w * 4, 0);
+            }
             let constant = self.uniforms[0]
                 .as_ref()
                 .ok_or_else(|| Error::from_hresult(E_FAIL))?;
@@ -442,7 +491,7 @@ impl Pass {
             ctx.PSSetConstantBuffers(0, Some(&self.uniforms));
             ctx.PSSetShaderResources(0, Some(&t.views));
             ctx.Draw(3, 0);
-            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            ctx.PSSetShaderResources(0, Some(&[None, None, None]));
             ctx.OMSetRenderTargets(None, None);
         }
         if !read {

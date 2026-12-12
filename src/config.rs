@@ -614,7 +614,7 @@ impl Settings {
                 }
             }
             "theme" => if let Ok(i) = v.parse::<u8>() { self.theme.index = i.min(6); },
-            "background_opacity"=>if let Ok(n)=v.parse::<u8>(){self.theme.background_opacity=n.clamp(20,100);},
+            "background_opacity"=>if let Ok(n)=v.parse::<u8>(){self.theme.background_opacity=n.clamp(if cfg!(feature="rust-glass-study"){0}else{20},100);},
             "hue_shift" => if let Ok(n)=v.parse::<i16>(){self.theme.hue_shift=n.clamp(-180,180);},
             "reduce_motion" => self.theme.reduce_motion=v=="1",
             "reduce_transparency" => self.theme.reduce_transparency=v=="1",

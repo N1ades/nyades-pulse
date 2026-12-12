@@ -1,6 +1,8 @@
 // Presentation only: rust-glass 0.4.0 produces the actual glass and controls.
 // t0 is a straight RGBA8 upload through B8G8R8A8_UNORM, t1 is Pulse BGRA ink.
-// No refraction, blur, lighting, extra textures or desktop sampling here.
+// t2 contains only user-controlled fills. No capture, arbitrary desktop
+// lookup, or global HWND dimming. Return premultiplied DXGI alpha.
+Texture2D<float4> fills:register(t2);
 Texture2D<float4> scene:register(t0);
 Texture2D<float4> ink:register(t1);
 cbuffer Frame:register(b0){
@@ -19,18 +21,23 @@ float4 frag(float4 pos:SV_Position):SV_Target {
     int3 texel=int3(int2(pos.xy),0);
     float4 glyph=ink.Load(texel);
     float3 color=scene.Load(texel).bgr;
-    float2 p=pos.xy/frame.z;
-    // The host material belongs to Windows. Keep the document independent
-    // of the background opacity slider; fully opaque in both dense editors.
-    float doc=smoothstep(227.,271.,p.x)*smoothstep(43.,72.,p.y);
-    float surface=options.y>1.5 ? 1. : .87+.12*state.x;
-    float weight=lerp(.49+.38*state.x,surface,doc);
-    // The interior of the sidebar carries labels. Keep the edges free to
-    // transmit the Windows backdrop independently of text contrast.
-    float2 margin=min(p-float2(14.,14.),float2(234.,686.)-p);
-    float inner=smoothstep(3.,21.,min(margin.x,margin.y));
-    weight=max(weight,inner*(frame.w>.5?.886:.744));
-    if(p.x>248.&&p.y<72.) weight=max(weight,.77+.15*state.x);
-    if(state.x>=.999)weight=1.;
-    return float4(lerp(color*weight,glyph.rgb,glyph.a),weight*(1.-glyph.a)+glyph.a);
+    float4 fill=fills.Load(texel);
+    float3 base=lerp(color,fill.rgb,fill.a);
+    float opacity=saturate(state.x);
+    float4 below=float4(base*opacity,opacity);
+    // Outline glyphs, not their layout bounds: at zero there is no material
+    // left in the blank areas of a window, control, popup, or document.
+    if(opacity<.83&&glyph.a<.999){
+        float4 edge=0.;
+        [unroll]for(int y=-1;y<=1;++y){
+            [unroll]for(int x=-1;x<=1;++x){
+                float4 neighbour=ink.Load(texel+int3(x,y,0));
+                if(neighbour.a>edge.a)edge=neighbour;
+            }
+        }
+        float inverse=dot(edge.rgb,float3(.21,.72,.07))>.5?0.:1.;
+        float halo=.88*edge.a*(1.-smoothstep(.15,.83,opacity));
+        below=lerp(below,float4(inverse.xxx,1.),halo);
+    }
+    return lerp(below,float4(glyph.rgb,1.),glyph.a);
 }

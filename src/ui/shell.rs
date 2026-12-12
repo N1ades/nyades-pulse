@@ -174,13 +174,17 @@ fn underlay(cv: &mut Canvas, p: Paint, snap: &AppSnapshot, home: bool) {
         return;
     }
     #[cfg(feature = "rust-glass-study")]
+    let clear = cv.glass[4] < 0.36;
+    #[cfg(not(feature="rust-glass-study"))]
+    let clear = false;
+    #[cfg(feature="rust-glass-study")]
     let key = [
         cv.size().0 as u32,
         cv.size().1 as u32,
         p.bg,
         p.fg,
         p.accent,
-        p.solid as u32,
+        p.solid as u32 | ((clear as u32)<<1),
         cv.origin.to_bits(),
     ];
     #[cfg(feature = "rust-glass-study")]
@@ -191,6 +195,7 @@ fn underlay(cv: &mut Canvas, p: Paint, snap: &AppSnapshot, home: bool) {
         cv.pixels.copy_from_slice(&cv.plot_cache.image);
         return;
     }
+    if clear {cv.pixels.fill(0);}
     let (low, step) = sy(points);
     let mut trace = Vec::with_capacity(points.len());
     let mut avg = Vec::with_capacity(points.len());
@@ -207,14 +212,14 @@ fn underlay(cv: &mut Canvas, p: Paint, snap: &AppSnapshot, home: bool) {
             avg.push((x, line_y(v, low, step)));
         }
     }
-    let trace = curve(&if p.solid { trace } else { extend(&trace) });
-    let avg = curve(&if p.solid { avg } else { extend(&avg) });
-    cv.chart_area(&trace, 470., signal(p));
+    let trace = curve(&if p.solid || clear { trace } else { extend(&trace) });
+    let avg = curve(&if p.solid || clear { avg } else { extend(&avg) });
+    if !clear {cv.chart_area(&trace, 470., signal(p));}
     cv.polyline(&avg, 1.9, p.accent, true);
     cv.polyline(&trace, 3.8, signal(p), false);
     if let Some(&(x, y)) = trace.last() {
-        cv.dot(x, y, 7.5, p.bg);
-        cv.dot(x, y, 5.25, signal(p));
+        if !clear {cv.dot(x, y, 7.5, p.bg);}
+        cv.dot(x, y, if clear { 3. } else {5.25}, signal(p));
     }
     #[cfg(feature = "rust-glass-study")]
     {
@@ -365,7 +370,7 @@ impl UiState {
             if p.solid {
                 1.
             } else {
-                (self.settings.theme.background_opacity as f32 / 100.).min(0.998)
+                (self.settings.theme.background_opacity as f32 / 100.).min(1.)
             },
             if cv.window_active { 1. } else { 0. },
             self.lens_pos,
@@ -405,6 +410,7 @@ impl UiState {
         ];
         #[cfg(feature = "rust-glass-study")]
         {
+            cv.glass[18] = if p.solid {1.}else{0.};
             cv.rg_blocked = self.overlay != Overlay::None;
             cv.rg_down = inp.down && !cv.rg_blocked;
             cv.glass[22] = if page == Page::Contacts {
@@ -450,7 +456,23 @@ impl UiState {
         cv.pixels.resize(wpx * hpx, 0);
         cv.pixels.fill(0);
         #[cfg(feature = "rust-glass-study")]
-        if cv.rg_fallback {
+        cv.begin_ink();
+        #[cfg(feature = "rust-glass-study")]
+        if cv.split && cv.glass[4]<0.36 {
+            // At clear settings the data stroke is semantic ink, not part of
+            // the opacity-adjusted glass. Suppress the chart's decorative area.
+            if cv.glass[21]==1. {
+                std::mem::swap(&mut cv.content,&mut cv.pixels);
+                cv.content.fill(p.bg|0xff000000);
+            }
+            if cv.glass[22]>0. {
+                let (w,h,r)=if page==Page::Contacts {(487.,30.,15.)}else{(252.,36.,9.)};
+                cv.ring(Rect::new(24.,cv.glass[22],w,h),r,1.25,p.accent);
+            }
+            cv.ring(Rect::new(left(25.),self.lens_pos-16.5,198.,33.),10.,1.4,p.accent);
+        }
+        #[cfg(feature = "rust-glass-study")]
+        if cv.rg_fallback || cv.glass[4]<0.36 {
             cv.rounded(Rect::new(left(14.), 14., 220., 672.), 32., p.panel, 255);
             cv.rounded(
                 Rect::new(left(25.), self.lens_pos - 16.5, 198., 33.),
@@ -459,7 +481,7 @@ impl UiState {
                 255,
             );
             cv.rounded(Rect::new(left(908.), 16., 200., 38.), 19., p.panel, 255);
-            cv.text(B, 12., left(36.), 575., p.muted, "Solid mode · GPU offline");
+            if cv.rg_fallback {cv.text(B, 12., left(36.), 575., p.muted, "Solid mode · GPU offline");}
         }
         let ink = theme_ink(p.bg);
         let x = left(34.);
@@ -768,6 +790,8 @@ impl UiState {
                 cv.dot(x, y, 6.25, p.bg);
                 cv.dot(x, y, 4.5, signal(p));
                 let tip = Rect::new((x - 77.).clamp(10., 762.), (y - 80.).max(156.), 154., 45.);
+                #[cfg(feature="rust-glass-study")]
+                cv.cut_ink(tip);
                 cv.rounded(tip, 14., p.panel, 255);
                 cv.ring(tip, 14., 1., p.line);
                 cv.text_clip(
@@ -1076,6 +1100,49 @@ mod tests {
                 InputState { mx: -11., ..tap },
             );
             assert_eq!(u.read_index, None);
+        }
+    }
+    #[cfg(feature="rust-glass-study")]
+    #[test]
+    fn background_full_range_and_mouse_to_keyboard() {
+        for a in [0,1,19,20,45,70,99,100] {
+            let config=Settings::parse(&format!("background_opacity={a}\n"));
+            assert_eq!(config.theme.background_opacity,a);
+            assert_eq!(Settings::parse(&config.serialize()),config);
+        }
+        assert_eq!(Settings::parse("background_opacity=222\n").theme.background_opacity,100);
+        let snap=crate::study::Study::new(Default::default()).snapshot();
+        let mut cv=Canvas::new().unwrap();
+        for scale in [1.,1.25,1.5] {
+            let mut u=UiState::new(Default::default(),false);
+            u.overlay=Overlay::ThemeMenu;
+            render(&mut u,&mut cv,scale,&snap,neutral());
+            // Appearance anchor: right edge 866. slider x518..848,
+            // actual track 528..838 in page-local DIP.
+            for (x,a) in [(528.,0),(838.,100),(683.,50)]{
+                let hit=InputState{mx:x,my:461.,..neutral()};
+                for frame in [InputState{down:true,pressed:true,..hit},InputState{clicked:true,..hit}] {
+                    render(&mut u,&mut cv,scale,&snap,frame);
+                }
+                assert_eq!(u.settings.theme.background_opacity,a);
+            }
+            for (key,v) in [(Key::Home,0),(Key::Right,1),(Key::End,100),(Key::Left,99),(Key::Home,0)]{
+                let _=u.on_key(key,None);
+                render(&mut u,&mut cv,scale,&snap,neutral());
+                assert_eq!(u.settings.theme.background_opacity,v);
+            }
+            u.settings.theme.reduce_transparency=true;
+            render(&mut u,&mut cv,scale,&snap,neutral());
+            assert_eq!(cv.glass[4],1.);
+            assert_eq!(u.settings.theme.background_opacity,0);
+            u.settings.theme.reduce_transparency=false;
+            render(&mut u,&mut cv,scale,&snap,neutral());
+            assert_eq!(cv.glass[4],0.);
+            let _=u.on_key(Key::BackTab,None);
+            render(&mut u,&mut cv,scale,&snap,neutral());
+            let _=u.on_key(Key::End,None);
+            render(&mut u,&mut cv,scale,&snap,neutral());
+            assert_eq!(u.settings.theme.background_opacity,100);
         }
     }
     #[test]

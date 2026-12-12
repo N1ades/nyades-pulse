@@ -36,10 +36,10 @@ impl Canvas {
         // Dense legacy pages retain their existing drawing and stable hit
         // boxes. No transient widget can steal a click from a popover.
         if self.origin == 0.
-            || self.glass[4] >= 1.
-            || self.glass[23] == 0.
+            || self.glass[18] > 0.5
+            || self.glass[4] < 0.36
             || !matches!(self.glass[21] as u32, 2 | 3)
-            || self.rg_blocked
+            || self.in_popup
             || self.rg_fallback
         {
             return false;
@@ -81,7 +81,7 @@ impl PaintFrame<'_> {
         let u = self.p;
         let active = u[5] > 0.5;
         let motion = u[23] > 0.5 && active && !self.cv.rg_blocked;
-        let solid = u[4] >= 1.;
+        let solid = u[18] > 0.5 || u[4] <= 0.;
         let dark = u[3] > 0.5;
         let accent = ctx.theme.accent;
         let rail = rect(14., 14., 220., 672.);
@@ -355,9 +355,9 @@ impl Engine {
         }
         let s = self.state.as_mut().ok_or("GPU layer unavailable")?;
         let native = &mut s.h;
-        let solid = u[4] >= 1.;
+        let solid = u[18] > 0.5 || u[4] <= 0.;
         let motion = u[23] > 0.5 && u[5] > 0.5 && !solid;
-        let clip = u[21] == 1.;
+        let clip = u[21] == 1. && u[4] >= 0.36;
         let backdrop = Color::hex(back[0]);
         let changed = if clip {
             if s.image.is_some() && s.saved == back {

@@ -24,7 +24,7 @@ type H = isize;
 #[cfg(not(feature="study"))]
 const CLASS:&str="NyadesPulse.Tray";
 #[cfg(feature="study")]
-const CLASS:&str=if cfg!(feature="rust-glass-study"){"NyadesPulse.GlassTray.05"}else{"NyadesPulse.StudyTray.04"};
+const CLASS:&str=if cfg!(feature="rust-glass-study"){"NyadesPulse.GlassTray.06"}else{"NyadesPulse.StudyTray.04"};
 
 /// Isolated sample settings. Production still uses Settings::load(), unmodified.
 #[cfg(feature="study")]
@@ -286,7 +286,7 @@ pub fn run(background: bool) -> Result<(), String> {
     unsafe { let _ = SetProcessDpiAwarenessContext(-4); } // PerMonitorV2 BEFORE any window!
 
     let cls = wide(CLASS);
-    let mtx = unsafe { CreateMutexW(0, 0, wide(if cfg!(feature="rust-glass-study"){"Local\\Nyades.Pulse.RustGlass05"}else if cfg!(feature="study"){"Local\\Nyades.Pulse.FullStudy04"}else{"Local\\Nyades.Pulse"}).as_ptr()) };
+    let mtx = unsafe { CreateMutexW(0, 0, wide(if cfg!(feature="rust-glass-study"){"Local\\Nyades.Pulse.RustGlass06"}else if cfg!(feature="study"){"Local\\Nyades.Pulse.FullStudy04"}else{"Local\\Nyades.Pulse"}).as_ptr()) };
     if mtx == 0 {
         return Err("Failed to create single-instance mutex".into());
     }

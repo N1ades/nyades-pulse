@@ -70,7 +70,8 @@ pub(super) fn toggle(
 ) -> bool {
     cv.register(r);
     let hover = r.contains(inp.mx, inp.my);
-    let sw = Rect::new(r.x + r.w - 34., r.y + (r.h - 19.) / 2., 34., 19.);
+    let width=if cfg!(feature="rust-glass-study") && cv.origin>0. {42.}else{34.};
+    let sw = Rect::new(r.x + r.w - width, r.y + (r.h - 19.) / 2., width, 19.);
     let base = if on {
         p.accent
     } else if hover {
@@ -100,6 +101,9 @@ pub(super) fn toggle(
         on,
         color: if on { fill } else { p.accent },
     }) {
+        if cv.glass[21]==2. && sw.x<510. && (sw.y+9.5-cv.glass[22]-15.).abs()<2. {
+            cv.ring(sw,9.5,1.2,p.on_accent);
+        }
         return hover && inp.clicked;
     }
     cv.rounded(sw, 9.5, fill, 255);
@@ -124,6 +128,10 @@ pub(super) fn toggle(
         },
         0xffffff,
     );
+    #[cfg(feature="rust-glass-study")]
+    if cv.split && cv.glass[4]<0.36 {
+        cv.dot(x,sw.y+9.5,2.7,if on {p.accent}else{p.fg});
+    }
     hover && inp.clicked
 }
 
@@ -616,14 +624,15 @@ impl UiState {
         cv.register(rail);
         let accent = self.settings.theme.original()[3];
         let flat = theme::hue(accent, 1) == accent || accent == 0xffffff || accent == 0;
+        let thin = cfg!(feature="rust-glass-study") && cv.glass[4]<0.36;
         for i in 0..180 {
             let c = theme::hue(if flat { 0x6ddbd9 } else { accent }, i * 2 - 180);
             cv.fill(
                 Rect::new(
                     rail.x + rail.w * f32::from(i) / 180.,
-                    rail.y + 13.,
+                    rail.y + if thin {16.}else{13.},
                     rail.w / 180. + 0.2,
-                    8.,
+                    if thin {2.}else{8.},
                 ),
                 c,
                 255,
@@ -632,7 +641,7 @@ impl UiState {
         let cx = rail.x + rail.w * (f32::from(shift) + 180.) / 360.;
         cv.dot(cx, rail.y + 17., 11., p.fg);
         cv.dot(cx, rail.y + 17., 8., p.bg);
-        cv.dot(cx, rail.y + 17., 6., p.accent);
+        cv.dot(cx, rail.y + 17., if thin {2.5}else{6.}, p.accent);
         if self.focus.focused(rail) && self.focus.nudge != 0 {
             self.settings.theme.hue_shift = (shift + i16::from(self.focus.nudge)).clamp(-180, 180);
         }
@@ -678,7 +687,7 @@ impl UiState {
                 "Background opacity",
                 &text,
                 &mut value,
-                20.,
+                if cfg!(feature="rust-glass-study"){0.}else{20.},
                 100.,
                 inp,
             ) {
@@ -691,7 +700,7 @@ impl UiState {
             x,
             y + 231.,
             p.muted,
-            "Only the backdrop fades. Fields stay opaque.",
+            if p.solid {"Reduce transparency keeps fills opaque."} else if cfg!(feature="rust-glass-study") {"0% hides fills. Labels and outlines remain."}else{"Only the backdrop fades. Fields stay opaque."},
         );
     }
 }

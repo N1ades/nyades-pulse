@@ -55,6 +55,9 @@ pub struct Canvas {
     #[cfg(feature="rust-glass-study")] pub(crate) rg_fallback:bool,
     #[cfg(feature="rust-glass-study")] pub(crate) plot_cache:crate::rust_layer::PlotCache,
     #[cfg(feature="rust-glass-study")] pub(crate) rg_blocked:bool,
+    #[cfg(feature="rust-glass-study")] pub(crate) surfaces:Vec<u32>,
+    #[cfg(feature="rust-glass-study")] pub(crate) split:bool,
+    #[cfg(feature="rust-glass-study")] pub(crate) in_popup:bool,
     #[cfg(feature="rust-glass-study")] pub(crate) rg_down:bool,
     pub controls: Vec<Rect>,
     fonts: [FontRef<'static>; 4],
@@ -104,6 +107,9 @@ impl Canvas {
             #[cfg(feature="rust-glass-study")] rg_fallback:false,
             #[cfg(feature="rust-glass-study")] plot_cache:Default::default(),
             #[cfg(feature="rust-glass-study")] rg_blocked:false,
+            #[cfg(feature="rust-glass-study")] surfaces:Vec::new(),
+            #[cfg(feature="rust-glass-study")] split:false,
+            #[cfg(feature="rust-glass-study")] in_popup:false,
             controls:Vec::new(),
             fonts: [
                 load(sys).or_else(|_|load(FONT_REGULAR))?,
@@ -118,7 +124,7 @@ impl Canvas {
 
     pub fn begin(&mut self, w: u32, h: u32, scale: f32, bg: u32) {
         self.optics=Default::default();self.glass=[0.;24];self.origin=0.;
-        #[cfg(feature="rust-glass-study")]{self.mirrors.clear();self.rg_blocked=false;self.rg_down=false;}
+        #[cfg(feature="rust-glass-study")]{self.mirrors.clear();self.rg_blocked=false;self.rg_down=false;self.split=false;self.in_popup=false;}
         self.w = w.max(1);
         self.h = h.max(1);
         let sc = scale.clamp(0.5, 3.0);
@@ -173,7 +179,37 @@ impl Canvas {
         (v * self.scale).round() as i32
     }
 
+    // The matte paint plane is separate from semantic ink. Compositing
+    // nested fills HERE avoids accidental double alpha on cards and fields.
+    #[cfg(feature="rust-glass-study")]
+    pub(crate) fn begin_ink(&mut self){
+        self.split=!self.rg_fallback;
+        self.surfaces.resize(self.pixels.len(),0);
+        self.surfaces.fill(0);
+    }
+    #[cfg(feature="rust-glass-study")]
+    pub(crate) fn cut_ink(&mut self,r:Rect){
+        if !self.split{return;}
+        let x0=self.sx(self.origin+r.x).clamp(0,self.w as i32)as usize;
+        let x1=self.sx(self.origin+r.x+r.w).clamp(0,self.w as i32)as usize;
+        let y0=self.sx(r.y).clamp(0,self.h as i32)as usize;
+        let y1=self.sx(r.y+r.h).clamp(0,self.h as i32)as usize;
+        for i in y0..y1{
+            let o=i*self.w as usize;
+            if let Some(span)=self.pixels.get_mut(o+x0..o+x1){span.fill(0);}
+        }
+    }
     pub fn fill(&mut self, r: Rect, rgb: u32, alpha: u8) {
+        #[cfg(feature="rust-glass-study")]
+        if self.split && r.w.min(r.h)>2.5 {
+            std::mem::swap(&mut self.pixels,&mut self.surfaces);
+            self.fill_plane(r,rgb,alpha);
+            std::mem::swap(&mut self.pixels,&mut self.surfaces);
+            return;
+        }
+        self.fill_plane(r,rgb,alpha);
+    }
+    fn fill_plane(&mut self,r:Rect,rgb:u32,alpha:u8){
         if r.w <= 0.0 || r.h <= 0.0 || alpha == 0 {
             return;
         }
@@ -254,6 +290,20 @@ impl Canvas {
         }
     }
     pub fn rounded(&mut self,r:Rect,radius:f32,rgb:u32,alpha:u8){
+        #[cfg(feature="rust-glass-study")]
+        if self.split && r.w.min(r.h)>2.5 {
+            std::mem::swap(&mut self.pixels,&mut self.surfaces);
+            self.rect_layer(r,radius,0.,rgb,alpha);
+            std::mem::swap(&mut self.pixels,&mut self.surfaces);
+            // An unfilled control still has a visible edge at near-zero
+            // opacity. Do not outline decorative shadows or hover washes.
+            if self.glass[4]<0.36 && r.h>=5. && r.w>=8. && alpha>=150 {
+                let edge=if self.glass[3]>0.5 {0xf6f7ff}else{0x191a25};
+                let a=((1.-self.glass[4]/0.36)*175.).round() as u8;
+                self.rect_layer(r,radius,1.,edge,a);
+            }
+            return;
+        }
         self.rect_layer(r,radius,0.,rgb,alpha);
     }
     pub fn ring(&mut self,r:Rect,radius:f32,width:f32,rgb:u32){
@@ -278,6 +328,16 @@ impl Canvas {
 
     /// Blits an opaque/alpha `BGRA8` image scaled cleanly into logical rect `r`.
     pub fn blit_bgra(&mut self, r: Rect, src_w: u32, src_h: u32, bgra: &[u8]) {
+        #[cfg(feature="rust-glass-study")]
+        if self.split {
+            std::mem::swap(&mut self.pixels,&mut self.surfaces);
+            self.blit_plane(r,src_w,src_h,bgra);
+            std::mem::swap(&mut self.pixels,&mut self.surfaces);
+            return;
+        }
+        self.blit_plane(r,src_w,src_h,bgra);
+    }
+    fn blit_plane(&mut self,r:Rect,src_w:u32,src_h:u32,bgra:&[u8]){
         if r.w <= 0.0 || r.h <= 0.0 || src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize) * (src_h as usize) * 4 {
             return;
         }
@@ -314,7 +374,12 @@ impl Canvas {
     }
 
     pub fn dot(&mut self, cx:f32, cy:f32, radius:f32, rgb:u32){
-        self.rounded(Rect::new(cx-radius,cy-radius,2.*radius,2.*radius),radius,rgb,255);
+        let r=Rect::new(cx-radius,cy-radius,2.*radius,2.*radius);
+        // Small dots are state marks. A larger control knob becomes an
+        // outline instead of an opaque chip when the paper is transparent.
+        #[cfg(feature="rust-glass-study")]
+        if self.split && radius>6.5 {self.rounded(r,radius,rgb,255);return;}
+        self.rect_layer(r,radius,0.,rgb,255);
     }
 
     pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, rgb: u32) {

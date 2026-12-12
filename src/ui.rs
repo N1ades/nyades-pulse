@@ -137,6 +137,8 @@ pub enum Key {
     PreviousPage,
     Left,
     Right,
+    Home,
+    End,
     AudioSpeaker,
     AudioMic,
     AudioRefresh,
@@ -570,7 +572,13 @@ impl UiState {
                 self.commit_edit();
                 if self.active_edit.is_none(){self.focus.delta=if key==Key::Tab{1}else{-1};}
             }
-            Key::Left | Key::Right if self.active_edit.is_none()=>self.focus.nudge=if key==Key::Right{1}else{-1},
+            Key::Left | Key::Right if self.active_edit.is_none()=>{
+                self.focus.by_keyboard=true;
+                self.focus.nudge=if key==Key::Right{1}else{-1};
+            }
+            Key::Home|Key::End if self.active_edit.is_none() && self.overlay==Overlay::ThemeMenu=>{
+                self.focus.by_keyboard=true; self.focus.endpoint=Some(key==Key::End);
+            }
             _ => {}
         }
         UiAction::None
@@ -2344,6 +2352,8 @@ impl UiState {
         }
         let (w,h)=cv.logical_size();
         let _=(w,h);
+        #[cfg(feature="rust-glass-study")]
+        {cv.in_popup=true;cv.cut_ink(menu_r);}
         cv.rounded(menu_r,18.,p.panel,255);
         cv.ring(menu_r,18.,0.9,p.line);
 
@@ -2405,6 +2415,11 @@ impl UiState {
         let mut fg=if active || !val.is_empty(){p.fg}else{p.muted};
         if active && self.focus.selected{
             cv.rounded(r.inflate(-4.),6.,p.accent,50);
+            #[cfg(feature="rust-glass-study")]
+            if cv.split && cv.glass[4]<0.36 {
+                let w=cv.measure(Font::Regular,14.,&text).min(r.w-20.);
+                cv.line(r.x+10.,r.y+r.h-5.,r.x+10.+w,r.y+r.h-5.,1.4,p.accent);
+            }
             fg=theme::legible(fg,&[theme::blend(p.bg,p.accent,50./255.)]);
         }
         if active && !self.focus.selected{
@@ -2418,6 +2433,9 @@ impl UiState {
     fn slider(&mut self, cv: &mut Canvas, p: Paint, id: &'static str, r: Rect, label: &str, val_lbl: &str, val: &mut f32, min: f32, max: f32, inp: InputState) -> bool {
         cv.register(r);
         let mut changed = false;
+        if id=="opacity" && self.focus.focused(r) && let Some(last)=self.focus.endpoint{
+            *val=if last {max} else {min};changed=true;
+        }
         if self.focus.focused(r) && self.focus.nudge!=0 {
             let step=if max-min>1.{1.}else{0.01};
             *val=(*val+f32::from(self.focus.nudge)*step).clamp(min,max);
@@ -2425,7 +2443,8 @@ impl UiState {
         }
         if inp.down && (self.drag_slider == Some(id) || (self.drag_slider.is_none() && inp.pressed && r.contains(inp.mx, inp.my))) {
             self.drag_slider = Some(id);
-            let frac = ((inp.mx - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+            let frac = if id=="opacity" {((inp.mx-r.x-10.)/(r.w-20.).max(1.)).clamp(0.,1.)}
+                else {((inp.mx - r.x) / r.w.max(1.0)).clamp(0.0, 1.0)};
             let next = min + frac * (max - min);
             if (next - *val).abs() > 1e-4 {
                 *val = next;
@@ -2439,6 +2458,8 @@ impl UiState {
         cv.rounded(Rect::new(rail.x,rail.y,rail.w*frac,rail.h),1.25,p.accent,255);
         cv.dot(rail.x+rail.w*frac,rail.y+1.25,3.,p.accent);
         cv.text_clip(Font::Regular, 13.0, Rect::new(r.x + 10.0, r.y, r.w * 0.55, r.h), p.fg, label, false);
+        let instant;
+        let val_lbl=if id=="opacity"{instant=format!("{:.0}%",*val);instant.as_str()}else{val_lbl};
         let vw = cv.measure(Font::Semibold, 13.0, val_lbl);
         cv.text(Font::Semibold, 13.0, r.x + r.w - 10.0 - vw, r.y + (r.h - 13.0) * 0.5 - 1.0, p.fg, val_lbl);
         changed
@@ -2488,6 +2509,11 @@ fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, dang
         cv.rounded(rect,radius,fill,255);
         if primary && !p.solid && cv.origin==0.&&r.h>=40. {cv.shoulder(rect,false);}
         if fill!=stroke {cv.ring(rect,radius,1.,stroke);}
+    }
+    // Upstream's specular hotspot can transiently wash out the white ink.
+    // Tint only the material, so the pressed treatment fades with the paper.
+    if mirrored && primary && p.on_accent==0xffffff {
+        cv.rounded(r,r.h*0.5,0,100);
     }
     let text=if mirrored&&primary {p.on_accent} else {theme::legible(fg,&[fill])};
     cv.text_clip(Font::Semibold,if r.h>=34.{14.}else{13.},if mirrored{r}else{rect},text,label,true);

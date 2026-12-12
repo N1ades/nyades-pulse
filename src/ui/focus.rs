@@ -10,6 +10,7 @@ pub(super) struct Focus {
     pub(super) activate: bool,
     pub(super) delta: i8,
     pub(super) nudge: i8,
+    pub(super) endpoint:Option<bool>,
     pub(super) edit_rect: Option<Rect>,
     pub(super) selected: bool,
 }
@@ -20,6 +21,7 @@ impl Focus {
         self.activate = false;
         self.delta = 0;
         self.nudge = 0;
+        self.endpoint=None;
     }
     pub(super) fn cancel(&mut self) {
         self.blur();
@@ -91,6 +93,7 @@ impl Focus {
     }
     pub(super) fn end(&mut self, cv: &mut Canvas, p: Paint, changed: bool) {
         self.nudge = 0;
+        self.endpoint=None;
         if changed {
             self.cancel();
             cv.controls.clear();
