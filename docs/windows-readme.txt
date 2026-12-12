@@ -47,8 +47,11 @@ Use Tab, the arrow keys, Home and End to adjust a focused slider.
 Live heart rate
 Use Pulse > Live HR from watch to control readings on the PC. This is
 separate from Continuous HR, the daily monitoring setting on the watch.
-Turning live readings off clears the PC data. If a subscription is already
-active, use Reconnect without live HR to start a new session without it.
+Turning live readings off clears PC readings and asks the watch to end the
+stream that Pulse opened in this session. Pulse shows whether it received a
+positive stop reply. If there is no confirmation, you can reconnect without
+live HR after any transfer ends. A reply is not proof the sensor is off:
+other features can use it. Pulse does not change daily monitoring.
 
 Screen Studio
 Pulse starts with an empty design and Scrim edges. There is no built-in text.
