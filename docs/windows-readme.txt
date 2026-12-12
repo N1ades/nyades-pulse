@@ -31,4 +31,24 @@ At 100% opacity, in solid mode or without compositor support, blur pauses.
 Windows accessibility settings override the display, not your saved values.
 Use Tab, the arrow keys, Home and End to adjust a focused slider.
 
+Screen Studio
+Install a current FFmpeg with libx264 on PATH for video / GIF preview and upload.
+The preview follows timestamps as decoded by FFmpeg. For GIF, the standard
+decoder treats delays shorter than 20 ms as 100 ms. If a render falls behind,
+the player skips late frames. The editor repeats the selected portion.
+Video speed (0.25x to 3x) affects playback and export; the selected duration
+is a maximum. Output stays silent H.264 at 30 fps. Short sources are not padded.
+The stage shows media independent of the window fill. Clock digits are local
+samples of D3 font slots 1-8. The watch draws its own time and widget values.
+Clock and widget backings are part of the background: use Push to change or
+reposition them. Sync alone never transfers or replaces a background.
+Auto sync only runs after a cosmetic edit on a verified active watch face.
+Select a specific row under Manage Slots to edit it. Widgets are shared on
+that face. Esc cancels pending edits. Turn off Auto sync to edit offline.
+Sync all requires confirmation and can change all layouts, the wrist switch
+and the active face. Only a matching watch readback is called verified.
+Video thumbnails come from confirmed local uploads. Up to 24 are cached
+for 30 days under %LOCALAPPDATA%\NyadesPulse\StudioThumbnails. You can
+delete this folder with Pulse closed. Unknown slots show No preview.
+
 Third-party notices are in licenses/. File checksums are in SHA256SUMS.txt.

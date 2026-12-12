@@ -3,6 +3,7 @@
 //! Verify D3 setup before publishing a connected state. Never persist wire payloads.
 
 mod account;
+mod studio_sync;
 use account::{AccountEdit,format_account_hint,persist_account_id};
 use crate::config::{self, WatchFlags};
 use crate::crypto::{self, aes_cbc_decrypt, aes_gcm_decrypt, aes_gcm_encrypt, hkdf_sha256, hmac_sha256, sha256};
@@ -772,7 +773,9 @@ impl Session {
             .connected()
             .map(|c| c.last_win_notif.clone())
             .unwrap_or_default();
+        static FACE_SESSION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let mut w = ConnectedWatch {
+            layout_session:FACE_SESSION.fetch_add(1,Ordering::Relaxed),
             name: self.name.clone(),
             mac_str: self.mac_str.clone(),
             cipher: if self.link.uses_gcm() { "AES-GCM" } else { "AES-CBC" },
@@ -862,6 +865,7 @@ impl Session {
     }
 
     fn refresh_gallery_state(&mut self, ctx: &mut Ctx<'_>) {
+        if let Some(w)=ctx.snap.link.connected_mut(){w.layout_rows.clear();}
         let mut rreq = Tlv::new();
         for t in [1u8, 2, 3, 4, 8, 9, 0x0A, 0x0B, 0x11, 0x12, 0x13] { rreq = rreq.empty(t); }
         if let Ok(p) = self.request(0x27, 0x08, &rreq, true, false, Duration::from_secs(5), ctx)
@@ -871,6 +875,7 @@ impl Session {
             w.gallery_max = max_n;
             w.gallery_photos = photos;
             w.gallery_layout = proto::parse_gallery_layout(t);
+            studio_sync::observe(w,false,t);
         }
         let mut vreq = Tlv::new();
         for t in 1u8..=0x15 { vreq = vreq.empty(t); }
@@ -882,6 +887,7 @@ impl Session {
             w.presets_visible = videos.iter().any(|v| !v.is_custom() && !v.hidden);
             w.gallery_videos = videos;
             w.video_layout = proto::parse_video_layout(t);
+            studio_sync::observe(w,true,t);
         }
     }
 
@@ -1557,7 +1563,7 @@ impl Session {
         self.refresh_gallery_state(ctx);
         ctx.push();
         Ok(format!(
-            "Applied {} layout instantly (Style {} · {} · 4 corners synced)!",
+            "Sent {} layout · Style {} · {}. Check the watch to confirm.",
             if is_video { "Video" } else { "Photo" },
             norm.style,
             WatchFaceLayout::pos_name(norm.pos),
@@ -1620,13 +1626,14 @@ impl Session {
         }
         ctx.push();
         let overlay = studio::render_video_overlay_png(design, sw, sh);
-        let mp4_bytes = win::transcode_watch_video(
+        let mp4_bytes = win::transcode_watch_video_at_speed(
             Path::new(&design.bg_path),
             u32::from(sw),
             u32::from(sh),
             design.crop,
             secs,
             overlay.as_deref(),
+            design.speed_pct,
         )
         .inspect_err(|_| {
             if let Some(w) = ctx.snap.link.connected_mut() { w.transfer = TransferState::Idle; }
@@ -1636,6 +1643,12 @@ impl Session {
         for t in 1u8..=0x15 { vreq = vreq.empty(t); }
         let vread = self.request(0x27, 0x0F, &vreq, true, false, Duration::from_secs(6), ctx)?;
         let (max_n, mut videos) = vread.tlv.as_ref().map_or((11, Vec::new()), proto::parse_gallery_videos);
+        let mp4_name = win::format_video_timestamp_mp4();
+        if videos.iter().any(|v| v.mp4==mp4_name) {
+            if let Some(w)=ctx.snap.link.connected_mut(){w.transfer=TransferState::Idle;}
+            ctx.push();
+            return Err("The new video ID is already in use. Try again in a moment.".into());
+        }
         while videos.len() >= usize::from(max_n) {
             if let Some(pos) = videos.iter().rposition(proto::GalleryVideo::is_custom) {
                 videos.remove(pos);
@@ -1657,10 +1670,9 @@ impl Session {
                 v.hidden = true;
             }
         }
-        let mp4_name = win::format_video_timestamp_mp4();
         videos.insert(0, proto::GalleryVideo {
             index: 1,
-            mp4: mp4_name,
+            mp4: mp4_name.clone(),
             kind: 2,
             png: String::new(),
             hidden: false,
@@ -1695,6 +1707,15 @@ impl Session {
         }
         self.refresh_faces(ctx);
         ctx.push();
+        if let Some(w)=ctx.snap.link.connected(){
+            let matches=w.gallery_videos.iter().filter(|v|v.kind==2&&v.mp4==mp4_name).count();
+            if studio::thumbs::confirmed(&mp4_name,&rname,matches) {
+                studio::thumbs::uploaded(&w.mac_str,&mp4_name,mp4_bytes);
+            }else{
+                // Failed verification (including remote rename) must not identify an old poster.
+                studio::thumbs::remove(&w.mac_str,&mp4_name);
+            }
+        }
         let total = ctx.snap.link.connected().map_or(1, |w| w.gallery_videos.len());
         Ok(format!("Video screen '{}' uploaded to slot #1 ({total}/{max_n}) & activated!", design.name))
     }
@@ -1718,6 +1739,7 @@ impl Session {
             }
         }
         let _ = self.request_ok(0x27, 0x10, &proto::build_video_save(&kept, &cur_layout), true, Duration::from_secs(8), ctx)?;
+        studio::thumbs::remove(&self.mac_str,mp4_name);
         self.drain_brief(350, ctx);
         self.refresh_gallery_state(ctx);
         ctx.push();
@@ -2014,6 +2036,8 @@ fn worker_loop(
                         ctx.notice("Test expired or Watch D3 unavailable. Nothing sent.");
                     }
                 }
+                WatchCmd::AutoLayout(ref req) if active.is_none()
+                    ||!ctx.snap.link.connected().is_some_and(|w|req.validate(w))=>continue,
                 other => {
                     if let Some(s) = active.as_mut() {
                         let res = dispatch_cmd(s, other, &mut ctx);
@@ -2209,6 +2233,7 @@ fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<Str
         }
         WatchCmd::PushStudioPhoto(design) => s.push_studio_photo(&design, ctx),
         WatchCmd::PushStudioVideo(design) => s.push_studio_video(&design, ctx),
+        WatchCmd::AutoLayout(req) => s.auto_cosmetic(&req,ctx),
         WatchCmd::ApplyStudioLayout { is_video, layout } => s.apply_studio_layout(is_video, &layout, ctx),
         WatchCmd::DeleteGalleryPhoto(name) => s.delete_gallery_photo(&name, ctx),
         WatchCmd::ReorderGalleryPhoto { name, up } => s.reorder_gallery_photo(&name, up, ctx),

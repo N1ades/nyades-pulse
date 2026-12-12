@@ -37,6 +37,10 @@ pub enum TransferState {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectedWatch {
+    /// Local generation, never a persistent hardware identifier.
+    pub layout_session:u64,
+    pub layout_reply:Option<crate::studio::layout_auto::AutoReply>,
+    pub layout_rows:Vec<(bool,String,WatchFaceLayout)>,
     pub name: String,
     pub mac_str: String,
     pub info: ProductInfo,
@@ -216,6 +220,8 @@ pub enum WatchCmd {
     },
     PushStudioPhoto(Box<ScreenDesign>),
     PushStudioVideo(Box<ScreenDesign>),
+    #[cfg(not(feature="study"))]
+    AutoLayout(crate::studio::layout_auto::AutoRequest),
     ApplyStudioLayout {
         is_video: bool,
         layout: Box<WatchFaceLayout>,

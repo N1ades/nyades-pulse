@@ -736,54 +736,16 @@ fn run_ffmpeg(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Extracts up to 24 animated preview frames (8 FPS, max 3s, 240px wide BGRA) from any video or animated GIF.
-pub fn extract_animated_frames_bgra(path: &Path) -> Result<(u32, u32, Vec<Vec<u8>>), String> {
-    let tmp_png = std::env::temp_dir().join(format!("nyades_vprobe_{}.png", std::process::id()));
-    let probe_args = vec![
-        "-y".into(),
-        "-i".into(),
-        path.to_string_lossy().into_owned(),
-        "-frames:v".into(),
-        "1".into(),
-        "-vf".into(),
-        "scale=240:-2:flags=fast_bilinear".into(),
-        tmp_png.to_string_lossy().into_owned(),
-    ];
-    run_ffmpeg(&probe_args)?;
-    let (pw, ph, first) = load_image_bgra_source(&tmp_png)?;
-    let _ = fs::remove_file(&tmp_png);
-
-    let frame_bytes = (pw as usize).saturating_mul(ph as usize).saturating_mul(4);
-    if frame_bytes == 0 {
-        return Ok((pw, ph, vec![first]));
-    }
-    let vf = format!("fps=8,scale={pw}:{ph}:flags=fast_bilinear");
-    let raw_args = vec![
-        "-v".into(),
-        "error".into(),
-        "-i".into(),
-        path.to_string_lossy().into_owned(),
-        "-t".into(),
-        "3".into(),
-        "-vf".into(),
-        vf,
-        "-f".into(),
-        "rawvideo".into(),
-        "-pix_fmt".into(),
-        "bgra".into(),
-        "pipe:1".into(),
-    ];
-    let mut frames = Vec::new();
-    if let Ok(raw) = run_ffmpeg_output(&raw_args) {
-        for chunk in raw.chunks_exact(frame_bytes).take(24) {
-            frames.push(chunk.to_vec());
-        }
-    }
-    if frames.is_empty() {
-        frames.push(first);
-    }
-    Ok((pw, ph, frames))
+/// Shared spatial filter. Playback speed is a separate, optional temporal stage.
+pub(crate) fn studio_crop_filter(crop:CropSpec,etw:u32,eth:u32)->String{
+    let z = crop.zoom.clamp(1.0, 4.0);
+    let fx = f32::midpoint(crop.pan_x.clamp(-1.0, 1.0), 1.0);
+    let fy = f32::midpoint(crop.pan_y.clamp(-1.0, 1.0), 1.0);
+    format!(
+        "crop=w='max(2,trunc(min(iw,ih*{etw}/{eth})/{z:.4}/2)*2)':h='max(2,trunc(min(ih,iw*{eth}/{etw})/{z:.4}/2)*2)':x='trunc((iw-out_w)*{fx:.4}/2)*2':y='trunc((ih-out_h)*{fy:.4}/2)*2',scale={etw}:{eth}:flags=lanczos"
+    )
 }
+
 
 /// Transcodes any video/GIF into an exact Huawei Watch D3 `408×480` H.264 `.mp4` loop matching
 /// Huawei Health `17.0.10.300` `VideoEncoder.init` (`isSupportVideoPreprocessing` capability `261`):
@@ -797,14 +759,25 @@ pub fn transcode_watch_video(
     max_secs: u8,
     overlay_png: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
+    transcode_watch_video_at_speed(path,tw,th,crop,max_secs,overlay_png,100)
+}
+
+pub fn transcode_watch_video_at_speed(
+    path: &Path,
+    tw: u32,
+    th: u32,
+    crop: CropSpec,
+    max_secs: u8,
+    overlay_png: Option<&[u8]>,
+    speed_pct:u16,
+) -> Result<Vec<u8>, String> {
     let etw = (tw & !1).max(2);
     let eth = (th & !1).max(2);
-    let z = crop.zoom.clamp(1.0, 4.0);
-    let fx = f32::midpoint(crop.pan_x.clamp(-1.0, 1.0), 1.0);
-    let fy = f32::midpoint(crop.pan_y.clamp(-1.0, 1.0), 1.0);
-    let vf = format!(
-        "crop=w='max(2,trunc(min(iw,ih*{etw}/{eth})/{z:.4}/2)*2)':h='max(2,trunc(min(ih,iw*{eth}/{etw})/{z:.4}/2)*2)':x='trunc((iw-out_w)*{fx:.4}/2)*2':y='trunc((ih-out_h)*{fy:.4}/2)*2',scale={etw}:{eth}:flags=lanczos"
-    );
+    let base=studio_crop_filter(crop,etw,eth);
+    // Keep the entire old path, including ffmpeg's timestamps, for 1x and legacy presets.
+    let vf=if speed_pct==100 {base} else {
+        format!("{base},settb=AVTB,setpts=(PTS-STARTPTS)*100/{},fps=30",speed_pct.clamp(25,300))
+    };
     let pid = std::process::id();
     let tmp_mp4 = std::env::temp_dir().join(format!("nyades_watch_clip_{pid}.mp4"));
     let tmp_ov = std::env::temp_dir().join(format!("nyades_watch_ov_{pid}.png"));

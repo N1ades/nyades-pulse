@@ -262,6 +262,10 @@ impl Runtime {
         }
     }
 
+    pub fn try_layout(&self, req:crate::studio::layout_auto::AutoRequest)->bool {
+        self.watch_ctrl.try_layout(req)
+    }
+
     pub fn watch_cmd(&self, cmd: WatchCmd) {
         self.watch_ctrl.send(cmd);
     }

@@ -50,7 +50,9 @@ impl Frames {
                         || prev.cooldown_ms.div_ceil(100) != curr.cooldown_ms.div_ceil(100)
                 }
                 Page::Rules => old.feedback.diagnostics != snap.feedback.diagnostics,
-                Page::Studio => elapsed >= Duration::from_millis(115),
+                Page::Studio => ui.studio_player.due.is_some_and(|due|now>=due)
+                    ||ui.layout_auto.next_due().is_some_and(|due|now>=due),
+                Page::Faces=>ui.face_tab==crate::ui::FaceTab::Video&&ui.thumbs.dirty(now),
                 Page::Media => elapsed >= Duration::from_millis(180),
                 Page::Pulse => old.hr != snap.hr,
                 _ => {
@@ -83,13 +85,17 @@ impl Frames {
         true
     }
     pub(super) fn wait_for(ui: &UiState) -> Duration {
-        Duration::from_millis(if ui.animating() {
+        let regular=Duration::from_millis(if ui.animating() {
             8
         } else if ui.page == Page::Contacts {
             50
         } else {
             80
-        })
+        });
+        if ui.page==Page::Studio&&let Some(due)=ui.studio_player.due.into_iter().chain(ui.layout_auto.next_due()).min(){
+            return regular.min(due.saturating_duration_since(Instant::now()));
+        }
+        regular
     }
 }
 #[cfg(test)]

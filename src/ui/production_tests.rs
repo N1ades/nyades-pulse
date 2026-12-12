@@ -54,6 +54,9 @@ impl Surface {
     }
 
     fn frame(&mut self, x: f32, y: f32, down: bool, up: bool) -> UiAction {
+        self.frame_at(x,y,down,up,Instant::now())
+    }
+    fn frame_at(&mut self, x:f32, y:f32, down:bool, up:bool, now:Instant)->UiAction {
         let s = self.scale;
         self.ui.sync(&self.snap);
         self.cv.begin(
@@ -72,7 +75,7 @@ impl Surface {
             down,
             clicked: up,
             wheel: 0.,
-            now: Instant::now(),
+            now,
         };
         self.ui.render_and_update(&mut self.cv, &self.snap, inp)
     }
@@ -932,5 +935,64 @@ fn appearance_autosave_without_hiding_or_applying_watch_settings() -> Result<(),
     assert_eq!(fresh.lines().count(),7);
     assert_eq!(Settings::load(),Settings{theme:surface.ui.settings.theme,..Settings::default()});
     println!("300 drag frames: 0 writes; quiet commit {first:?}; reader verified while open; 240 idle frames: 0 writes");
+    Ok(())
+}
+
+fn studio_sample() -> crate::watch::ConnectedWatch {
+    let mut w=crate::watch::ConnectedWatch{layout_session:77,gallery_max:20,..Default::default()};
+    w.info.model="RIV-B10".into();
+    w.faces.push(crate::proto::InstalledFace{name:"studio".into(),version:"3".into(),face_type:0x21,..Default::default()});
+    w.gallery_photos.push(crate::proto::GalleryPhoto{index:0,name:"day.png".into(),..Default::default()});
+    w
+}
+
+#[test]
+fn studio_bridge_edits_are_debounced_no_implicit_push_or_stale_session() -> Result<(), String> {
+    for s in [1.,1.25,1.5] {
+        let mut f=Surface::new(s,Settings::default())?;
+        f.snap.watch.link=LinkState::Connected(Box::new(studio_sample()));
+        f.ui.page=Page::Studio;
+        f.ui.studio_tab=StudioTab::Clock;
+        f.settle();
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        // Baked-only backing and manual wrist setting do not touch the watch.
+        assert!(matches!(f.local(877.,529.),UiAction::None));
+        assert_eq!(f.ui.studio.clock_back.style,studio::BackStyle::Glass);
+        assert!(matches!(f.local(809.,468.),UiAction::None));
+        assert!(f.ui.studio.layout.wrist_switch);
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        assert!(matches!(f.local(505.,312.),UiAction::None));
+        assert_eq!(f.ui.studio.layout.font,2);
+        let due=f.ui.layout_auto.next_due().ok_or("missing debounce")?;
+        assert!(matches!(f.frame_at(-5.,-8.,false,false,due-Duration::from_millis(1)),UiAction::None));
+        let UiAction::Watch(WatchCmd::AutoLayout(req))=f.frame_at(-5.,-8.,false,false,due) else{return Err("expected only a cosmetic request".into())};
+        assert!(req.validate(&studio_sample()));
+        f.settle();
+        let _=f.ui.on_key(Key::Escape,None);
+        assert!(!req.validate(&studio_sample()));
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        // Commit must stay scoped to the session where the edit began.
+        assert!(matches!(f.local(453.,466.),UiAction::None));
+        assert_eq!(f.ui.active_edit,Some(EditField::ClockHex));
+        f.ui.edit_buf="#1A5762".into();
+        let mut new=studio_sample();new.layout_session=78;
+        f.snap.watch.link=LinkState::Connected(Box::new(new));
+        f.settle();
+        assert_eq!(f.ui.active_edit,None);
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        assert_ne!(f.ui.studio.clock_rgb(),0x1A5762);
+        assert!(matches!(f.local(206.,577.),UiAction::None));
+        assert!(f.ui.confirm.is_some());
+        f.snap.watch.link=LinkState::Connected(Box::new(studio_sample()));
+        f.settle();
+        assert!(f.ui.confirm.is_none());
+        assert!(matches!(f.local(206.,577.),UiAction::None));
+        assert!(matches!(f.local(206.,577.),UiAction::Watch(WatchCmd::ApplyStudioLayout{is_video:false,..})));
+        assert!(matches!(f.local(98.,578.),UiAction::None));
+        assert!(!f.ui.layout_auto.enabled());
+        assert!(matches!(f.local(570.,312.),UiAction::None));
+        assert_eq!(f.ui.studio.layout.font,3);
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+    }
     Ok(())
 }

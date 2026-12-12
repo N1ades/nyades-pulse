@@ -483,7 +483,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         if surface.minimized() || surface.size() != (pw,ph) {
             #[cfg(not(feature="study"))]
             save_appearance(&mut ui,false);
-            if surface.minimized() {surface.dirty=true;surface.wait(Duration::from_millis(160));}
+            if surface.minimized() {ui.cancel_layout();ui.studio_player.clear();surface.dirty=true;surface.wait(Duration::from_millis(160));}
             else {ui.window_blur();}
             continue;
         }
@@ -520,7 +520,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
             }
         }
 
-        let follow=settle_key || inp.clicked || ui.settings!=before || !matches!(act, UiAction::None);
+        let follow=settle_key || inp.clicked || (ui.page==crate::ui::Page::Studio && inp.wheel!=0.) || ui.settings!=before || !matches!(act, UiAction::None);
         if handle_ui_action(act, hwnd, &mut ui, rt) {
             return Ok(());
         }
@@ -537,7 +537,8 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
             surface.wait(Duration::from_millis(8).saturating_sub(start.elapsed()));
             continue;
         }
-        surface.wait(frame::Frames::wait_for(&ui).saturating_sub(start.elapsed()));
+        let wait=frame::Frames::wait_for(&ui);
+        surface.wait(if ui.page==crate::ui::Page::Studio {wait}else{wait.saturating_sub(start.elapsed())});
     }
     if let Err(e)=ui.settings.save(){log_error(&format!("Settings not saved on close: {e}"));}
     Ok(())
@@ -655,6 +656,10 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
             Ok(()) => ui.set_info(if cfg!(feature="study"){"Simulated alert only. Nothing sent to a watch."}else{"Test requested. Waiting for the Watch D3 reply."}),
             Err(reason) => ui.set_err(reason),
         },
+        #[cfg(not(feature="study"))]
+        UiAction::Watch(WatchCmd::AutoLayout(request))=>{
+            if !rt.try_layout(request.clone()){ui.layout_auto.failed(&request);}
+        }
         UiAction::Watch(cmd) => rt.watch_cmd(cmd),
     }
     false

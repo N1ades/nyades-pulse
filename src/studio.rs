@@ -10,6 +10,12 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
+mod backings;
+pub mod preview;
+pub mod layout_auto;
+pub mod thumbs;
+pub use backings::{BackStyle, Backdrop, clock_box, CORNERS};
+
 pub const COLOR_SWATCHES: [u32; 12] = [
     0xFF_FFFF, // Pure White
     0xE8_ECF4, // Ice Silver
@@ -216,7 +222,10 @@ pub struct ScreenDesign {
     pub bg_color_b: u32,
     pub bg_dim: u8, // 0..=85%
     pub crop: CropSpec,
-    pub clip_secs: u8, // 3, 5, 8
+    pub clip_secs: u8, // output cap, not padding
+    pub speed_pct: u16,
+    pub clock_back: Backdrop,
+    pub widgets_back: Backdrop,
     pub frame_kind: FrameKind,
     pub frame_color: u32,
     pub layout: WatchFaceLayout,
@@ -236,6 +245,9 @@ impl Default for ScreenDesign {
             bg_dim: 0,
             crop: CropSpec::default(),
             clip_secs: 4,
+            speed_pct: 100,
+            clock_back: Backdrop::default(),
+            widgets_back: Backdrop::default(),
             frame_kind: FrameKind::Brackets,
             frame_color: 0x6C_B8FF,
             layout: WatchFaceLayout::default(),
@@ -248,6 +260,8 @@ impl Default for ScreenDesign {
 impl ScreenDesign {
     pub fn has_overlay(&self) -> bool {
         self.bg_dim > 0
+            || self.clock_back.active()
+            || (self.widgets_back.active() && self.layout.widgets.iter().any(|w|*w!=GalleryWidget::None))
             || self.frame_kind != FrameKind::None
             || !self.text.text.trim().is_empty()
             || !self.sticker.path.is_empty()
@@ -278,6 +292,9 @@ pub fn builtin_presets() -> Vec<ScreenDesign> {
             bg_dim: 0,
             crop: CropSpec::default(),
             clip_secs: 4,
+            speed_pct: 100,
+            clock_back: Backdrop::default(),
+            widgets_back: Backdrop::default(),
             frame_kind: FrameKind::Brackets,
             frame_color: 0x6C_B8FF,
             layout: WatchFaceLayout {
@@ -310,6 +327,9 @@ pub fn builtin_presets() -> Vec<ScreenDesign> {
             bg_dim: 15,
             crop: CropSpec::default(),
             clip_secs: 4,
+            speed_pct: 100,
+            clock_back: Backdrop::default(),
+            widgets_back: Backdrop::default(),
             frame_kind: FrameKind::Reticle,
             frame_color: 0xFF_6B9D,
             layout: WatchFaceLayout {
@@ -342,6 +362,9 @@ pub fn builtin_presets() -> Vec<ScreenDesign> {
             bg_dim: 0,
             crop: CropSpec::default(),
             clip_secs: 4,
+            speed_pct: 100,
+            clock_back: Backdrop::default(),
+            widgets_back: Backdrop::default(),
             frame_kind: FrameKind::Hairline,
             frame_color: 0x4A_DE80,
             layout: WatchFaceLayout {
@@ -374,6 +397,9 @@ pub fn builtin_presets() -> Vec<ScreenDesign> {
             bg_dim: 10,
             crop: CropSpec::default(),
             clip_secs: 4,
+            speed_pct: 100,
+            clock_back: Backdrop::default(),
+            widgets_back: Backdrop::default(),
             frame_kind: FrameKind::Scrim,
             frame_color: 0xFF_FFFF,
             layout: WatchFaceLayout {
@@ -449,6 +475,10 @@ pub fn serialize_presets(list: &[ScreenDesign]) -> String {
             d.sticker.x_pct,
             d.sticker.y_pct,
         );
+        if d.speed_pct!=100 { let _=writeln!(out, "speed={}",d.speed_pct); }
+        for (key,value) in [("clock_back",d.clock_back),("widgets_back",d.widgets_back)] {
+            if value!=Backdrop::default() { let _=writeln!(out,"{key}={}",value.encode()); }
+        }
     }
     out
 }
@@ -480,6 +510,9 @@ pub fn parse_presets(raw: &str) -> Vec<ScreenDesign> {
             "pan_x" => { if let Ok(x) = v.parse::<f32>() { d.crop.pan_x = x.clamp(-1.0, 1.0); } }
             "pan_y" => { if let Ok(y) = v.parse::<f32>() { d.crop.pan_y = y.clamp(-1.0, 1.0); } }
             "clip" => { if let Ok(c) = v.parse::<u8>() { d.clip_secs = c.clamp(2, 10); } }
+            "speed" => d.speed_pct=v.parse::<u16>().unwrap_or(100).clamp(25,300),
+            "clock_back" => d.clock_back=Backdrop::parse(v).unwrap_or_default(),
+            "widgets_back" => d.widgets_back=Backdrop::parse(v).unwrap_or_default(),
             "frame" => d.frame_kind = FrameKind::parse(v),
             "frame_col" => { if let Ok(c) = u32::from_str_radix(v, 16) { d.frame_color = c & 0xFF_FFFF; } }
             "style" => { if let Ok(n) = v.parse::<u8>() { d.layout.style = n; } }
@@ -799,6 +832,7 @@ pub fn render_overlay_bgra(
         draw_text_onto_bgra(&mut ov, width, height, design.text.brand_font, px, cx, cy, design.text.color, design.text.shadow, txt);
     }
 
+    backings::bake(design,&mut ov,width,height);
     ov
 }
 
@@ -910,6 +944,36 @@ pub fn encode_png_bgra(w: u32, h: u32, bgra: &[u8]) -> Vec<u8> {
     push_png_chunk(&mut png, *b"IDAT", &zlib);
     push_png_chunk(&mut png, *b"IEND", &[]);
     png
+}
+
+#[cfg(test)]
+mod local_backdrop_tests {
+    use super::*;
+    #[test]
+    fn separate_backdrops_are_local_persistent_and_never_part_of_the_native_descriptor() {
+        let d = ScreenDesign { bg_dim:0, frame_kind:FrameKind::None, text:TextLayer{text:String::new(),..Default::default()}, ..Default::default() };
+        let old=serialize_presets(std::slice::from_ref(&d));
+        assert!(!d.has_overlay());
+        let modified=parse_presets(&format!("{old}clock_back=glass,46,213344\nwidgets_back=shadow,73,203040\n"));
+        let m=&modified[0];
+        assert_eq!(parse_presets(&old)[0].speed_pct,100);
+        for rate in [25,50,100,200,300] {
+            let mut styled=m.clone();
+            styled.speed_pct=rate;
+            styled.layout.font=8;
+            assert_eq!(parse_presets(&serialize_presets(std::slice::from_ref(&styled))),vec![styled]);
+        }
+        assert!(m.has_overlay());
+        assert_eq!(m.layout,d.layout);
+        let bytes=render_overlay_bgra(m,None,408,480);
+        assert!(bytes.chunks_exact(4).any(|p| p[3]>0));
+        assert!(bytes.chunks_exact(4).all(|p| p[3]<255));
+        assert!(bytes[185*408*4..285*408*4].iter().all(|&b|b==0));
+        assert_eq!(parse_presets(&serialize_presets(&modified)),modified);
+        let none=parse_presets(&format!("{old}clock_back=none,56,334455\n"));
+        assert!(!none[0].has_overlay());
+        assert_eq!(serialize_presets(&parse_presets(&old)),old);
+    }
 }
 
 #[cfg(test)]

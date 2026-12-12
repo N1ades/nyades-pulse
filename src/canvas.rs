@@ -10,6 +10,8 @@ pub enum Font {
     Regular = 0,
     Semibold = 1,
     Brand = 2,
+    // 3 and 4 are reserved glyph-cache keys for symbols and CJK fallback.
+    Thin = 5, Mono, Serif, Condensed, Slanted, Typewriter,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -70,7 +72,7 @@ pub struct Canvas {
     pub controls: Vec<Rect>,
     #[cfg(feature="rust-glass-study")] pub(crate) audit_labels:bool,
     #[cfg(feature="rust-glass-study")] pub(crate) audit_text: Vec<(Rect,u32,String)>,
-    fonts: [FontRef<'static>; 4],
+    fonts: [FontRef<'static>; 11],
     fallback: Option<FontVec>,
     glyphs: HashMap<(usize, u32, GlyphId), Glyph>,
 }
@@ -100,7 +102,14 @@ fn system_font(weight: usize) -> &'static [u8] {
     static REG:OnceLock<Vec<u8>>=OnceLock::new();
     static SEMI:OnceLock<Vec<u8>>=OnceLock::new();
     static BRAND:OnceLock<Vec<u8>>=OnceLock::new();
+    static SAMPLES:[OnceLock<Vec<u8>>;6]=[const{OnceLock::new()};6];
     let (slot, files)=match weight {
+        5=>(&SAMPLES[0],["segoeuil.ttf","seguisl.ttf","segoeui.ttf"]),
+        6=>(&SAMPLES[1],["consola.ttf","lucon.ttf","cour.ttf"]),
+        7=>(&SAMPLES[2],["georgia.ttf","times.ttf","cambria.ttc"]),
+        8=>(&SAMPLES[3],["impact.ttf","ariblk.ttf","tahomabd.ttf"]),
+        9=>(&SAMPLES[4],["ariali.ttf","segoeuii.ttf","timesi.ttf"]),
+        10=>(&SAMPLES[5],["courbd.ttf","cour.ttf","consolab.ttf"]),
         2=>(&BRAND,["segoeuib.ttf","seguisb.ttf","arialbd.ttf"]),
         1=>(&SEMI,["seguisb.ttf","segoeuib.ttf","arialbd.ttf"]),
         _=>(&REG,["segoeui.ttf","arial.ttf","tahoma.ttf"]),
@@ -139,6 +148,13 @@ impl Canvas {
                 load(system_font(1)).or_else(|_|load(system_font(0)))?,
                 load(system_font(2)).or_else(|_|load(system_font(0)))?,
                 load(FONT_SYMBOLS)?,
+                load(system_font(0))?, // glyph-cache slot 4 is reserved for fallback
+                load(system_font(5)).or_else(|_|load(system_font(0)))?,
+                load(system_font(6)).or_else(|_|load(system_font(0)))?,
+                load(system_font(7)).or_else(|_|load(system_font(0)))?,
+                load(system_font(8)).or_else(|_|load(system_font(0)))?,
+                load(system_font(9)).or_else(|_|load(system_font(0)))?,
+                load(system_font(10)).or_else(|_|load(system_font(0)))?,
             ],
             fallback: load_system_fallback(),
             glyphs: HashMap::new(),
@@ -363,6 +379,11 @@ impl Canvas {
             return;
         }
         self.blit_plane(r,src_w,src_h,bgra);
+    }
+    pub(crate) fn pixel_span(&self,r:Rect)->(u32,u32){
+        let w=self.sx(r.x+self.origin+r.w)-self.sx(r.x+self.origin);
+        let h=self.sx(r.y+r.h)-self.sx(r.y);
+        (w.max(1)as u32,h.max(1)as u32)
     }
     pub(crate) fn blit_plane(&mut self,r:Rect,src_w:u32,src_h:u32,bgra:&[u8]){
         if r.w <= 0.0 || r.h <= 0.0 || src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize) * (src_h as usize) * 4 {
