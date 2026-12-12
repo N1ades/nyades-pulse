@@ -40,13 +40,32 @@ fn main(){
     }
 }
 #[cfg(not(feature="study"))]
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct Launch { background:bool, auto:bool }
+
+#[cfg(not(feature="study"))]
+impl Launch {
+    fn parse(flags:impl IntoIterator<Item=impl AsRef<str>>)->Result<Self,String>{
+        let mut mode=Self{background:false,auto:true};
+        for flag in flags {
+            match flag.as_ref() {
+                "--manual-connect"=>mode.auto=false,
+                "--background"=>mode.background=true,
+                _=>return Err("Usage: nyades-pulse [--background] [--manual-connect]".into())
+            }
+        }
+        Ok(mode)
+    }
+
+    fn current()->Result<Self,String>{
+        static MODE:std::sync::OnceLock<Result<Launch,String>>=std::sync::OnceLock::new();
+        MODE.get_or_init(|| Self::parse(std::env::args().skip(1))).clone()
+    }
+}
+
+#[cfg(not(feature="study"))]
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let res = match args.next().as_deref() {
-        Some("--background") => app::run(true),
-        None => app::run(false),
-        _ => Err("Usage: nyades-pulse [--background]".into()),
-    };
+    let res=Launch::current().and_then(|mode| app::run(mode.background));
     if let Err(msg) = res {
         app::log_error(&msg);
         std::process::exit(1);

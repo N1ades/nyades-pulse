@@ -1869,6 +1869,8 @@ fn open_watch(
     Ok(sess)
 }
 
+pub(crate) fn reconnect_due(auto:bool,now:Instant,next_try:Instant)->bool { auto && now>=next_try }
+
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn worker_loop(
     rx: &mpsc::Receiver<WatchCmd>,
@@ -1894,7 +1896,9 @@ fn worker_loop(
     ctx.push();
 
     let mut active: Option<Session> = None;
-    let mut auto = true;
+    // Process-only: no profile changes. No discovery, pairing or retry timer
+    // can start the radio until an explicit Connect or Pair watch action.
+    let mut auto = crate::Launch::current().is_ok_and(|mode|mode.auto);
     let mut next_try = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
@@ -2030,7 +2034,7 @@ fn worker_loop(
         }
 
         if active.is_none() {
-            if auto && Instant::now() >= next_try {
+            if reconnect_due(auto,Instant::now(),next_try) {
                 match connect_watch(&mut store, false, &mut ctx) {
                     Ok(mut s) => {
                         s.maintain_bg_hr(&mut ctx);

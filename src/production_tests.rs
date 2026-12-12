@@ -1,4 +1,31 @@
 //! Offline checks for the production entry point. Never run main or start Runtime.
+#[test]
+fn manual_connect_disables_all_startup_ticks_not_explicit_connect() {
+    use crate::Launch;
+    let mode = Launch::parse(["--manual-connect"]).unwrap();
+    assert!(!mode.background && !mode.auto);
+    for args in [
+        ["--background", "--manual-connect"],
+        ["--manual-connect", "--background"],
+    ] {
+        let both = Launch::parse(args).unwrap();
+        assert!(both.background && !both.auto);
+    }
+    for args in [vec![], vec!["--background"]] {
+        assert!(Launch::parse(args).unwrap().auto);
+    }
+    assert!(Launch::parse(["--bad-flag"]).is_err());
+    let now = std::time::Instant::now();
+    for seconds in [0, 1, 8, 90, 3600, 86400] {
+        assert!(!crate::watch::reconnect_due(
+            mode.auto,
+            now + std::time::Duration::from_secs(seconds),
+            now
+        ));
+    }
+    assert!(crate::watch::reconnect_due(true, now, now));
+    assert!(!crate::watch::reconnect_due(false, now, now));
+}
 use crate::config::{Settings, WatchFlags};
 
 #[test]
@@ -32,7 +59,7 @@ fn release_entrypoint_has_no_diagnostics_or_live_test() {
         .unwrap()
         .1;
     assert!(!main.contains("--selftest") && !main.contains("--audit"));
-    assert!(main.contains("--background"));
+    assert!(main.contains("Launch::current()"));
     let canvas = include_str!("canvas.rs");
     assert!(!canvas.contains("realtimetextroundedtest") && !canvas.contains("NEMESYS"));
     assert_eq!(crate::ui::OUTER_W, 1220.);
