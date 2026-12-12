@@ -119,7 +119,7 @@ pub enum UiAction {
     PickMusic,
     PickApp,
     Watch(WatchCmd),
-    TestTouch(usize),
+    TestTouch(usize,u64),
     RepairRules,
     #[cfg(feature="study")]StudyCycle,
 }
@@ -234,7 +234,7 @@ pub struct UiState {
     lens_pos:f32,
     touch_zone:usize,
     touch_map:touch::BodyMap,
-    test_capture:Option<(usize,String)>,
+    test_capture:Option<(usize,String,u64)>,
     touch_demo:Option<String>,
     editor:rules_view::Editor,
     pub notice: Notice,
@@ -3091,7 +3091,7 @@ fn minimal_home_and_primary_routes()->Result<(),String>{
             info: crate::proto::ProductInfo { model: "RIV-B10".into(), ..Default::default() },
             ..Default::default()
         }));
-        assert!(matches!(click(&mut ui,&snap, button), UiAction::TestTouch(0)));
+        assert!(matches!(click(&mut ui,&snap, button), UiAction::TestTouch(0,_)));
         Ok(())
     }
 }

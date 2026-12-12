@@ -31,6 +31,14 @@ At 100% opacity, in solid mode or without compositor support, blur pauses.
 Windows accessibility settings override the display, not your saved values.
 Use Tab, the arrow keys, Home and End to adjust a focused slider.
 
+Touch alerts
+Simulate touch runs locally. Send D3 test requests one notification even when
+the receiver and all zones are off. It respects the shared cooldown and
+will not run during a transfer. The watch decides whether to vibrate.
+A paired Windows name with a three-digit hexadecimal suffix can identify the
+D3 only after successful app authorization and in the absence of a conflicting
+product model. A saved display name alone cannot authorize an alert.
+
 Screen Studio
 Install a current FFmpeg with libx264 on PATH for video / GIF preview and upload.
 The preview follows timestamps as decoded by FFmpeg. For GIF, the standard

@@ -463,9 +463,54 @@ fn production_touch_simulation_and_watch_action_never_cross() -> Result<(), Stri
         UiAction::None
     ));
     assert!(matches!(f.local(650., 292.), UiAction::None));
-    assert!(matches!(f.local(855., 292.), UiAction::TestTouch(0)));
+    assert!(matches!(f.local(855., 292.), UiAction::TestTouch(0, _)));
     f.snap.feedback.cooldown_ms = 2500;
     assert!(matches!(f.local(855., 292.), UiAction::None));
+    Ok(())
+}
+
+#[test]
+fn production_touch_bonded_suffix_only_on_same_idle_authorized_session() -> Result<(), String> {
+    use crate::watch::{ConnectedWatch, TransferState, contact_gate};
+    for scale in [1.0, 1.25, 1.5] {
+        let mut f = Surface::new(scale, Settings::default())?;
+        f.nav(Page::Contacts, 141.);
+        assert!(!f.ui.settings.contact.active);
+        assert!(f.ui.settings.contact.zones.iter().all(|z| !z.enabled));
+        let sample = ConnectedWatch {
+            layout_session: 91,
+            paired_d3_name: contact_gate::exact_name("HUAWEI WATCH D3-A1F"),
+            name: "untrusted saved alias".into(),
+            ..Default::default()
+        };
+        let set = |f: &mut Surface, w: ConnectedWatch| {
+            f.snap.watch.link = LinkState::Connected(Box::new(w));
+        };
+        set(&mut f, sample.clone());
+        assert!(matches!(f.local(650., 292.), UiAction::None));
+        assert!(matches!(f.local(855., 292.), UiAction::TestTouch(0, 91)));
+        f.settle();
+        f.snap.feedback.cooldown_ms = 2460;
+        assert!(matches!(f.local(855., 292.), UiAction::None));
+        f.snap.feedback.cooldown_ms = 0;
+        for kind in 0..4 {
+            set(&mut f, sample.clone());
+            f.settle();
+            assert!(matches!(f.frame(RAIL + 855., 292., true, false), UiAction::None));
+            let mut changed = sample.clone();
+            match kind {
+                0 => changed.transfer = TransferState::Running { label:"fixture".into(), pct:10 },
+                1 => changed.paired_d3_name = false,
+                2 => changed.info.model = "RIV-B10B".into(),
+                _ => changed.layout_session += 1,
+            }
+            set(&mut f, changed);
+            assert!(matches!(f.frame(RAIL + 855., 292., false, true), UiAction::None));
+            if kind != 3 { assert!(matches!(f.local(855., 292.), UiAction::None)); }
+        }
+        f.snap.watch.link = LinkState::default();
+        assert!(matches!(f.local(855., 292.), UiAction::None));
+    }
     Ok(())
 }
 

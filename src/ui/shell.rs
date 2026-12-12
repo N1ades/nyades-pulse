@@ -1292,7 +1292,7 @@ mod tests {
                 assert!(u.settings.contact.zones.iter().all(|z| !z.enabled));
                 tap(&mut u, 650., 292.);
                 assert!(u.touch_demo.is_some());
-                assert!(matches!(tap(&mut u,855.,292.),UiAction::TestTouch(k) if k==i));
+                assert!(matches!(tap(&mut u,855.,292.),UiAction::TestTouch(k,_) if k==i));
             }
             tap(&mut u, 924., 402.);
             assert!(u.settings.contact.active);

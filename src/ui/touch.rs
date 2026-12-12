@@ -259,7 +259,10 @@ impl UiState {
             _ if !zone.enabled => ("Enable this zone to receive touches.".into(), p.muted),
             _ if recent.is_some() => (format!("Last input  {:.0}%", level * 100.), p.fg),
             ContactStatus::WatchOffline => (
-                "Your watch is offline. Touch rules can still run.".into(),
+                match snap.watch.link.contact_target() {
+                    Ok(_) => "Checking watch readiness.".into(),
+                    Err(reason) => format!("{reason}. Touch rules can still run."),
+                },
                 p.warn,
             ),
             ContactStatus::Disabled => {
@@ -305,13 +308,10 @@ impl UiState {
         );
 
         let test = TEST;
-        let ready = snap
-            .watch
-            .link
-            .connected()
-            .filter(|c| c.ready_for_contact_alert());
-        let wait = snap.feedback.cooldown_ms;
-        let device = ready.filter(|_| wait == 0).map(|w| (i, w.mac_str.clone()));
+        let target = snap.watch.link.contact_target();
+        let wait = if target.is_ok() { snap.feedback.cooldown_ms } else { 0 };
+        let device = target.ok().filter(|_| wait == 0)
+            .map(|w| (i, w.mac_str.clone(), w.layout_session));
         if inp.pressed || self.test_capture != device {
             self.test_capture = if inp.pressed && test.contains(inp.mx, inp.my) {
                 device.clone()
@@ -339,16 +339,12 @@ impl UiState {
         if !inp.down {
             self.test_capture = None;
         }
-        let help = if cfg!(feature = "study") {
-            if ready.is_none() {
-                "Connect the demo D3"
-            } else {
-                "Simulated notification"
-            }
-        } else if ready.is_none() {
-            "Requires an idle D3"
-        } else {
-            "One watch notification"
+        let help = match target {
+            Err(_) if cfg!(feature = "study") => "Connect the demo D3",
+            Err(reason) => reason,
+            Ok(_) if cfg!(feature = "study") => "Simulated notification",
+            Ok(_) if wait > 0 => "Watch alert cooldown",
+            Ok(_) => "One alert · watch controls vibration",
         };
 
         cv.text_clip(
@@ -359,8 +355,8 @@ impl UiState {
             help,
             true,
         );
-        if send {
-            return UiAction::TestTouch(i);
+        if send && let Ok(watch) = target {
+            return UiAction::TestTouch(i, watch.layout_session);
         }
         cv.fill(Rect::new(x, 371., width, 1.), p.fg, 32);
         cv.text(B, 17., x, 394., body.fg, "Watch alerts");

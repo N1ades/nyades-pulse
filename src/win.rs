@@ -336,20 +336,21 @@ fn pair_error(status: DevicePairingResultStatus) -> String {
 /// pairing nor a reason to remove either bond. Only Windows obtains consent.
 pub fn ensure_os_paired(
     mac: u64, explicit: bool, gate: ConnectGate<'_>, on_windows_pair: impl FnOnce(),
-) -> Result<&'static str, String> {
+) -> Result<String, String> {
     let device = windows_result!(gate, BluetoothDevice::FromBluetoothAddressAsync(mac), 8);
     if device.BluetoothAddress().map_err(windows_error)? != mac {
         return Err("Windows pairing failed: the selected D3 is unavailable.".into());
     }
     let info = device.DeviceInformation().map_err(windows_error)?;
-    if !is_watch_d3(&info.Name().map_err(windows_error)?.to_string()) {
+    let paired_name = info.Name().map_err(windows_error)?.to_string();
+    if !is_watch_d3(&paired_name) {
         return Err("Windows pairing failed: select Watch D3 in Windows Bluetooth first.".into());
     }
     let pairing = info.Pairing().map_err(windows_error)?;
     let paired = pairing.IsPaired().map_err(windows_error)?;
     let can_pair = !paired && explicit && pairing.CanPair().map_err(windows_error)?;
     match bond_route(paired, can_pair, explicit) {
-        BondRoute::Reuse => return Ok("existing Classic pairing preserved"),
+        BondRoute::Reuse => return Ok(paired_name),
         BondRoute::NeedsUser => return Err("Windows pairing failed: D3 is not paired. Choose Pair watch.".into()),
         BondRoute::Unavailable => return Err("Windows pairing failed: add Watch D3 in Windows Bluetooth first.".into()),
         BondRoute::AskWindows => {}
@@ -366,7 +367,7 @@ pub fn ensure_os_paired(
     if status != DevicePairingResultStatus::Paired && status != DevicePairingResultStatus::AlreadyPaired {
         return Err(pair_error(status));
     }
-    Ok("Classic pairing confirmed by Windows")
+    Ok(paired_name)
 }
 
 // ---------------------------------------------------------------------------

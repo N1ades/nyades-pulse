@@ -247,6 +247,7 @@ struct Session {
     parser: PacketParser,
     negotiating: bool,
     verified_info: ProductInfo,
+    paired_d3_name: bool,
     inbox: VecDeque<Packet>,
     link: LinkInfo,
     key: Option<Vec<u8>>,
@@ -282,6 +283,7 @@ impl Session {
             parser: PacketParser::default(),
             negotiating:true,
             verified_info:ProductInfo::default(),
+            paired_d3_name:false,
             inbox: VecDeque::new(),
             link: LinkInfo { slice_size: 244, mtu: 20, auth_version: 1, support_type: 4, encrypt_method: 0 },
             key: None,
@@ -778,6 +780,7 @@ impl Session {
             layout_session:FACE_SESSION.fetch_add(1,Ordering::Relaxed),
             name: self.name.clone(),
             mac_str: self.mac_str.clone(),
+            paired_d3_name:self.paired_d3_name,
             cipher: if self.link.uses_gcm() { "AES-GCM" } else { "AES-CBC" },
             screen: (408, 480),
             last_win_notif: prev_win_notif,
@@ -1870,7 +1873,7 @@ fn open_watch(
     ctx.snap.link = LinkState::Connecting("Checking Windows Bluetooth for Watch D3.".into());
     ctx.push();
     let (mac, name) = resolve_watch(store, gate)?;
-    win::ensure_os_paired(mac, explicit_pair, gate, || {
+    let paired_name=win::ensure_os_paired(mac, explicit_pair, gate, || {
         ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
         ctx.push();
     })?;
@@ -1886,6 +1889,9 @@ fn open_watch(
     ctx.push();
     sess.handshake(store, explicit_pair, ctx)?;
     gate.check()?;
+    // The OS name was read from the selected, matching Classic address. Never
+    // use a stored alias, and do not publish the evidence before app authorization.
+    sess.paired_d3_name=api::contact_gate::exact_name(&paired_name);
     sess.refresh_all(ctx);
     gate.check()?;
     Ok(sess)
@@ -2018,7 +2024,7 @@ fn worker_loop(
                 WatchCmd::VrchatTouch(event) => {
                     if let Some(s) = active.as_mut()
                         && event.valid_at(Instant::now())
-                        && ctx.snap.link.connected().is_some_and(ConnectedWatch::ready_for_contact_alert)
+                        && ctx.snap.link.contact_target().is_ok()
                     {
                         if let Err(e)=s.enable_notifications(&mut ctx) {
                             ctx.notice(format!("Could not prepare watch alerts: {e}"));

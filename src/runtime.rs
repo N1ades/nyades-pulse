@@ -210,7 +210,8 @@ impl Runtime {
                 if let Ok(mut g) = self.watch_snap.lock() {
                     let previous=g.0.link.connected();
                     let next=snap.link.connected();
-                    if previous.map(|w|(&w.mac_str,w.ready_for_contact_alert())) != next.map(|w|(&w.mac_str,w.ready_for_contact_alert()))
+                    if g.0.link.contact_target().ok().map(|w|(&w.mac_str,w.layout_session))
+                        != snap.link.contact_target().ok().map(|w|(&w.mac_str,w.layout_session))
                         && let Ok(mut input)=self.receiver.lock(){
                         input.invalidate_watch();
                     }
@@ -290,13 +291,13 @@ impl Runtime {
     // Manual alerts enter the very same gate as live touches. Hold the settings
     // and watch snapshots through admission so a link transition invalidates any
     // queued delivery before the worker gets a chance to write it.
-    pub fn test_touch(&self, zone:usize)->Result<(), &'static str> {
+    pub fn test_touch(&self, zone:usize, session:u64)->Result<(), &'static str> {
         if self.stopping.load(Ordering::Acquire) {return Err("Pulse is closing.");}
         let cfg=self.settings.read().map_err(|_|"Settings unavailable.")?;
         let watch=self.watch_snap.lock().map_err(|_|"Watch state unavailable.")?;
-        let ready=watch.0.link.connected().is_some_and(watch::ConnectedWatch::ready_for_contact_alert);
+        watch.0.link.check_contact_session(session)?;
         let mut input=self.receiver.lock().map_err(|_|"Receiver unavailable.")?;
-        let event=input.manual_test(&cfg.contact,zone,Instant::now(),ready)?;
+        let event=input.manual_test(&cfg.contact,zone,Instant::now(),true)?;
         self.watch_ctrl.try_touch(event)
     }
 
@@ -312,7 +313,7 @@ impl Runtime {
                 if self.stopping.load(Ordering::Acquire){ break; }
                 let now=Instant::now();
                 let link=watch.0.link.connected();
-                let ready=link.is_some_and(watch::ConnectedWatch::ready_for_contact_alert);
+                let ready=watch.0.link.contact_target().is_ok();
                 let mut error=None;
                 let status=input.route(&cfg,ready,now,&mut program,|event|{
                     if let Err(reason)=self.watch_ctrl.try_touch(event){ error=Some(reason); }

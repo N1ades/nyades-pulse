@@ -652,7 +652,7 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
                 rt.watch_cmd(WatchCmd::InstallApp(p));
             }
         }
-        UiAction::TestTouch(zone) => match rt.test_touch(zone) {
+        UiAction::TestTouch(zone, session) => match rt.test_touch(zone, session) {
             Ok(()) => ui.set_info(if cfg!(feature="study"){"Simulated alert only. Nothing sent to a watch."}else{"Test requested. Waiting for the Watch D3 reply."}),
             Err(reason) => ui.set_err(reason),
         },

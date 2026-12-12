@@ -43,6 +43,8 @@ pub struct ConnectedWatch {
     pub layout_rows:Vec<(bool,String,WatchFaceLayout)>,
     pub name: String,
     pub mac_str: String,
+    /// From the active Classic bond after successful app authorization, never from saved display text.
+    pub paired_d3_name: bool,
     pub info: ProductInfo,
     pub cipher: &'static str,
     pub battery: Option<u8>,
@@ -73,20 +75,8 @@ pub struct ConnectedWatch {
     pub apps: Vec<WatchApp>,
 }
 
-impl ConnectedWatch {
-    pub fn ready_for_contact_alert(&self) -> bool {
-        matches!(self.transfer, TransferState::Idle)
-            && (matches!(
-                self.info.model.trim().to_ascii_uppercase().as_str(),
-                "RIV-B10" | "RIV-B11" | "RIV-B12"
-            ) || self
-                .info
-                .name
-                .trim()
-                .eq_ignore_ascii_case("HUAWEI WATCH D3")
-                || self.name.trim().eq_ignore_ascii_case("HUAWEI WATCH D3"))
-    }
-}
+#[path = "contact_gate.rs"]
+pub(crate) mod contact_gate;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkState {
