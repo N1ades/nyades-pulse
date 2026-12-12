@@ -35,6 +35,32 @@ mod migration_tests {
     }
 }
 
+#[cfg(test)]
+mod rule_migration {
+    use crate::config::Settings;
+    const ROW:&str="rule=1|z0|both|0.65|b|state|1|250|/avatar/parameters/Test";
+    #[test]
+    fn supported_rules_are_not_discarded_or_applied_by_default() {
+        let cfg=Settings::parse(&format!("osc_port=9234\nrule_port=9312\n{ROW}\n"));
+        let saved=cfg.serialize();
+        assert!(saved.contains(ROW));
+        assert!(saved.contains("rules_live=0\n"));
+        assert!(saved.contains("rule_port=9312\n"));
+        assert!(saved.contains("osc_port=9234\n"));
+    }
+    #[test]
+    fn malformed_fields_are_fail_closed_not_coerced() {
+        for row in [ROW.replace("0.65","NaN"), ROW.replace("z0","exec"), ROW.replace("both","?"),
+            ROW.replace("|b|","|str|"), ROW.replace("/avatar/parameters/Test","/input/Jump"),
+            ROW.replace("state","eval"), ROW.replace("250","0"), ROW.replace("0.65","2.0")] {
+            let cfg=Settings::parse(&format!("rules_live=1\n{row}\n"));
+            let saved=cfg.serialize();
+            assert!(saved.contains("rules_live=0\n"),"{row}");
+            assert!(!saved.contains("rule=1|"));
+        }
+    }
+}
+
 pub const BPM_SCALE_MIN: u16 = 30;
 pub const BPM_SCALE_MAX: u16 = 220;
 pub const WATCH_LOCALES: [&str; 6] = ["en-US", "ru-RU", "ja-JP", "zh-CN", "de-DE", "es-ES"];
@@ -345,6 +371,7 @@ impl Default for WatchSettings {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
+    pub rules: crate::rules::RuleBook,
     pub contact: crate::contact::ContactSettings,
     pub theme: Theme,
     pub osc: OscSettings,
@@ -425,6 +452,7 @@ impl Settings {
                 u8::from(r.enabled)
             );
         }
+        self.rules.write(&mut s);
         let c = &self.contact;
         let _ = writeln!(s, "contact_active={}\ncontact_port={}\ncontact_cooldown_ms={}\ncontact_threshold_pct={}",
             u8::from(c.active), c.port, c.cooldown_ms, c.threshold_pct);
@@ -461,6 +489,7 @@ impl Settings {
                 if let Some(zone) = cfg.contact.zones.get_mut(i) { zone.enabled = false; }
             }
         }
+        if cfg.rules.invalid_file { cfg.rules.live=false; }
         if !saw_win_notifs {
             cfg.watch.flags.0 |= WatchFlags::WIN_NOTIFS;
         }
@@ -475,6 +504,7 @@ impl Settings {
             return;
         }
         match k {
+            "rules_live"|"rule_port"|"rule" => self.rules.parse_line(k,v),
             "contact_active" => self.contact.active = v == "1",
             "contact_port" => if let Ok(port) = v.parse::<u16>() && port > 0 { self.contact.port = port; },
             "contact_cooldown_ms" => if let Ok(ms) = v.parse::<u16>() { self.contact.cooldown_ms = ms.clamp(1000, 15_000); },

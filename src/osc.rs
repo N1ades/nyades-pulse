@@ -12,7 +12,7 @@ pub struct ChannelView {
     pub active: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Telemetry {
     pub connected: bool,
     pub bpm: u16,
@@ -27,7 +27,7 @@ pub struct Telemetry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum OscVal {
+pub(crate) enum OscVal {
     Float(f32),
     Int(i32),
     Bool(bool),
@@ -43,7 +43,7 @@ fn push_osc_str(buf: &mut Vec<u8>, s: &str) {
     }
 }
 
-fn encode_osc(addr: &str, val: OscVal) -> Vec<u8> {
+pub(crate) fn encode_osc(addr: &str, val: OscVal) -> Vec<u8> {
     let mut b = Vec::with_capacity(addr.len() + 16);
     push_osc_str(&mut b, addr);
     match val {
@@ -160,6 +160,59 @@ fn extract_str(json: &str, key: &str) -> Option<String> {
     tail.get(..q2).map(str::to_owned)
 }
 
+type LegacySpec = (&'static str, String, OscVal, bool);
+pub(crate) fn legacy_writes(cfg:&OscSettings, address:&str)->bool {
+    (cfg.flags.has(OscFlags::CHATBOX) && address=="/chatbox/input")
+        || legacy_specs(cfg,Telemetry::default()).0.iter().any(|(_,a,_,on)| *on && a==address)
+}
+fn legacy_specs(cfg:&OscSettings,t:Telemetry)->(Vec<LegacySpec>,i32) {
+    let bpm_f = if t.smoothed_bpm > 1.0 { t.smoothed_bpm } else { f32::from(t.bpm) };
+    let cal_bpm = (bpm_f * cfg.cal_scale + cfg.cal_offset).clamp(0.0, 255.0);
+    let cal_i = cal_bpm.round() as i32;
+    let norm = (cal_bpm / f32::from(cfg.norm_max.max(1))).clamp(0.0, 1.0);
+    let span = f32::from(cfg.bpm_max.saturating_sub(cfg.bpm_min).max(1));
+    let range = ((cal_bpm - f32::from(cfg.bpm_min)) / span).clamp(0.0, 1.0);
+    let signed = range * 2.0 - 1.0;
+    let bat_f = t.battery.map_or(0.0, |b| f32::from(b) / 100.0);
+
+    let mut specs: Vec<(&'static str, String, OscVal, bool)> = Vec::with_capacity(28);
+    let f = cfg.flags;
+    if f.has(OscFlags::VRCOSC) {
+        specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Normalised".into(), OscVal::Float(norm), true));
+        specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Connected".into(), OscVal::Bool(t.connected), true));
+        specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Value".into(), OscVal::Int(cal_i), true));
+        specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Average".into(), OscVal::Int(i32::from(t.avg_bpm)), true));
+        specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Beat".into(), OscVal::Bool(t.beat_pulse), true));
+        specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Enabled".into(), OscVal::Bool(t.connected), true));
+    }
+    if f.has(OscFlags::NYADES) {
+        specs.push(("NYA", "/avatar/parameters/NyadesCounter/HeartRateValue".into(), OscVal::Float(norm), true));
+    }
+    if f.has(OscFlags::CLASSIC) {
+        specs.push(("CLS", "/avatar/parameters/HR".into(), OscVal::Int(cal_i), true));
+        specs.push(("CLS", "/avatar/parameters/HRPercent".into(), OscVal::Float(range), true));
+        specs.push(("CLS", "/avatar/parameters/floatHR".into(), OscVal::Float(signed), true));
+        specs.push(("CLS", "/avatar/parameters/isHRConnected".into(), OscVal::Bool(t.connected), true));
+        specs.push(("CLS", "/avatar/parameters/HeartBeatToggle".into(), OscVal::Bool(t.beat_toggle), true));
+        specs.push(("CLS", "/avatar/parameters/HRBattery".into(), OscVal::Float(bat_f), true));
+    }
+    if f.has(OscFlags::DIGITS) {
+        specs.push(("DIG", "/avatar/parameters/onesHR".into(), OscVal::Int(cal_i % 10), true));
+        specs.push(("DIG", "/avatar/parameters/tensHR".into(), OscVal::Int((cal_i / 10) % 10), true));
+        specs.push(("DIG", "/avatar/parameters/hundredsHR".into(), OscVal::Int((cal_i / 100) % 10), true));
+    }
+    for r in &cfg.custom_routes {
+        let addr = r.normalized_address();
+        if addr.is_empty() {
+            continue;
+        }
+        let val = eval_metric(r.source, r.param_type, t, norm, range, signed, cal_bpm, bat_f);
+        specs.push(("USR", addr, val, r.enabled));
+    }
+
+    (specs,cal_i)
+}
+
 pub struct OscEngine {
     sock: UdpSocket,
     last_sent: HashMap<String, OscVal>,
@@ -193,50 +246,8 @@ impl OscEngine {
 
     pub fn tick(&mut self, cfg: &OscSettings, disc: &OscDiscovery, t: Telemetry) {
         let dest = format!("{}:{}", cfg.host, cfg.port);
-        let bpm_f = if t.smoothed_bpm > 1.0 { t.smoothed_bpm } else { f32::from(t.bpm) };
-        let cal_bpm = (bpm_f * cfg.cal_scale + cfg.cal_offset).clamp(0.0, 255.0);
-        let cal_i = cal_bpm.round() as i32;
-        let norm = (cal_bpm / f32::from(cfg.norm_max.max(1))).clamp(0.0, 1.0);
-        let span = f32::from(cfg.bpm_max.saturating_sub(cfg.bpm_min).max(1));
-        let range = ((cal_bpm - f32::from(cfg.bpm_min)) / span).clamp(0.0, 1.0);
-        let signed = range * 2.0 - 1.0;
-        let bat_f = t.battery.map_or(0.0, |b| f32::from(b) / 100.0);
-
-        let mut specs: Vec<(&'static str, String, OscVal, bool)> = Vec::with_capacity(28);
-        let f = cfg.flags;
-        if f.has(OscFlags::VRCOSC) {
-            specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Normalised".into(), OscVal::Float(norm), true));
-            specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Connected".into(), OscVal::Bool(t.connected), true));
-            specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Value".into(), OscVal::Int(cal_i), true));
-            specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Average".into(), OscVal::Int(i32::from(t.avg_bpm)), true));
-            specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Beat".into(), OscVal::Bool(t.beat_pulse), true));
-            specs.push(("VRC", "/avatar/parameters/VRCOSC/Heartrate/Enabled".into(), OscVal::Bool(t.connected), true));
-        }
-        if f.has(OscFlags::NYADES) {
-            specs.push(("NYA", "/avatar/parameters/NyadesCounter/HeartRateValue".into(), OscVal::Float(norm), true));
-        }
-        if f.has(OscFlags::CLASSIC) {
-            specs.push(("CLS", "/avatar/parameters/HR".into(), OscVal::Int(cal_i), true));
-            specs.push(("CLS", "/avatar/parameters/HRPercent".into(), OscVal::Float(range), true));
-            specs.push(("CLS", "/avatar/parameters/floatHR".into(), OscVal::Float(signed), true));
-            specs.push(("CLS", "/avatar/parameters/isHRConnected".into(), OscVal::Bool(t.connected), true));
-            specs.push(("CLS", "/avatar/parameters/HeartBeatToggle".into(), OscVal::Bool(t.beat_toggle), true));
-            specs.push(("CLS", "/avatar/parameters/HRBattery".into(), OscVal::Float(bat_f), true));
-        }
-        if f.has(OscFlags::DIGITS) {
-            specs.push(("DIG", "/avatar/parameters/onesHR".into(), OscVal::Int(cal_i % 10), true));
-            specs.push(("DIG", "/avatar/parameters/tensHR".into(), OscVal::Int((cal_i / 10) % 10), true));
-            specs.push(("DIG", "/avatar/parameters/hundredsHR".into(), OscVal::Int((cal_i / 100) % 10), true));
-        }
-        for r in &cfg.custom_routes {
-            let addr = r.normalized_address();
-            if addr.is_empty() {
-                continue;
-            }
-            let val = eval_metric(r.source, r.param_type, t, norm, range, signed, cal_bpm, bat_f);
-            specs.push(("USR", addr, val, r.enabled));
-        }
-
+        let (specs, cal_i)=legacy_specs(cfg,t);
+        let f=cfg.flags;
         let auto_filter = cfg.mode == RouteMode::Auto && !disc.avatar_params.is_empty();
         self.channels.clear();
         for (tag, addr, val, enabled) in specs {

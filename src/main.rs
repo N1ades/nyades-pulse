@@ -8,6 +8,7 @@ mod contact;
 mod crypto;
 mod osc;
 mod proto;
+mod rules;
 mod runtime;
 mod studio;
 mod theme;
