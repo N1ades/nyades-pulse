@@ -26,7 +26,7 @@ impl Source {
         [
             (Self::Battery, "Watch status"),
             (Self::Activity, "Activity total"),
-            (Self::Archive, "Watch history"),
+            (Self::Archive, super::ARCHIVE),
             (Self::Direct, "Live HR"),
             (Self::WithoutRequest, super::UNSOLICITED),
             (Self::Periodic, super::PERIODIC),
@@ -87,6 +87,50 @@ impl Batch {
         self.rows.is_empty()
     }
 
+    pub(crate) fn reported(
+        device: &str,
+        data: &Tlv,
+        source: Source,
+        requested_at: Option<u32>,
+    ) -> (Self, Option<u16>) {
+        let mut batch = Self::new(device);
+        let mut current = None;
+        for report in proto::hr_reports(data) {
+            let measured_ms = report.epoch.map(|t| i64::from(t) * 1000);
+            let fresh = !report.invalid_time
+                && measured_ms.is_none_or(|t| {
+                    t <= batch.received_ms.saturating_add(300_000)
+                        && batch.received_ms.saturating_sub(t) < 40_000
+                });
+            if source == Source::Periodic
+                && (!fresh
+                    || requested_at.is_none()
+                    || report.epoch.is_some_and(|t| Some(t) < requested_at))
+            {
+                continue;
+            }
+            if measured_ms.is_some_and(|t| t > batch.received_ms.saturating_add(300_000)) {
+                continue;
+            }
+            batch.rows.push(Reading {
+                metric: Metric::Bpm,
+                value: i64::from(report.bpm),
+                source,
+                quality: report.credibility,
+                measured_ms,
+                archive_key: None,
+            });
+            if fresh && current.is_none() {
+                current = Some(report.bpm);
+            }
+            if source == Source::Periodic {
+                break;
+            }
+        }
+        (batch, current)
+    }
+
+    #[cfg(test)]
     pub(crate) fn direct(device: &str, values: &[u16]) -> Self {
         let mut batch = Self::new(device);
         for &value in values {
@@ -158,27 +202,56 @@ impl Batch {
     pub(crate) fn archive(device: &str, index: u16, tlv: &Tlv) -> (Self, (Option<u8>, Option<u8>)) {
         let mut batch = Self::new(device);
         let (mut latest_o2, mut latest_rest) = (None, None);
-        proto::visit_health_samples(tlv, |position, bytes, o2, rest| {
-            latest_o2 = o2.or(latest_o2);
-            latest_rest = rest.or(latest_rest);
-            // The archive query covers a rolling day. A record position alone
-            // is not an identity. Hash the complete record, then discard it.
-            let mut basis = Vec::with_capacity(bytes.len() + 10);
-            basis.extend(index.to_be_bytes());
-            basis.extend((position as u64).to_be_bytes());
-            basis.extend(bytes);
-            let archive_key = crypto::sha256(&basis).ok();
-            for (metric, value) in [(Metric::Spo2, o2), (Metric::RestingHr, rest)] {
-                if let Some(value) = value {
-                    batch.rows.push(Reading {
-                        metric,
-                        value: i64::from(value),
-                        source: Source::Archive,
-                        quality: None,
-                        measured_ms: None,
-                        archive_key,
-                    });
+        proto::visit_health_samples(tlv, |position, bytes, sample| {
+            let measured_ms = sample
+                .epoch
+                .map(|t| i64::from(t) * 1000)
+                .filter(|&t| t <= batch.received_ms.saturating_add(300_000));
+            // Preserve the established status filters. The archive is separate:
+            // a historical dynamic BPM is never a live tracker or OSC update.
+            latest_o2 = sample.oxygen.filter(|&o| o >= 70).or(latest_o2);
+            latest_rest = sample
+                .rest
+                .or(sample.legacy_rest)
+                .filter(|r| (35..=140).contains(r))
+                .or(latest_rest);
+            for (field, metric, value) in [
+                (5u8, Metric::RestingHr, sample.legacy_rest),
+                (6, Metric::Bpm, sample.bpm),
+                (8, Metric::Spo2, sample.oxygen),
+                (9, Metric::RestingHr, sample.rest),
+            ] {
+                let Some(value) = value else {
+                    continue;
+                };
+                // Archive BPM without a validated timestamp cannot become a
+                // graph sample at the time of a sync. Never fabricate its age.
+                if metric == Metric::Bpm && measured_ms.is_none() {
+                    continue;
                 }
+                let mut basis = Vec::new();
+                if let Some(t) = measured_ms {
+                    // A rolling query can return this record at a different
+                    // position and even with a different base timestamp.
+                    basis.extend(*b"utc");
+                    basis.extend(t.to_be_bytes());
+                    basis.extend([field, value]);
+                } else {
+                    basis.extend(index.to_be_bytes());
+                    basis.extend((position as u64).to_be_bytes());
+                    basis.extend(bytes);
+                    if field == 5 {
+                        basis.extend(*b"old-rest");
+                    }
+                }
+                batch.rows.push(Reading {
+                    metric,
+                    value: i64::from(value),
+                    source: Source::Archive,
+                    quality: None,
+                    measured_ms,
+                    archive_key: crypto::sha256(&basis).ok(),
+                });
             }
         });
         (batch, (latest_o2, latest_rest))

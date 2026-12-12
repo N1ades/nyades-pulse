@@ -458,10 +458,7 @@ impl Session {
                 if let Some(epoch) = self.passive_epoch
                     && !pkt.is_encrypted() && d3::check_d3_code(&pkt).is_ok()
                     && let Some(data) = pkt.tlv.as_ref() {
-                    let mut readings = Batch::new(&self.mac_str);
-                    for bpm in proto::hr_readings(data) {
-                        readings.push(Metric::Bpm, i64::from(bpm), Source::WithoutRequest);
-                    }
+                    let (readings, _) = Batch::reported(&self.mac_str, data, Source::WithoutRequest, None);
                     if !readings.is_empty() { (ctx.emit)(WatchEvent::WithoutRequest { epoch, readings }); }
                 }
             }
@@ -476,13 +473,14 @@ impl Session {
                 if let Some(ticket) = self.hr_ticket
                     && !pkt.is_encrypted() && d3::check_d3_code(&pkt).is_ok()
                     && let Some(data) = pkt.tlv.as_ref() {
-                    let values = proto::hr_readings(data);
-                    if let Some(&bpm) = values.first() {
+                    let (readings, bpm) = Batch::reported(&self.mac_str, data, Source::Direct, None);
+                    if let Some(bpm) = bpm {
                         let now = Instant::now();
                         self.last_hr_beat = Some(now);
                         self.last_bpm_03 = Some((bpm, now));
-                        let readings = Batch::direct(&self.mac_str, &values);
-                        (ctx.emit)(WatchEvent::LiveBeat { bpm: Some(bpm), intervals: Vec::new(), ticket, readings });
+                    }
+                    if !readings.is_empty() {
+                        (ctx.emit)(WatchEvent::LiveBeat { bpm, intervals: Vec::new(), ticket, readings });
                     }
                 }
             }

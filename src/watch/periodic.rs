@@ -5,10 +5,7 @@ use super::{
     ConnectedWatch, Ctx, HrStreamMode, LiveHrGate, LiveHrRelease, PERIODIC_INTERVALS, Packet,
     PeriodicHr, Session, d3, live,
 };
-use crate::{
-    history::{Batch, Metric, Source},
-    proto,
-};
+use crate::history::{Batch, Source};
 use std::sync::{Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
 
@@ -118,6 +115,7 @@ pub(super) struct Schedule {
     plan: Option<Plan>,
     next_start: Option<Instant>,
     deadline: Option<Instant>,
+    requested_at: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -238,13 +236,17 @@ impl Session {
         let Some(data) = packet.tlv.as_ref() else {
             return;
         };
-        let Some(bpm) = proto::hr_readings(data).first().copied() else {
+        let (readings, bpm) = Batch::reported(
+            &self.mac_str,
+            data,
+            Source::Periodic,
+            self.periodic.requested_at,
+        );
+        if bpm.is_none() {
             return;
-        };
+        }
         let wanted = self.wanted_periodic(ctx);
         if let Some(serial) = self.periodic.accept_one(Instant::now(), wanted) {
-            let mut readings = Batch::new(&self.mac_str);
-            readings.push(Metric::Bpm, i64::from(bpm), Source::Periodic);
             (ctx.emit)(super::WatchEvent::Periodic { serial, readings });
         }
         // Never nest a 19/01 exchange inside another packet's reply handler.
@@ -307,6 +309,7 @@ impl Session {
             return true;
         }
         self.passive_epoch = None;
+        self.periodic.requested_at = u32::try_from(super::unix_secs()).ok();
         let reply = self.request_ok(
             0x19,
             0x01,

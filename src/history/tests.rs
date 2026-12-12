@@ -304,7 +304,7 @@ fn periodic_rows_are_separate_from_live_and_link_groups_are_page_local() -> Resu
     let b = Batch::direct("two", &[72, 81]);
     assert_eq!(store.write(&[a, b])?, 3);
     drop(store);
-    let mut db = Store::open(&path.0)?;
+    let db = Store::open(&path.0)?;
     assert_eq!(db.first_new_id()?, 4);
     let page = db.page(&query(Some(Metric::Bpm), None, 100))?;
     assert_eq!(page.rows.len(), 3);
@@ -313,4 +313,135 @@ fn periodic_rows_are_separate_from_live_and_link_groups_are_page_local() -> Resu
     assert_eq!(page.rows[2].source, PERIODIC);
     assert!(page.rows[2].measured_ms.is_none());
     Ok(())
+}
+
+#[test]
+fn archive_utc_and_dynamic_reading_do_not_depend_on_page_index() -> Result<(), String> {
+    let path = Fixture::new()?;
+    let mut store = Store::open(&path.0)?;
+    let base = 1_700_000_000u32;
+    // 0..4: five two-byte values; 5/6/8/9: legacy rest, dynamic, oxygen, new rest.
+    let bytes = [0xff, 3, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 65, 92, 96, 61];
+    let row = |offset| Tlv::new().u16(5, offset).add(6, bytes);
+    let response =
+        |epoch, offset| Tlv::new().sub(0x81, &Tlv::new().u32(3, epoch).sub(0x84, &row(offset)));
+    let (a, status) = Batch::archive("fixture", 17, &response(base, 4));
+    assert_eq!(status, (Some(96), Some(61)));
+    let (mut b, _) = Batch::archive("fixture", 18, &response(base + 120, 2));
+    b.received_ms += 86_400_001;
+    assert_eq!(store.write(&[a, b])?, 4);
+    let page = store.page(&query(None, None, 100))?;
+    assert_eq!(page.rows.len(), 4);
+    for r in &page.rows {
+        assert_eq!(r.measured_ms, Some(1_700_000_240_000));
+        assert_ne!(r.measured_ms, Some(r.received_ms));
+        assert_eq!(r.source, ARCHIVE);
+    }
+    let bpm = store.page(&query(Some(Metric::Bpm), None, 100))?;
+    assert_eq!(bpm.rows.len(), 1);
+    assert_eq!(bpm.rows[0].value, 92);
+    let rest = store.page(&query(Some(Metric::RestingHr), None, 100))?;
+    assert_eq!(rest.rows.len(), 2);
+    assert_eq!(rest.rows.iter().map(|r| r.value).sum::<i64>(), 126);
+    let mut q = query(Some(Metric::Bpm), None, 100);
+    q.until_ms = Some(1_700_000_240_000);
+    assert!(store.page(&q)?.rows.is_empty());
+    let (different, _) = Batch::archive("fixture", 19, &response(base, 5));
+    assert_eq!(store.write(&[different])?, 4);
+    Ok(())
+}
+
+#[test]
+fn archive_invalid_masks_lengths_and_time_never_invent_a_dynamic_bpm() {
+    let read = |outer: Tlv| Batch::archive("fixture", 0, &Tlv::new().sub(0x81, &outer)).0;
+    let item = Tlv::new().u8(5, 2).add(6, [0x40, 82]);
+    let valid = Tlv::new().u32(3, 1_700_000_000);
+    let cases: &[&[u8]] = &[
+        &[],
+        &[0],
+        &[0x40],
+        &[0x40, 0],
+        &[0x40, 255],
+        &[0x80],
+        &[0xc0, 0x80, 88],
+        &[0xc0, 4, 81, 1],
+        &[0x40, 89, 1],
+        &[0x41, 1, 88],
+        &[0x80, 3, 98],
+    ];
+    for &bytes in cases {
+        let row = Tlv::new().u8(5, 1).add(6, bytes);
+        assert!(read(valid.clone().sub(0x84, &row)).is_empty(), "{bytes:?}");
+    }
+    for header in [
+        Tlv::new(),
+        Tlv::new().u32(3, 0),
+        Tlv::new().u16(3, 5000),
+        valid.clone().u32(3, 1_700_000_001),
+        Tlv::new().u32(3, u32::MAX - 5),
+    ] {
+        assert!(read(header.sub(0x84, &item)).is_empty());
+    }
+    for row in [
+        Tlv::new().add(6, [0x40, 99]),
+        Tlv::new().u32(5, u32::MAX).add(6, [0x40, 99]),
+        item.clone().u8(5, 1),
+        item.clone().add(6, [0x40, 71]),
+    ] {
+        assert!(read(valid.clone().sub(0x84, &row)).is_empty());
+    }
+    let batch = read(valid.sub(0x84, &item));
+    assert_eq!(batch.rows.len(), 1);
+    assert_eq!(batch.rows[0].value, 82);
+    assert_eq!(batch.rows[0].measured_ms, Some(1_700_000_120_000));
+}
+
+#[test]
+fn direct_report_distinguishes_utc_from_receive_time_and_rejects_stale_interval() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let report = |item: &Tlv| Tlv::new().sub(0x81, &Tlv::new().sub(0x82, item));
+    let current = Tlv::new().u8(3, 73).u32(4, now).u8(5, 8);
+    let (a, value) = Batch::reported("fixture", &report(&current), Source::Periodic, Some(now));
+    assert_eq!(value, Some(73));
+    assert_eq!(a.rows[0].measured_ms, Some(i64::from(now) * 1000));
+    assert_eq!(a.rows[0].quality, Some(8));
+    let bare = Tlv::new().u8(3, 84);
+    let (b, value) = Batch::reported("fixture", &report(&bare), Source::WithoutRequest, None);
+    assert_eq!(value, Some(84));
+    assert_eq!(b.rows[0].measured_ms, None);
+    assert_eq!(b.rows[0].quality, None);
+    for bad in [
+        bare.clone().u32(4, now - 1),
+        bare.clone().u32(4, now + 600),
+        bare.clone().u16(4, 123),
+        current.clone().u32(4, now),
+    ] {
+        let (batch, value) = Batch::reported("fixture", &report(&bad), Source::Periodic, Some(now));
+        assert_eq!(value, None);
+        assert!(batch.is_empty());
+    }
+    let old = bare.u32(4, now - 180);
+    let (batch, value) = Batch::reported("fixture", &report(&old), Source::Direct, None);
+    assert_eq!(value, None);
+    assert_eq!(batch.rows[0].measured_ms, Some(i64::from(now - 180) * 1000));
+}
+
+#[test]
+fn separate_report_groups_keep_their_own_timestamps() {
+    let item = Tlv::new().u8(5, 0).add(6, [0x40, 82]);
+    let group = |base| Tlv::new().u32(3, base).sub(0x84, &item);
+    let response = Tlv::new()
+        .u32(3, 1_720_000_000)
+        .sub(0x81, &group(1_700_000_000))
+        .sub(0x81, &group(1_700_000_060));
+    let rows = Batch::archive("fixture", 0, &response).0.rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].measured_ms, Some(1_700_000_000_000));
+    assert_eq!(rows[1].measured_ms, Some(1_700_000_060_000));
+    let group = |v| Tlv::new().sub(0x82, &Tlv::new().u8(3, v));
+    let direct = Tlv::new().sub(0x81, &group(70)).sub(0x81, &group(71));
+    assert_eq!(crate::proto::hr_readings(&direct), [70, 71]);
 }
