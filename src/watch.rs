@@ -107,6 +107,36 @@ pub enum LinkState {
     Connected(Box<ConnectedWatch>),
 }
 
+/// Pairing stages shown by the UI. A Windows ceremony is not a D3 prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchPrompt {
+    AwaitWindowsPair,
+    AwaitConfirmation,
+    ConfirmationTimeout,
+    TransportFailed,
+    PairRequired,
+    WindowsPairFailed,
+}
+
+const AWAIT_WINDOWS: &str = "Windows Bluetooth: awaiting pairing.";
+const AWAIT_WATCH: &str = "Windows connected. Confirm on Watch D3 within 60 seconds.";
+const WATCH_TIMEOUT: &str = "Watch D3 did not confirm within 60 seconds. Windows pairing was kept.";
+const PAIR_REQUIRED: &str = "Pair watch to authorize Pulse on your D3.";
+
+impl LinkState {
+    pub fn prompt(&self) -> Option<WatchPrompt> {
+        match self {
+            Self::Pairing(s) if s == AWAIT_WINDOWS => Some(WatchPrompt::AwaitWindowsPair),
+            Self::Pairing(s) if s == AWAIT_WATCH => Some(WatchPrompt::AwaitConfirmation),
+            Self::Disconnected(s) if s.contains(WATCH_TIMEOUT) => Some(WatchPrompt::ConfirmationTimeout),
+            Self::Disconnected(s) if s.contains("Windows pairing failed:") => Some(WatchPrompt::WindowsPairFailed),
+            Self::Disconnected(s) if s.contains(PAIR_REQUIRED) => Some(WatchPrompt::PairRequired),
+            Self::Disconnected(s) if s.contains("RFCOMM") || s.contains("WSA ") => Some(WatchPrompt::TransportFailed),
+            _ => None,
+        }
+    }
+}
+
 impl Default for LinkState {
     fn default() -> Self {
         Self::Disconnected("Waiting for paired Watch D3…".into())
@@ -2526,4 +2556,31 @@ pub fn run_live_selftest(video_path: &str, audio_path: &str) -> Result<(), Strin
         let _ = fs::write(dir.join("selftest.log"), &report);
     }
     run
+}
+
+#[cfg(test)]
+mod pairing_status_tests {
+    use super::{LinkState, WatchPrompt};
+
+    #[test]
+    fn windows_is_not_a_watch_confirmation() {
+        assert_eq!(LinkState::Pairing("Windows Bluetooth: awaiting pairing.".into()).prompt(),
+                   Some(WatchPrompt::AwaitWindowsPair));
+        assert_eq!(LinkState::Connecting("Opening RFCOMM.".into()).prompt(), None);
+        assert_eq!(LinkState::Pairing("Windows connected. Confirm on Watch D3 within 60 seconds.".into()).prompt(),
+                   Some(WatchPrompt::AwaitConfirmation));
+    }
+
+    #[test]
+    fn timeouts_and_transport_failures_keep_the_correct_stage() {
+        for (msg, expected) in [
+            ("Pair failed: Watch D3 did not confirm within 60 seconds. Windows pairing was kept.", WatchPrompt::ConfirmationTimeout),
+            ("Watch idle (RFCOMM connect failed (WSA 10051))", WatchPrompt::TransportFailed),
+            ("Pair failed: Windows pairing failed: authentication failed (9).", WatchPrompt::WindowsPairFailed),
+            ("Watch idle (Pair watch to authorize Pulse on your D3.)", WatchPrompt::PairRequired),
+        ] {
+            assert_eq!(LinkState::Disconnected(msg.into()).prompt(), Some(expected));
+        }
+        assert_eq!(LinkState::Disconnected("Cancelled.".into()).prompt(), None);
+    }
 }
