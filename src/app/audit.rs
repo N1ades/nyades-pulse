@@ -52,7 +52,18 @@ fn render(
     );
     cv.start_workspace(focus);
     let _ = ui.render_and_update(cv, s, input);
+    #[cfg(feature = "rust-glass-study")]
+    {
+        cv.glass[17] = 1.;
+    }
 }
+#[cfg(feature = "rust-glass-study")]
+mod rust_glass;
+#[cfg(feature = "rust-glass-study")]
+pub(super) fn run() -> Result<(), String> {
+    rust_glass::run()
+}
+#[cfg(not(feature = "rust-glass-study"))]
 pub(super) fn run() -> Result<(), String> {
     std::fs::create_dir_all(ROOT).map_err(|e| e.to_string())?;
     unsafe {
@@ -137,14 +148,20 @@ pub(super) fn run() -> Result<(), String> {
         (Page::Faces, "faces"),
         (Page::Media, "media"),
     ];
-    for (page,name) in [(Page::Pulse,"pulse"),(Page::Contacts,"touch"),(Page::Rules,"rules")] {
+    for (page, name) in [
+        (Page::Pulse, "pulse"),
+        (Page::Contacts, "touch"),
+        (Page::Rules, "rules"),
+    ] {
         for id in 0..=1 {
-            ui.page=page;ui.settings.theme.index=id;ui.settings.theme.reduce_motion=true;
-            render(&mut cv,&mut ui,&s,inp,1.5,true);
-            snap(&format!("{name}-theme{id}"), &mut cv,&mut win,true)?;
+            ui.page = page;
+            ui.settings.theme.index = id;
+            ui.settings.theme.reduce_motion = true;
+            render(&mut cv, &mut ui, &s, inp, 1.5, true);
+            snap(&format!("{name}-theme{id}"), &mut cv, &mut win, true)?;
         }
     }
-    ui.settings.theme=study_settings().theme;
+    ui.settings.theme = study_settings().theme;
     let mut metrics = String::new();
     for scale in [1.0, 1.25, 1.5] {
         let mut times = Vec::new();

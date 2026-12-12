@@ -1,0 +1,271 @@
+//! Exercise the live paint bridge on test-owned textures only, using fixed
+//! 60 Hz spring time. No synthetic HWND input, OS capture or command dispatch.
+use super::*;
+
+fn settle(win: &mut native::Surface, cv: &Canvas) -> Result<u32, String> {
+    for n in 1..=90 {
+        win.probe(cv, false)?;
+        if !win.material_motion() {
+            return Ok(n);
+        }
+    }
+    Err("Material still requests repaint after 90 frames".into())
+}
+fn summary(m: &mut String, label: &str, times: &mut [f64]) {
+    times.sort_by(f64::total_cmp);
+    let at = |q: f64| times[(q * times.len() as f64).ceil() as usize - 1];
+    let _ = writeln!(
+        m,
+        "{label}: n={} p50={:.3} p95={:.3} max={:.3} ms",
+        times.len(),
+        at(0.5),
+        at(0.95),
+        at(1.)
+    );
+}
+pub(super) fn run() -> Result<(), String> {
+    std::fs::create_dir_all(ROOT).map_err(|e| e.to_string())?;
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(-4);
+    }
+    let rt = Runtime::start(study_settings(), Arc::new(|| {}));
+    let s = rt.snapshot();
+    let mut win = native::Surface::new(1830, 1050, &WorkArea::default(), true)?;
+    let mut cv = Canvas::new()?;
+    let mut ui = UiState::new(rt.settings(), false);
+    let mut inp = InputState {
+        mx: -312.,
+        my: -22.,
+        down: false,
+        pressed: false,
+        clicked: false,
+        wheel: 0.,
+        now: Instant::now(),
+    };
+    let start = Instant::now();
+    render(&mut cv, &mut ui, &s, inp, 1.5, true);
+    let ready = settle(&mut win, &cv)?;
+    let mut metrics = format!(
+        "rust-glass 0.4.0, complete raster + step + map + D3D11 submit, excludes monitor/DWM. first={} ms {} draws\n{}\n",
+        start.elapsed().as_millis(),
+        ready,
+        win.material_stats()
+    );
+    snap("overview", &mut cv, &mut win, true)?;
+    bgra("source", &cv.content)?;
+    bgra("ink", cv.pixels())?;
+    cv.glass[16] = 0.;
+    snap("flat", &mut cv, &mut win, true)?;
+    cv.glass[16] = 1.;
+    render(&mut cv, &mut ui, &s, inp, 1.5, false);
+    snap("unfocused", &mut cv, &mut win, true)?;
+    let selected = InputState {
+        mx: 484.,
+        my: 362.,
+        ..inp
+    };
+    render(&mut cv, &mut ui, &s, selected, 1.5, true);
+    settle(&mut win, &cv)?;
+    snap("reader", &mut cv, &mut win, true)?;
+    cv.glass[16] = 0.;
+    snap("reader-flat", &mut cv, &mut win, true)?;
+    ui.settings.theme.reduce_transparency = true;
+    render(&mut cv, &mut ui, &s, inp, 1.5, true);
+    snap("solid", &mut cv, &mut win, true)?;
+    ui.settings.theme.reduce_transparency = false;
+    for (i, key) in [(0, "dark"), (1, "light")] {
+        ui.settings.theme.index = i;
+        ui.settings.theme.background_opacity = 20;
+        render(&mut cv, &mut ui, &s, inp, 1.5, true);
+        snap(key, &mut cv, &mut win, true)?;
+    }
+    ui.settings.theme = study_settings().theme;
+    let pages = [
+        (Page::Pulse, "pulse"),
+        (Page::Contacts, "touch"),
+        (Page::Rules, "rules"),
+        (Page::Output, "output"),
+        (Page::Device, "device"),
+        (Page::Alerts, "alerts"),
+        (Page::Health, "health"),
+        (Page::Studio, "studio"),
+        (Page::Faces, "faces"),
+        (Page::Media, "media"),
+    ];
+    for scale in [1.0, 1.25, 1.5] {
+        let factor = (scale * 100.) as u32;
+        let mut time = vec![];
+        for (page, name) in [
+            (Page::Pulse, "pulse"),
+            (Page::Contacts, "touch"),
+            (Page::Rules, "rules"),
+        ] {
+            for id in 0..=1 {
+                ui.page = page;
+                ui.settings.theme.index = id;
+                ui.settings.theme.reduce_motion = true;
+                render(&mut cv, &mut ui, &s, inp, scale, true);
+                win.probe(&cv, false)?;
+                let k = format!("{name}-theme{id}-{factor}");
+                if scale == 1.5 {
+                    snap(&format!("{k}-still"), &mut cv, &mut win, true)?;
+                }
+                ui.settings.theme.reduce_motion = false;
+                render(&mut cv, &mut ui, &s, inp, scale, true);
+                let n = settle(&mut win, &cv)?;
+                snap(&k, &mut cv, &mut win, true)?;
+                if scale == 1.5 && matches!(page, Page::Contacts | Page::Rules) {
+                    let before = ui.settings.clone();
+                    for state in 0..=2 {
+                        let test = InputState {
+                            mx: 891.,
+                            my: 624.,
+                            pressed: state == 1,
+                            down: state == 1,
+                            ..inp
+                        };
+                        render(&mut cv, &mut ui, &s, test, scale, true);
+                        if state < 2 {
+                            for _ in 0..10 {
+                                win.probe(&cv, false)?;
+                            }
+                            let phase = if state == 0 { "hover" } else { "down" };
+                            snap(&format!("{k}-{phase}"), &mut cv, &mut win, true)?;
+                        }
+                    }
+                    ui.window_blur();
+                    if ui.settings != before {
+                        return Err("Action dispatched without release".to_owned());
+                    }
+                }
+                if id == 1 {
+                    let _ = writeln!(metrics, "{k} settle={n} {}", win.material_stats());
+                }
+                ui.settings.theme.reduce_transparency = true;
+                render(&mut cv, &mut ui, &s, inp, scale, true);
+                snap(&format!("{k}-solid"), &mut cv, &mut win, true)?;
+                ui.settings.theme.reduce_transparency = false;
+            }
+        }
+        // Render original Win32-controller input transitions on the first
+        // toggle. No actions are externally dispatched by the audit host.
+        ui.page = Page::Contacts;
+        let before = ui.settings.contact.zones[0].enabled;
+        let m = InputState {
+            mx: 478.,
+            my: 130.,
+            ..inp
+        };
+        for n in 0..=10 {
+            let press = InputState {
+                mx: m.mx + (n.min(5) as f32),
+                pressed: n == 1,
+                down: (1..9).contains(&n),
+                clicked: n == 9,
+                ..m
+            };
+            render(&mut cv, &mut ui, &s, press, scale, true);
+            win.probe(&cv, false)?;
+            if ui.settings.contact.zones[0].enabled != (before ^ (n >= 9)) {
+                return Err(format!("toggle activation: {n}"));
+            }
+            if n == 7 {
+                snap(&format!("pressed-{factor}"), &mut cv, &mut win, true)?;
+            }
+        }
+        settle(&mut win, &cv)?;
+        snap(&format!("released-{factor}"), &mut cv, &mut win, true)?;
+        ui.settings.contact.zones[0].enabled = before;
+        ui.settings.theme = study_settings().theme;
+        for n in 0..60 {
+            let (page, name) = pages[n % 10];
+            ui.page = page;
+            inp.now += Duration::from_millis(32);
+            let at = Instant::now();
+            render(&mut cv, &mut ui, &s, inp, scale, true);
+            win.probe(&cv, false)?;
+            if n < 10 {
+                settle(&mut win, &cv)?;
+                if scale == 1.5 {
+                    snap(name, &mut cv, &mut win, false)?;
+                }
+            } else {
+                time.push(at.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        summary(&mut metrics, &format!("{factor}% switches"), &mut time);
+        ui.page = Page::Pulse;
+        render(&mut cv, &mut ui, &s, inp, scale, true);
+        settle(&mut win, &cv)?;
+        let mut hover = vec![];
+        for n in 0..40 {
+            let at = Instant::now();
+            let x = (n * 20 + 52) as f32;
+            render(
+                &mut cv,
+                &mut ui,
+                &s,
+                InputState {
+                    mx: x,
+                    my: 312.,
+                    ..inp
+                },
+                scale,
+                true,
+            );
+            win.probe(&cv, false)?;
+            hover.push(at.elapsed().as_secs_f64() * 1000.);
+        }
+        summary(&mut metrics, &format!("{factor}% plot pointer"), &mut hover);
+    }
+    let _ = writeln!(metrics, "At final DPI: {}", win.material_stats());
+    ui.settings.theme.reduce_motion = true;
+    ui.page = Page::Studio;
+    for (tab, name) in [
+        (StudioTab::Clock, "clock"),
+        (StudioTab::Widgets, "widgets"),
+        (StudioTab::Layers, "layers"),
+        (StudioTab::Wear, "wear"),
+    ] {
+        ui.studio_tab = tab;
+        render(&mut cv, &mut ui, &s, inp, 1.5, true);
+        snap(name, &mut cv, &mut win, false)?;
+    }
+    ui.page = Page::Pulse;
+    for (over, name) in [
+        (Overlay::ThemeMenu, "appearance"),
+        (Overlay::Tools, "tools"),
+    ] {
+        ui.overlay = over;
+        render(&mut cv, &mut ui, &s, inp, 1.5, true);
+        snap(name, &mut cv, &mut win, false)?;
+    }
+    ui.overlay = Overlay::None;
+    rt.cycle();
+    let idle_snap = rt.snapshot();
+    render(&mut cv, &mut ui, &idle_snap, inp, 1.5, true);
+    settle(&mut win, &cv)?;
+    snap("idle", &mut cv, &mut win, false)?;
+    let mut gate = frame::Frames::default();
+    let mut idle = 0;
+    for i in 0..=500 {
+        inp.now += Duration::from_millis(16);
+        if win.material_motion() || gate.should_paint(&ui, &idle_snap, inp, cv.size(), false) {
+            render(&mut cv, &mut ui, &idle_snap, inp, 1.5, true);
+            win.probe(&cv, false)?;
+            if i > 0 {
+                idle += 1;
+            }
+        }
+    }
+    let (presents, bands) = win.stats();
+    let _ = writeln!(
+        metrics,
+        "Hidden GPU only. Presents={presents}; native affine bands={bands}; idle={idle}/500; idle material quiescent"
+    );
+    std::fs::write(Path::new(ROOT).join("metrics.txt"), metrics).map_err(|e| e.to_string())?;
+    if idle != 0 {
+        return Err("Unexpected idle frame".into());
+    }
+    Ok(())
+}

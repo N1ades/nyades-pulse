@@ -73,6 +73,8 @@ pub(super) struct Scene {
     size: (u32, u32),
     composer: Compositor,
     pipeline: Pass,
+    #[cfg(feature = "rust-glass-study")]
+    pub(super) glass: crate::rust_layer::Engine,
     pub presents: usize,
     bands: Vec<SpriteVisual>,
 }
@@ -153,6 +155,8 @@ impl Scene {
         let pipeline = Pass::new(dev, w, h)?;
         let scene = Self {
             pipeline,
+            #[cfg(feature = "rust-glass-study")]
+            glass: Default::default(),
             bands,
             presents: 0,
             target,
@@ -245,6 +249,14 @@ impl Scene {
         )))?;
         unsafe {
             let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            #[cfg(feature = "rust-glass-study")]
+            let back = self
+                .glass
+                .draw(back, front, params)
+                .map_err(|why| Error::new(E_FAIL, why))?;
+            #[cfg(not(feature = "rust-glass-study"))]
+            let back =
+                std::slice::from_raw_parts(back.as_ptr().cast::<u8>(), std::mem::size_of_val(back));
             let result = self
                 .pipeline
                 .paint(&self.ctx, &buffer, w, h, back, front, params, read)?;
@@ -261,7 +273,10 @@ impl Drop for Scene {
     }
 }
 fn compile(entry: &'static [u8], target: &'static [u8]) -> Result<Vec<u8>> {
+    #[cfg(not(feature = "rust-glass-study"))]
     let source = include_bytes!("material.hlsl");
+    #[cfg(feature = "rust-glass-study")]
+    let source = include_bytes!("compose_glass.hlsl");
     let (mut code, mut error) = (None, None);
     unsafe {
         let hr = D3DCompile(
@@ -395,12 +410,12 @@ impl Pass {
         buffer: &ID3D11Texture2D,
         w: u32,
         h: u32,
-        back: &[u32],
+        back: &[u8],
         ink: &Canvas,
         u: &[f32; 24],
         read: bool,
     ) -> Result<Vec<u32>> {
-        assert_eq!(back.len(), w as usize * h as usize);
+        assert_eq!(back.len(), w as usize * h as usize * 4);
         assert_eq!(ink.size(), (w as usize, h as usize));
         let mut rt = None;
         unsafe {

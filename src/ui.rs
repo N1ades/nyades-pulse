@@ -751,6 +751,8 @@ impl UiState {
             if self.active_edit.is_some()&&!stop{inp.clicked=false;}
         }
         let p = Paint::from(self.settings.theme);
+        #[cfg(feature="rust-glass-study")]
+        let p=if cv.rg_fallback {Paint{solid:true,still:true,..p}}else{p};
         let (w, h) = cv.logical_size();
         if !inp.down {
             self.drag_slider = None;
@@ -2479,10 +2481,16 @@ fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, dang
     };
     let rect=if pressed&&!p.still {r.inflate(-0.75)}else{r};
     let radius=if cv.origin>0.&&r.h<=41.{8.}else{r.h*0.5};
-    cv.rounded(rect,radius,fill,255);
-    if primary && !p.solid && cv.origin==0.&&r.h>=40. {cv.shoulder(rect,false);}
-    if fill!=stroke {cv.ring(rect,radius,1.,stroke);}
-    cv.text_clip(Font::Semibold,if r.h>=34.{14.}else{13.},rect,theme::legible(fg,&[fill]),label,true);
+    #[cfg(feature="rust-glass-study")]
+    let mirrored=!danger && cv.mirror(crate::rust_layer::Control::Button{r,primary});
+    #[cfg(not(feature="rust-glass-study"))]let mirrored=false;
+    if !mirrored {
+        cv.rounded(rect,radius,fill,255);
+        if primary && !p.solid && cv.origin==0.&&r.h>=40. {cv.shoulder(rect,false);}
+        if fill!=stroke {cv.ring(rect,radius,1.,stroke);}
+    }
+    let text=if mirrored&&primary {p.on_accent} else {theme::legible(fg,&[fill])};
+    cv.text_clip(Font::Semibold,if r.h>=34.{14.}else{13.},if mirrored{r}else{rect},text,label,true);
     inp.clicked && hov
 }
 

@@ -94,6 +94,14 @@ pub(super) fn toggle(
         label,
         false,
     );
+    #[cfg(feature = "rust-glass-study")]
+    if cv.mirror(crate::rust_layer::Control::Toggle {
+        r: sw,
+        on,
+        color: if on { fill } else { p.accent },
+    }) {
+        return hover && inp.clicked;
+    }
     cv.rounded(sw, 9.5, fill, 255);
     let x = if on { sw.x + sw.w - 9.5 } else { sw.x + 9.5 };
     cv.dot(
@@ -131,12 +139,64 @@ pub(super) fn segment(
     let width = (r.w - 6.) / count;
     let mut choice = None;
     let track = theme::blend(p.panel, p.fg, 0.128);
-    cv.rounded(r, 8.5, track, 255);
+    #[cfg(feature = "rust-glass-study")]
+    let mirrored = cv.mirror(crate::rust_layer::Control::Segments {
+        r,
+        choice: current,
+        labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+        track,
+    });
+    #[cfg(not(feature = "rust-glass-study"))]
+    let mirrored = false;
+    if !mirrored {
+        cv.rounded(r, 8.5, track, 255);
+    }
     for (i, &label) in labels.iter().enumerate() {
-        let item = Rect::new(r.x + 3. + width * i as f32, r.y + 2., width, r.h - 4.);
+        let item = if mirrored {
+            let w = r.w / count;
+            Rect::new(r.x + w * i as f32, r.y, w, r.h)
+        } else {
+            Rect::new(r.x + 3. + width * i as f32, r.y + 2., width, r.h - 4.)
+        };
         cv.register(item);
-        let hover = item.contains(inp.mx, inp.my);
+        let hover = item.contains(inp.mx, inp.my) && (!mirrored || inp.mx < item.x + item.w);
         let chosen = i == current;
+        if mirrored {
+            let ink = if theme::is_dark(p.bg) {
+                0xf7f7fa
+            } else {
+                0x1d1e26
+            };
+            cv.text_clip(
+                if chosen {
+                    Font::Semibold
+                } else {
+                    Font::Regular
+                },
+                13.,
+                item,
+                ink,
+                label,
+                true,
+            );
+            if chosen {
+                cv.rounded(
+                    Rect::new(
+                        item.x + item.w * 0.36,
+                        item.y + item.h - 2.8,
+                        item.w * 0.28,
+                        1.8,
+                    ),
+                    0.9,
+                    p.accent,
+                    255,
+                );
+            }
+            if hover && inp.clicked {
+                choice = Some(i);
+            }
+            continue;
+        }
         let fill = if chosen {
             if theme::is_dark(p.bg) {
                 theme::blend(p.panel, p.fg, 0.25)

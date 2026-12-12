@@ -173,6 +173,24 @@ fn underlay(cv: &mut Canvas, p: Paint, snap: &AppSnapshot, home: bool) {
     if !home || points.len() < 2 || !snap.hr.live || snap.watch.link.connected().is_none() {
         return;
     }
+    #[cfg(feature = "rust-glass-study")]
+    let key = [
+        cv.size().0 as u32,
+        cv.size().1 as u32,
+        p.bg,
+        p.fg,
+        p.accent,
+        p.solid as u32,
+        cv.origin.to_bits(),
+    ];
+    #[cfg(feature = "rust-glass-study")]
+    if cv.plot_cache.key == key
+        && cv.plot_cache.samples == *points
+        && cv.plot_cache.image.len() == cv.pixels.len()
+    {
+        cv.pixels.copy_from_slice(&cv.plot_cache.image);
+        return;
+    }
     let (low, step) = sy(points);
     let mut trace = Vec::with_capacity(points.len());
     let mut avg = Vec::with_capacity(points.len());
@@ -189,14 +207,20 @@ fn underlay(cv: &mut Canvas, p: Paint, snap: &AppSnapshot, home: bool) {
             avg.push((x, line_y(v, low, step)));
         }
     }
-    let trace = curve(&extend(&trace));
-    let avg = curve(&extend(&avg));
+    let trace = curve(&if p.solid { trace } else { extend(&trace) });
+    let avg = curve(&if p.solid { avg } else { extend(&avg) });
     cv.chart_area(&trace, 470., signal(p));
     cv.polyline(&avg, 1.9, p.accent, true);
     cv.polyline(&trace, 3.8, signal(p), false);
     if let Some(&(x, y)) = trace.last() {
         cv.dot(x, y, 7.5, p.bg);
         cv.dot(x, y, 5.25, signal(p));
+    }
+    #[cfg(feature = "rust-glass-study")]
+    {
+        cv.plot_cache.key = key;
+        cv.plot_cache.samples.clone_from(points);
+        cv.plot_cache.image.clone_from(&cv.pixels);
     }
 }
 impl UiState {
@@ -237,7 +261,8 @@ impl UiState {
             .saturating_duration_since(self.lens_at)
             .as_secs_f32();
         self.lens_at = inp.now;
-        self.lens_pos = if p.still
+        self.lens_pos = if cfg!(feature = "rust-glass-study")
+            || p.still
             || !cv.window_active
             || self.focus.by_keyboard
             || self.lens_pos < 0.
@@ -378,15 +403,35 @@ impl UiState {
             0.,
             if p.still { 0. } else { 1. },
         ];
+        #[cfg(feature = "rust-glass-study")]
+        {
+            cv.rg_blocked = self.overlay != Overlay::None;
+            cv.rg_down = inp.down && !cv.rg_blocked;
+            cv.glass[22] = if page == Page::Contacts {
+                touch::ROW_TOP + self.touch_zone as f32 * touch::ROW_STEP
+            } else if page == Page::Rules && self.editor.selected < 8 {
+                rules_view::ROW_TOP + self.editor.selected as f32 * rules_view::ROW_STEP
+            } else {
+                0.
+            };
+        }
         underlay(cv, p, snap, page == Page::Pulse);
         // A selected row has a genuine leading cap that passes under the glass.
         // Its text and toggle stay in the ink pass and are never displaced.
         if page == Page::Contacts {
             cv.rounded(
                 Rect::new(
-                    -16.,
+                    if cfg!(feature = "rust-glass-study") {
+                        24.
+                    } else {
+                        -16.
+                    },
                     touch::ROW_TOP + self.touch_zone as f32 * touch::ROW_STEP,
-                    527.,
+                    if cfg!(feature = "rust-glass-study") {
+                        487.
+                    } else {
+                        527.
+                    },
                     30.,
                 ),
                 15.,
@@ -395,11 +440,27 @@ impl UiState {
             );
         } else if page == Page::Rules && self.editor.selected < 8 {
             let y = rules_view::ROW_TOP + self.editor.selected as f32 * rules_view::ROW_STEP;
-            cv.rounded(Rect::new(-16., y, 292., 36.), 18., p.accent, 255);
+            if cfg!(feature = "rust-glass-study") {
+                cv.rounded(Rect::new(24., y, 252., 36.), 9., p.accent, 255);
+            } else {
+                cv.rounded(Rect::new(-16., y, 292., 36.), 18., p.accent, 255);
+            }
         }
         std::mem::swap(&mut cv.content, &mut cv.pixels);
         cv.pixels.resize(wpx * hpx, 0);
         cv.pixels.fill(0);
+        #[cfg(feature = "rust-glass-study")]
+        if cv.rg_fallback {
+            cv.rounded(Rect::new(left(14.), 14., 220., 672.), 32., p.panel, 255);
+            cv.rounded(
+                Rect::new(left(25.), self.lens_pos - 16.5, 198., 33.),
+                10.,
+                theme::blend(p.panel, p.accent, 0.2),
+                255,
+            );
+            cv.rounded(Rect::new(left(908.), 16., 200., 38.), 19., p.panel, 255);
+            cv.text(B, 12., left(36.), 575., p.muted, "Solid mode · GPU offline");
+        }
         let ink = theme_ink(p.bg);
         let x = left(34.);
         cv.rounded(Rect::new(x, 28., 26., 26.), 7.5, signal(p), 255);
@@ -916,6 +977,107 @@ mod tests {
             }
         }
     }
+    #[cfg(feature = "rust-glass-study")]
+    #[test]
+    fn segment_cells_match_the_visible_track_edges() {
+        let snap = crate::study::Study::new(Default::default()).snapshot();
+        let mut cv = Canvas::new().unwrap();
+        for scale in [1., 1.25, 1.5] {
+            let mut u = UiState::new(Default::default(), false);
+            u.page = Page::Contacts;
+            render(&mut u, &mut cv, scale, &snap, neutral());
+            let hit = InputState {
+                mx: 190.1,
+                my: 463.6,
+                ..neutral()
+            };
+            for frame in [
+                InputState {
+                    down: true,
+                    pressed: true,
+                    ..hit
+                },
+                InputState {
+                    clicked: true,
+                    ..hit
+                },
+            ] {
+                render(&mut u, &mut cv, scale, &snap, frame);
+            }
+            assert_eq!(u.settings.contact.trigger, crate::contact::Trigger::Release);
+        }
+    }
+    #[cfg(feature = "rust-glass-study")]
+    #[test]
+    fn no_gpu_keeps_the_same_ui_and_hits_without_mirrors() {
+        let snap = crate::study::Study::new(Default::default()).snapshot();
+        let mut cv = Canvas::new().unwrap();
+        let mut u = UiState::new(Default::default(), false);
+        u.page = Page::Contacts;
+        render(&mut u, &mut cv, 1.5, &snap, neutral());
+        let enabled = cv.controls.len();
+        assert!(!cv.mirrors.is_empty());
+        cv.rg_fallback = true;
+        render(&mut u, &mut cv, 1.5, &snap, neutral());
+        assert_eq!(cv.controls.len(), enabled);
+        assert!(cv.mirrors.is_empty());
+        assert_eq!(cv.glass[4], 1.);
+        assert_eq!(cv.glass[23], 0.);
+        assert_eq!(cv.pixels()[(141 * 3 / 2) * 1830 + 200 * 3 / 2] >> 24, 255);
+        assert!(!u.settings.theme.reduce_transparency);
+        let hit = InputState {
+            mx: 478.,
+            my: 130.,
+            ..neutral()
+        };
+        for frame in [
+            InputState {
+                down: true,
+                pressed: true,
+                ..hit
+            },
+            InputState {
+                clicked: true,
+                ..hit
+            },
+        ] {
+            render(&mut u, &mut cv, 1.5, &snap, frame);
+        }
+        assert!(u.settings.contact.zones[0].enabled);
+    }
+    #[cfg(feature = "rust-glass-study")]
+    #[test]
+    fn chart_physical_to_model_exactly_once_and_live_cache() {
+        let mut snap = crate::study::Study::new(Default::default()).snapshot();
+        snap.hr.history.truncate(61);
+        let mut cv = Canvas::new().unwrap();
+        for scale in [1., 1.25, 1.5] {
+            let mut u = UiState::new(Default::default(), false);
+            let tap = InputState {
+                mx: (687. * scale) / scale - RAIL,
+                my: 331.,
+                ..neutral()
+            };
+            render(&mut u, &mut cv, scale, &snap, tap);
+            assert_eq!(u.read_index, Some(30));
+            assert_eq!(cv.glass[12], 687.);
+            let px = cv.content.clone();
+            render(&mut u, &mut cv, scale, &snap, InputState { mx: 12., ..tap });
+            assert_eq!(px, cv.content);
+            let mut changed = snap.clone();
+            changed.hr.history[30].0 += 8;
+            render(&mut u, &mut cv, scale, &changed, tap);
+            assert!(px != cv.content);
+            render(
+                &mut u,
+                &mut cv,
+                scale,
+                &snap,
+                InputState { mx: -11., ..tap },
+            );
+            assert_eq!(u.read_index, None);
+        }
+    }
     #[test]
     fn chart_keyboard_and_pins() {
         let mut snap = crate::study::Study::new(Default::default()).snapshot();
@@ -1145,7 +1307,16 @@ mod tests {
             render(&mut u, &mut cv, 1., &snap, neutral());
             let col = |x: usize, y: usize| cv.content[y * 1220 + x] & 0xffffff;
             let surface = Paint::from(u.settings.theme);
-            assert_eq!(col(229, y), surface.accent);
+            assert_eq!(
+                col(229, y),
+                if cfg!(feature = "rust-glass-study") {
+                    surface.bg
+                } else {
+                    surface.accent
+                }
+            );
+            assert_eq!(col(278, y), surface.accent);
+            assert_eq!(col(278, y + 35), surface.bg);
             assert_eq!(col(229, y + 35), surface.bg);
         }
     }

@@ -2,6 +2,7 @@
 
 #![cfg_attr(feature="study",allow(dead_code,unused_imports))]
 mod app;
+#[cfg(feature="rust-glass-study")]mod rust_layer;
 #[cfg(feature="study")]mod study;
 #[cfg(feature="study")]#[path="study_audio.rs"]mod audio;
 #[cfg(not(feature="study"))]

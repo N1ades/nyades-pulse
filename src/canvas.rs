@@ -51,6 +51,11 @@ pub struct Canvas {
     pub(crate) content:Vec<u32>,
     pub(crate) glass:[f32;24],
     pub(crate) window_active:bool,
+    #[cfg(feature="rust-glass-study")] pub(crate) mirrors:Vec<crate::rust_layer::Control>,
+    #[cfg(feature="rust-glass-study")] pub(crate) rg_fallback:bool,
+    #[cfg(feature="rust-glass-study")] pub(crate) plot_cache:crate::rust_layer::PlotCache,
+    #[cfg(feature="rust-glass-study")] pub(crate) rg_blocked:bool,
+    #[cfg(feature="rust-glass-study")] pub(crate) rg_down:bool,
     pub controls: Vec<Rect>,
     fonts: [FontRef<'static>; 4],
     fallback: Option<FontVec>,
@@ -94,6 +99,11 @@ impl Canvas {
             scale: 1.0,
             pixels: vec![0],
             optics:Default::default(),origin:0.,content:Vec::new(),glass:[0.;24],window_active:true,
+            #[cfg(feature="rust-glass-study")] mirrors:Vec::new(),
+            #[cfg(feature="rust-glass-study")] rg_down:false,
+            #[cfg(feature="rust-glass-study")] rg_fallback:false,
+            #[cfg(feature="rust-glass-study")] plot_cache:Default::default(),
+            #[cfg(feature="rust-glass-study")] rg_blocked:false,
             controls:Vec::new(),
             fonts: [
                 load(sys).or_else(|_|load(FONT_REGULAR))?,
@@ -108,6 +118,7 @@ impl Canvas {
 
     pub fn begin(&mut self, w: u32, h: u32, scale: f32, bg: u32) {
         self.optics=Default::default();self.glass=[0.;24];self.origin=0.;
+        #[cfg(feature="rust-glass-study")]{self.mirrors.clear();self.rg_blocked=false;self.rg_down=false;}
         self.w = w.max(1);
         self.h = h.max(1);
         let sc = scale.clamp(0.5, 3.0);

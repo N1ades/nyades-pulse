@@ -24,7 +24,7 @@ type H = isize;
 #[cfg(not(feature="study"))]
 const CLASS:&str="NyadesPulse.Tray";
 #[cfg(feature="study")]
-const CLASS:&str="NyadesPulse.StudyTray.04";
+const CLASS:&str=if cfg!(feature="rust-glass-study"){"NyadesPulse.GlassTray.05"}else{"NyadesPulse.StudyTray.04"};
 
 /// Isolated sample settings. Production still uses Settings::load(), unmodified.
 #[cfg(feature="study")]
@@ -286,7 +286,7 @@ pub fn run(background: bool) -> Result<(), String> {
     unsafe { let _ = SetProcessDpiAwarenessContext(-4); } // PerMonitorV2 BEFORE any window!
 
     let cls = wide(CLASS);
-    let mtx = unsafe { CreateMutexW(0, 0, wide(if cfg!(feature="study"){"Local\\Nyades.Pulse.FullStudy04"}else{"Local\\Nyades.Pulse"}).as_ptr()) };
+    let mtx = unsafe { CreateMutexW(0, 0, wide(if cfg!(feature="rust-glass-study"){"Local\\Nyades.Pulse.RustGlass05"}else if cfg!(feature="study"){"Local\\Nyades.Pulse.FullStudy04"}else{"Local\\Nyades.Pulse"}).as_ptr()) };
     if mtx == 0 {
         return Err("Failed to create single-instance mutex".into());
     }
@@ -484,6 +484,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         ui.sync(&snap);
         cv.begin(pw as u32,ph as u32,scale,ui.settings.theme.palette()[0]);
         cv.start_workspace(surface.focused());
+        #[cfg(feature="rust-glass-study")] { cv.rg_fallback=!surface.material_ready(); }
         let settle_key=ui.settle_key();
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
         // Escape is read before the worker snapshot. Don't turn a stale
@@ -513,6 +514,12 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         // Some immediate-mode controls mutate state after their own paint.
         // Settle them before waiting, rather than delaying that state a full tick.
         if follow {surface.dirty=true;continue;}
+        #[cfg(feature="rust-glass-study")]
+        if surface.material_motion() {
+            surface.dirty=true;
+            surface.wait(Duration::from_millis(8).saturating_sub(start.elapsed()));
+            continue;
+        }
         surface.wait(frame::Frames::wait_for(&ui).saturating_sub(start.elapsed()));
     }
     if let Err(e)=ui.settings.save(){log_error(&format!("Settings not saved on close: {e}"));}

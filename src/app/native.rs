@@ -20,7 +20,7 @@ fn opaque(hwnd: H) {
 }
 
 const POPUP: u32 = 0x80000000;
-const CLASS_NAME:&str=if cfg!(feature="study"){"NyadesPulse.FullStudy.04"}else{"NyadesPulse.LiquidSurface"};
+const CLASS_NAME:&str=if cfg!(feature="rust-glass-study"){"NyadesPulse.RustGlass.05"}else if cfg!(feature="study"){"NyadesPulse.FullStudy.04"}else{"NyadesPulse.LiquidSurface"};
 const OVER: u32 = 0x01ff0000; // AC_SRC_OVER | flags=0 | ConstantAlpha=255 | AC_SRC_ALPHA
 #[repr(C)]
 struct Info {
@@ -393,7 +393,7 @@ impl Surface {
         let title = wide(if preview {
             "Nyades Pulse · Preview"
         } else {
-            if cfg!(feature="study"){"Nyades Pulse · Full UI 04 · Simulation"}else{"Nyades Pulse"}
+            if cfg!(feature="rust-glass-study"){"Nyades Pulse · rust-glass 05 · Simulation"}else if cfg!(feature="study"){"Nyades Pulse · Full UI 04 · Simulation"}else{"Nyades Pulse"}
         });
         let x = area.left + (area.right - area.left - w as i32).max(0) / 2;
         let y = area.top + (area.bottom - area.top - h as i32).max(0) / 2;
@@ -474,6 +474,14 @@ impl Surface {
     pub(super) fn stats(&self)->(usize,usize){
         self.scene.as_ref().map_or((0,0),|s|(s.presents,s.bands()))
     }
+    #[cfg(feature="rust-glass-study")] pub(super) fn material_ready(&self)->bool { self.scene.is_some() }
+    #[cfg(feature="rust-glass-study")] pub(super) fn material_motion(&self)->bool { self.scene.as_ref().is_some_and(|s|s.glass.repaint) }
+    #[cfg(feature="rust-glass-study")] pub(super) fn material_stats(&self)->String {
+        self.scene.as_ref().map_or_else(||"No renderer".into(),|s|{
+            let g=&s.glass;
+            format!("{} · uploads={} paints={} readbacks={} gpu_ms_last={:?}",g.latest,g.uploads,g.steps,g.readbacks,g.last_gpu_ms)
+        })
+    }
     fn submit(&mut self, cv:&Canvas)->Result<(),String>{
         if let Some(scene)=self.scene.as_mut() {
             if cv.origin>0. && scene.frame(&cv.content,cv,&cv.glass,false).is_ok(){
@@ -482,6 +490,9 @@ impl Surface {
             self.scene=None;
             self.layered=false;
             opaque(self.hwnd);
+            // Do not show incomplete ink after device loss. The next frame
+            // gets all CPU controls; do not replay this frame's input.
+            #[cfg(feature="rust-glass-study")] {self.dirty=true;return Ok(());}
         }
         // Lost device: the very same controls and ink on an opaque background.
         if cv.origin>0. && cv.content.len()==cv.pixels().len(){
@@ -497,6 +508,7 @@ impl Surface {
             self.dib = Dib::new(w, h)?;
         }
         self.submit(cv)?;
+        #[cfg(feature="rust-glass-study")] if self.scene.is_none()&&!cv.rg_fallback {return Ok(());}
         if !self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, 5);
