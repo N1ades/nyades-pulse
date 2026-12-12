@@ -31,6 +31,12 @@ At 100% opacity, in solid mode or without compositor support, blur pauses.
 Windows accessibility settings override the display, not your saved values.
 Use Tab, the arrow keys, Home and End to adjust a focused slider.
 
+Live heart rate
+Use Pulse > Live HR from watch to control readings on the PC. This is
+separate from Continuous HR, the daily monitoring setting on the watch.
+Turning live readings off clears the PC data. If a subscription is already
+active, use Reconnect without live HR to start a new session without it.
+
 Touch alerts
 Simulate touch runs locally. Send D3 test requests one notification even when
 the receiver and all zones are off. It respects the shared cooldown and
