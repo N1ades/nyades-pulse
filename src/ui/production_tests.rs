@@ -1233,3 +1233,54 @@ fn production_alarm_overflow_cannot_partially_replace_a_longer_list() -> Result<
     assert!(matches!(f.local(889.,222.),UiAction::Watch(WatchCmd::SaveAlarms(list)) if list==six[..5]));
     Ok(())
 }
+
+#[test]
+fn live_hr_release_ui_tracks_only_the_current_session() -> Result<(), String> {
+    use crate::watch::LiveHrRelease::{Acknowledged, Idle, Stopping, Unverified};
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for (release, outstanding, busy, allow_connect) in [
+            (Stopping, true, false, false),
+            (Acknowledged, false, false, false),
+            (Unverified, true, true, false),
+            (Unverified, true, false, true),
+            (Idle, false, false, false),
+        ] {
+            let mut f = Surface::new(scale, Settings::default())?;
+            f.snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
+                layout_session: 13,
+                bg_hr_active: true,
+                ..Default::default()
+            }));
+            f.snap.hr.live = true;
+            f.snap.hr.bpm = 73;
+            f.snap.hr.history = vec![(72, 72), (73, 72)];
+            let untouched = f.ui.settings.clone();
+            assert!(matches!(f.local(902., 97.), UiAction::None));
+            assert!(!f.ui.settings.watch.live_hr);
+            // Old readings can still be in the frame that handled mouse-up.
+            // Polling and drawing may never issue Connect, health or Pair by themselves.
+            f.settle();
+            f.snap.hr = Default::default();
+            let w = f.snap.watch.link.connected_mut().ok_or("missing fixture")?;
+            w.live_hr_release = release;
+            w.bg_hr_active = release == Stopping;
+            w.live_hr_needs_reconnect = outstanding;
+            if busy {
+                w.transfer = TransferState::Running { label: "Fixture".into(), pct: 10 };
+            }
+            f.settle();
+            f.settle();
+            let action = f.local(490., 466.);
+            if allow_connect {
+                assert!(matches!(action, UiAction::Watch(WatchCmd::Connect)));
+            } else {
+                assert!(matches!(action, UiAction::None));
+            }
+            assert!(!f.ui.settings.watch.live_hr);
+            assert_eq!(f.ui.settings.watch.flags, untouched.watch.flags);
+            assert_eq!(f.ui.settings.osc, untouched.osc);
+            assert_eq!(f.ui.settings.contact, untouched.contact);
+        }
+    }
+    Ok(())
+}

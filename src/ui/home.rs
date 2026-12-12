@@ -394,12 +394,20 @@ impl UiState {
         };
         if !enabled {
             watch_mark(cv, p, mid, 264.);
-            let reconnect = cw.live_hr_needs_reconnect || cw.bg_hr_active;
+            use crate::watch::LiveHrRelease;
             let busy = !matches!(cw.transfer, TransferState::Idle);
-            let detail_text = match (reconnect, busy) {
-                (true, true) => "After the transfer, reconnect to end the previous stream.",
-                (true, false) => "The watch may still send readings. Reconnect to end the previous stream.",
-                (false, _) => "Pulse won't request live readings. Daily monitoring on your watch is unchanged.",
+            let reconnect = match cw.live_hr_release {
+                LiveHrRelease::Stopping | LiveHrRelease::Acknowledged => false,
+                LiveHrRelease::Unverified => true,
+                LiveHrRelease::Idle => cw.live_hr_needs_reconnect,
+            };
+            let detail_text = match cw.live_hr_release {
+                LiveHrRelease::Stopping => "Asking the watch to end Pulse's live stream.",
+                LiveHrRelease::Acknowledged => "The watch acknowledged the stop request. Other features can still use the sensor.",
+                _ if reconnect && busy => "Stream status unknown. You can reconnect after the transfer.",
+                _ if reconnect => "Stream status unknown. You can reconnect without requesting live HR.",
+                _ if cw.bg_hr_active => "Waiting to end Pulse's live stream.",
+                _ => "Pulse won't request live readings. Other watch features can still use the sensor.",
             };
             center(cv, Font::Semibold, 31., 357., title, "Live HR is off on this PC");
             center(cv, Font::Regular, 16., 406., detail, detail_text);

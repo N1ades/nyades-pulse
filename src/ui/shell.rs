@@ -533,7 +533,9 @@ impl UiState {
             }
         }
         let status = if snap.watch.link.connected().is_some() {
-            if snap.hr.live {
+            if !self.settings.watch.live_hr {
+                "Live HR off"
+            } else if snap.hr.live {
                 "Connected"
             } else {
                 "No reading"

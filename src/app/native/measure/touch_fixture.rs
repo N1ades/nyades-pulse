@@ -169,3 +169,103 @@ fn touch_native_proof() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "Requires D3D11. Only the hidden test render target; no device."]
+fn live_hr_release_native_proof() -> Result<(), String> {
+    use crate::watch::LiveHrRelease::{Acknowledged, Idle, Stopping, Unverified};
+    let out = std::path::Path::new("target/hr-fixtures/proof");
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    config::AUDIT.store(true, Ordering::Relaxed);
+    let _ = unsafe { SetProcessDpiAwarenessContext(-4) };
+    let mut win = Surface::new(1220, 700, &WorkArea::default(), true)?;
+    assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
+    let mut cv = Canvas::new()?;
+    let mut ui = UiState::new(Settings::default(), false);
+    ui.page = Page::Pulse;
+    let mut snap = AppSnapshot {
+        watch: crate::watch::WatchSnapshot {
+            link: LinkState::default(),
+            account_linked: false,
+            account_hint: String::new(),
+        },
+        hr: Default::default(),
+        vrchat_running: false,
+        legacy_error: false,
+        feedback: Default::default(),
+        pkt_per_sec: 0.,
+        channels: vec![],
+        notice_seq: 0,
+        notice: String::new(),
+    };
+    let raw = crate::proto::Tlv::new()
+        .str(0x0A, "Riva-B10")
+        .str(0x07, "7.0.0.109(SP28C00M01)");
+    let w = ConnectedWatch {
+        layout_session: 91,
+        info: crate::proto::ProductInfo::parse(&raw),
+        name: "HUAWEI WATCH D3".into(),
+        ..Default::default()
+    };
+    assert_eq!(w.info.model, "Riva-B10");
+    for (key, release, outstanding) in [
+        ("live", Idle, false),
+        ("stopping", Stopping, true),
+        ("ack", Acknowledged, false),
+        ("unverified", Unverified, true),
+        ("idle", Idle, false),
+    ] {
+        let enabled = key == "live";
+        ui.settings.watch.live_hr = enabled;
+        snap.hr = Default::default();
+        if enabled {
+            snap.hr.live = true;
+            snap.hr.bpm = 73;
+            snap.hr.history = vec![(72, 72), (73, 72)];
+        }
+        let mut current = w.clone();
+        current.bg_hr_active = enabled || release == Stopping;
+        current.live_hr_release = release;
+        current.live_hr_needs_reconnect = outstanding;
+        snap.watch.link = LinkState::Connected(Box::new(current));
+        for _ in 0..2 {
+            ui.sync(&snap);
+            cv.begin(1220, 700, 1., ui.settings.theme.palette()[0]);
+            cv.start_workspace(true);
+            let input = InputState {
+                mx: -600.,
+                my: -600.,
+                pressed: false,
+                down: false,
+                clicked: false,
+                wheel: 0.,
+                now: Instant::now(),
+            };
+            assert!(matches!(ui.render_and_update(&mut cv, &snap, input), UiAction::None));
+        }
+        let frame = win
+            .scene
+            .as_mut()
+            .ok_or("GPU unavailable")?
+            .frame(&cv.content, &cv, &cv.glass, true)
+            .map_err(|e| e.to_string())?;
+        let mut pixels = Vec::with_capacity(frame.len() * 4);
+        for px in frame {
+            let [b, g, r, a] = px.to_le_bytes();
+            let bg = |tone: u32| ((u32::from(255 - a) * tone + 127) / 255) as u8;
+            pixels.extend_from_slice(&[
+                b.saturating_add(bg(43)),
+                g.saturating_add(bg(32)),
+                r.saturating_add(bg(24)),
+                255,
+            ]);
+        }
+        std::fs::write(
+            out.join(format!("hr-{key}.png")),
+            studio::encode_png_bgra(1220, 700, &pixels),
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
+    }
+    Ok(())
+}

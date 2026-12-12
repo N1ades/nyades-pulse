@@ -35,6 +35,16 @@ pub enum TransferState {
     },
 }
 
+/// Status of Pulse's reporting request, not the physical optical sensor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LiveHrRelease {
+    #[default]
+    Idle,
+    Stopping,
+    Acknowledged,
+    Unverified,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectedWatch {
     /// Local generation, never a persistent hardware identifier.
@@ -50,6 +60,7 @@ pub struct ConnectedWatch {
     pub battery: Option<u8>,
     pub wear: WearState,
     pub bg_hr_active: bool,
+    pub live_hr_release: LiveHrRelease,
     /// An existing stream has not been confirmed closed. Never reconnect silently.
     pub live_hr_needs_reconnect: bool,
     pub finding: bool,

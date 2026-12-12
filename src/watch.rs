@@ -265,9 +265,8 @@ struct Session {
     p2p_icon_inbox: VecDeque<Vec<u8>>,
     registered_pkgs: HashSet<String>,
     synced_icon_pkgs: HashSet<String>,
-    hr_mode: HrStreamMode,
+    hr_stream: live::Stream,
     hr_ticket: Option<u64>,
-    stream_may_be_open: bool,
     reset_link: bool,
     last_hr_open: Option<Instant>,
     last_hr_beat: Option<Instant>,
@@ -303,9 +302,8 @@ impl Session {
             p2p_icon_inbox: VecDeque::new(),
             registered_pkgs: HashSet::new(),
             synced_icon_pkgs: HashSet::new(),
-            hr_mode: HrStreamMode::Off,
+            hr_stream: live::Stream::default(),
             hr_ticket: None,
-            stream_may_be_open: false,
             reset_link: false,
             last_hr_open: None,
             last_hr_beat: None,
@@ -800,8 +798,9 @@ impl Session {
             cipher: if self.link.uses_gcm() { "AES-GCM" } else { "AES-CBC" },
             screen: (408, 480),
             last_win_notif: prev_win_notif,
-            bg_hr_active: self.hr_mode != HrStreamMode::Off,
-            live_hr_needs_reconnect: self.stream_may_be_open && ctx.live_hr.ticket().is_none(),
+            bg_hr_active: self.hr_stream.mode() != HrStreamMode::Off,
+            live_hr_release: self.hr_stream.release,
+            live_hr_needs_reconnect: self.hr_stream.release == LiveHrRelease::Unverified && ctx.live_hr.ticket().is_none(),
             ..ConnectedWatch::default()
         };
         if let Ok(p) = self.request(0x01, 0x08, &Tlv::new().empty(1), true, false, Duration::from_secs(4), ctx)
@@ -967,35 +966,43 @@ impl Session {
     }
 
     fn close_hr_stream(&mut self, ctx: &mut Ctx<'_>) {
-        let cmd = match self.hr_mode {
-            HrStreamMode::Off => return,
-            HrStreamMode::SilentBpm => Tlv::new().u8(1, 2).u8(2, 2),
-            HrStreamMode::ActiveRri => Tlv::new().u8(1, 4),
-        };
-        let _ = self.request(0x19, 0x01, &cmd, true, false, Duration::from_secs(3), ctx);
-        self.hr_mode = HrStreamMode::Off;
+        let Some(cmd) = self.hr_stream.begin_stop() else { return };
+        self.hr_ticket = None;
+        self.last_hr_beat = None;
+        self.last_bpm_03 = None;
+        self.publish_live_state(ctx);
+        let reply = self.request(0x19, 0x01, &cmd, true, false, Duration::from_secs(3), ctx);
+        self.hr_stream.stop_result(reply.as_ref().ok());
         self.last_hr_open = None;
         self.last_hr_attempt = Some(Instant::now());
         self.hr_backoff = Duration::from_secs(3);
-        if let Some(w) = ctx.snap.link.connected_mut() {
-            w.bg_hr_active = false;
+        self.publish_live_state(ctx);
+    }
+
+    fn close_link(mut self) {
+        if let Some(cmd) = self.hr_stream.begin_stop() {
+            let _ = self.send(0x19, 0x01, &cmd, true, false);
         }
-        ctx.push();
+        self.rfcomm.close_now();
     }
 
     fn publish_live_state(&self, ctx: &mut Ctx<'_>) {
-        let active = self.hr_mode != HrStreamMode::Off;
-        let reconnect = self.stream_may_be_open && ctx.live_hr.ticket().is_none();
+        let active = self.hr_stream.mode() != HrStreamMode::Off;
+        let release = self.hr_stream.release;
+        let reconnect = release == LiveHrRelease::Unverified && ctx.live_hr.ticket().is_none();
         if let Some(w) = ctx.snap.link.connected_mut()
-            && (w.bg_hr_active != active || w.live_hr_needs_reconnect != reconnect)
+            && (w.bg_hr_active != active || w.live_hr_needs_reconnect != reconnect
+                || w.live_hr_release != release)
         {
             w.bg_hr_active = active;
+            w.live_hr_release = release;
             w.live_hr_needs_reconnect = reconnect;
             ctx.push();
         }
     }
 
     fn maintain_bg_hr(&mut self, ctx: &mut Ctx<'_>) {
+        if !self.authenticated_d3_endpoint || self.negotiating || self.reset_link { return; }
         let ticket = ctx.live_hr.ticket();
         if self.hr_ticket != ticket {
             self.hr_ticket = ticket;
@@ -1006,25 +1013,32 @@ impl Session {
         let cooling = self.last_hr_attempt.is_some_and(|t| t.elapsed() < self.hr_backoff);
         let silent = self.last_hr_open.is_some_and(|t| t.elapsed() >= Duration::from_secs(45))
             && self.last_hr_beat.is_none_or(|t| t.elapsed() >= Duration::from_secs(45));
-        let want = match live::intent(ticket, ctx.flags, self.hr_mode, cooling, silent) {
-            // No confirmed D3 acknowledgement for stopping every live mode.
-            // Keep the link intact and let the user choose a normal reconnect.
-            live::Intent::Paused | live::Intent::Wait => return,
-            live::Intent::Switch => return self.close_hr_stream(ctx),
+        let want = match live::intent(ticket, ctx.flags, self.hr_stream.mode(), cooling, silent) {
+            live::Intent::Paused | live::Intent::Switch => return self.close_hr_stream(ctx),
+            live::Intent::Wait => return,
+            // A reply without a result can still precede valid reports.
+            // Keep the existing silence window. Do not treat reports as ownership.
+            live::Intent::Open(_) if self.last_hr_open.is_some() && !silent => return,
             live::Intent::Open(want) => want,
         };
         let gate = ctx.live_hr;
         let Some(result) = gate.open(ticket, want, |sid, cid, body| {
             self.last_hr_attempt = Some(Instant::now());
-            // A timeout cannot rule out delivery. A new session clears this.
-            self.stream_may_be_open = true;
             self.request_ok(sid, cid, body, false, Duration::from_secs(4), ctx)
         }) else { return };
+        self.hr_stream.start_result(want, result.as_ref().ok());
         if result.is_ok() {
-            self.hr_mode = want;
             self.last_hr_open = Some(Instant::now());
         }
         self.hr_backoff = Duration::from_secs(15);
+        // Off may arrive while the start is in flight. Its ACK belongs only
+        // to this Session. Release it here before starting any other operation.
+        if gate.ticket().is_none() {
+            self.hr_ticket = None;
+            self.last_bpm_03 = None;
+            self.last_hr_beat = None;
+            self.close_hr_stream(ctx);
+        }
         self.publish_live_state(ctx);
     }
 
@@ -1279,7 +1293,7 @@ impl Session {
         ctx: &mut Ctx<'_>,
     ) -> Result<(), String> {
         ctx.cancel_transfer.store(false, Ordering::Relaxed);
-        let resume_hr = self.hr_mode == HrStreamMode::ActiveRri;
+        let resume_hr = self.hr_stream.mode() == HrStreamMode::ActiveRri;
         if resume_hr {
             self.close_hr_stream(ctx);
         }
@@ -1493,7 +1507,7 @@ impl Session {
 
     fn push_studio_photo(&mut self, design: &ScreenDesign, ctx: &mut Ctx<'_>) -> Result<String, String> {
         ctx.cancel_transfer.store(false, Ordering::Relaxed);
-        let resume_hr = self.hr_mode == HrStreamMode::ActiveRri;
+        let resume_hr = self.hr_stream.mode() == HrStreamMode::ActiveRri;
         if resume_hr {
             self.close_hr_stream(ctx);
         }
@@ -1640,7 +1654,7 @@ impl Session {
             return Err("Choose a video or GIF in Background tab first.".into());
         }
         ctx.cancel_transfer.store(false, Ordering::Relaxed);
-        let resume_hr = self.hr_mode == HrStreamMode::ActiveRri;
+        let resume_hr = self.hr_stream.mode() == HrStreamMode::ActiveRri;
         if resume_hr {
             self.close_hr_stream(ctx);
         }
@@ -2008,20 +2022,13 @@ fn worker_loop(
                 WatchCmd::Disconnect => {
                     auto = false;
                     ctx.cancel_connect.store(false, Ordering::Release);
-                    if let Some(s) = active.take() {
-                        match s.hr_mode {
-                            HrStreamMode::ActiveRri => { let _ = s.send(0x19, 0x01, &Tlv::new().u8(1, 4), true, false); }
-                            HrStreamMode::SilentBpm => { let _ = s.send(0x19, 0x01, &Tlv::new().u8(1, 2).u8(2, 2), true, false); }
-                            HrStreamMode::Off => {}
-                        }
-                        s.rfcomm.close_now();
-                    }
+                    if let Some(s) = active.take() { s.close_link(); }
                     ctx.snap.link = LinkState::Disconnected("Disconnected. Choose Connect watch to retry.".into());
                     ctx.push();
                 }
                 WatchCmd::Connect => {
                     auto = true;
-                    if let Some(s) = active.take() { s.rfcomm.close_now(); }
+                    if let Some(s) = active.take() { s.close_link(); }
                     next_try = Instant::now();
                 }
                 WatchCmd::PairWatch => {
@@ -2154,14 +2161,7 @@ fn worker_loop(
         }
     }
 
-    if let Some(s) = active.take() {
-        match s.hr_mode {
-            HrStreamMode::ActiveRri => { let _ = s.send(0x19, 0x01, &Tlv::new().u8(1, 4), true, false); }
-            HrStreamMode::SilentBpm => { let _ = s.send(0x19, 0x01, &Tlv::new().u8(1, 2).u8(2, 2), true, false); }
-            HrStreamMode::Off => {}
-        }
-        s.rfcomm.close_now();
-    }
+    if let Some(s) = active.take() { s.close_link(); }
 }
 
 #[allow(clippy::too_many_lines)]

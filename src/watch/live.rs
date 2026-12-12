@@ -2,8 +2,63 @@
 //! The worker can be busy with pairing or an upload. Do not rely on the command
 //! queue to inhibit an open at the end of that operation.
 
-use super::{HrStreamMode, Tlv, WatchFlags};
+use super::{HrStreamMode, LiveHrRelease, Packet, Tlv, WatchFlags, d3};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Stored inside one RFCOMM Session. A start exchange is synchronous on that
+/// session. Never carry ownership across a reconnect, or infer it from pushes.
+#[derive(Debug, Default)]
+pub(super) struct Stream {
+    owned: HrStreamMode,
+    pub(super) release: LiveHrRelease,
+}
+
+fn acknowledged(reply: Option<&Packet>) -> bool {
+    reply.is_some_and(|p| {
+        (p.sid, p.cid) == (0x19, 0x01)
+            && !p.is_encrypted()
+            && p.result_code().is_some()
+            && d3::check_d3_code(p).is_ok()
+    })
+}
+
+impl Stream {
+    pub(super) fn mode(&self) -> HrStreamMode {
+        self.owned
+    }
+
+    pub(super) fn start_result(&mut self, mode: HrStreamMode, reply: Option<&Packet>) {
+        if acknowledged(reply) {
+            self.owned = mode;
+            self.release = LiveHrRelease::Idle;
+        } else if self.owned == HrStreamMode::Off {
+            // A timeout does not tell us whether the watch got the request.
+            self.release = LiveHrRelease::Unverified;
+        }
+    }
+
+    /// Take ownership before sending. Neither a timeout nor a late report
+    /// permits a second stop, even during disconnect or shutdown.
+    pub(super) fn begin_stop(&mut self) -> Option<Tlv> {
+        let body = match std::mem::take(&mut self.owned) {
+            HrStreamMode::Off => return None,
+            HrStreamMode::SilentBpm => Tlv::new().u8(1, 2).u8(2, 2),
+            HrStreamMode::ActiveRri => Tlv::new().u8(1, 4),
+        };
+        self.release = LiveHrRelease::Stopping;
+        Some(body)
+    }
+
+    pub(super) fn stop_result(&mut self, reply: Option<&Packet>) {
+        if self.release == LiveHrRelease::Stopping {
+            self.release = if acknowledged(reply) {
+                LiveHrRelease::Acknowledged
+            } else {
+                LiveHrRelease::Unverified
+            };
+        }
+    }
+}
 
 /// Bit 0 enables the subscription. Each transition issues a new ticket so that
 /// a delayed report cannot cross a quick Off / On boundary.
@@ -58,7 +113,7 @@ pub(super) enum Intent {
 }
 
 /// The single decision point for initial open, mode change and silence retry.
-/// Paused never sends a STOP or requests a reconnect by itself.
+/// Paused can release a confirmed stream. It never reconnects by itself.
 pub(super) fn intent(
     ticket: Option<u64>,
     flags: WatchFlags,
@@ -87,6 +142,78 @@ pub(super) fn intent(
 mod live_hr_tests {
     use super::*;
     use HrStreamMode::{ActiveRri, Off, SilentBpm};
+
+    fn ack(code: u32) -> Packet {
+        Packet::new(0x19, 1, &Tlv::new().u32(0x7f, code).serialize())
+    }
+
+    #[test]
+    fn pause_releases_only_this_sessions_confirmed_start_once_even_if_reply_is_late() {
+        for (mode, stop) in [
+            (SilentBpm, vec![1, 1, 2, 2, 1, 2]),
+            (ActiveRri, vec![1, 1, 4]),
+        ] {
+            for late in [true, false] {
+                let gate = LiveHrGate::new(true);
+                let ticket = gate.ticket().unwrap();
+                let mut first = Stream::default();
+                let mut next = Stream::default();
+                let reply = gate.open(Some(ticket), mode, |sid, cid, _| {
+                    assert_eq!((sid, cid), (0x19, 1));
+                    if late { gate.set(false); }
+                    ack(100_000)
+                }).unwrap();
+                first.start_result(mode, Some(&reply));
+                gate.set(false);
+                assert!(!gate.accepts(ticket));
+                assert_eq!(first.mode(), mode);
+                let body = first.begin_stop().expect("confirmed mode on old session");
+                assert_eq!(body.serialize(), stop);
+                assert_eq!(first.mode(), Off);
+                assert_eq!(first.release, LiveHrRelease::Stopping);
+                first.stop_result(Some(&ack(0)));
+                assert_eq!(first.release, LiveHrRelease::Acknowledged);
+                for _ in 0..10 {
+                    assert!(first.begin_stop().is_none());
+                    assert!(next.begin_stop().is_none());
+                    assert_eq!(next.release, LiveHrRelease::Idle);
+                    assert!(gate.open(Some(ticket), mode, |_, _, _| panic!("retry")).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_rejected_unrelated_and_malformed_replies_do_not_grant_ownership_or_confirm_stop() {
+        let replies = [
+            None,
+            Some(ack(42)),
+            Some(Packet::new(0x19, 1, &[])),
+            Some(Packet::new(0x19, 1, &[0x7f, 0])),
+            Some(Packet::new(0x19, 1, &[0x7f, 1, 0, 0x7f, 1, 0])),
+            Some(Packet::new(0x19, 1, &[0x7c, 1, 1, 0x7f, 1, 0])),
+            Some(Packet::new(0x19, 3, &[0x7f, 1, 0])),
+            Some(Packet::new(7, 1, &[0x7f, 1, 0])),
+        ];
+        for mode in [SilentBpm, ActiveRri] {
+            for reply in &replies {
+                let mut stream = Stream::default();
+                stream.start_result(mode, reply.as_ref());
+                assert_eq!(stream.mode(), Off);
+                assert!(stream.begin_stop().is_none());
+                assert_eq!(stream.release, LiveHrRelease::Unverified);
+                stream.start_result(mode, Some(&ack(0)));
+                // A failed refresh does not cancel a prior successful open on this link.
+                stream.start_result(mode, None);
+                assert!(stream.begin_stop().is_some());
+                stream.stop_result(reply.as_ref());
+                assert_eq!(stream.release, LiveHrRelease::Unverified);
+                assert!(stream.begin_stop().is_none());
+                stream.stop_result(Some(&ack(0)));
+                assert_eq!(stream.release, LiveHrRelease::Unverified);
+            }
+        }
+    }
 
     #[test]
     fn mock_exchange_rejects_late_starts_and_late_replies() {
