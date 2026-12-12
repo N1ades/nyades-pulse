@@ -214,6 +214,9 @@ impl Runtime {
                 if let Ok(mut g) = self.watch_snap.lock() {
                     let previous=g.0.link.connected();
                     let next=snap.link.connected();
+                    if previous.map(|w| w.layout_session) != next.map(|w| w.layout_session) {
+                        self.live_hr.cancel_periodic();
+                    }
                     if g.0.link.contact_target().ok().map(|w|(&w.mac_str,w.layout_session))
                         != snap.link.contact_target().ok().map(|w|(&w.mac_str,w.layout_session))
                         && let Ok(mut input)=self.receiver.lock(){
@@ -240,6 +243,12 @@ impl Runtime {
                             for rr in intervals { h.ingest(bpm, rr, cfg.osc.smooth_pct); }
                         }
                     }
+                }
+            }
+            WatchEvent::Periodic { serial, readings } => {
+                if let Ok(cfg) = self.settings.read() && !cfg.watch.live_hr
+                    && !self.stopping.load(Ordering::Acquire) {
+                    self.live_hr.admit_periodic(serial, || self.history.record(readings));
                 }
             }
             WatchEvent::WithoutRequest { epoch, readings } => {
@@ -299,6 +308,29 @@ impl Runtime {
     }
 
     pub fn watch_cmd(&self, cmd: WatchCmd) {
+        match cmd {
+            WatchCmd::StartPeriodic { session, interval_secs } => {
+                if let Ok(cfg) = self.settings.read() && !cfg.watch.live_hr
+                    && !self.stopping.load(Ordering::Acquire)
+                    && let Ok(snapshot) = self.watch_snap.lock()
+                    && let Ok(watch) = snapshot.0.link.contact_target()
+                    && self.live_hr.request_periodic(watch, session, interval_secs) {
+                    return;
+                }
+                self.on_watch_event(WatchEvent::Notice(
+                    "Interval unavailable. Check the connection and turn off Live HR first.".into()
+                ));
+                return;
+            }
+            WatchCmd::StopPeriodic { session } => {
+                self.live_hr.stop_periodic(session);
+                return;
+            }
+            WatchCmd::PairWatch | WatchCmd::Connect | WatchCmd::Disconnect | WatchCmd::ForgetSession => {
+                self.live_hr.cancel_periodic();
+            }
+            _ => {}
+        }
         self.watch_ctrl.send(cmd);
     }
 
@@ -394,6 +426,7 @@ impl Runtime {
         // Wait for in-flight admissions to finish before invalidating their epoch.
         let _guard=self.settings.write().ok();
         self.contact_epoch.fetch_add(1, Ordering::AcqRel);
+        self.live_hr.cancel_periodic();
         self.watch_ctrl.stop();
         drop(_guard);
         let start=Instant::now();

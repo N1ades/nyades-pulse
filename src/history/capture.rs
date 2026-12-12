@@ -17,6 +17,7 @@ pub(crate) enum Source {
     Interval = 0x1905,
     Power = 0x3401,
     WithoutRequest = 0x11903,
+    Periodic = 0x21903,
     Calculated = 0x11905, // local estimate; not a new wire command
 }
 
@@ -28,6 +29,7 @@ impl Source {
             (Self::Archive, "Watch history"),
             (Self::Direct, "Live HR"),
             (Self::WithoutRequest, super::UNSOLICITED),
+            (Self::Periodic, super::PERIODIC),
             (Self::Interval, "Live RR"),
             (Self::Power, "Watch event"),
             (Self::Calculated, "From RR"),

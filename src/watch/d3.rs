@@ -330,7 +330,7 @@ pub(super) fn post_auth(
     mut exchange: impl FnMut(u8, u8, &Tlv) -> Result<Packet, String>,
     account: impl FnOnce() -> String,
     time_sync: &Tlv,
-) -> Result<ProductInfo, String> {
+) -> Result<(ProductInfo, bool), String> {
     let mut request = |s, c, body: &Tlv| -> Result<Packet, String> {
         let p = exchange(s, c, body)?;
         if (p.sid, p.cid) != (s, c) {
@@ -386,7 +386,8 @@ pub(super) fn post_auth(
     if done.result_code().is_none() && seen.is_empty() {
         return Err("D3 setup status not confirmed.".into());
     }
-    Ok(info)
+    // Observe the existing authorization result. No extra capability requests.
+    Ok((info, has(0x19, 0x01)))
 }
 
 #[cfg(test)]

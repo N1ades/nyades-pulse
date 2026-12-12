@@ -542,6 +542,9 @@ impl Study {
         self.tick(now);
         // Never keep account IDs, paths, message payloads or source media.
         match cmd {
+            C::StartPeriodic { .. } | C::StopPeriodic { .. } => {
+                self.note("Interval requests require a connected watch.")
+            }
             C::Disconnect => self.set_phase(Stage::Idle, now),
             C::Connect => {
                 if self.pending.is_some() {

@@ -147,6 +147,12 @@ impl Store {
         Ok(Self { conn, salt })
     }
 
+    pub(super) fn first_new_id(&self) -> Result<i64, String> {
+        self.conn
+            .query_row("SELECT COALESCE(MAX(id),0)+1 FROM observation", [], |r| r.get(0))
+            .map_err(error)
+    }
+
     pub(super) fn write(&mut self, batches: &[Batch]) -> Result<u64, String> {
         let local_digest = |data: &[u8]| -> Result<Vec<u8>, String> {
             let input = [self.salt.as_slice(), data].concat();
@@ -214,7 +220,7 @@ impl Store {
             ""
         };
         let sql = format!(
-            "SELECT id,received_ms,measured_ms,metric,value,source,quality
+            "SELECT id,received_ms,measured_ms,metric,value,source,quality,device
             FROM observation WHERE {filter} stamp_ms>=?1 AND stamp_ms<?2
             AND (stamp_ms,id) {op} (?3,?4)
             ORDER BY stamp_ms {order},id {order} LIMIT ?5"
@@ -234,6 +240,7 @@ impl Store {
             .query(rusqlite::params_from_iter(values))
             .map_err(error)?;
         let mut rows = Vec::with_capacity(limit + 1);
+        let mut groups = std::collections::HashMap::new();
         while let Some(r) = records.next().map_err(error)? {
             let metric_id: i64 = r.get(3).map_err(error)?;
             let metric = Metric::ALL
@@ -242,7 +249,11 @@ impl Store {
                 .ok_or("Unknown history metric.")?;
             let source =
                 Source::label(r.get(5).map_err(error)?).ok_or("Unknown history source.")?;
+            let key: [u8; 16] = r.get(7).map_err(error)?;
+            let next = groups.len() as u32 + 1;
+            let link_group = *groups.entry(key).or_insert(next);
             rows.push(Row {
+                link_group,
                 id: r.get(0).map_err(error)?,
                 received_ms: r.get(1).map_err(error)?,
                 measured_ms: r.get(2).map_err(error)?,

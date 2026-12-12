@@ -293,3 +293,24 @@ fn busy_writer_retains_pending_batch_and_recovers_on_flush() -> Result<(), Strin
     );
     Ok(())
 }
+
+#[test]
+fn periodic_rows_are_separate_from_live_and_link_groups_are_page_local() -> Result<(), String> {
+    let path = Fixture::new()?;
+    let mut store = Store::open(&path.0)?;
+    assert_eq!(store.first_new_id()?, 1);
+    let mut a = Batch::new("one");
+    a.push(Metric::Bpm, 72, Source::Periodic);
+    let b = Batch::direct("two", &[72, 81]);
+    assert_eq!(store.write(&[a, b])?, 3);
+    drop(store);
+    let mut db = Store::open(&path.0)?;
+    assert_eq!(db.first_new_id()?, 4);
+    let page = db.page(&query(Some(Metric::Bpm), None, 100))?;
+    assert_eq!(page.rows.len(), 3);
+    assert_eq!(page.rows[0].link_group, page.rows[1].link_group);
+    assert_ne!(page.rows[1].link_group, page.rows[2].link_group);
+    assert_eq!(page.rows[2].source, PERIODIC);
+    assert!(page.rows[2].measured_ms.is_none());
+    Ok(())
+}

@@ -79,6 +79,8 @@ impl Cursor {
 
 #[derive(Clone, Debug)]
 pub struct Row {
+    /// Ephemeral grouping key. Only compare within the same result page.
+    pub link_group: u32,
     pub id: i64,
     pub received_ms: i64,
     /// Only a timestamp that the watch supplied and Pulse can decode.
@@ -113,6 +115,8 @@ pub struct Page {
 
 #[derive(Clone, Debug, Default)]
 pub struct Status {
+    /// Lower bound for inserts by this process, not the date of the reading.
+    pub first_new_id: Option<i64>,
     pub error: Option<String>,
     /// Inserted rows since this process started. Excludes duplicates.
     pub saved: u64,
@@ -229,6 +233,7 @@ impl Browser {
 #[cfg(all(test, not(feature = "study")))]
 mod tests;
 
+pub const PERIODIC: &str = "Interval request";
 pub const UNSOLICITED: &str = "Received without request in this session";
 
 #[cfg(not(feature = "study"))]
