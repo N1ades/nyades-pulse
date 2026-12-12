@@ -396,6 +396,8 @@ struct Memory {
     last: Option<Instant>,
     sent: Option<OscVal>,
     pending: Option<OscVal>,
+    rate_limited: bool,
+    retry: bool,
 }
 
 impl Memory {
@@ -421,8 +423,12 @@ impl Memory {
         matched.then(|| r.value(raw, above)).flatten()
     }
     fn schedule(&mut self, r: &Rule, value: OscVal, now: Instant) {
-        let follow = r.when == Condition::Change
-            || (r.when == Condition::Both && r.mapping != Mapping::Fixed);
+        let follow =
+            matches!(r.when, Condition::Change | Condition::Both) && r.mapping != Mapping::Fixed;
+        if self.pending != Some(value) {
+            self.rate_limited = false;
+            self.retry = false;
+        }
         if follow {
             // The final low state must survive a release inside the cooldown.
             self.pending = (self.sent != Some(value)).then_some(value);
@@ -487,9 +493,10 @@ impl Program {
         }) {
             return false;
         }
-        self.seen = Some(cfg.clone());
+        let prev = self.seen.replace(cfg.clone());
         self.port = cfg.rules.port;
-        self.rows.clear();
+        let mut old = std::mem::take(&mut self.rows);
+        let mut new_zone = false;
         self.stats.active = 0;
         self.stats.last.clear();
         self.stats.problem = None;
@@ -505,7 +512,27 @@ impl Program {
                 .filter(|(_, r)| r.enabled)
             {
                 match row.check(cfg, i, self.port) {
-                    Ok(()) => self.rows.push((row.clone(), Memory::default())),
+                    Ok(()) => {
+                        let same_receiver = prev.as_ref().is_some_and(|s| {
+                            s.rules.port == self.port
+                                && match row.source {
+                                    Source::Zone(z) => {
+                                        s.contact.port == cfg.contact.port
+                                            && s.contact.zones.get(z) == cfg.contact.zones.get(z)
+                                    }
+                                    _ => true,
+                                }
+                        });
+                        let memory = if same_receiver
+                            && let Some(n) = old.iter().position(|(r, _)| r == row)
+                        {
+                            old.swap_remove(n).1
+                        } else {
+                            new_zone |= matches!(row.source, Source::Zone(_));
+                            Memory::default()
+                        };
+                        self.rows.push((row.clone(), memory));
+                    }
                     Err(reason) => self.stats.problem = Some(reason),
                 }
             }
@@ -514,7 +541,7 @@ impl Program {
         if self.rows.is_empty() {
             self.sender = None;
         }
-        true
+        new_zone
     }
 
     pub fn reads_zones(&self) -> bool {
@@ -562,7 +589,10 @@ impl Program {
             }
             let Some(v) = m.pending else { continue };
             if self.recent.len() >= MAX_PER_SECOND {
-                self.stats.limited = self.stats.limited.saturating_add(1);
+                if !m.rate_limited {
+                    self.stats.limited = self.stats.limited.saturating_add(1);
+                    m.rate_limited = true;
+                }
                 if !matches!(r.when, Condition::Both | Condition::Change)
                     || r.mapping == Mapping::Fixed
                 {
@@ -572,6 +602,7 @@ impl Program {
             }
             self.recent.push_back(now);
             m.last = Some(now);
+            m.rate_limited = false;
             m.pending = None;
             let data = osc::encode_osc(&r.address, v);
             let result = (|| -> std::io::Result<()> {
@@ -598,6 +629,16 @@ impl Program {
                 }
                 Err(e) => {
                     self.sender = None;
+                    // A transient local backpressure error gets one rate-limited retry
+                    // for the latest follow state only. Never replay a one-shot edge.
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && !m.retry
+                        && matches!(r.when, Condition::Both | Condition::Change)
+                        && r.mapping != Mapping::Fixed
+                    {
+                        m.pending = Some(v);
+                        m.retry = true;
+                    }
                     self.stats.failed = self.stats.failed.saturating_add(1);
                     self.stats.last = format!("UDP send failed: {e}");
                 }
@@ -622,6 +663,50 @@ mod tests {
             ..Rule::example(0)
         });
         cfg
+    }
+
+    #[test]
+    fn unrelated_edits_do_not_cancel_a_release_or_bypass_the_rate_limit() -> std::io::Result<()> {
+        let rx = UdpSocket::bind("127.0.0.1:0")?;
+        let mut cfg = config();
+        cfg.rules.port = rx.local_addr()?.port();
+        let mut p = Program::default();
+        p.configure(&cfg);
+        let t = Instant::now();
+        p.sample(Source::Zone(0), 0., t);
+        p.sample(Source::Zone(0), 1., t);
+        p.sample(Source::Zone(0), 0., t + Duration::from_millis(5));
+        cfg.rules.rows.push(Rule::example(3));
+        cfg.contact.zones[7].enabled = true;
+        cfg.osc.flags.toggle(crate::config::OscFlags::DIGITS);
+        p.configure(&cfg);
+        p.flush(t + Duration::from_millis(100));
+        assert_eq!(p.stats.sent, 1);
+        p.flush(t + Duration::from_millis(260));
+        assert_eq!(p.stats.sent, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_mapping_sends_the_same_literal_on_every_matched_change() -> std::io::Result<()> {
+        let rx = UdpSocket::bind("127.0.0.1:0")?;
+        let mut cfg = config();
+        cfg.rules.port = rx.local_addr()?.port();
+        let rule = &mut cfg.rules.rows[0];
+        rule.mapping = Mapping::Fixed;
+        rule.when = Condition::Change;
+        let mut p = Program::default();
+        p.configure(&cfg);
+        let t = Instant::now();
+        for i in 0..4 {
+            p.sample(
+                Source::Zone(0),
+                f32::from((i % 2) as u8),
+                t + Duration::from_millis(i * 500),
+            );
+        }
+        assert_eq!(p.stats.sent, 3);
+        Ok(())
     }
 
     #[test]

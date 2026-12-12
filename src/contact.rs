@@ -33,10 +33,19 @@ pub enum Trigger {
 
 impl Trigger {
     pub fn key(self) -> &'static str {
-        match self { Self::Touch => "touch", Self::Release => "release", Self::Both => "both" }
+        match self {
+            Self::Touch => "touch",
+            Self::Release => "release",
+            Self::Both => "both",
+        }
     }
     pub fn parse(value: &str) -> Option<Self> {
-        match value { "touch" => Some(Self::Touch), "release" => Some(Self::Release), "both" => Some(Self::Both), _ => None }
+        match value {
+            "touch" => Some(Self::Touch),
+            "release" => Some(Self::Release),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
     }
     pub fn accepts(self, high: bool) -> bool {
         self == Self::Both || high == (self == Self::Touch)
@@ -80,7 +89,10 @@ impl Default for ContactSettings {
 impl ContactSettings {
     pub fn ambiguous(&self, index: usize) -> bool {
         self.zones.get(index).is_none_or(|zone| {
-            self.zones.iter().enumerate().any(|(i, other)| i != index && other.address == zone.address)
+            self.zones
+                .iter()
+                .enumerate()
+                .any(|(i, other)| i != index && other.address == zone.address)
         })
     }
 
@@ -186,7 +198,9 @@ impl Gate {
             .zones
             .iter()
             .position(|r| r.enabled && r.address == path)?;
-        if cfg.ambiguous(zone) { return None; }
+        if cfg.ambiguous(zone) {
+            return None;
+        }
         let armed = self.armed.get_mut(zone)?;
         let threshold = f32::from(cfg.threshold_pct.clamp(25, 90)) / 100.0;
         if level <= threshold * 0.5 {
@@ -194,7 +208,9 @@ impl Gate {
             let due_touch = self.mature(zone, cfg, now);
             let start = self.started.get_mut(zone)?.take()?;
             *self.fired.get_mut(zone)? = false;
-            if due_touch.is_some() { return due_touch; }
+            if due_touch.is_some() {
+                return due_touch;
+            }
             if now.saturating_duration_since(start) >= Duration::from_millis(u64::from(cfg.hold_ms))
                 && cfg.trigger.accepts(false)
             {
@@ -210,30 +226,53 @@ impl Gate {
         self.mature(zone, cfg, now)
     }
 
-    fn mature(&mut self, zone: usize, cfg: &ContactSettings, now: Instant) -> Option<ContactDelivery> {
+    fn mature(
+        &mut self,
+        zone: usize,
+        cfg: &ContactSettings,
+        now: Instant,
+    ) -> Option<ContactDelivery> {
         let start = (*self.started.get(zone)?)?;
         let fired = self.fired.get_mut(zone)?;
-        if *fired || !cfg.trigger.accepts(true)
-            || now.saturating_duration_since(start) < Duration::from_millis(u64::from(cfg.hold_ms)) {
+        if *fired
+            || !cfg.trigger.accepts(true)
+            || now.saturating_duration_since(start) < Duration::from_millis(u64::from(cfg.hold_ms))
+        {
             return None;
         }
         // A suppressed event is consumed, never replayed after its cooldown.
         *fired = true;
         let expires = start + Duration::from_millis(u64::from(cfg.hold_ms)) + TTL;
-        if now > expires { return None; }
+        if now > expires {
+            return None;
+        }
         let mut event = self.reserve(zone, "VRChat touch", cfg, now).ok()?;
         event.expires = expires;
         Some(event)
     }
 
-    fn reserve(&mut self, zone: usize, title: &'static str, cfg: &ContactSettings, now: Instant)
-        -> Result<ContactDelivery, &'static str> {
-        if zone >= BODY_ZONES.len() { return Err("Choose a touch zone first."); }
+    fn reserve(
+        &mut self,
+        zone: usize,
+        title: &'static str,
+        cfg: &ContactSettings,
+        now: Instant,
+    ) -> Result<ContactDelivery, &'static str> {
+        if zone >= BODY_ZONES.len() {
+            return Err("Choose a touch zone first.");
+        }
         let cooldown = Duration::from_millis(u64::from(cfg.cooldown_ms.clamp(1000, 15_000)));
-        if self.last.is_some_and(|last| now.saturating_duration_since(last) < cooldown) {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
+        {
             return Err("Wait for the watch cooldown, then try again.");
         }
-        if self.pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        if self
+            .pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return Err("A watch notification is still pending.");
         }
         self.last = Some(now);
@@ -253,7 +292,9 @@ pub fn simulate(cfg: &ContactSettings, zone: usize) -> Option<&'static str> {
     let mut model = cfg.clone();
     model.zones.get_mut(zone)?.enabled = true;
     let path = &model.zones.get(zone)?.address;
-    if model.ambiguous(zone) { return None; }
+    if model.ambiguous(zone) {
+        return None;
+    }
     let mut gate = Gate::default();
     let now = Instant::now();
     let end = now + Duration::from_millis(u64::from(cfg.hold_ms));
@@ -295,7 +336,9 @@ fn decode<'a>(
     let (address, mut tail) = osc_str(raw)?;
     if address == "#bundle" {
         // Pulse is real-time, not a scheduler. Never play a future timetag early.
-        if raw.get(8..16)? != 1u64.to_be_bytes() { return None; }
+        if raw.get(8..16)? != 1u64.to_be_bytes() {
+            return None;
+        }
         tail = tail.get(8..)?;
         while !tail.is_empty() {
             let bytes = u32::from_be_bytes(tail.get(..4)?.try_into().ok()?) as usize;
@@ -348,6 +391,10 @@ pub struct ContactInput {
     ready: bool,
     discard_pending: bool,
     gate: Gate,
+    last_poll: Option<Instant>,
+    discard_watch: bool,
+    discard_routes: bool,
+    pub observed: Option<(usize, f32, Instant)>,
 }
 
 impl ContactInput {
@@ -361,9 +408,17 @@ impl ContactInput {
         }
     }
 
-    pub fn manual_test(&mut self, cfg: &ContactSettings, zone: usize, now: Instant, ready: bool)
-        -> Result<ContactDelivery, &'static str> {
-        if !ready { return Err("Connect an idle Watch D3 first."); }
+    pub fn manual_test(
+        &mut self,
+        cfg: &ContactSettings,
+        zone: usize,
+        now: Instant,
+        ready: bool,
+    ) -> Result<ContactDelivery, &'static str> {
+        if !ready {
+            return Err("Connect an idle Watch D3 first.");
+        }
+        self.prepare(cfg, ready, now);
         self.gate.reserve(zone, "VRChat touch test", cfg, now)
     }
 
@@ -372,19 +427,22 @@ impl ContactInput {
         self.sock.as_ref()?.local_addr().ok()
     }
 
-    pub fn poll(
-        &mut self,
-        cfg: &ContactSettings,
-        ready: bool,
-        now: Instant,
-        mut deliver: impl FnMut(ContactDelivery),
-    ) -> ContactStatus {
+    // The test sink and the runtime share this transition. In particular a test
+    // fired before the very first receive poll must not get invalidated by it.
+    fn prepare(&mut self, cfg: &ContactSettings, ready: bool, now: Instant) -> bool {
         let changed = self.cfg.as_ref() != Some(cfg);
-        if self.sock.is_some() && ((!self.ready && ready) || changed) {
+        let stalled = self
+            .last_poll
+            .is_some_and(|then| now.saturating_duration_since(then) > TTL);
+        self.last_poll = Some(now);
+        if self.sock.is_some() && (changed || stalled) {
             self.discard_pending = true;
         }
-        if changed || self.ready != ready {
+        if changed || stalled || self.ready != ready {
             self.gate.reset();
+            if !self.ready && ready && self.sock.is_some() {
+                self.discard_watch = true;
+            }
             self.ready = ready;
         }
         if changed {
@@ -392,14 +450,74 @@ impl ContactInput {
                 self.sock = None;
                 self.last_bind_attempt = None;
                 self.discard_pending = false;
+                self.discard_watch = false;
             }
             self.cfg = Some(cfg.clone());
         }
+        if changed || stalled {
+            self.observed = None;
+        }
+        stalled
+    }
+
+    pub fn cooldown_left(&self, cfg: &ContactSettings, now: Instant) -> u16 {
+        let elapsed = self.gate.last.map_or(u128::MAX, |last| {
+            now.saturating_duration_since(last).as_millis()
+        });
+        u128::from(cfg.cooldown_ms).saturating_sub(elapsed) as u16
+    }
+
+    pub fn route(
+        &mut self,
+        cfg: &crate::config::Settings,
+        ready: bool,
+        now: Instant,
+        program: &mut crate::rules::Program,
+        deliver: impl FnMut(ContactDelivery),
+    ) -> ContactStatus {
+        let changed = program.configure(cfg);
+        if self.sock.is_some() && changed && program.reads_zones() {
+            self.discard_routes = true;
+        }
+        self.receive(&cfg.contact, ready, now, program, deliver)
+    }
+
+    #[cfg(test)]
+    pub fn poll(
+        &mut self,
+        cfg: &ContactSettings,
+        ready: bool,
+        now: Instant,
+        deliver: impl FnMut(ContactDelivery),
+    ) -> ContactStatus {
+        self.receive(
+            cfg,
+            ready,
+            now,
+            &mut crate::rules::Program::default(),
+            deliver,
+        )
+    }
+
+    fn receive(
+        &mut self,
+        cfg: &ContactSettings,
+        ready: bool,
+        now: Instant,
+        program: &mut crate::rules::Program,
+        mut deliver: impl FnMut(ContactDelivery),
+    ) -> ContactStatus {
+        if self.prepare(cfg, ready, now) {
+            program.clear(None);
+        }
+        let for_rules = program.reads_zones();
         let enabled = cfg.zones.iter().any(|z| z.enabled);
-        if !cfg.active || !enabled {
+        if (!cfg.active && !for_rules) || !enabled {
             self.sock = None;
             self.last_bind_attempt = None;
             self.discard_pending = false;
+            self.discard_watch = false;
+            self.discard_routes = false;
             return if cfg.active {
                 ContactStatus::NoZones
             } else {
@@ -426,11 +544,13 @@ impl ContactInput {
                 Ok(value) => value,
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     self.discard_pending = false;
+                    self.discard_watch = false;
+                    self.discard_routes = false;
                     break;
                 }
                 Err(_) => break,
             };
-            if !ready || self.discard_pending || !peer.ip().is_loopback() || n > PACKET_MAX {
+            if self.discard_pending || !peer.ip().is_loopback() || n > PACKET_MAX {
                 continue;
             }
             let mut decoded = Vec::new();
@@ -444,19 +564,43 @@ impl ContactInput {
             }
             for message in &decoded {
                 match *message {
-                    Packet::AvatarChange => self.gate.reset(),
+                    Packet::AvatarChange => {
+                        self.gate.reset();
+                        self.observed = None;
+                        program.clear(None);
+                    }
                     Packet::Touch(path, value) => {
-                        if let Some(event) = self.gate.track(path, value, cfg, now) {
+                        let Some(i) = cfg
+                            .zones
+                            .iter()
+                            .position(|z| z.enabled && z.address == path)
+                        else {
+                            continue;
+                        };
+                        if cfg.ambiguous(i) {
+                            continue;
+                        }
+                        self.observed = Some((i, value, now));
+                        if for_rules && !self.discard_routes {
+                            program.sample(crate::rules::Source::Zone(i), value, now);
+                        }
+                        if ready
+                            && cfg.active
+                            && !self.discard_watch
+                            && let Some(event) = self.gate.track(path, value, cfg, now)
+                        {
                             deliver(event);
                         }
                     }
                 }
             }
         }
-        if ready {
-            if !self.discard_pending {
+        if ready || !cfg.active {
+            if ready && cfg.active && !self.discard_pending && !self.discard_watch {
                 for zone in 0..BODY_ZONES.len() {
-                    if let Some(event) = self.gate.mature(zone, cfg, now) { deliver(event); }
+                    if let Some(event) = self.gate.mature(zone, cfg, now) {
+                        deliver(event);
+                    }
                 }
             }
             ContactStatus::Listening
@@ -499,70 +643,178 @@ mod tests {
         cfg
     }
     #[test]
+    fn test_works_before_the_first_poll_and_does_not_open_a_receiver() {
+        let cfg = ContactSettings::default();
+        let mut input = ContactInput::default();
+        let t = Instant::now();
+        let test = input.manual_test(&cfg, 0, t, true);
+        assert!(test.as_ref().is_ok_and(|d| d.valid_at(t)));
+        input.poll(&cfg, true, t, |_| {});
+        assert!(test.is_ok_and(|d| d.valid_at(t)));
+        assert!(input.bound_addr().is_none());
+    }
+
+    #[test]
+    fn a_stalled_ingress_drains_the_old_socket_before_rearming() -> std::io::Result<()> {
+        let cfg = configured(0);
+        let mut input = ContactInput::default();
+        let t = Instant::now();
+        let mut sent = 0;
+        input.poll(&cfg, true, t, |_| sent += 1);
+        let dest = input
+            .bound_addr()
+            .ok_or(std::io::Error::other("no receiver"))?;
+        let (off, on) = sample_packets();
+        let tx = UdpSocket::bind("127.0.0.1:0")?;
+        tx.send_to(&off, dest)?;
+        tx.send_to(&on, dest)?;
+        input.poll(&cfg, true, t + Duration::from_secs(2), |_| sent += 1);
+        assert_eq!(sent, 0);
+        tx.send_to(&off, dest)?;
+        tx.send_to(&on, dest)?;
+        input.poll(&cfg, true, t + Duration::from_millis(2010), |_| sent += 1);
+        assert_eq!(sent, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn touch_to_osc_requires_no_watch_and_does_not_queue_an_alert() -> std::io::Result<()> {
+        use crate::rules::{Program, Rule};
+        let mut cfg = crate::config::Settings::default();
+        cfg.contact = configured(0);
+        cfg.contact.active = false;
+        let output = UdpSocket::bind("127.0.0.1:0")?;
+        output.set_nonblocking(true)?;
+        cfg.rules.live = true;
+        cfg.rules.port = output.local_addr()?.port();
+        cfg.rules.rows.push(Rule {
+            enabled: true,
+            address: "/lamp".into(),
+            ..Rule::example(0)
+        });
+        let mut program = Program::default();
+        let mut input = ContactInput::default();
+        let now = Instant::now();
+        let mut alerts = 0;
+        input.route(&cfg, false, now, &mut program, |_| alerts += 1);
+        let dest = input
+            .bound_addr()
+            .ok_or(std::io::Error::other("no receiver"))?;
+        let tx = UdpSocket::bind("127.0.0.1:0")?;
+        let (off, on) = sample_packets();
+        for p in [&off, &on, &on] {
+            tx.send_to(p, dest)?;
+        }
+        input.route(&cfg, false, now, &mut program, |_| alerts += 1);
+        let mut data = [0u8; 32];
+        let n = output.recv(&mut data)?;
+        assert_eq!(&data[..n], b"/lamp\0\0\0,T\0\0");
+        assert!(output.recv(&mut data).is_err());
+        assert_eq!(alerts, 0);
+        tx.send_to(&off, dest)?;
+        input.route(&cfg, false, now, &mut program, |_| alerts += 1);
+        tx.send_to(&osc("/avatar/change", ",s", b"avtr_001\0\0\0\0"), dest)?;
+        input.route(&cfg, false, now, &mut program, |_| alerts += 1);
+        program.flush(now + Duration::from_secs(5));
+        assert!(output.recv(&mut data).is_err());
+        cfg.rules.live = false;
+        input.route(&cfg, true, now, &mut program, |_| alerts += 1);
+        assert!(input.bound_addr().is_none());
+        assert_eq!(alerts, 0);
+        Ok(())
+    }
+
+    #[test]
     fn late_tick_expires_from_due_time_not_poll_time() {
-        let cfg=crate::config::Settings::parse("contact_hold_ms=100\ncontact_zone=0|1|/avatar/parameters/Test\n").contact;
-        let mut gate=Gate::default();
-        let now=Instant::now();
-        let path=&cfg.zones[0].address;
-        assert!(gate.track(path,0.,&cfg,now).is_none());
-        assert!(gate.track(path,1.,&cfg,now).is_none());
-        assert!(gate.mature(0,&cfg,now+Duration::from_secs(999)).is_none());
+        let cfg = crate::config::Settings::parse(
+            "contact_hold_ms=100\ncontact_zone=0|1|/avatar/parameters/Test\n",
+        )
+        .contact;
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        let path = &cfg.zones[0].address;
+        assert!(gate.track(path, 0., &cfg, now).is_none());
+        assert!(gate.track(path, 1., &cfg, now).is_none());
+        assert!(
+            gate.mature(0, &cfg, now + Duration::from_secs(999))
+                .is_none()
+        );
     }
 
     #[test]
     fn release_on_next_poll_after_hold_does_not_eat_touch() {
-        let cfg=crate::config::Settings::parse("contact_hold_ms=100\ncontact_zone=0|1|/avatar/parameters/Test\n").contact;
-        let mut gate=Gate::default();
-        let now=Instant::now();
-        let path=&cfg.zones[0].address;
-        assert!(gate.track(path,0.,&cfg,now).is_none());
-        assert!(gate.track(path,1.,&cfg,now).is_none());
-        assert!(gate.mature(0,&cfg,now+Duration::from_millis(99)).is_none());
-        let d=gate.track(path,0.,&cfg,now+Duration::from_millis(104));
-        assert_eq!(d.as_ref().map(|d| d.title),Some("VRChat touch"));
-        assert!(!d.is_some_and(|d| d.valid_at(now+Duration::from_millis(451))));
+        let cfg = crate::config::Settings::parse(
+            "contact_hold_ms=100\ncontact_zone=0|1|/avatar/parameters/Test\n",
+        )
+        .contact;
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        let path = &cfg.zones[0].address;
+        assert!(gate.track(path, 0., &cfg, now).is_none());
+        assert!(gate.track(path, 1., &cfg, now).is_none());
+        assert!(
+            gate.mature(0, &cfg, now + Duration::from_millis(99))
+                .is_none()
+        );
+        let d = gate.track(path, 0., &cfg, now + Duration::from_millis(104));
+        assert_eq!(d.as_ref().map(|d| d.title), Some("VRChat touch"));
+        assert!(!d.is_some_and(|d| d.valid_at(now + Duration::from_millis(451))));
     }
 
     #[test]
     fn release_only_uses_two_real_edges_and_survives_migration() {
-        let saved=crate::config::Settings::parse("contact_trigger=release\ncontact_hold_ms=80\n");
+        let saved = crate::config::Settings::parse("contact_trigger=release\ncontact_hold_ms=80\n");
         assert!(saved.serialize().contains("contact_trigger=release\n"));
         assert!(saved.serialize().contains("contact_hold_ms=80\n"));
-        let mut cfg=saved.contact;
+        let mut cfg = saved.contact;
         cfg.zones[0].enabled = true;
-        let a=&cfg.zones[0].address;
-        let mut gate=Gate::default();
-        let now=Instant::now();
-        assert!(gate.track(a,1.,&cfg,now).is_none());
-        assert!(gate.track(a,0.,&cfg,now).is_none());
-        assert!(gate.track(a,1.,&cfg,now).is_none());
-        assert!(gate.track(a,0.,&cfg,now+Duration::from_millis(50)).is_none());
-        assert!(gate.track(a,1.,&cfg,now+Duration::from_millis(100)).is_none());
-        assert!(gate.track(a,0.,&cfg,now+Duration::from_millis(190)).is_some());
-        assert!(gate.track(a,0.,&cfg,now+Duration::from_secs(8)).is_none());
+        let a = &cfg.zones[0].address;
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        assert!(gate.track(a, 1., &cfg, now).is_none());
+        assert!(gate.track(a, 0., &cfg, now).is_none());
+        assert!(gate.track(a, 1., &cfg, now).is_none());
+        assert!(
+            gate.track(a, 0., &cfg, now + Duration::from_millis(50))
+                .is_none()
+        );
+        assert!(
+            gate.track(a, 1., &cfg, now + Duration::from_millis(100))
+                .is_none()
+        );
+        assert!(
+            gate.track(a, 0., &cfg, now + Duration::from_millis(190))
+                .is_some()
+        );
+        assert!(
+            gate.track(a, 0., &cfg, now + Duration::from_secs(8))
+                .is_none()
+        );
     }
 
     #[test]
     fn a_single_boolean_change_matures_without_repeated_input() -> std::io::Result<()> {
-        let mut cfg=crate::config::Settings::parse("contact_hold_ms=100\n").contact;
-        cfg.active=true;
-        cfg.zones[0].enabled=true;
-        cfg.port=0;
-        let mut rx=ContactInput::default();
-        let now=Instant::now();
-        let mut sent=vec![];
-        rx.poll(&cfg,true,now,|d|sent.push(d));
-        let peer=rx.bound_addr().ok_or(std::io::Error::other("not bound"))?;
-        let tx=UdpSocket::bind("127.0.0.1:0")?;
-        let (off,on)=sample_packets();
-        tx.send_to(&off,peer)?;
-        tx.send_to(&on,peer)?;
-        rx.poll(&cfg,true,now,|d|sent.push(d));
+        let mut cfg = crate::config::Settings::parse("contact_hold_ms=100\n").contact;
+        cfg.active = true;
+        cfg.zones[0].enabled = true;
+        cfg.port = 0;
+        let mut rx = ContactInput::default();
+        let now = Instant::now();
+        let mut sent = vec![];
+        rx.poll(&cfg, true, now, |d| sent.push(d));
+        let peer = rx.bound_addr().ok_or(std::io::Error::other("not bound"))?;
+        let tx = UdpSocket::bind("127.0.0.1:0")?;
+        let (off, on) = sample_packets();
+        tx.send_to(&off, peer)?;
+        tx.send_to(&on, peer)?;
+        rx.poll(&cfg, true, now, |d| sent.push(d));
         assert!(sent.is_empty());
-        rx.poll(&cfg,true,now+Duration::from_millis(100),|d|sent.push(d));
-        assert_eq!(sent.len(),1);
-        rx.poll(&cfg,true,now+Duration::from_secs(6),|d|sent.push(d));
-        assert_eq!(sent.len(),1);
+        rx.poll(&cfg, true, now + Duration::from_millis(100), |d| {
+            sent.push(d)
+        });
+        assert_eq!(sent.len(), 1);
+        rx.poll(&cfg, true, now + Duration::from_secs(6), |d| sent.push(d));
+        assert_eq!(sent.len(), 1);
         Ok(())
     }
 
@@ -731,24 +983,32 @@ mod config_and_sink_tests {
 
     #[test]
     fn manual_tests_share_cooldown_and_epoch_with_real_contacts() {
-        let mut input=ContactInput::default();
-        let mut c=ContactSettings::default();
-        c.active=true;
-        c.zones[1].enabled=true;
-        let t=Instant::now();
-        assert!(input.manual_test(&c,0,t,false).is_err());
-        let d=input.manual_test(&c,0,t,true);
+        let mut input = ContactInput::default();
+        let mut c = ContactSettings::default();
+        c.active = true;
+        c.zones[1].enabled = true;
+        let t = Instant::now();
+        assert!(input.manual_test(&c, 0, t, false).is_err());
+        let d = input.manual_test(&c, 0, t, true);
         assert!(d.is_ok());
-        assert!(input.manual_test(&c,2,t+Duration::from_secs(8),true).is_err()); // pending
+        assert!(
+            input
+                .manual_test(&c, 2, t + Duration::from_secs(8), true)
+                .is_err()
+        ); // pending
         input.gate.reset();
         assert!(!d.as_ref().is_ok_and(|d| d.valid_at(t)));
         drop(d);
-        let path=&c.zones[1].address;
-        assert!(input.gate.track(path,0.,&c,t).is_none());
-        assert!(input.gate.track(path,1.,&c,t).is_none());
-        assert!(input.manual_test(&c,0,t,true).is_err());
-        assert!(input.manual_test(&c,0,t+Duration::from_millis(2500),true).is_ok());
-        assert_eq!(simulate(&c,0),Some("VRChat touch"));
+        let path = &c.zones[1].address;
+        assert!(input.gate.track(path, 0., &c, t).is_none());
+        assert!(input.gate.track(path, 1., &c, t).is_none());
+        assert!(input.manual_test(&c, 0, t, true).is_err());
+        assert!(
+            input
+                .manual_test(&c, 0, t + Duration::from_millis(2500), true)
+                .is_ok()
+        );
+        assert_eq!(simulate(&c, 0), Some("VRChat touch"));
         assert!(!c.zones[0].enabled);
     }
 
