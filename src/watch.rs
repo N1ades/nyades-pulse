@@ -354,7 +354,7 @@ impl Session {
     fn request(&mut self, sid: u8, cid: u8, tlv: &Tlv, enc: bool, sliced: bool, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
         ctx.check_attempt()?;
         self.send(sid, cid, tlv, enc, sliced)?;
-        self.wait_for(sid, cid, timeout, ctx)
+        self.wait_for(sid, cid, Some(tlv), timeout, ctx)
     }
 
     fn request_ok(&mut self, sid: u8, cid: u8, tlv: &Tlv, sliced: bool, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
@@ -363,7 +363,7 @@ impl Session {
         Ok(pkt)
     }
 
-    fn wait_for(&mut self, sid: u8, cid: u8, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
+    fn wait_for(&mut self, sid: u8, cid: u8, request: Option<&Tlv>, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             ctx.check_attempt()?;
@@ -372,11 +372,11 @@ impl Session {
             }
             if self.negotiating {
                 // In particular, never dispatch unsolicited events or service an unrelated
-                // request while verifying a device. Reject plaintext before decrypt_packet
-                // has a chance to erase the envelope distinction.
+                // request while verifying a device. Check the original envelope before
+                // decrypting so the clock acknowledgement can be matched to its request.
                 if let Some(packet)=self.wire_packets()?.into_iter().find(|p|(p.sid,p.cid)==(sid,cid)) {
                     ctx.check_attempt()?;
-                    return d3::verified_reply(packet,self.key.as_deref(),self.link.uses_gcm());
+                    return d3::verified_reply(packet,self.key.as_deref(),self.link.uses_gcm(),request);
                 }
                 continue;
             }
@@ -680,7 +680,7 @@ impl Session {
         }
         ctx.snap.link = watch_prompt_after_send(self.send(0x01, 0x2C, &Tlv::new().empty(1), false, false))?;
         ctx.push();
-        let pin_pkt = self.wait_for(0x01, 0x2C, Duration::from_secs(60), ctx)
+        let pin_pkt = self.wait_for(0x01, 0x2C, None, Duration::from_secs(60), ctx)
             .map_err(|e| if e == "Timeout waiting for watch reply 01/2C" { WATCH_TIMEOUT.to_owned() } else { e })?;
         ctx.check_attempt()?;
         ctx.snap.link = LinkState::Connecting("Checking Watch D3 confirmation.".into());
@@ -1498,7 +1498,7 @@ impl Session {
         let save_tlv = proto::build_gallery_save(&photos, &norm);
         let _ = self.request_ok(0x27, 0x09, &save_tlv, true, Duration::from_secs(8), ctx)?;
 
-        let freq = self.wait_for(0x28, 0x01, Duration::from_secs(10), ctx).inspect_err(|_| {
+        let freq = self.wait_for(0x28, 0x01, None, Duration::from_secs(10), ctx).inspect_err(|_| {
             if let Some(w) = ctx.snap.link.connected_mut() { w.transfer = TransferState::Idle; }
             ctx.push();
         })?;
@@ -1671,7 +1671,7 @@ impl Session {
         let save_tlv = proto::build_video_save(&videos, &norm);
         let _ = self.request_ok(0x27, 0x10, &save_tlv, true, Duration::from_secs(8), ctx)?;
 
-        let freq = self.wait_for(0x28, 0x01, Duration::from_secs(10), ctx).inspect_err(|_| {
+        let freq = self.wait_for(0x28, 0x01, None, Duration::from_secs(10), ctx).inspect_err(|_| {
             if let Some(w) = ctx.snap.link.connected_mut() { w.transfer = TransferState::Idle; }
             ctx.push();
         })?;

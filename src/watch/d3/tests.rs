@@ -29,6 +29,63 @@ fn response(s: u8, c: u8) -> Tlv {
     }
 }
 const TRACE: &[(u8, u8)] = &[(1, 7), (1, 5), (1, 2), (1, 3), (1, 55), (26, 5), (1, 49)];
+
+#[test]
+fn d3_accepts_only_the_matching_plain_clock_echo_during_encrypted_setup() {
+    let key = [0x42; 32];
+    let clock = crate::proto::build_time_sync(1_800_000_000, 10_800);
+    let echo = Tlv::new()
+        .u32(0x7f, 100_000)
+        .u32(1, 1_800_000_000)
+        .add(2, [3, 0]);
+    let setup = |clock_reply: &Tlv, plain: (u8, u8)| {
+        post_auth(
+            |s, c, request| {
+                let reply = if (s, c) == plain {
+                    packet(
+                        s,
+                        c,
+                        if plain == (1, 5) {
+                            clock_reply.clone()
+                        } else {
+                            response(s, c)
+                        },
+                    )
+                } else {
+                    let body = crate::proto::encrypt_body(&response(s, c).serialize(), &key, true)?;
+                    Packet::new(s, c, &body)
+                };
+                verified_reply(reply, Some(&key), true, Some(request))
+            },
+            || "000001".into(),
+            &clock,
+        )
+    };
+    assert!(setup(&echo, (0, 0)).is_ok());
+    assert!(setup(&echo, (1, 5)).is_ok());
+    for &stage in TRACE.iter().filter(|&&stage| stage != (1, 5)) {
+        assert!(setup(&echo, stage).is_err(), "{stage:?}");
+    }
+    for invalid in [
+        clock.clone(),
+        clock.clone().u32(0x7f, 100_001),
+        Tlv::new().u32(0x7f, 100_000),
+        Tlv::new()
+            .u32(0x7f, 100_000)
+            .u32(1, 1_799_999_999)
+            .add(2, [3, 0]),
+        Tlv::new()
+            .u32(0x7f, 100_000)
+            .u32(1, 1_800_000_000)
+            .add(2, [2, 0]),
+        echo.clone().u32(1, 1_800_000_000),
+        echo.clone().u8(0x7c, 1),
+        echo.clone().empty(0x7d),
+    ] {
+        assert!(setup(&invalid, (1, 5)).is_err(), "{invalid:?}");
+    }
+}
+
 fn run(stage: (u8, u8), bad: Tlv, id: &str) -> (bool, Vec<(u8, u8)>) {
     let mut trace = vec![];
     let result = post_auth(

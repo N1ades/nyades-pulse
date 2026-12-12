@@ -11,8 +11,31 @@ pub(super) fn may_send(sid: u8, cid: u8, protected: bool) -> bool {
     }
 }
 
-pub(super) fn verified_reply(p: Packet, key: Option<&[u8]>, gcm: bool) -> Result<Packet, String> {
+// D3 echoes the clock and zone in cleartext even for an encrypted 01/05.
+// Only the exact echo acknowledges this operation. It cannot verify a session.
+fn clock_ack(p: &Packet, request: Option<&Tlv>) -> bool {
+    let (Some(reply), Some(sent)) = (&p.tlv, request) else {
+        return false;
+    };
+    (p.sid, p.cid) == (1, 5)
+        && reply.items.len() == 3
+        && reply.get(0x7f) == Some(crate::proto::RESULT_OK.to_be_bytes().as_slice())
+        && reply
+            .get(1)
+            .is_some_and(|v| v.len() == 4 && Some(v) == sent.get(1))
+        && reply
+            .get(2)
+            .is_some_and(|v| v.len() == 2 && Some(v) == sent.get(2))
+}
+
+pub(super) fn verified_reply(
+    p: Packet,
+    key: Option<&[u8]>,
+    gcm: bool,
+    request: Option<&Tlv>,
+) -> Result<Packet, String> {
     if key.is_some()
+        && !clock_ack(&p, request)
         && (!p.is_encrypted()
             || p.tlv.as_ref().is_none_or(|t| {
                 [0x7c, 0x7d, 0x7e]
@@ -20,7 +43,10 @@ pub(super) fn verified_reply(p: Packet, key: Option<&[u8]>, gcm: bool) -> Result
                     .any(|tag| t.items.iter().filter(|(k, _)| k == tag).count() != 1)
             }))
     {
-        return Err("Unprotected D3 setup reply.".into());
+        return Err(format!(
+            "Unprotected D3 setup reply {:02X}/{:02X}.",
+            p.sid, p.cid
+        ));
     }
     let pkt = crate::proto::decrypt_packet(p, key, gcm);
     if pkt.is_encrypted() {
