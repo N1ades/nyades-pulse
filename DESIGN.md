@@ -6,7 +6,7 @@ VR headset in a dim room should find the right trigger and verify it quickly.
 
 **First viewport.** Keep the ECG signature and the existing desktop destinations.
 A floating, subtly tinted navigation lens sits over a deep blue-black backdrop.
-A solid, inset selection and fine optical rim separate navigation from content.
+A refracted selection and fine optical rim separate navigation from content.
 Use one soft surface for related content, not a dashboard of translucent cards.
 High contrast text, matte fields, generous focus outlines, one emphasized action.
 Separate green/amber/red semantics from the user's hue shift.

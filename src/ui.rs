@@ -724,8 +724,11 @@ impl UiState {
         };
         let mut act = UiAction::None;
 
-        // 1px outer frame border around true-borderless window
-        cv.border(Rect::new(0.0, 0.0, w, h), p.line);
+        // On the Windows layered surface, only the margins and navigation
+        // transmit the desktop. Content remains fully opaque in both modes.
+        if !p.solid {
+            cv.backdrop(p.bg,p.panel,p.accent,self.settings.theme.background_opacity,matches!(self.page,Page::Contacts|Page::Rules));
+        }else{cv.border(Rect::new(0.,0.,w,h),p.line);}
 
         // ── 1. Custom Integrated 54px Frameless Header Bar (Stillmirror style) ──
         let (header_act, theme_anchor) = self.draw_header(cv, p, w, snap, main_inp);
@@ -734,7 +737,7 @@ impl UiState {
         }
 
         // One optical layer over the workspace.
-        let tab_r = Rect::new(16.0, 56.0, w - 32.0, 48.0);
+        let tab_r = Rect::new(16.0, 54.0, w - 32.0, 50.0);
         self.draw_tabs(cv, p, tab_r, snap, main_inp);
 
         // ── 3. Full-Width Open Workspace (1-level flat cards on bg, ZERO boxes-in-boxes) ──
@@ -1022,7 +1025,7 @@ impl UiState {
         } else {
             "0.000".into()
         };
-        let vrc_st = if snap.vrchat_running { "VRChat Live" } else { "Standby (UDP)" };
+        let vrc_st = if snap.legacy_error {"Check the OSC host or port"}else if snap.vrchat_running { "VRChat Live" } else { "Standby (UDP)" };
         let mode_s = if is_auto { "Auto (OSCQuery)" } else { "Broadcast All" };
         for (i, (k, v)) in [("VRChat", vrc_st), ("HRPercent", norm.as_str()), ("Routing", mode_s)].into_iter().enumerate() {
             let ry = st_r.y + 90.0 + (i as f32) * 32.0;
@@ -1030,7 +1033,7 @@ impl UiState {
                 cv.fill(Rect::new(st_r.x + 18.0, ry - 4.0, st_r.w - 36.0, 1.0), p.line, 150);
             }
             cv.text_clip(Font::Regular, 12.5, Rect::new(st_r.x + 18.0, ry, 92.0, 24.0), p.muted, k, false);
-            let col = if i == 0 && snap.vrchat_running { p.ok } else { p.fg };
+            let col = if i==0 && snap.legacy_error{p.err}else if i == 0 && snap.vrchat_running { p.ok } else { p.fg };
             cv.text_clip(Font::Semibold, 13.0, Rect::new(st_r.x + 114.0, ry, st_r.w - 132.0, 24.0), col, v, false);
         }
 
@@ -2448,7 +2451,7 @@ impl UiState {
     fn draw_overlay(&mut self, cv: &mut Canvas, p: Paint, anchor: Rect, inp: InputState) {
         let menu_r = match self.overlay {
             Overlay::RuleSource=>Rect::new(305.,153.,404.,462.),
-            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 49.0, 366.0, 404.0),
+            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 49.0, 366.0, 463.0),
             Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
             Overlay::None => return,
         };
@@ -2659,6 +2662,7 @@ fn parse_hm(s: &str) -> (u8, u8) {
 
 /// Renders `HiDPI` (1.25×) offscreen visual-audit BMPs for all pages + all 4 Screen Studio tabs (`--audit`).
 pub fn render_audit_bmps() -> Result<(), String> {
+    crate::config::AUDIT.store(true,std::sync::atomic::Ordering::Relaxed);
     let mut cv = Canvas::new()?;
     let mut snap = AppSnapshot::default();
     snap.hr.live = true;
@@ -2709,6 +2713,7 @@ pub fn render_audit_bmps() -> Result<(), String> {
         (Page::Media, StudioTab::Bg, "media"),
         (Page::Contacts, StudioTab::Bg, "contacts"),
         (Page::Contacts, StudioTab::Bg, "touch-offline"),
+        (Page::Contacts, StudioTab::Bg, "touch-solid"),
         (Page::Rules, StudioTab::Bg, "rules"),
         (Page::Rules, StudioTab::Bg, "rules-empty"),
         (Page::Pulse, StudioTab::Bg, "appearance"),
@@ -2726,14 +2731,67 @@ pub fn render_audit_bmps() -> Result<(), String> {
                 mapping:Mapping::Source,threshold:100.,address:"/lights/pulse".into(),..Rule::example(1)});
         }
         if label=="touch-offline" {snap=AppSnapshot::default();st.settings.theme.index=1;}
+        if label=="touch-solid" {st.settings.theme.reduce_transparency=true;}
         if label=="appearance" {st.overlay=Overlay::ThemeMenu;st.settings.theme.hue_shift=102;}
         cv.begin(pw, ph, scale, st.settings.theme.palette()[0]);
         let _ = st.render_and_update(&mut cv, &snap, inp);
         cv.save_bmp(&out_dir.join(format!("still-{label}.bmp")))?;
+        if matches!(label,"contacts"|"touch-solid"){
+            let (black,white)=crate::app::audit_composites(&cv)?;
+            let name=if label=="contacts"{"backdrop"}else{"solid"};
+            if (black==white)!=(label=="touch-solid"){return Err("Unexpected desktop alpha".into());}
+            cv.save_composite(&out_dir.join(format!("still-{name}-black.bmp")),black)?;
+            cv.save_composite(&out_dir.join(format!("still-{name}-white.bmp")),white)?;
+        }
     }
     Ok(())
 }
 
+
+
+#[cfg(test)]
+mod optical_tests {
+    use super::*;
+    #[test]
+    fn background_opacity_is_separate_from_body_contrast() -> Result<(),String>{
+        let mut cv=Canvas::new()?;
+        let mut ui=UiState::new(Settings::parse("background_opacity=44\n"),false);
+        assert!(ui.settings.serialize().contains("background_opacity=44\n"));
+        assert_eq!(Settings::parse(&ui.settings.serialize()),ui.settings);
+        ui.page=Page::Contacts;
+        let snap=AppSnapshot::default();
+        let mut render=|u:&mut UiState| {
+            cv.begin(980,700,1.,u.settings.theme.palette()[0]);
+            let _=u.render_and_update(&mut cv,&snap,InputState{mx:-1.,my:-1.,down:false,pressed:false,clicked:false,wheel:0.,now:Instant::now()});
+            cv.pixels().to_vec()
+        };
+        let open=render(&mut ui);
+        assert_eq!(render(&mut ui),open); // static frame must be deterministic
+        assert!(open[34*980+486]>>24<160);
+        assert_eq!(open[460*980+571]>>24,255);
+        assert_eq!(open[350*980+481]>>24,255);
+        assert!(open[82*980+370]>>24>=220);
+        assert_ne!(open[57*980+215],open[57*980+703]);
+        ui.settings.theme.reduce_transparency=true;
+        let solid=render(&mut ui);
+        assert!(solid.iter().all(|px|px>>24==255));
+        assert_eq!(solid[460*980+571],open[460*980+571]);
+        Ok(())
+    }
+
+    #[test]
+    fn independently_broken_routes_can_be_disabled_one_at_a_time() {
+        let mut settings=Settings::default();
+        for i in 0..2 {
+            settings.rules.rows.push(crate::rules::Rule{enabled:true,source:crate::rules::Source::Zone(i),..crate::rules::Rule::example(i)});
+        }
+        let mut ui=UiState::new(settings,false);
+        let mut row=ui.settings.rules.rows[0].clone();
+        row.enabled=false;
+        assert!(matches!(ui.apply_rule(row),UiAction::Save));
+        assert!(!ui.settings.rules.rows[0].enabled);
+    }
+}
 
 #[cfg(test)]
 mod contrast_tests {
@@ -2815,6 +2873,7 @@ mod contact_entrypoint_tests {
             hr: Default::default(),
             watch: crate::watch::WatchSnapshot { link, account_linked: false, account_hint: String::new() },
             vrchat_running: false,
+            legacy_error:false,
             feedback:Default::default(),
             pkt_per_sec: 0.0,
             channels: Vec::new(),

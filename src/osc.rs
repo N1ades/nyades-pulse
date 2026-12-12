@@ -4,7 +4,7 @@
 use crate::config::{MetricSource, OscFlags, OscParamType, OscSettings, RouteMode};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{TcpStream, UdpSocket};
+use std::net::{TcpStream, UdpSocket,SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -215,6 +215,8 @@ fn legacy_specs(cfg:&OscSettings,t:Telemetry)->(Vec<LegacySpec>,i32) {
 
 pub struct OscEngine {
     sock: UdpSocket,
+    resolved:Option<(String,u16,Instant,Option<SocketAddr>)>,
+    pub output_error:bool,
     last_sent: HashMap<String, OscVal>,
     last_chat: Instant,
     sent_count: u32,
@@ -230,6 +232,8 @@ impl OscEngine {
         let _ = sock.set_nonblocking(true);
         Ok(Self {
             sock,
+            resolved:None,
+            output_error:false,
             last_sent: HashMap::new(),
             last_chat: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now),
             sent_count: 0,
@@ -240,12 +244,23 @@ impl OscEngine {
         })
     }
 
+    pub fn prepare(&mut self,cfg:&OscSettings){
+        if let Some((host,port,time,dest))=&self.resolved && *host==cfg.host && *port==cfg.port
+            && time.elapsed()<Duration::from_secs(if dest.is_some(){60}else{5}){return;}
+        let endpoint=(cfg.host.as_str(),cfg.port).to_socket_addrs().ok().and_then(|mut addrs|addrs.find(SocketAddr::is_ipv4));
+        if self.resolved.as_ref().and_then(|v|v.3)!=endpoint{self.reset_cache();}
+        self.resolved=Some((cfg.host.clone(),cfg.port,Instant::now(),endpoint));
+    }
+
     pub fn reset_cache(&mut self) {
         self.last_sent.clear();
     }
 
     pub fn tick(&mut self, cfg: &OscSettings, disc: &OscDiscovery, t: Telemetry) {
-        let dest = format!("{}:{}", cfg.host, cfg.port);
+        let dest=self.resolved.as_ref().filter(|(h,p,_,_)|*h==cfg.host && *p==cfg.port).and_then(|v|v.3)
+            .or_else(||cfg.host.parse::<std::net::Ipv4Addr>().ok().map(|ip|SocketAddr::from((ip,cfg.port))));
+        self.output_error=dest.is_none();
+        let Some(dest)=dest else {self.channels.clear();self.pkt_per_sec=0.;return;};
         let (specs, cal_i)=legacy_specs(cfg,t);
         let f=cfg.flags;
         let auto_filter = cfg.mode == RouteMode::Auto && !disc.avatar_params.is_empty();
@@ -258,7 +273,7 @@ impl OscEngine {
                 if self.sock.send_to(&pkt, &dest).is_ok() {
                     self.sent_count += 1;
                     self.last_sent.insert(addr.clone(), val);
-                }
+                } else{self.output_error=true;}
             }
             let _ = tag;
             self.channels.push(ChannelView { active });
@@ -279,7 +294,7 @@ impl OscEngine {
             self.last_chat = Instant::now();
             if self.sock.send_to(&encode_chatbox(&msg), &dest).is_ok() {
                 self.sent_count += 1;
-            }
+            } else{self.output_error=true;}
         }
 
         let el = self.rate_start.elapsed().as_secs_f32();

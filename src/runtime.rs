@@ -39,6 +39,7 @@ pub struct AppSnapshot {
     pub hr: HrSnapshot,
     pub watch: WatchSnapshot,
     pub vrchat_running: bool,
+    pub legacy_error: bool,
     pub feedback:Feedback,
     pub pkt_per_sec: f32,
     pub channels: Vec<ChannelView>,
@@ -436,6 +437,7 @@ impl Runtime {
             let planned=self.settings().osc;
             // HTTP can block. Never hold the settings lock across discovery.
             disc.poll(planned.port,planned.flags.has(OscFlags::OSCQUERY));
+            osc.prepare(&planned); // Any legacy hostname lookup stays outside the lock.
             let Ok(cfg)=self.settings.read() else {break};
             if self.stopping.load(Ordering::Acquire){break;}
             if cfg.osc!=planned {continue;}
@@ -493,6 +495,7 @@ impl Runtime {
                 hr: hr_snap,
                 watch: watch_snap,
                 vrchat_running: disc.vrchat_running,
+                legacy_error:osc.output_error,
                 feedback:Feedback::default(),
                 pkt_per_sec: osc.pkt_per_sec,
                 channels: osc.channels.clone(),

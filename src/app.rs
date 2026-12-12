@@ -1,5 +1,6 @@
-//! Single-process Windows tray + true borderless `HiDPI` `minifb` window thread (Stillmirror standard).
+//! Native Windows tray + HiDPI per-pixel-alpha surface.
 
+mod native;
 use crate::canvas::Canvas;
 use crate::config::{self, Settings};
 use crate::runtime::Runtime;
@@ -7,7 +8,6 @@ use crate::theme;
 use crate::ui::{InputState, Key, LOGICAL_H, LOGICAL_W, UiAction, UiState};
 use crate::watch::WatchCmd;
 use crate::win;
-use minifb::{CursorStyle, InputCallback, Key as MKey, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use std::cell::{Cell, RefCell};
 use std::mem::zeroed;
 use std::process::Command;
@@ -36,12 +36,6 @@ const IDM_OPEN: u32 = 1001;
 const IDM_STARTUP: u32 = 1002;
 const IDM_QUIT: u32 = 1003;
 
-const GWL_STYLE: i32 = -16;
-const WS_CAPTION: i32 = 0x00C0_0000;
-const WS_THICKFRAME: i32 = 0x0004_0000;
-const WS_MINIMIZEBOX: i32 = 0x0002_0000;
-const WS_MAXIMIZEBOX: i32 = 0x0001_0000;
-const WS_SYSMENU: i32 = 0x0008_0000;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const HTCAPTION: usize = 2;
 
@@ -186,6 +180,10 @@ unsafe extern "system" {
     fn DwmSetWindowAttribute(hwnd: H, attr: u32, val: *const std::ffi::c_void, sz: u32) -> i32;
 }
 
+pub fn audit_composites(cv:&Canvas)->Result<(Vec<u32>,Vec<u32>),String>{
+    native::prove(cv)
+}
+
 pub fn log_error(msg: &str) {
     if let Ok(dir) = config::data_dir() {
         let _ = std::fs::create_dir_all(&dir);
@@ -251,15 +249,6 @@ fn refresh_tray_icon(hwnd: H, icon: H, recreate: bool, tip: &str) -> bool {
         }
     }
     registered
-}
-
-fn make_true_borderless(hwnd: H) {
-    unsafe {
-        let st = GetWindowLongW(hwnd, GWL_STYLE);
-        let stripped = st & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
-        let _ = SetWindowLongW(hwnd, GWL_STYLE, stripped);
-        let _ = SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0027);
-    }
 }
 
 fn style_frameless_dwm(hwnd: H, th: theme::Theme) {
@@ -413,15 +402,6 @@ fn open_or_focus_window(rt: &Arc<Runtime>) {
     }
 }
 
-struct CharSink(Rc<RefCell<Vec<char>>>);
-impl InputCallback for CharSink {
-    fn add_char(&mut self, ch: u32) {
-        if let Some(c) = char::from_u32(ch) {
-            self.0.borrow_mut().push(c);
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Default)]
 struct WorkArea { left:i32, top:i32, right:i32, bottom:i32 }
@@ -455,18 +435,9 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
     let init_w = (LOGICAL_W * init_scale).round() as usize;
     let init_h = (LOGICAL_H * init_scale).round() as usize;
 
-    let mut win = Window::new(
-        "Nyades Pulse",
-        init_w,
-        init_h,
-        WindowOptions { borderless: true, title: false, resize: false, ..WindowOptions::default() },
-    )
-    .map_err(|e| format!("Window create: {e}"))?;
-    win.set_target_fps(60);
-
-    let hwnd = win.get_window_handle() as H;
-    WIN_HWND.store(hwnd, Ordering::Relaxed);
-    make_true_borderless(hwnd);
+    let mut surface=native::Surface::new(init_w,init_h,&area,false)?;
+    let hwnd=surface.hwnd;
+    WIN_HWND.store(hwnd,Ordering::Relaxed);
     let mut last_theme = ui.settings.theme;
     style_frameless_dwm(hwnd, last_theme);
 
@@ -479,61 +450,21 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         if sm_ico != 0 { let _ = SendMessageW(hwnd, 0x0080, 0, sm_ico); }
     }
 
-    let chars = Rc::new(RefCell::new(Vec::new()));
-    win.set_input_callback(Box::new(CharSink(chars.clone())));
-    let mut prev_down = false;
-
-    while win.is_open() {
-        let snap = rt.snapshot();
+    loop {
+        let start=Instant::now();
+        let before=ui.settings.clone();
+        let (pw,ph)=surface.size();
+        let scale=(pw as f32/LOGICAL_W).min(ph as f32/LOGICAL_H).max(0.5);
+        let Some((inp,key_act))=surface.poll(&mut ui,scale) else {break};
+        if surface.minimized(){thread::sleep(Duration::from_millis(60));continue;}
+        if surface.size()!=(pw,ph){ui.window_blur();continue;}
+        let snap=rt.snapshot();
         ui.sync(&snap);
-
-        let (pw, ph) = win.get_size();
-        let scale = (pw as f32 / LOGICAL_W).min(ph as f32 / LOGICAL_H).max(0.5);
-
-        let (mx, my) = win.get_mouse_pos(MouseMode::Discard).map_or((-1.0, -1.0), |(x, y)| (x / scale, y / scale));
-        // Snapshot before chars and shortcuts, not after Enter: keyboard commits
-        // must reach the same live settings path as pointer commits.
-        let before = ui.settings.clone();
-        let focused=win.is_active();
-        if !focused {ui.window_blur();}
-        let down = focused && win.get_mouse_down(MouseButton::Left);
-        let pressed = down && !prev_down;
-        let clicked = focused && !down && prev_down;
-        prev_down = down;
-        let wheel = win.get_scroll_wheel().map_or(0.0, |(_, wy)| wy);
-        let ctrl = win.is_key_down(MKey::LeftCtrl) || win.is_key_down(MKey::RightCtrl);
-        let shift = win.is_key_down(MKey::LeftShift) || win.is_key_down(MKey::RightShift);
-        for ch in chars.borrow_mut().drain(..) {
-            if focused && !ctrl { ui.on_char(ch); }
-        }
-        let mut key_act = UiAction::None;
-        if focused && ctrl && win.is_key_pressed(MKey::V, KeyRepeat::No) {
-            let clip = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok());
-            key_act = ui.on_key(Key::Paste, clip.as_deref());
-        } else if focused && ctrl && win.is_key_pressed(MKey::A,KeyRepeat::No) {
-            key_act=ui.on_key(Key::SelectAll,None);
-        } else if focused {
-            let tab=match (ctrl,shift) {
-                (true,true)=>Key::PreviousPage,(true,false)=>Key::NextPage,
-                (false,true)=>Key::BackTab,(false,false)=>Key::Tab,
-            };
-            for (mk, k) in [(MKey::Backspace, Key::Backspace), (MKey::Enter, Key::Enter),
-                (MKey::Escape, Key::Escape), (MKey::Tab,tab), (MKey::Space,Key::Space),
-                (MKey::Left,Key::Left),(MKey::Right,Key::Right),
-                (MKey::Key1, Key::AudioSpeaker), (MKey::Key2, Key::AudioMic), (MKey::R, Key::AudioRefresh)] {
-                if win.is_key_pressed(mk, if matches!(mk,MKey::Backspace|MKey::Left|MKey::Right) { KeyRepeat::Yes } else { KeyRepeat::No }) {
-                    key_act = ui.on_key(k, None);
-                    break;
-                }
-            }
-        }
-
-        cv.begin(pw as u32, ph as u32, scale, ui.settings.theme.palette()[0]);
-        let inp = InputState { mx, my, down, pressed, clicked, wheel, now: Instant::now() };
+        cv.begin(pw as u32,ph as u32,scale,ui.settings.theme.palette()[0]);
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
         let act = if matches!(ui_act, UiAction::None) { key_act } else { ui_act };
 
-        win.set_cursor_style(if ui.hover_input { CursorStyle::Ibeam } else if ui.hover_button {CursorStyle::OpenHand} else { CursorStyle::Arrow });
+        if inp.mx>=0.&&inp.my>=0.&&inp.mx<LOGICAL_W&&inp.my<LOGICAL_H {surface.cursor(ui.hover_input,ui.hover_button);}
 
         if ui.settings != before {
             rt.update_settings(ui.settings.clone());
@@ -547,9 +478,10 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
             return Ok(());
         }
 
-        let (bw, bh) = cv.size();
-        win.update_with_buffer(cv.pixels(), bw, bh).map_err(|e| format!("Present: {e}"))?;
-        thread::sleep(Duration::from_millis(8));
+        let was_layered=surface.layered;
+        surface.present(&cv)?;
+        if was_layered&&!surface.layered{ui.set_info("Windows transparency unavailable. Using an opaque window.");}
+        thread::sleep(Duration::from_millis(16).saturating_sub(start.elapsed()));
     }
     if let Err(e)=ui.settings.save(){log_error(&format!("Settings not saved on close: {e}"));}
     Ok(())

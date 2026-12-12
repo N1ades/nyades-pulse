@@ -174,14 +174,18 @@ impl Rule {
             OscParamType::Bool => "Bool",
         }
     }
-    pub fn literal_error(&self,literal:&str)->Option<&'static str>{
-        let mut row=self.clone();
+    pub fn literal_error(&self, literal: &str) -> Option<&'static str> {
+        let mut row = self.clone();
         literal.clone_into(&mut row.literal);
-        if row.fixed().is_some(){None}else{Some(match self.kind {
-            OscParamType::Bool=>"Use true or false (1 or 0).",
-            OscParamType::Int=>"Use a signed 32-bit integer.",
-            OscParamType::Float=>"Enter a finite number, e.g. 0.75.",
-        })}
+        if row.fixed().is_some() {
+            None
+        } else {
+            Some(match self.kind {
+                OscParamType::Bool => "Use true or false (1 or 0).",
+                OscParamType::Int => "Use a signed 32-bit integer.",
+                OscParamType::Float => "Enter a finite number, e.g. 0.75.",
+            })
+        }
     }
     fn fixed(&self) -> Option<OscVal> {
         match self.kind {
@@ -221,7 +225,9 @@ impl Rule {
         if !(50..=60_000).contains(&self.cooldown_ms) {
             return Err("Use a cooldown of 50 to 60000 ms.");
         }
-        if let Some(reason)=self.literal_error(&self.literal){return Err(reason);}
+        if let Some(reason) = self.literal_error(&self.literal) {
+            return Err(reason);
+        }
         if !exact_address(&self.address) {
             return Err("Use an exact OSC path, e.g. /bridge/touch. No commands or wildcards.");
         }
@@ -484,20 +490,22 @@ pub struct Program {
     sender: Option<UdpSocket>,
     port: u16,
     recent: VecDeque<Instant>,
-    next_row:usize,
-    pub echo_mask:u8,
+    next_row: usize,
+    pub echo_mask: u8,
 }
 impl Program {
     #[cfg(test)]
-    pub fn configure(&mut self,cfg:&Settings)->bool {
-        self.configure_ingress(cfg,false)
+    pub fn configure(&mut self, cfg: &Settings) -> bool {
+        self.configure_ingress(cfg, false)
     }
 
     pub fn drained(&mut self) {
-        for (_,state) in &mut self.rows {state.warming=false;}
+        for (_, state) in &mut self.rows {
+            state.warming = false;
+        }
     }
 
-    pub fn configure_ingress(&mut self, cfg: &Settings, backlog:bool) -> bool {
+    pub fn configure_ingress(&mut self, cfg: &Settings, backlog: bool) -> bool {
         if self.seen.as_ref().is_some_and(|s| {
             s.rules == cfg.rules
                 && s.contact.zones == cfg.contact.zones
@@ -509,9 +517,11 @@ impl Program {
             return false;
         }
         let prev = self.seen.replace(cfg.clone());
-        self.echo_mask=0;
-        for (i,z) in cfg.contact.zones.iter().enumerate() {
-            if z.enabled && osc::legacy_writes(&cfg.osc,&z.address) { self.echo_mask|=1<<i; }
+        self.echo_mask = 0;
+        for (i, z) in cfg.contact.zones.iter().enumerate() {
+            if z.enabled && osc::legacy_writes(&cfg.osc, &z.address) {
+                self.echo_mask |= 1 << i;
+            }
         }
         self.port = cfg.rules.port;
         let mut old = std::mem::take(&mut self.rows);
@@ -547,9 +557,12 @@ impl Program {
                         {
                             old.swap_remove(n).1
                         } else {
-                            let zone=matches!(row.source,Source::Zone(_));
+                            let zone = matches!(row.source, Source::Zone(_));
                             new_zone |= zone;
-                            Memory {warming:backlog && zone,..Default::default()}
+                            Memory {
+                                warming: backlog && zone,
+                                ..Default::default()
+                            }
                         };
                         self.rows.push((row.clone(), memory));
                     }
@@ -576,7 +589,7 @@ impl Program {
                 // Invalidate queued values and edge history while retaining rate limits.
                 *m = Memory {
                     last: m.last,
-                    warming:m.warming,
+                    warming: m.warming,
                     ..Default::default()
                 };
             }
@@ -585,7 +598,8 @@ impl Program {
 
     pub fn sample(&mut self, src: Source, raw: f32, now: Instant) {
         for (r, m) in &mut self.rows {
-            if r.source == src && !m.warming
+            if r.source == src
+                && !m.warming
                 && let Some(value) = m.observe(r, raw)
             {
                 m.schedule(r, value, now);
@@ -594,12 +608,16 @@ impl Program {
         // Normally flush this source immediately. At saturation, wait for the
         // end-of-tick round-robin *after* all sensors have had their updates.
         // Otherwise the first busy source steals each freed slot indefinitely.
-        if self.recent.len()<MAX_PER_SECOND {self.flush_scope(now,Some(src));}
+        if self.recent.len() < MAX_PER_SECOND {
+            self.flush_scope(now, Some(src));
+        }
     }
 
-    pub fn flush(&mut self, now:Instant) {self.flush_scope(now,None);}
+    pub fn flush(&mut self, now: Instant) {
+        self.flush_scope(now, None);
+    }
 
-    fn flush_scope(&mut self, now: Instant, scope:Option<Source>) {
+    fn flush_scope(&mut self, now: Instant, scope: Option<Source>) {
         while self
             .recent
             .front()
@@ -607,12 +625,12 @@ impl Program {
         {
             self.recent.pop_front();
         }
-        let len=self.rows.len();
-        let start=self.next_row;
+        let len = self.rows.len();
+        let start = self.next_row;
         for step in 0..len {
-            let index=(start+step)%len;
-            let (r,m)=&mut self.rows[index];
-            if scope.is_some_and(|s|s!=r.source) || !m.due(r, now) {
+            let index = (start + step) % len;
+            let (r, m) = &mut self.rows[index];
+            if scope.is_some_and(|s| s != r.source) || !m.due(r, now) {
                 continue;
             }
             let Some(v) = m.pending else { continue };
@@ -628,7 +646,7 @@ impl Program {
                 }
                 continue;
             }
-            self.next_row=(index+1)%len;
+            self.next_row = (index + 1) % len;
             self.recent.push_back(now);
             m.last = Some(now);
             m.rate_limited = false;
@@ -696,33 +714,52 @@ mod tests {
 
     #[test]
     fn noisy_sources_do_not_starve_a_quiet_release() -> std::io::Result<()> {
-        for noisy in [2,3,7] {
-            let rx=UdpSocket::bind("127.0.0.1:0")?;
+        for noisy in [2, 3, 7] {
+            let rx = UdpSocket::bind("127.0.0.1:0")?;
             rx.set_nonblocking(true)?;
-            let mut cfg=config();
-            cfg.rules.port=rx.local_addr()?.port();
-            cfg.rules.rows=(0..=noisy).map(|i|{
-                cfg.contact.zones[i].enabled=true;
-                let mut row=Rule{source:Source::Zone(i),enabled:true,cooldown_ms:50,..Rule::example(i)};
-                if i<noisy {row.kind=OscParamType::Float;row.when=Condition::Change;row.mapping=Mapping::Source;}
-                row
-            }).collect();
-            let mut p=Program::default();
+            let mut cfg = config();
+            cfg.rules.port = rx.local_addr()?.port();
+            cfg.rules.rows = (0..=noisy)
+                .map(|i| {
+                    cfg.contact.zones[i].enabled = true;
+                    let mut row = Rule {
+                        source: Source::Zone(i),
+                        enabled: true,
+                        cooldown_ms: 50,
+                        ..Rule::example(i)
+                    };
+                    if i < noisy {
+                        row.kind = OscParamType::Float;
+                        row.when = Condition::Change;
+                        row.mapping = Mapping::Source;
+                    }
+                    row
+                })
+                .collect();
+            let mut p = Program::default();
             p.configure(&cfg);
-            let start=Instant::now();
-            let quiet=Source::Zone(noisy);
-            for i in 0..=noisy {p.sample(Source::Zone(i),0.,start);}
-            p.sample(quiet,1.,start);
+            let start = Instant::now();
+            let quiet = Source::Zone(noisy);
+            for i in 0..=noisy {
+                p.sample(Source::Zone(i), 0., start);
+            }
+            p.sample(quiet, 1., start);
             for tick in 3..500 {
-                let t=start+Duration::from_millis(tick*20);
+                let t = start + Duration::from_millis(tick * 20);
                 for i in 0..noisy {
-                    p.sample(Source::Zone(i),((tick+1)%100)as f32/100.,t);
+                    p.sample(Source::Zone(i), ((tick + 1) % 100) as f32 / 100., t);
                 }
-                if tick==49 {p.sample(quiet,0.,t);}
+                if tick == 49 {
+                    p.sample(quiet, 0., t);
+                }
                 p.flush(t);
-                assert!(p.recent.len()<=MAX_PER_SECOND);
-                if tick>=100 {
-                    assert_eq!(p.rows[noisy].1.sent,Some(OscVal::Bool(false)),"{noisy} noisy inputs");
+                assert!(p.recent.len() <= MAX_PER_SECOND);
+                if tick >= 100 {
+                    assert_eq!(
+                        p.rows[noisy].1.sent,
+                        Some(OscVal::Bool(false)),
+                        "{noisy} noisy inputs"
+                    );
                 }
             }
         }
@@ -774,21 +811,28 @@ mod tests {
     }
 
     #[test]
-    fn a_different_input_cannot_flush_stale_bpm() ->std::io::Result<()> {
-        let rx=UdpSocket::bind("127.0.0.1:0")?;
-        let mut cfg=config();
-        cfg.rules.port=rx.local_addr()?.port();
-        cfg.rules.rows[0]=Rule{enabled:true,source:Source::Bpm,when:Condition::Change,kind:OscParamType::Int,
-            mapping:Mapping::Source,threshold:100.,..Rule::example(0)};
-        let mut p=Program::default();
+    fn a_different_input_cannot_flush_stale_bpm() -> std::io::Result<()> {
+        let rx = UdpSocket::bind("127.0.0.1:0")?;
+        let mut cfg = config();
+        cfg.rules.port = rx.local_addr()?.port();
+        cfg.rules.rows[0] = Rule {
+            enabled: true,
+            source: Source::Bpm,
+            when: Condition::Change,
+            kind: OscParamType::Int,
+            mapping: Mapping::Source,
+            threshold: 100.,
+            ..Rule::example(0)
+        };
+        let mut p = Program::default();
         p.configure(&cfg);
-        let t=Instant::now();
-        p.sample(Source::Bpm,80.,t);
-        p.sample(Source::Bpm,90.,t+Duration::from_millis(1));
-        p.sample(Source::Bpm,100.,t+Duration::from_millis(5));
-        p.sample(Source::Link,1.,t+Duration::from_millis(251));
-        p.sample(Source::Bpm,110.,t+Duration::from_millis(251));
-        assert!(p.stats.last.ends_with("Int 110"),"{}",p.stats.last);
+        let t = Instant::now();
+        p.sample(Source::Bpm, 80., t);
+        p.sample(Source::Bpm, 90., t + Duration::from_millis(1));
+        p.sample(Source::Bpm, 100., t + Duration::from_millis(5));
+        p.sample(Source::Link, 1., t + Duration::from_millis(251));
+        p.sample(Source::Bpm, 110., t + Duration::from_millis(251));
+        assert!(p.stats.last.ends_with("Int 110"), "{}", p.stats.last);
         Ok(())
     }
 

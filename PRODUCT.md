@@ -4,7 +4,7 @@
 
 ## Platform
 
-Windows desktop, native Rust, minifb and tiny-skia. This is not an Apple app.
+Windows desktop, native Rust, Win32 layered surface and tiny-skia. This is not an Apple app.
 
 ## Users and purpose
 

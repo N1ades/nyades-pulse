@@ -1,0 +1,629 @@
+//! Native per-pixel compositing for Windows. No CS_OWNDC, desktop capture,
+//! global alpha, click-through window or external renderer. The same DIB is
+//! used by the production layered window and the GDI composition audit.
+use super::*;
+use std::collections::VecDeque;
+
+const LAYERED: u32 = 0x80000;
+const POPUP: u32 = 0x80000000;
+const CLASS_NAME: &str = "NyadesPulse.LiquidSurface";
+const OVER: u32 = 0x01ff0000; // AC_SRC_OVER | flags=0 | ConstantAlpha=255 | AC_SRC_ALPHA
+const ULW_ALPHA: u32 = 2;
+#[repr(C)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+#[repr(C)]
+struct Info {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bpp: u16,
+    compression: u32,
+    image_size: u32,
+    hres: i32,
+    vres: i32,
+    used: u32,
+    important: u32,
+    color: u32,
+}
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateCompatibleDC(src: H) -> H;
+    fn DeleteDC(dc: H) -> i32;
+    fn CreateDIBSection(
+        dc: H,
+        info: *const Info,
+        usage: u32,
+        bits: *mut *mut u32,
+        section: H,
+        offset: u32,
+    ) -> H;
+    fn SelectObject(dc: H, obj: H) -> H;
+    fn DeleteObject(obj: H) -> i32;
+    fn BitBlt(dest: H, x: i32, y: i32, w: i32, h: i32, src: H, sx: i32, sy: i32, op: u32) -> i32;
+    fn GdiFlush() -> i32;
+}
+#[link(name = "msimg32")]
+unsafe extern "system" {
+    fn AlphaBlend(
+        dest: H,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src: H,
+        sx: i32,
+        sy: i32,
+        sw: i32,
+        sh: i32,
+        blend: u32,
+    ) -> i32;
+}
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn UpdateLayeredWindow(
+        hwnd: H,
+        dst: H,
+        pos: *const Point,
+        size: *const Size,
+        dc: H,
+        src: *const Point,
+        color: u32,
+        blend: *const u32,
+        flags: u32,
+    ) -> i32;
+    fn GetDC(hwnd: H) -> H;
+    fn ReleaseDC(hwnd: H, dc: H) -> i32;
+    fn GetForegroundWindow() -> H;
+    fn GetKeyState(key: i32) -> i16;
+    fn PeekMessageW(msg: *mut Msg, hwnd: H, low: u32, high: u32, how: u32) -> i32;
+    fn SetCapture(hwnd: H) -> H;
+    fn GetCapture() -> H;
+    fn ScreenToClient(hwnd: H, p: *mut Point) -> i32;
+    fn WindowFromPoint(pt: Point) -> H;
+    fn IsWindowVisible(hwnd: H) -> i32;
+    fn SetCursor(cur: H) -> H;
+    fn LoadCursorW(inst: H, name: *const u16) -> H;
+    fn IsIconic(hwnd: H) -> i32;
+    fn GetClientRect(hwnd: H, r: *mut WorkArea) -> i32;
+}
+
+struct Dib {
+    dc: H,
+    bmp: H,
+    old: H,
+    bits: *mut u32,
+    w: usize,
+    h: usize,
+}
+impl Dib {
+    fn new(w: usize, h: usize) -> Result<Self, String> {
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            return Err("Invalid surface size".into());
+        }
+        let info = Info {
+            size: 40,
+            width: w as i32,
+            height: -(h as i32),
+            planes: 1,
+            bpp: 32,
+            compression: 0,
+            image_size: 0,
+            hres: 0,
+            vres: 0,
+            used: 0,
+            important: 0,
+            color: 0,
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            if dc == 0 {
+                return Err("CreateCompatibleDC failed".into());
+            }
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &raw const info, 0, &raw mut bits, 0, 0);
+            if bmp == 0 || bits.is_null() {
+                if bmp != 0 {
+                    let _ = DeleteObject(bmp);
+                }
+                let _ = DeleteDC(dc);
+                return Err("CreateDIBSection failed".into());
+            }
+            let old = SelectObject(dc, bmp);
+            if old == 0 || old == -1 {
+                let _ = DeleteObject(bmp);
+                let _ = DeleteDC(dc);
+                return Err("SelectObject failed".into());
+            }
+            Ok(Self {
+                dc,
+                bmp,
+                old,
+                bits,
+                w,
+                h,
+            })
+        }
+    }
+    fn pixels(&mut self) -> &mut [u32] {
+        // Top-down 32bpp BI_RGB has exactly width*4 bytes per row.
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.w * self.h) }
+    }
+    fn write(&mut self, pixels: &[u32], layered: bool) -> Result<(), String> {
+        if pixels.len() != self.w * self.h {
+            return Err("Incorrect frame size".into());
+        }
+        for (src, dst) in pixels.iter().copied().zip(self.pixels()) {
+            *dst = if layered {
+                premultiply(src)
+            } else {
+                src | 0xff00_0000
+            };
+        }
+        Ok(())
+    }
+    fn composite(&self, bg: u32) -> Result<Vec<u32>, String> {
+        let mut dst = Self::new(self.w, self.h)?;
+        dst.pixels().fill(bg | 0xff000000);
+        let (w, h) = (self.w as i32, self.h as i32);
+        unsafe {
+            if AlphaBlend(dst.dc, 0, 0, w, h, self.dc, 0, 0, w, h, OVER) == 0 || GdiFlush() == 0 {
+                return Err("GDI AlphaBlend failed".into());
+            }
+        }
+        Ok(dst.pixels().to_vec())
+    }
+    fn put(&self, hwnd: H) -> bool {
+        let size = Size {
+            cx: self.w as i32,
+            cy: self.h as i32,
+        };
+        let origin = Point::default();
+        let blend = OVER;
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                0,
+                std::ptr::null(),
+                &raw const size,
+                self.dc,
+                &raw const origin,
+                0,
+                &raw const blend,
+                ULW_ALPHA,
+            ) != 0
+        }
+    }
+}
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+#[inline]
+fn premultiply(px: u32) -> u32 {
+    let a = px >> 24;
+    if a == 255 {
+        return px;
+    }
+    let c = |s: u32| ((((px >> s) & 255) * a + 127) / 255) << s;
+    (a << 24) | c(16) | c(8) | c(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Event {
+    Down(i32, i32),
+    Up(i32, i32),
+    Wheel(i16),
+    Char(u16),
+    Press(Key),
+    Blur,
+    LostCapture,
+    Close,
+}
+thread_local! {
+    static EVENTS: RefCell<VecDeque<Event>> = const {RefCell::new(VecDeque::new())};
+}
+fn post(e: Event) {
+    EVENTS.with(|q| q.borrow_mut().push_back(e));
+}
+fn key(v: usize, ctrl: bool, shift: bool, repeat: bool) -> Option<Key> {
+    if repeat && !matches!(v, 8 | 37 | 39) {
+        return None;
+    }
+    Some(match v {
+        8 => Key::Backspace,
+        13 => Key::Enter,
+        27 => Key::Escape,
+        32 => Key::Space,
+        37 => Key::Left,
+        39 => Key::Right,
+        49 => Key::AudioSpeaker,
+        50 => Key::AudioMic,
+        82 => Key::AudioRefresh,
+        9 => match (ctrl, shift) {
+            (true, true) => Key::PreviousPage,
+            (true, false) => Key::NextPage,
+            (false, true) => Key::BackTab,
+            (false, false) => Key::Tab,
+        },
+        65 if ctrl => Key::SelectAll,
+        86 if ctrl => Key::Paste,
+        _ => return None,
+    })
+}
+
+unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isize {
+    let x = i32::from(l as i16);
+    let y = i32::from((l >> 16) as i16);
+    match msg {
+        0x0010 => post(Event::Close),
+        0x0201 => {
+            unsafe {
+                let _ = SetCapture(h);
+            }
+            post(Event::Down(x, y));
+        }
+        0x0202 => {
+            post(Event::Up(x, y));
+            unsafe {
+                if GetCapture() == h {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+        0x020a => post(Event::Wheel((w >> 16) as i16)),
+        0x0008 | 0x001f => {
+            post(Event::Blur);
+            unsafe {
+                if GetCapture() == h {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+        0x0215 => post(Event::LostCapture),
+        0x0102 => {
+            if w >= 32 && unsafe { GetKeyState(17) >= 0 } {
+                post(Event::Char(w as u16));
+            }
+        }
+        0x0100 => {
+            if let Some(k) = key(
+                w,
+                unsafe { GetKeyState(17) < 0 },
+                unsafe { GetKeyState(16) < 0 },
+                l & (1 << 30) != 0,
+            ) {
+                post(Event::Press(k));
+            }
+        }
+        0x02e0 if l != 0 => {
+            // Accept the suggested physical rectangle without stealing focus.
+            let r = unsafe { &*(l as *const WorkArea) };
+            unsafe {
+                let _ = SetWindowPos(
+                    h,
+                    0,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    0x14,
+                );
+            }
+            post(Event::Blur);
+        }
+        0x0014 => return 1,
+        _ => return unsafe { DefWindowProcW(h, msg, w, l) },
+    }
+    0
+}
+
+pub(super) struct Surface {
+    pub(super) hwnd: H,
+    dib: Dib,
+    pub(super) layered: bool,
+    down: bool,
+    high: Option<u16>,
+    visible: bool,
+}
+impl Surface {
+    pub(super) fn new(w: usize, h: usize, area: &WorkArea, preview: bool) -> Result<Self, String> {
+        let dib = Dib::new(w, h)?;
+        let cls = wide(CLASS_NAME);
+        let inst = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let wc = WndClassW {
+            style: 0,
+            proc: window_proc,
+            cls_extra: 0,
+            wnd_extra: 0,
+            inst,
+            icon: 0,
+            cursor: 0,
+            bg: 0,
+            menu: std::ptr::null(),
+            name: cls.as_ptr(),
+        };
+        let title = wide(if preview {
+            "Nyades Pulse · Preview"
+        } else {
+            "Nyades Pulse"
+        });
+        let x = area.left + (area.right - area.left - w as i32).max(0) / 2;
+        let y = area.top + (area.bottom - area.top - h as i32).max(0) / 2;
+        let hwnd = unsafe {
+            let _ = RegisterClassW(&raw const wc);
+            CreateWindowExW(
+                LAYERED | 0x40000,
+                cls.as_ptr(),
+                title.as_ptr(),
+                POPUP,
+                x,
+                y,
+                w as i32,
+                h as i32,
+                0,
+                0,
+                inst,
+                0,
+            )
+        };
+        if hwnd == 0 {
+            return Err(format!("Window create: {}", unsafe { GetLastError() }));
+        }
+        EVENTS.with(|q| q.borrow_mut().clear());
+        Ok(Self {
+            hwnd,
+            dib,
+            layered: true,
+            down: false,
+            high: None,
+            visible: false,
+        })
+    }
+
+    pub(super) fn size(&self) -> (usize, usize) {
+        let mut r = WorkArea::default();
+        if unsafe { GetClientRect(self.hwnd, &raw mut r) } != 0 && r.right > 0 && r.bottom > 0 {
+            (r.right as usize, r.bottom as usize)
+        } else {
+            (self.dib.w, self.dib.h)
+        }
+    }
+    pub(super) fn cursor(&self, edit: bool, button: bool) {
+        let mut pt = Point::default();
+        if unsafe { GetCursorPos(&raw mut pt) == 0 || WindowFromPoint(pt) != self.hwnd } {
+            return;
+        }
+        let resource = if edit {
+            32513
+        } else if button {
+            32649
+        } else {
+            32512
+        };
+        unsafe {
+            let _ = SetCursor(LoadCursorW(
+                0,
+                std::ptr::dangling::<u16>().with_addr(resource),
+            ));
+        }
+    }
+    pub(super) fn present(&mut self, cv: &Canvas) -> Result<(), String> {
+        let (w, h) = cv.size();
+        if w != self.dib.w || h != self.dib.h {
+            self.dib = Dib::new(w, h)?;
+        }
+        self.dib.write(cv.pixels(), self.layered)?;
+        if self.layered && !self.dib.put(self.hwnd) {
+            // Unsupported composition: drop the style, then present fully opaque.
+            self.layered = false;
+            unsafe {
+                let flags = GetWindowLongW(self.hwnd, -20);
+                let _ = SetWindowLongW(self.hwnd, -20, flags & !(LAYERED as i32));
+            }
+            self.dib.write(cv.pixels(), false)?;
+        }
+        if !self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, 5);
+            }
+            self.visible = true;
+        }
+        if !self.layered {
+            unsafe {
+                let dc = GetDC(self.hwnd);
+                if dc == 0 {
+                    return Err("GetDC failed".into());
+                }
+                let ok = BitBlt(dc, 0, 0, w as i32, h as i32, self.dib.dc, 0, 0, 0x00cc0020);
+                let _ = ReleaseDC(self.hwnd, dc);
+                let _ = GdiFlush();
+                if ok == 0 {
+                    return Err("Window presentation failed".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn poll(&mut self, ui: &mut UiState, scale: f32) -> Option<(InputState, UiAction)> {
+        let mut msg: Msg = unsafe { zeroed() };
+        unsafe {
+            while PeekMessageW(&raw mut msg, 0, 0, 0, 1) != 0 {
+                if msg.code == 0x0012 {
+                    return None;
+                }
+                // Space activates the focussed control. Translating that same
+                // key into WM_CHAR would overwrite a newly selected field.
+                if msg.code != 0x0100 || msg.w != 32 || ui.active_edit.is_some() {
+                    let _ = TranslateMessage(&raw const msg);
+                }
+                let _ = DispatchMessageW(&raw const msg);
+            }
+        }
+        let focus = unsafe { GetForegroundWindow() == self.hwnd && IsIconic(self.hwnd) == 0 };
+        let mut pt = Point::default();
+        unsafe {
+            let _ = GetCursorPos(&raw mut pt);
+            let _ = ScreenToClient(self.hwnd, &raw mut pt);
+        }
+        let mut input = InputState {
+            mx: pt.x as f32 / scale,
+            my: pt.y as f32 / scale,
+            pressed: false,
+            down: self.down,
+            clicked: false,
+            wheel: 0.,
+            now: Instant::now(),
+        };
+        let mut action = UiAction::None;
+        if !focus {
+            self.down = false;
+            input.down = false;
+            self.high = None;
+            ui.window_blur();
+        }
+        // Process a quick tap as two distinct frames, with actual event positions.
+        // Lost focus takes precedence even if focus returned before the next frame.
+        let cancelled = EVENTS.with(|q| q.borrow().contains(&Event::Blur));
+        if cancelled {
+            self.down = false;
+            input.down = false;
+            ui.window_blur();
+        }
+        while let Some(event) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
+            match event {
+                Event::Close => return None,
+                Event::Blur => {
+                    self.down = false;
+                    input.down = false;
+                    self.high = None;
+                    ui.window_blur();
+                }
+                Event::LostCapture => {
+                    if self.down {
+                        self.down = false;
+                        input.down = false;
+                        ui.window_blur();
+                    }
+                }
+                _ if !focus || cancelled => (),
+                Event::Down(x, y) | Event::Up(x, y) => {
+                    input.mx = x as f32 / scale;
+                    input.my = y as f32 / scale;
+                    let down = matches!(event, Event::Down(..));
+                    input.pressed = down && !self.down;
+                    input.clicked = !down && self.down;
+                    self.down = down;
+                    input.down = down;
+                    break;
+                }
+                Event::Wheel(ticks) => input.wheel += f32::from(ticks) / 120.,
+                Event::Char(unit) => {
+                    if (0xd800..=0xdbff).contains(&unit) {
+                        self.high = Some(unit);
+                        continue;
+                    }
+                    for ch in
+                        char::decode_utf16(self.high.take().into_iter().chain(Some(unit))).flatten()
+                    {
+                        ui.on_char(ch);
+                    }
+                }
+                Event::Press(k) => {
+                    let clip = if k == Key::Paste && ui.active_edit.is_some() {
+                        arboard::Clipboard::new()
+                            .ok()
+                            .and_then(|mut c| c.get_text().ok())
+                    } else {
+                        None
+                    };
+                    action = ui.on_key(k, clip.as_deref());
+                    break;
+                }
+            }
+        }
+        Some((input, action))
+    }
+
+    pub(super) fn minimized(&self) -> bool {
+        unsafe { IsIconic(self.hwnd) != 0 }
+    }
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// Exercise precisely the same window and GDI source as the normal entry
+/// point. It is never shown. The destination DIBs contain only fixture pixels.
+pub(super) fn prove(cv: &Canvas) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let (w, h) = cv.size();
+    let before = unsafe { GetForegroundWindow() };
+    let mut surface = Surface::new(w, h, &WorkArea::default(), true)?;
+    surface.dib.write(cv.pixels(), true)?;
+    if !surface.dib.put(surface.hwnd) {
+        return Err(format!("UpdateLayeredWindow: {}", unsafe {
+            GetLastError()
+        }));
+    }
+    if unsafe { IsWindowVisible(surface.hwnd) != 0 || GetForegroundWindow() == surface.hwnd }
+        || surface.size() != (w, h)
+    {
+        return Err("The audit window must be hidden and correctly sized.".into());
+    }
+    let a = surface.dib.composite(0)?;
+    let b = surface.dib.composite(0xffffff)?;
+    if before == surface.hwnd {
+        return Err("Unexpected test activation".into());
+    }
+    for ((src, black), white) in cv.pixels().iter().zip(&a).zip(&b) {
+        let diff = (255 - (src >> 24)) as i32;
+        for shift in [0, 8, 16] {
+            let channel = |p: u32| ((p >> shift) & 255u32) as i32;
+            if (channel(*white) - channel(*black) - diff).abs() > 1
+                || (channel(*black) - channel(premultiply(*src))).abs() > 1
+            {
+                return Err("DIB alpha or color order did not round-trip.".into());
+            }
+        }
+    }
+    Ok((a, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hidden_windows_layered_surface_and_two_real_gdi_backgrounds() -> Result<(), String> {
+        let mut cv = Canvas::new()?;
+        cv.begin(360, 200, 1., 0x090b0f);
+        cv.backdrop(0x0b111d, 0x152030, 0x6ddbda, 45, false);
+        let (black, white) = prove(&cv)?;
+        assert_ne!(black, white);
+        assert_eq!(premultiply(0x80ff0000), 0x80800000);
+        assert_eq!(premultiply(0x00ff4455), 0);
+        Ok(())
+    }
+    #[test]
+    fn explicit_keyboard_actions_and_shortcuts_never_repeat() {
+        assert_eq!(key(13, false, false, true), None);
+        assert_eq!(key(32, false, false, true), None);
+        assert_eq!(key(86, true, false, false), Some(Key::Paste));
+        assert_eq!(key(65, true, false, false), Some(Key::SelectAll));
+        assert_eq!(key(9, true, true, false), Some(Key::PreviousPage));
+        assert_eq!(key(8, false, false, true), Some(Key::Backspace));
+    }
+}

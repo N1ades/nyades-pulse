@@ -51,6 +51,13 @@ mod rule_migration {
         assert!(cfg.rules.invalid_file&&!cfg.rules.live);
         assert!(cfg.save_into(&dir).is_err());
         assert_eq!(std::fs::read_to_string(&file).ok().as_ref(),Some(&original));
+        for broken in [vec![0xff,0xfe,65,0],original.replace("/Test","/External").into_bytes()]{
+            std::fs::write(&file,&broken).map_err(|e|e.to_string())?;
+            assert!(Settings::default().save_into(&dir).is_err());
+            assert!(cfg.repair_in(&dir).is_err());
+            assert_eq!(std::fs::read(&file).ok().as_ref(),Some(&broken));
+        }
+        std::fs::write(&file,&original).map_err(|e|e.to_string())?;
         let backup=cfg.repair_in(&dir)?;
         assert_eq!(std::fs::read_to_string(&backup).ok().as_ref(),Some(&original));
         assert!(!cfg.rules.invalid_file&&!cfg.rules.live);
@@ -399,7 +406,11 @@ pub struct Settings {
     pub watch: WatchSettings,
 }
 
+pub static AUDIT:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 pub fn data_dir() -> Result<PathBuf, String> {
+    if AUDIT.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Personal data is unavailable during the visual audit.".into());
+    }
     std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|base| PathBuf::from(base).join("NyadesPulse"))
@@ -425,6 +436,17 @@ impl Settings {
 
     fn save_into(&self,dir:&std::path::Path) -> Result<(), String> {
         if self.rules.invalid_file {return Err("Unreadable OSC rules. Use OSC rules → Back up & repair first.".into());}
+        // Never overwrite an unreadable or damaged file, including damage
+        // introduced by an external editor while the tray app was running.
+        match fs::read_to_string(dir.join("settings.ini")) {
+            Ok(raw) if Self::parse(&raw).rules.invalid_file=>return Err("Settings file changed. Reopen Pulse to review it.".into()),
+            Err(e) if e.kind()!=std::io::ErrorKind::NotFound=>return Err(format!("Original settings not readable: {e}")),
+            _=>{}
+        }
+        self.write_ini(dir)
+    }
+
+    fn write_ini(&self,dir:&std::path::Path)->Result<(),String>{
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let path = dir.join("settings.ini");
         let tmp = dir.join("settings.ini.tmp");
@@ -440,7 +462,8 @@ impl Settings {
         use std::io::Write;
         if !self.rules.invalid_file {return Err("No repair needed.".to_owned());}
         let data=fs::read(dir.join("settings.ini")).map_err(|e|e.to_string())?;
-        if !Self::parse(std::str::from_utf8(&data).map_err(|e|e.to_string())?).rules.invalid_file {
+        let mut clean=Self::parse(std::str::from_utf8(&data).map_err(|e|e.to_string())?);
+        if clean.rules!=self.rules {
             return Err("Settings have changed. Reopen Pulse to review the current file.".to_owned());
         }
         let epoch=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -448,10 +471,12 @@ impl Settings {
         let mut file=fs::File::create_new(&copy).map_err(|e|e.to_string())?;
         file.write_all(&data).and_then(|_|file.sync_all()).map_err(|e|e.to_string())?;
         drop(file);
-        let mut clean=self.clone();
         clean.rules.live=false;
         clean.rules.invalid_file=false;
-        clean.save_into(dir)?;
+        if fs::read(dir.join("settings.ini")).map_err(|e|e.to_string())?!=data {
+            return Err("File changed during repair. Original and backup preserved.".into());
+        }
+        clean.write_ini(dir)?;
         *self=clean;
         Ok(copy)
     }
@@ -503,6 +528,7 @@ impl Settings {
                 u8::from(r.enabled)
             );
         }
+        let _=writeln!(s,"background_opacity={}",self.theme.background_opacity);
         let _=writeln!(s,"hue_shift={}\nreduce_motion={}\nreduce_transparency={}",self.theme.hue_shift,
             u8::from(self.theme.reduce_motion),u8::from(self.theme.reduce_transparency));
         self.rules.write(&mut s);
@@ -577,6 +603,7 @@ impl Settings {
                 }
             }
             "theme" => if let Ok(i) = v.parse::<u8>() { self.theme.index = i.min(6); },
+            "background_opacity"=>if let Ok(n)=v.parse::<u8>(){self.theme.background_opacity=n.clamp(20,100);},
             "hue_shift" => if let Ok(n)=v.parse::<i16>(){self.theme.hue_shift=n.clamp(-180,180);},
             "reduce_motion" => self.theme.reduce_motion=v=="1",
             "reduce_transparency" => self.theme.reduce_transparency=v=="1",

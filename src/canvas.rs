@@ -1,5 +1,6 @@
 //! HiDPI native raster canvas, antialiased controls and glyph atlas.
 
+mod glass;
 use ab_glyph::{Font as _, FontRef, FontVec, GlyphId, ScaleFont, point};
 use std::collections::HashMap;
 use tiny_skia::{Paint, PathBuilder, PixmapMut, Stroke, StrokeDash, Transform};
@@ -45,6 +46,7 @@ pub struct Canvas {
     h: u32,
     scale: f32,
     pixels: Vec<u32>,
+    optics:glass::Cache,
     pub controls: Vec<Rect>,
     fonts: [FontRef<'static>; 4],
     fallback: Option<FontVec>,
@@ -87,6 +89,7 @@ impl Canvas {
             h: 1,
             scale: 1.0,
             pixels: vec![0],
+            optics:Default::default(),
             controls:Vec::new(),
             fonts: [
                 load(sys).or_else(|_|load(FONT_REGULAR))?,
@@ -309,43 +312,6 @@ impl Canvas {
         }
     }
 
-    /// One optical layer, confined to navigation. The bevel and reflected light
-    /// adapt to selection and local luminance. No backdrop blur over fields.
-    pub fn lens(&mut self, r:Rect, tint:u32, base:u32, focus_x:f32) {
-        use crate::theme::{blend,is_dark};
-        let radius=r.h/2.;
-        let dark=is_dark(base);
-        let x0=self.sx(r.x).max(0) as usize;
-        let y0=self.sx(r.y).max(0) as usize;
-        let x1=self.sx(r.x+r.w).min(self.w as i32).max(0) as usize;
-        let y1=self.sx(r.y+r.h).min(self.h as i32).max(0) as usize;
-        let sc=self.scale;
-        let lit=if dark {0xe6fbff}else{0xffffff};
-        let shell=blend(base,lit,if dark{0.036}else{0.18});
-        for py in y0..y1 {
-            let fy=(py as f32+0.5)/sc-r.y;
-            let oy=fy-radius;
-            let fraction=fy/r.h;
-            let edge_light=(1.-fraction).powi(4);
-            let tint_amount=if dark {0.085}else{0.046};
-            let sheen=blend(shell,lit,edge_light*if dark{0.07}else{0.35});
-            let n=py*self.w as usize;
-            let Some(span)=self.pixels.get_mut(n+x0..n+x1)else{continue;};
-            for (ix,dst) in span.iter_mut().enumerate() {
-                let x=((x0+ix)as f32+0.5)/sc;
-                let dx=(r.x+radius-x).max(x-r.x-r.w+radius).max(0.);
-                let depth=radius-(dx*dx+oy*oy).sqrt();
-                if depth < -0.5 {continue;}
-                let light=1./(1.+((x-focus_x)/140.).powi(2));
-                let body=blend(sheen,tint,tint_amount*(0.2+light));
-                let rim=if dark {0.10+edge_light*0.32+0.11*light}else{0.18+edge_light*0.73};
-                let c=blend(body,lit,(1.25-depth).clamp(0.,1.)*rim);
-                *dst=blend_px(*dst,c,((depth*sc+0.5).clamp(0.,1.)*239.)as u8);
-            }
-        }
-    }
-
-
     pub fn measure(&self, font: Font, px: f32, text: &str) -> f32 {
         let spx = px * self.scale;
         let f_main = self.fonts.get(font as usize).unwrap_or(&self.fonts[0]);
@@ -454,6 +420,13 @@ impl Canvas {
         self.text(font, px, x, y, rgb, &shown);
     }
 
+    pub fn save_composite(&mut self,path:&std::path::Path,mut frame:Vec<u32>)->Result<(),String>{
+        if frame.len()!=self.pixels.len(){return Err("Audit size changed".into());}
+        std::mem::swap(&mut self.pixels,&mut frame);
+        let result=self.save_bmp(path);
+        std::mem::swap(&mut self.pixels,&mut frame);
+        result
+    }
     pub fn save_bmp(&self, path: &std::path::Path) -> Result<(), String> {
         let (w, h) = (self.w, self.h);
         let row_bytes = (w as usize) * 3;
@@ -506,6 +479,17 @@ fn rasterize_glyph<F: ab_glyph::Font>(fref: &F, use_gid: GlyphId, spx: f32) -> G
 }
 
 fn blend_px(bg: u32, fg: u32, alpha: u8) -> u32 {
+    let ba=bg>>24;
+    if ba<255 {
+        // Canvas stores straight-alpha BGRA. Blend glyph coverage into it
+        // without leaving opaque boxes around antialiased edges.
+        let a=u32::from(alpha);
+        let b=ba*(255-a);
+        let weight=a*255+b;
+        if weight==0 {return 0;}
+        let ch=|n:u32|((((fg>>n)&255)*a*255+((bg>>n)&255)*b+weight/2)/weight)<<n;
+        return (((weight+127)/255)<<24)|ch(16)|ch(8)|ch(0);
+    }
     let a = u32::from(alpha);
     let inv = 255 - a;
     let r = (((bg >> 16) & 0xFF) * inv + ((fg >> 16) & 0xFF) * a) / 255;

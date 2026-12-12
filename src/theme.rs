@@ -19,6 +19,7 @@ pub const SECONDARY: [u32; 6] = [
 pub struct Theme {
     pub index: u8,
     pub hue_shift: i16,
+    pub background_opacity: u8,
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
     pub custom: [u32; 4],
@@ -30,6 +31,7 @@ impl Default for Theme {
             index: 0,
             custom: PRESETS[0],
             hue_shift: 0,
+            background_opacity: 70,
             reduce_motion: false,
             reduce_transparency: false,
         }
