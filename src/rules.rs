@@ -472,7 +472,7 @@ impl Rule {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Diagnostics {
     pub active: usize,
     pub sent: u64,

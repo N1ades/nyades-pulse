@@ -4,6 +4,7 @@
 
 mod focus;
 mod liquid;
+mod home;
 mod touch;
 mod rules_view;
 use crate::canvas::{Canvas, Font, Rect};
@@ -15,18 +16,19 @@ use crate::studio::{self, BgKind, COLOR_SWATCHES, FrameKind, ScreenDesign, Scree
 use crate::theme::{self, NAMES};
 use crate::watch::{LinkState, TransferState, WatchCmd};
 use crate::win::{CropSpec, HwtPreview};
-use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 pub const LOGICAL_W: f32 = 980.0;
 pub const LOGICAL_H: f32 = 700.0;
-const PAGES:[Page;8]=[Page::Pulse,Page::Contacts,Page::Rules,Page::Alerts,Page::Health,Page::Studio,Page::Faces,Page::Media];
+const PAGES:[Page;10]=[Page::Pulse,Page::Contacts,Page::Rules,Page::Output,Page::Device,Page::Alerts,Page::Health,Page::Studio,Page::Faces,Page::Media];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Pulse,
     Contacts,
     Rules,
+    Device,
+    Output,
     Alerts,
     Health,
     Studio,
@@ -81,6 +83,7 @@ impl EditField {
 pub enum Overlay {
     None,
     ThemeMenu,
+    Tools,
     RuleSource,
     ColorPicker(usize),
 }
@@ -503,6 +506,7 @@ impl UiState {
                     self.focus.selected=false;
                     self.edit_buf.clear();
                 } else if self.overlay != Overlay::None {
+                    self.focus.cancel();
                     self.overlay = Overlay::None;
                 } else {
                     return UiAction::Hide;
@@ -535,9 +539,7 @@ impl UiState {
                 if self.active_edit.is_none(){
                     if let Some(i)=PAGES.iter().position(|&p|p==self.page){
                         let index=if key==Key::NextPage{(i+1)%PAGES.len()}else{(i+PAGES.len()-1)%PAGES.len()};
-                        self.page=PAGES[index];
-                        self.test_capture=None;
-                        self.focus.cancel();
+                        self.go(PAGES[index]);
                     }
                 }
             }
@@ -562,6 +564,15 @@ impl UiState {
         current.clone_into(&mut self.edit_buf);
     }
 
+    pub(crate) fn pointer_target(&self,input:InputState)->Option<(i32,i32)> {
+        if input.down {return Some((input.mx.round() as i32,input.my.round() as i32));}
+        self.focus.hit(input.mx,input.my).map(|r| (r.x.round() as i32,r.y.round() as i32))
+    }
+    pub(crate) fn animating(&self)->bool {
+        let target=self.nav_target();
+        !self.settings.theme.reduce_motion && !self.focus.by_keyboard && self.lens_pos>=0. && (self.lens_pos-target).abs()>0.002
+    }
+    pub(crate) fn settle_key(&self)->bool { self.focus.activate }
     pub fn window_blur(&mut self){
         self.focus.blur();
         self.test_capture=None;
@@ -716,6 +727,7 @@ impl UiState {
         }
         self.hover_input = false;
         let blocked = self.overlay != Overlay::None;
+        if blocked { self.confirm=None; self.test_capture=None; }
         let main_inp = InputState {
             clicked: inp.clicked && !blocked,
             pressed: inp.pressed && !blocked,
@@ -724,26 +736,24 @@ impl UiState {
         };
         let mut act = UiAction::None;
 
-        // On the Windows layered surface, only the margins and navigation
-        // transmit the desktop. Content remains fully opaque in both modes.
         if !p.solid {
             cv.backdrop(p.bg,p.panel,p.accent,self.settings.theme.background_opacity,matches!(self.page,Page::Contacts|Page::Rules));
-        }else{cv.border(Rect::new(0.,0.,w,h),p.line);}
-
-        // ── 1. Custom Integrated 54px Frameless Header Bar (Stillmirror style) ──
+        }
         let (header_act, theme_anchor) = self.draw_header(cv, p, w, snap, main_inp);
         if !matches!(header_act, UiAction::None) {
             act = header_act;
         }
 
         // One optical layer over the workspace.
-        let tab_r = Rect::new(16.0, 54.0, w - 32.0, 50.0);
+        let tab_r = home::navigation(w);
         self.draw_tabs(cv, p, tab_r, snap, main_inp);
 
         // ── 3. Full-Width Open Workspace (1-level flat cards on bg, ZERO boxes-in-boxes) ──
         let work = Rect::new(16.0, 114.0, w - 32.0, (h - 114.0 - 44.0).max(200.0));
         let work_act = match self.page {
             Page::Pulse => self.page_pulse(cv, p, work, snap, main_inp),
+            Page::Device => self.device(cv,p,work,snap,main_inp),
+            Page::Output => self.output(cv,p,work,snap,main_inp),
             Page::Contacts => self.page_contacts(cv, p, work, snap, main_inp),
             Page::Rules => self.page_rules(cv, p, work, snap, main_inp),
             Page::Alerts => self.page_alerts(cv, p, work, snap, main_inp),
@@ -756,13 +766,13 @@ impl UiState {
             act = work_act;
         }
 
+        self.page_context(cv,p,main_inp,snap);
         // Commit active text input when clicking outside any text box
         if main_inp.clicked && !self.hover_input && self.active_edit.is_some() {
             self.commit_edit();
         }
 
         // ── 4. Quiet Bottom Footer Strip (status/live transfer progress left, utility actions right) ──
-        cv.fill(Rect::new(16.0, h - 38.0, w - 32.0, 1.0), p.line, 255);
         let xfer = snap.watch.link.connected().and_then(|c| match &c.transfer {
             TransferState::Running { label, pct } => Some((label.as_str(), *pct)),
             TransferState::Idle => None,
@@ -776,26 +786,19 @@ impl UiState {
                 act = UiAction::Watch(WatchCmd::CancelTransfer);
             }
         } else {
-            let (ft_txt, ft_col) = match &self.notice {
-                Notice::Idle => ("Tab: focus   ·   Ctrl+Tab: next page   ·   Esc: hide to tray", p.muted),
-                Notice::Info(s) => (s.as_str(), p.fg),
-                Notice::Ok(s) => (s.as_str(), p.ok),
-                Notice::Err(s) => (s.as_str(), p.err),
-            };
-            cv.text_clip(Font::Regular, 12.5, Rect::new(18.0, h - 34.0, w - 236.0, 28.0), ft_col, ft_txt, false);
+            if let Some((text,ink))=self.message(p,snap) {
+                cv.rounded(Rect::new(22.,h-37.,w-44.,32.),15.,p.panel,255);
+                cv.text_clip(Font::Regular,13.5,Rect::new(36.,h-37.,w-72.,32.),ink,text,true);
+            }
         }
-        if draw_btn(cv, p, Rect::new(w - 208.0, h - 32.0, 98.0, 26.0), "Data folder", false, false, main_inp) {
-            act = UiAction::OpenFolder;
-        }
-        if draw_btn(cv, p, Rect::new(w - 102.0, h - 32.0, 86.0, 26.0), "Stop app", false, true, main_inp) {
-            act = UiAction::Quit;
-        }
-
+        self.promote_actions(cv);
         cv.controls.append(&mut self.header_controls);
         // ── 5. Modal overlays ──
         if self.overlay != Overlay::None {
             cv.controls.clear();
-            self.draw_overlay(cv, p, theme_anchor, InputState{clicked:blocked&&inp.clicked, ..inp});
+            let modal=InputState{clicked:blocked&&inp.clicked, ..inp};
+            if self.overlay==Overlay::Tools {act=self.tools(cv,p,modal);}
+            else {self.draw_overlay(cv, p, theme_anchor,modal);}
         }
         self.hover_button=cv.controls.iter().any(|r|r.contains(inp.mx,inp.my));
         self.focus.end(cv,p,owner!=(self.page,self.overlay));
@@ -803,165 +806,8 @@ impl UiState {
     }
 
     // -----------------------------------------------------------------------
-    // Integrated 54px Frameless Studio Header Bar
-    // -----------------------------------------------------------------------
-
-    fn draw_header(&mut self, cv: &mut Canvas, p: Paint, w: f32, snap: &AppSnapshot, inp: InputState) -> (UiAction, Rect) {
-        let top_h = 54.0;
-
-
-        // Minimalist vector ECG pulse mark
-        cv.polyline(
-            &[(16.0, 28.0), (21.0, 28.0), (24.0, 21.0), (27.0, 34.0), (30.0, 18.0), (33.0, 31.0), (36.0, 28.0), (40.0, 28.0)],
-            2.0,
-            p.accent,
-            false,
-        );
-        let brand_x = 48.0;
-        cv.text(Font::Brand, 16.0, brand_x, 19.0, p.fg, "NYADES PULSE");
-
-        // Live status pill (green when streaming, amber when linked, muted when idle)
-        let (dot_col, pill_txt) = match &snap.watch.link {
-            LinkState::Connected(cw) => {
-                let mut s = String::new();
-                if snap.hr.live && snap.hr.bpm > 0 {
-                    let _ = write!(s, "{} BPM", snap.hr.bpm);
-                } else {
-                    s.push_str("Linked");
-                }
-                if let Some(b) = cw.battery {
-                    let _ = write!(s, " · {b}%");
-                }
-                (if snap.hr.live { p.ok } else { p.warn }, s)
-            }
-            LinkState::Connecting(_) | LinkState::Pairing(_) => (p.warn, "Connecting…".into()),
-            LinkState::Disconnected(_) => (p.muted, "Watch offline".into()),
-        };
-        let pill_x = brand_x + cv.measure(Font::Brand, 16.0, "NYADES PULSE") + 14.0;
-        let pill_w = cv.measure(Font::Regular, 12.5, &pill_txt) + 34.0;
-        let pill = Rect::new(pill_x, 13.0, pill_w, 28.0);
-        cv.dot(pill.x + 12.0, pill.y + 14.0, 4.0, dot_col);
-        cv.text(Font::Regular, 12.5, pill.x + 23.0, pill.y + 7.5, p.muted, &pill_txt);
-
-        // Right-side controls: Theme | Startup | divider | [—] [×]
-        let close_r = Rect::new(w - 44.0, 12.0, 30.0, 30.0);
-        cv.register(close_r);
-        let close_hov = close_r.contains(inp.mx, inp.my);
-        cv.surface(close_r, if close_hov { p.err } else { p.panel }, if close_hov { p.err } else { p.line });
-        let xc = if close_hov { theme::ink(p.err) } else { p.muted };
-        cv.line(close_r.x + 10.0, close_r.y + 10.0, close_r.x + 20.0, close_r.y + 20.0, 1.5, xc);
-        cv.line(close_r.x + 20.0, close_r.y + 10.0, close_r.x + 10.0, close_r.y + 20.0, 1.5, xc);
-
-        let min_r = Rect::new(w - 80.0, 12.0, 30.0, 30.0);
-        cv.register(min_r);
-        let min_hov = min_r.contains(inp.mx, inp.my);
-        cv.surface(min_r, if min_hov { p.raised } else { p.panel }, if min_hov { p.edge } else { p.line });
-        cv.fill(Rect::new(min_r.x + 10.0, min_r.y + 15.0, 10.0, 1.5), if min_hov { p.fg } else { p.muted }, 255);
-
-        cv.fill(Rect::new(w - 92.0, 15.0, 1.0, 24.0), p.line, 255);
-
-        let start_r = Rect::new(w - 214.0, 12.0, 110.0, 30.0);
-        let start_clicked = draw_btn(cv, p, start_r, if self.startup { "Startup · On" } else { "Startup · Off" }, false, false, inp);
-
-        let theme_r = Rect::new(w - 374.0, 12.0, 152.0, 30.0);
-        let theme_clicked = draw_btn(cv, p, theme_r, "Appearance", false, false, inp);
-
-        let act = if inp.clicked && close_hov {
-            UiAction::Hide
-        } else if inp.clicked && min_hov {
-            UiAction::Minimize
-        } else if start_clicked {
-            UiAction::ToggleStartup
-        } else if theme_clicked {
-            self.commit_edit();
-            self.overlay = if self.overlay == Overlay::None { Overlay::ThemeMenu } else { Overlay::None };
-            UiAction::None
-        } else if inp.pressed
-            && Rect::new(0.0, 0.0, w, top_h).contains(inp.mx, inp.my)
-            && !close_r.contains(inp.mx, inp.my)
-            && !min_r.contains(inp.mx, inp.my)
-            && !start_r.contains(inp.mx, inp.my)
-            && !theme_r.contains(inp.mx, inp.my)
-        {
-            UiAction::DragWindow
-        } else {
-            UiAction::None
-        };
-        (act, theme_r)
-    }
-
-    // -----------------------------------------------------------------------
-    // Full-Width Horizontal Navigation Strip (purpose-built for Nyades Pulse)
-    // -----------------------------------------------------------------------
-
-    fn page_pulse(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
-        let cw = snap.watch.link.connected();
-
-        // Row 1: Single Hero Telemetry Band across full width (NO nested boxes!)
-        let hero = Rect::new(w.x, w.y, w.w, 114.0);
-        cv.surface(hero, p.panel, p.line);
-
-        // Left: Giant live BPM focal point + Watch link subtitle
-        let (pdot, bpm_big) = if snap.hr.live && snap.hr.bpm > 0 {
-            (p.ok, snap.hr.bpm.to_string())
-        } else if cw.is_some() {
-            (p.warn, "—".into())
-        } else {
-            (p.muted, "—".into())
-        };
-        cv.dot(hero.x + 22.0, hero.y + 42.0, 5.5, pdot);
-        let bpm_col = if snap.hr.beat_pulse && !p.still { p.accent } else { p.fg };
-        cv.text(Font::Semibold, 46.0, hero.x + 38.0, hero.y + 15.0, bpm_col, &bpm_big);
-        let bw_txt = cv.measure(Font::Semibold, 46.0, &bpm_big);
-        cv.text(Font::Semibold, 14.0, hero.x + 44.0 + bw_txt, hero.y + 42.0, p.muted, "BPM");
-        let sub = cw.map_or_else(
-            || snap.watch.link.status_text().to_owned(),
-            |c| format!("{} · {}", c.name, if c.info.firmware.is_empty() { "Watch D3" } else { &c.info.firmware }),
-        );
-        cv.text_clip(Font::Regular, 12.5, Rect::new(hero.x + 18.0, hero.y + 78.0, 232.0, 22.0), p.muted, &sub, false);
-
-        // Center: 4 hairline-divided live stats directly inside hero band
-        let avg_s = if snap.hr.avg_bpm > 0 { format!("{} bpm", snap.hr.avg_bpm) } else { "—".into() };
-        let rng_s = if snap.hr.min_bpm > 0 { format!("{}–{}", snap.hr.min_bpm, snap.hr.max_bpm) } else { "—".into() };
-        let hrv_s = snap.hr.hrv_ms.map_or_else(|| "—".into(), |h| format!("{h:.0} ms"));
-        let spo2_s = cw.and_then(|c| c.spo2).map_or_else(|| "—".into(), |s| format!("{s}%"));
-        let stat_x0 = hero.x + 258.0;
-        let stat_w = 102.0;
-        for (i, (k, v)) in [("30S AVG", avg_s), ("MIN / MAX", rng_s), ("HRV", hrv_s), ("SPO2", spo2_s)].into_iter().enumerate() {
-            let sx = stat_x0 + (i as f32) * stat_w;
-            cv.fill(Rect::new(sx, hero.y + 20.0, 1.0, hero.h - 40.0), p.line, 200);
-            cv.text(Font::Semibold, 11.0, sx + 12.0, hero.y + 26.0, p.muted, k);
-            cv.text_clip(Font::Semibold, 16.5, Rect::new(sx + 12.0, hero.y + 47.0, stat_w - 14.0, 28.0), p.fg, &v, false);
-        }
-
-        // Right: Clean 2x2 quick action buttons
-        let ax = hero.x + hero.w - 278.0;
-        let qbw = 126.0;
-        if draw_btn(cv, p, Rect::new(ax, hero.y + 16.0, qbw, 36.0), if cw.is_some() { "Reconnect" } else { "Connect" }, cw.is_none(), false, inp) {
-            return UiAction::Watch(WatchCmd::Connect);
-        }
-        if draw_btn(cv, p, Rect::new(ax + qbw + 10.0, hero.y + 16.0, qbw, 36.0), "Sync Time", false, false, inp) {
-            return UiAction::Watch(WatchCmd::SyncTime);
-        }
-        let finding = cw.is_some_and(|c| c.finding);
-        if draw_btn(cv, p, Rect::new(ax, hero.y + 62.0, qbw, 36.0), if finding { "Stop Ring" } else { "Find Watch" }, finding, false, inp) {
-            return UiAction::Watch(WatchCmd::FindWatch(!finding));
-        }
-        if draw_btn(cv, p, Rect::new(ax + qbw + 10.0, hero.y + 62.0, qbw, 36.0), "Reset Stats", false, false, inp) {
-            return UiAction::ResetStats;
-        }
-
-        // Row 2: Full-width 948px Live Pulse ECG Waveform directly on bg
-        let chart_r = Rect::new(w.x, hero.y + hero.h + 14.0, w.w, 184.0);
-        draw_chart(cv, p, chart_r, &snap.hr.history);
-
-        // Row 3: 2-Column Flat Split directly on bg (VRChat OSC left | Live Stream & Chatbox right)
-        let oy = chart_r.y + chart_r.h + 14.0;
-        let oh = (w.y + w.h - oy).max(188.0);
-        self.draw_pulse_osc(cv, p, Rect::new(w.x, oy, w.w, oh), snap, inp)
-    }
-
-    fn draw_pulse_osc(&mut self, cv: &mut Canvas, p: Paint, r: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+    // Legacy channels remain reachable via OSC and Tools.
+        fn draw_pulse_osc(&mut self, cv: &mut Canvas, p: Paint, r: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
         let lw = 550.0;
         let osc_r = Rect::new(r.x, r.y, lw, r.h);
         cv.surface(osc_r, p.panel, p.line);
@@ -2451,9 +2297,9 @@ impl UiState {
     fn draw_overlay(&mut self, cv: &mut Canvas, p: Paint, anchor: Rect, inp: InputState) {
         let menu_r = match self.overlay {
             Overlay::RuleSource=>Rect::new(305.,153.,404.,462.),
-            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 49.0, 366.0, 463.0),
+            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 72.0, 366.0, 463.0),
             Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
-            Overlay::None => return,
+            Overlay::Tools|Overlay::None => return,
         };
         if inp.clicked && !menu_r.contains(inp.mx, inp.my) {
             self.commit_edit();
@@ -2461,9 +2307,9 @@ impl UiState {
             return;
         }
         let (w,h)=cv.logical_size();
-        if !p.solid {cv.fill(Rect::new(1.,1.,w-2.,h-2.),0,95);}
+        let _=(w,h);
         cv.rounded(menu_r,18.,p.panel,255);
-        cv.ring(menu_r,18.,1.4,p.edge);
+        cv.ring(menu_r,18.,0.9,p.line);
 
         match self.overlay {
             Overlay::RuleSource=>self.rule_sources(cv,p,menu_r,inp),
@@ -2493,7 +2339,7 @@ impl UiState {
                 self.input(cv, p, EditField::CustomHex, Rect::new(menu_r.x + 12.0, menu_r.y + 152.0, menu_r.w - 24.0, 32.0), &hex, "#RRGGBB", inp);
                 cv.surface(Rect::new(menu_r.x + 12.0, menu_r.y + 194.0, menu_r.w - 24.0, 28.0), cur, p.line);
             }
-            Overlay::None => {}
+            Overlay::Tools|Overlay::None => {}
         }
     }
 
@@ -2594,8 +2440,9 @@ fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, dang
         (f,if hov{p.edge}else{theme::blend(p.raised,p.fg,0.08)},p.fg)
     };
     let rect=if pressed&&!p.still {r.inflate(-0.75)}else{r};
-    let radius=(r.h*0.49).min(18.0);
+    let radius=r.h*0.5;
     cv.rounded(rect,radius,fill,255);
+    if primary && !p.solid && r.h>=40. {cv.edge_light(rect,106);}
     if fill!=stroke {cv.ring(rect,radius,1.,stroke);}
     cv.text_clip(Font::Semibold,if r.h>=34.{14.}else{13.},rect,theme::legible(fg,&[fill]),label,true);
     inp.clicked && hov
@@ -2619,29 +2466,36 @@ fn draw_metric_tiles(cv: &mut Canvas, p: Paint, r: Rect, items: &[(&str, &str, u
     }
 }
 
-fn draw_chart(cv: &mut Canvas, p: Paint, r: Rect, history: &[(u16, u16)]) {
-    cv.surface(r, p.panel, p.line);
-    for g in [60u16, 100, 140, 180] {
-        let frac = 1.0 - (f32::from(g - 40) / 160.0);
-        let y = r.y + r.h * frac;
-        cv.fill(Rect::new(r.x + 1.0, y, r.w - 2.0, 1.0), p.line, 110);
-        cv.text(Font::Regular, 11.5, r.x + 10.0, y - 14.0, p.muted, &g.to_string());
+fn draw_chart(cv:&mut Canvas,p:Paint,r:Rect,history:&[(u16,u16)]) {
+    // Scale to actual readings. Both axes and polylines share exactly the
+    // same mapping. No blank plot while disconnected and no invented points.
+    if history.len()<2{return;}
+    let (lo,hi)=history.iter().copied().flat_map(|(a,b)|[a,b]).filter(|v|*v>0)
+        .fold((u16::MAX,0u16),|(lo,hi),v|(lo.min(v),hi.max(v)));
+    if hi==0{return;}
+    let lo=lo.saturating_sub(4)/5*5;
+    let step=((hi.saturating_sub(lo)+4).div_ceil(20)*5).max(5);
+    let hi=lo+step*4;
+    let left=r.x+45.;
+    let right=r.x+r.w-16.;
+    let top=r.y+12.;
+    let height=r.h-24.;
+    let sy=|bpm:u16|top+height*f32::from(hi.saturating_sub(bpm).min(step*4))/f32::from(step*4);
+    let ink=if theme::is_dark(p.bg){0xe0e0e5}else{0x303036};
+    for n in 0..=4 {
+        let v=lo+n*step;
+        let y=sy(v);
+        cv.fill(Rect::new(left,y,right-left,0.8),ink,37);
+        cv.text(Font::Regular,13.,r.x+7.,y-7.,ink,&v.to_string());
     }
-    if history.len() < 2 {
-        cv.text_clip(Font::Regular, 13.5, r, p.muted, "Waiting for live heart rate samples…", true);
-        return;
-    }
-    let map = |idx: usize, bpm: u16| -> (f32, f32) {
-        let x = r.x + 42.0 + (idx as f32 / (history.len() - 1).max(1) as f32) * (r.w - 56.0);
-        let frac = 1.0 - ((f32::from(bpm.clamp(40, 200)) - 40.0) / 160.0);
-        (x, r.y + 12.0 + frac * (r.h - 24.0))
-    };
-    let avg_pts: Vec<_> = history.iter().enumerate().map(|(i, &(_, a))| map(i, a)).collect();
-    let bpm_pts: Vec<_> = history.iter().enumerate().map(|(i, &(b, _))| map(i, b)).collect();
-    cv.polyline(&avg_pts, 1.5, p.secondary, true);
-    cv.polyline(&bpm_pts, 2.2, p.accent, false);
-    if let Some(&(lx, ly)) = bpm_pts.last() {
-        cv.dot(lx, ly, 4.0, p.accent);
+    let map=|i:usize,v:u16|(left+(right-left)*i as f32/(history.len()-1) as f32,sy(v));
+    let avg:Vec<_>=history.iter().enumerate().filter(|(_,pair)|pair.1>0).map(|(i,&(_,v))|map(i,v)).collect();
+    let pts:Vec<_>=history.iter().enumerate().filter(|(_,pair)|pair.0>0).map(|(i,&(v,_))|map(i,v)).collect();
+    cv.polyline(&avg,1.3,ink,true);
+    cv.polyline(&pts,2.4,p.accent,false);
+    if let Some(&(x,y))=pts.last() {
+        cv.dot(x,y,7.,theme::blend(p.panel,p.accent,0.28));
+        cv.dot(x,y,4.,p.accent);
     }
 }
 
@@ -2671,7 +2525,11 @@ pub fn render_audit_bmps() -> Result<(), String> {
     snap.hr.min_bpm = 68;
     snap.hr.max_bpm = 92;
     snap.hr.hrv_ms = Some(54.0);
-    snap.hr.history = (0..60).map(|i| (72 + ((i * 7) % 15) as u16, 76)).collect();
+    snap.hr.history = (0..60).map(|i| {
+        let x=i as f32;
+        let bpm=(76. + 2.2*(x*0.7).sin()+4.*(x*0.26).sin()+1.3*(x*1.35).sin()).round() as u16;
+        (if i==59{78}else{bpm},(76.+1.8*(x*0.2).sin()).round() as u16)
+    }).collect();
     snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
         name: "HUAWEI WATCH D3".into(),
         cipher: "AES-GCM",
@@ -2702,6 +2560,11 @@ pub fn render_audit_bmps() -> Result<(), String> {
     let ph = (LOGICAL_H * scale).round() as u32;
     let pages: &[(Page, StudioTab, &str)] = &[
         (Page::Pulse, StudioTab::Bg, "pulse"),
+        (Page::Pulse, StudioTab::Bg, "idle"),
+        (Page::Pulse, StudioTab::Bg, "error"),
+        (Page::Pulse, StudioTab::Bg, "tools"),
+        (Page::Device, StudioTab::Bg, "device"),
+        (Page::Output, StudioTab::Bg, "output"),
         (Page::Alerts, StudioTab::Bg, "alerts"),
         (Page::Health, StudioTab::Bg, "health"),
         (Page::Studio, StudioTab::Bg, "studio-bg"),
@@ -2730,6 +2593,13 @@ pub fn render_audit_bmps() -> Result<(), String> {
             st.settings.rules.rows.push(Rule{source:Source::Bpm,when:Condition::Change,kind:crate::config::OscParamType::Float,
                 mapping:Mapping::Source,threshold:100.,address:"/lights/pulse".into(),..Rule::example(1)});
         }
+        if label=="idle" {snap=AppSnapshot::default();}
+        if label=="error" || label=="device" || label=="tools" {
+            snap=AppSnapshot::default();
+            snap.watch.link=LinkState::Disconnected("Watch idle (BT auth mismatch (WSA 10013, example))".to_owned());
+            st.settings.theme.hue_shift=93;
+        }
+        if label=="tools" {st.overlay=Overlay::Tools;}
         if label=="touch-offline" {snap=AppSnapshot::default();st.settings.theme.index=1;}
         if label=="touch-solid" {st.settings.theme.reduce_transparency=true;}
         if label=="appearance" {st.overlay=Overlay::ThemeMenu;st.settings.theme.hue_shift=102;}
@@ -2767,11 +2637,12 @@ mod optical_tests {
         };
         let open=render(&mut ui);
         assert_eq!(render(&mut ui),open); // static frame must be deterministic
-        assert!(open[34*980+486]>>24<160);
+        assert!(open[315*980+7]>>24<160);
+        assert!(open[34*980+214]>>24>=182);
         assert_eq!(open[460*980+571]>>24,255);
         assert_eq!(open[350*980+481]>>24,255);
-        assert!(open[82*980+370]>>24>=220);
-        assert_ne!(open[57*980+215],open[57*980+703]);
+        assert!(open[39*980+369]>>24>=180);
+        assert_ne!(open[34*980+326],open[34*980+216]);
         ui.settings.theme.reduce_transparency=true;
         let solid=render(&mut ui);
         assert!(solid.iter().all(|px|px>>24==255));
@@ -2939,14 +2810,14 @@ mod contact_entrypoint_tests {
             let _=ui.render_and_update(&mut cv,&snap,p);
             ui.render_and_update(&mut cv,&snap,InputState{pressed:false,down:false,clicked:true,..p})
         };
-        let _=click(&mut ui,670.,24.);
+        let _=click(&mut ui,810.,40.);
         assert_eq!(ui.overlay,Overlay::ThemeMenu);
-        let _=click(&mut ui,670.,292.);
+        let _=click(&mut ui,784.,315.);
         assert!(ui.settings.theme.hue_shift>0);
-        let _=click(&mut ui,684.,252.);
+        let _=click(&mut ui,804.,275.);
         assert_eq!(ui.settings.theme.hue_shift,0);
-        let _=click(&mut ui,685.,345.);
-        let _=click(&mut ui,685.,382.);
+        let _=click(&mut ui,805.,368.);
+        let _=click(&mut ui,805.,405.);
         assert!(ui.settings.theme.reduce_motion && ui.settings.theme.reduce_transparency);
         Ok(())
     }
@@ -3033,13 +2904,41 @@ mod contact_entrypoint_tests {
         Ok(())
     }
 
+#[test]
+fn minimal_home_and_primary_routes()->Result<(),String>{
+    let mut ui=UiState::new(Settings::default(),false);
+    let mut cv=Canvas::new()?;
+    let snap=fixture_snapshot(LinkState::default());
+    let mut render=|ui:&mut UiState,x:f32,y:f32,down:bool,clicked:bool|{
+        cv.begin(980,700,1.,ui.settings.theme.palette()[0]);
+        ui.render_and_update(&mut cv,&snap,InputState{mx:x,my:y,pressed:down,down,clicked,wheel:0.,now:Instant::now()})
+    };
+    let _=render(&mut ui,-1.,-1.,false,false);
+    let _=render(&mut ui,490.,465.,true,false);
+    assert!(matches!(render(&mut ui,490.,465.,false,true),UiAction::Watch(WatchCmd::Connect)));
+    let _=render(&mut ui,658.,40.,true,false);
+    let _=render(&mut ui,658.,40.,false,true);
+    assert_ne!(ui.overlay,Overlay::None);
+    let _=render(&mut ui,-1.,-1.,false,false);
+    assert!(matches!(ui.on_key(Key::Escape,None),UiAction::None));
+    assert_eq!(ui.overlay,Overlay::None);
+    let _=render(&mut ui,-1.,-1.,false,false);
+    for (x,page) in [(434.,Page::Contacts),(546.,Page::Rules),(322.,Page::Pulse)] {
+        let _=render(&mut ui,x,40.,true,false);
+        assert!(matches!(render(&mut ui,x,40.,false,true),UiAction::None));
+        assert_eq!(ui.page,page);
+        let _=render(&mut ui,-1.,-1.,false,false);
+    }
+    Ok(())
+}
+
     #[test]
     fn contact_tab_selects_zone_edits_exact_path_and_only_tests_watch_on_click() -> Result<(), String> {
         let mut ui = UiState::new(Settings::default(), false);
         let mut cv = Canvas::new()?;
         let mut snap = fixture_snapshot(LinkState::Disconnected("fixture".into()));
         let now = Instant::now();
-        let input = InputState { mx: 181.0, my: 81.0, down: false, pressed: false, clicked: true, wheel: 0.0, now };
+        let input = InputState { mx: 434.0, my: 40.0, down: false, pressed: false, clicked: true, wheel: 0.0, now };
         cv.begin(980, 700, 1.0, ui.settings.theme.palette()[0]);
         let mut click=|ui:&mut UiState, snap:&AppSnapshot, input:InputState| {
             let _=ui.render_and_update(&mut cv,snap,InputState{down:true,pressed:true,clicked:false,..input});

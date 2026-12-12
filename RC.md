@@ -1,4 +1,14 @@
-# Nyades Pulse · 0.3.0-rc.1 (Windows x64)
+# Nyades Pulse · 0.3.0-rc.2 (Windows x64)
+
+## Pulse
+
+**Pulse** shows the next useful action. If Windows reports a Bluetooth
+authentication problem, **Check connection** opens the reason and the watch
+controls, without deleting credentials or changing pairing. A connected
+watch shows real readings when available. **Tools** holds Watch connection,
+Alerts, Health, Screen Studio, Faces, Audio & apps, startup and Quit.
+Under **OSC**, use **VRChat output & chatbox** for existing channel packs,
+normalization, smoothing, OSCQuery and the destination.
 
 ## Touch
 
@@ -56,16 +66,18 @@ moving selection and pressure effect. Use Tab / Shift+Tab for focus, Enter
 or Space to activate, arrows for sliders, Ctrl+A / Ctrl+V to replace text,
 Ctrl+Tab to change page, Esc to cancel, close a popover or hide to the tray.
 
-This is a Windows adaptation, not an Apple framework. Translucency is provided
-by a per-pixel layered HWND. Refraction samples a local generated scene;
-no desktop pixels are read. Unsupported presentation falls back to opaque.
+This is a Windows adaptation. The system supplies Desktop Acrylic behind
+premultiplied GDI content when supported. Background opacity applies to
+open areas; type receives extra protection at low opacity. Windows can
+suppress effects when inactive. Unsupported presentation falls back to
+opaque. Pulse reads no private desktop pixels.
 
 ## Verification and rollback
 
 Run `cargo test --locked --offline`, then `cargo build --release --locked --offline`.
 The release executable's `--audit` entry writes synthetic BMP fixtures under
 target/audit, without the production runtime, personal settings or physical
-notifications. It checks a hidden UpdateLayeredWindow surface and two GDI
+notifications. It checks a hidden redirected surface and two GDI
 AlphaBlend compositions of the same pixels. These are not desktop captures.
 The physical watch motor and live VRChat avatar are not verified by fixtures.
 

@@ -21,10 +21,27 @@ unsafe extern "system" {
 }
 #[link(name = "dwmapi")]
 unsafe extern "system" {
-    fn DwmIsCompositionEnabled(flag: *mut i32) -> i32;
-    fn DwmGetWindowAttribute(h: H, a: u32, flag: *mut u32, len: u32) -> i32;
     fn DwmFlush() -> i32;
 }
+#[test]
+fn desktop_material_accepts_the_native_contract_or_is_fully_opaque() -> Result<(), String> {
+    let s = Surface::new(220, 108, &WorkArea::default(), true)?;
+    assert_eq!(unsafe { GetWindowLongW(s.hwnd, -20) } & 0x80000, 0);
+    println!("material={}", s.layered);
+    if s.layered {
+        let mut mode = 0;
+        assert_eq!(
+            unsafe { DwmGetWindowAttribute(s.hwnd, 38, &mut mode, 4) },
+            0
+        );
+        assert_eq!(mode, 3);
+    }
+    let mut dib = Dib::new(1, 1)?;
+    dib.write(&[0x44ff7744], false)?;
+    assert_eq!(dib.pixels()[0], 0xffff7744);
+    Ok(())
+}
+
 fn cpu_ms() -> f64 {
     let (mut a, mut b, mut c, mut d) = (0, 0, 0, 0);
     assert_ne!(
@@ -119,40 +136,54 @@ fn desktop_bench() -> Result<(), String> {
         wheel: 0.,
         now: Instant::now(),
     };
-    let mut frame =
-        |ui: &mut UiState, mut input: InputState, barrier: bool| -> Result<[f64; 3], String> {
-            let a = Instant::now();
-            input.now = a;
-            ui.sync(&snap);
-            cv.begin(w as u32, h as u32, scale, ui.settings.theme.palette()[0]);
-            assert!(matches!(
-                ui.render_and_update(&mut cv, &snap, input),
-                UiAction::None
-            ));
-            let b = Instant::now();
-            s.present(&cv)?;
-            let c = Instant::now();
-            if barrier {
-                assert_eq!(unsafe { DwmFlush() }, 0);
-            }
-            Ok([
-                (b - a).as_secs_f64() * 1000.,
-                (c - a).as_secs_f64() * 1000.,
-                a.elapsed().as_secs_f64() * 1000.,
-            ])
-        };
+    let _ = writeln!(out, "Acrylic requested and accepted = {}", s.layered);
+    let mut frame = |s: &mut Surface,
+                     ui: &mut UiState,
+                     mut input: InputState,
+                     barrier: bool|
+     -> Result<[f64; 3], String> {
+        let a = Instant::now();
+        input.now = a;
+        ui.sync(&snap);
+        cv.begin(w as u32, h as u32, scale, ui.settings.theme.palette()[0]);
+        assert!(matches!(
+            ui.render_and_update(&mut cv, &snap, input),
+            UiAction::None
+        ));
+        let b = Instant::now();
+        s.present(&cv)?;
+        let c = Instant::now();
+        if barrier {
+            assert_eq!(unsafe { DwmFlush() }, 0);
+        }
+        Ok([
+            (b - a).as_secs_f64() * 1000.,
+            (c - a).as_secs_f64() * 1000.,
+            a.elapsed().as_secs_f64() * 1000.,
+        ])
+    };
     let _ = writeln!(
         out,
         "first_frame [raster,through_submit,through_flush_ms]={:.3?}",
-        frame(&mut ui, inp, true)?
+        frame(&mut s, &mut ui, inp, true)?
     );
     let mut warmed = Vec::new();
     let idle_start = Instant::now();
     let cpu0 = cpu_ms();
+    let mut frames = frame::Frames::default();
     while idle_start.elapsed() < Duration::from_secs(2) {
-        let start = Instant::now();
-        warmed.push(frame(&mut ui, inp, false)?[1]);
-        thread::sleep(Duration::from_millis(16).saturating_sub(start.elapsed()));
+        let Some((q, _)) = s.poll(&mut ui, scale) else {
+            return Err("unexpected quit".into());
+        };
+        let q = InputState {
+            mx: -10.,
+            my: -10.,
+            ..q
+        };
+        if frames.should_paint(&ui, &snap, q, (w, h), std::mem::take(&mut s.dirty)) {
+            warmed.push(frame(&mut s, &mut ui, q, false)?[1]);
+        }
+        s.wait(frame::Frames::wait_for(&ui));
     }
     let idle = idle_start.elapsed().as_secs_f64();
     let _ = writeln!(
@@ -169,8 +200,8 @@ fn desktop_bench() -> Result<(), String> {
             ui.settings.theme.reduce_transparency = true;
         }
         for step in 0..if mode == "hover" { 72 } else { 24 } {
-            inp.mx = if step % 2 == 0 { 181. } else { 79. };
-            inp.my = 80.;
+            inp.mx = if step % 2 == 0 { 434. } else { 322. };
+            inp.my = 40.;
             if mode == "hue" {
                 ui.settings.theme.hue_shift = (step * 7) as i16;
             }
@@ -181,7 +212,7 @@ fn desktop_bench() -> Result<(), String> {
                     Page::Pulse
                 };
             }
-            let values = frame(&mut ui, inp, true)?;
+            let values = frame(&mut s, &mut ui, inp, true)?;
             for i in 0..3 {
                 timings[i].push(values[i]);
             }

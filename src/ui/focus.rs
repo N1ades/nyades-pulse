@@ -27,6 +27,13 @@ impl Focus {
         self.targets.clear();
         self.edit_rect = None;
     }
+    pub(super) fn hit(&self, x: f32, y: f32) -> Option<Rect> {
+        self.targets
+            .iter()
+            .rev()
+            .copied()
+            .find(|r| r.contains(x, y))
+    }
     pub(super) fn focused(&self, r: Rect) -> bool {
         self.by_keyboard && self.current == Some(r)
     }

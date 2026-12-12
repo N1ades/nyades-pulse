@@ -1,0 +1,665 @@
+//! Home is for checking your watch. Configuration and diagnostics belong
+//! behind named destinations, not between an offline user and Connect.
+use super::*;
+
+pub(super) fn navigation(w: f32) -> Rect {
+    Rect::new((w - 456.) / 2., 16., 456., 48.)
+}
+fn center(cv: &mut Canvas, font: Font, size: f32, y: f32, color: u32, s: &str) {
+    let x = (cv.logical_size().0 - cv.measure(font, size, s)) * 0.5;
+    cv.text(font, size, x.round(), y, color, s);
+}
+fn text_action(cv: &mut Canvas, p: Paint, r: Rect, label: &str, inp: InputState) -> bool {
+    let over = r.contains(inp.mx, inp.my);
+    cv.register(r);
+    if over {
+        cv.rounded(r, r.h * 0.5, p.fg, if inp.down { 36 } else { 19 });
+    }
+    let ink = if theme::is_dark(p.bg) {
+        0xf7f7fa
+    } else {
+        0x18181b
+    };
+    cv.text_clip(Font::Semibold, 14., r, ink, label, true);
+    over && inp.clicked
+}
+fn status_is_auth(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("auth mismatch") || text.contains("pair failed") || text.contains("not paired")
+}
+
+// A compact illustration made of the actual watch's recognisable elements:
+// tall rounded case, band, side crown and one signal. No invented measurements.
+fn watch_mark(cv: &mut Canvas, p: Paint, x: f32, y: f32) {
+    let metal = theme::blend(p.panel, p.fg, 0.42);
+    let band = theme::blend(p.panel, p.accent, 0.23);
+    let shell = Rect::new(x - 43., y - 52., 86., 104.);
+    cv.rounded(Rect::new(x - 29., y - 75., 58., 150.), 16., band, 255);
+    cv.ring(
+        Rect::new(x - 29., y - 75., 58., 150.),
+        16.,
+        1.,
+        theme::blend(band, p.fg, 0.12),
+    );
+    for n in [-1., 1.] {
+        let cy = y + n * 53.;
+        cv.rounded(Rect::new(x - 29., cy - 3., 58., 6.), 2., 0, 62);
+    }
+    cv.rounded(Rect::new(x + 40., y - 27., 8., 19.), 3.8, metal, 255);
+    cv.rounded(Rect::new(x + 41., y + 11., 5., 21.), 2.5, metal, 255);
+    cv.rounded(shell, 25., metal, 255);
+    cv.ring(shell, 25., 1.1, theme::blend(metal, 0xffffff, 0.38));
+    cv.rounded(shell.inflate(-3.), 22., 0x09090b, 255);
+    cv.ring(shell.inflate(-4.), 21., 1., 0x242428);
+    let accent = theme::legible(p.accent, &[0x09090b]);
+    cv.polyline(
+        &[
+            (x - 28., y + 1.),
+            (x - 18., y + 1.),
+            (x - 13., y - 8.),
+            (x - 6., y + 16.),
+            (x + 2., y - 20.),
+            (x + 9., y + 8.),
+            (x + 14., y + 1.),
+            (x + 25., y + 1.),
+        ],
+        3.1,
+        accent,
+        false,
+    );
+    cv.dot(x + 25., y + 1., 2.8, accent);
+}
+
+impl UiState {
+    pub(super) fn go(&mut self, page: Page) {
+        self.page = page;
+        self.overlay = Overlay::None;
+        self.confirm = None;
+        self.test_capture = None;
+        self.notice = Notice::Idle;
+        self.focus.cancel();
+    }
+    pub(super) fn message<'a>(&'a self, p: Paint, snap: &AppSnapshot) -> Option<(&'a str, u32)> {
+        let (msg, color) = match &self.notice {
+            Notice::Idle => return None,
+            Notice::Info(x) => (x, p.fg),
+            Notice::Err(x) => (x, p.err),
+            Notice::Ok(x) => (x, p.ok),
+        };
+        // Transport error strings belong in Watch connection. Don't hide
+        // live feedback on other pages or messages the user explicitly triggered.
+        if self.page == Page::Pulse
+            && matches!(snap.watch.link, LinkState::Disconnected(_))
+            && (status_is_auth(msg)
+                || msg.starts_with("Watch idle")
+                || msg == snap.watch.link.status_text())
+        {
+            return None;
+        }
+        Some((msg.as_str(), color))
+    }
+    pub(super) fn promote_actions(&self, cv: &mut Canvas) {
+        // Keep navigation first. Shorten keyboard journeys to the simulation
+        // and real test without changing pointer eligibility or hit areas.
+        if cv.controls.len() <= 4 {
+            return;
+        }
+        if self.page == Page::Contacts {
+            cv.controls[4..].sort_by_key(|r| if (r.y - 506.).abs() < 1. { 0 } else { 1 });
+        } else if self.page == Page::Rules {
+            cv.controls[4..].sort_by_key(|r| if r.y > 520. && r.x >= 300. { 0 } else { 1 });
+        }
+    }
+
+    pub(super) fn draw_header(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        w: f32,
+        _: &AppSnapshot,
+        inp: InputState,
+    ) -> (UiAction, Rect) {
+        let dark = theme::is_dark(p.bg);
+        let ink = if dark { 0xf6f6f9 } else { 0x18181b };
+        let nav = navigation(w);
+        cv.polyline(
+            &[
+                (26., 41.),
+                (31., 41.),
+                (35., 34.),
+                (39., 47.),
+                (44., 30.),
+                (48., 41.),
+                (54., 41.),
+            ],
+            2.2,
+            p.accent,
+            false,
+        );
+        cv.text(Font::Semibold, 17., 65., 31., ink, "Nyades Pulse");
+        let theme_r = Rect::new(w - 232., 22., 122., 36.);
+        let appearance = text_action(cv, p, theme_r, "Appearance", inp);
+        let close = Rect::new(w - 53., 22., 36., 36.);
+        let min = Rect::new(w - 94., 22., 36., 36.);
+        for r in [min, close] {
+            cv.register(r);
+            let hover = r.contains(inp.mx, inp.my);
+            let x = r.x + 18.;
+            let on_close = r == close;
+            if hover {
+                cv.rounded(
+                    r,
+                    18.,
+                    if on_close { p.err } else { ink },
+                    if on_close { 230 } else { 28 },
+                );
+            }
+            if on_close {
+                let col = if hover { theme::ink(p.err) } else { ink };
+                cv.line(x - 5., 35., x + 5., 45., 1.5, col);
+                cv.line(x + 5., 35., x - 5., 45., 1.5, col);
+            } else {
+                cv.line(x - 5., 40., x + 5., 40., 1.5, ink);
+            }
+        }
+        let act = if inp.clicked && close.contains(inp.mx, inp.my) {
+            UiAction::Hide
+        } else if inp.clicked && min.contains(inp.mx, inp.my) {
+            UiAction::Minimize
+        } else if appearance {
+            self.commit_edit();
+            if self.active_edit.is_none() {
+                self.overlay = Overlay::ThemeMenu;
+            }
+            UiAction::None
+        } else if inp.pressed
+            && inp.my >= 0.
+            && inp.my < 76.
+            && ![nav, theme_r, close, min]
+                .iter()
+                .any(|r| r.contains(inp.mx, inp.my))
+        {
+            UiAction::DragWindow
+        } else {
+            UiAction::None
+        };
+        (act, theme_r)
+    }
+    pub(super) fn page_context(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        inp: InputState,
+        snap: &AppSnapshot,
+    ) {
+        let (label, next) = match self.page {
+            Page::Rules => ("VRChat output & chatbox", Some(Page::Output)),
+            Page::Output => ("Back to OSC rules", Some(Page::Rules)),
+            Page::Device => ("Watch connection", None),
+            Page::Alerts => ("Alerts & notifications", None),
+            Page::Health => ("Health & alarms", None),
+            Page::Studio => ("Screen Studio", None),
+            Page::Faces => ("Watch faces", None),
+            Page::Media => ("Audio & apps", None),
+            Page::Pulse => return,
+            Page::Contacts => ("Watch connection", Some(Page::Device)),
+        };
+        let ink = if theme::is_dark(p.bg) {
+            0xf5f5f7
+        } else {
+            0x171719
+        };
+        if let Some(page) = next {
+            if text_action(cv, p, Rect::new(724., 77., 226., 32.), label, inp) {
+                self.commit_edit();
+                if self.active_edit.is_none() {
+                    self.go(page);
+                }
+            }
+            cv.polyline(&[(932., 89.), (936., 93.), (932., 97.)], 1.6, ink, false);
+            if self.page == Page::Contacts {
+                let online = snap.watch.link.connected().is_some();
+                cv.dot(38., 93., 3.5, if online { p.ok } else { ink });
+                cv.text(
+                    Font::Regular,
+                    14.,
+                    50.,
+                    85.,
+                    ink,
+                    if online { "D3 connected" } else { "D3 offline" },
+                );
+            }
+        } else {
+            cv.text(Font::Semibold, 18., 31., 81., ink, label);
+        }
+    }
+
+    pub(super) fn page_pulse(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        w: Rect,
+        snap: &AppSnapshot,
+        inp: InputState,
+    ) -> UiAction {
+        let mid = w.x + w.w / 2.;
+        if !p.solid {
+            if snap.hr.live && snap.watch.link.connected().is_some() && snap.hr.bpm > 0 {
+                cv.protect(Rect::new(57., 124., 853., 472.));
+            } else {
+                cv.protect(Rect::new(mid - 184., 349., 368., 145.));
+            }
+        }
+        let dark = theme::is_dark(p.bg);
+        let title = if dark { 0xffffff } else { 0x161618 };
+        let detail = if dark { 0xe0e0e5 } else { 0x303036 };
+        if snap.watch.link.connected().is_none() {
+            let checking = status_is_auth(snap.watch.link.status_text());
+            let (headline, note, cta) = match &snap.watch.link {
+                LinkState::Connecting(_) => {
+                    ("Connecting to Watch D3", "Keep your watch nearby.", None)
+                }
+                LinkState::Pairing(_) => (
+                    "Pairing Watch D3",
+                    "Check your watch for a pairing request.",
+                    None,
+                ),
+                _ if checking => (
+                    "Watch D3 is offline",
+                    "Bluetooth couldn’t verify the watch.",
+                    Some("Check connection"),
+                ),
+                _ => (
+                    "Watch D3 is offline",
+                    "Keep your watch nearby with Bluetooth on.",
+                    Some("Connect watch"),
+                ),
+            };
+            watch_mark(cv, p, mid, 264.);
+            center(cv, Font::Semibold, 32., 357., title, headline);
+            center(cv, Font::Regular, 16., 406., detail, note);
+            if let Some(label) = cta
+                && draw_btn(
+                    cv,
+                    p,
+                    Rect::new(mid - 100., 446., 200., 46.),
+                    label,
+                    true,
+                    false,
+                    inp,
+                )
+            {
+                if checking {
+                    self.go(Page::Device);
+                } else {
+                    return UiAction::Watch(WatchCmd::Connect);
+                }
+            }
+            // Nothing is sent here, and touch→OSC can be configured offline.
+            return UiAction::None;
+        }
+        let Some(cw) = snap.watch.link.connected() else {
+            return UiAction::None;
+        };
+        if !snap.hr.live || snap.hr.bpm == 0 {
+            watch_mark(cv, p, mid, 264.);
+            center(
+                cv,
+                Font::Semibold,
+                31.,
+                357.,
+                title,
+                "Watch D3 is connected",
+            );
+            center(
+                cv,
+                Font::Regular,
+                16.,
+                406.,
+                detail,
+                "Waiting for a heart rate reading.",
+            );
+            if text_action(
+                cv,
+                p,
+                Rect::new(mid - 104., 446., 208., 43.),
+                "View watch details",
+                inp,
+            ) {
+                self.go(Page::Device);
+            }
+            return UiAction::None;
+        }
+        let x = 72.;
+        let subtitle = cw.battery.map_or_else(
+            || "Watch D3".to_owned(),
+            |b| format!("Watch D3   ·   {b}% battery"),
+        );
+        cv.dot(x + 4., 140., 4., p.ok);
+        cv.text(Font::Semibold, 15., x + 18., 132., detail, &subtitle);
+        let value = snap.hr.bpm.to_string();
+        cv.text(Font::Semibold, 73., x, 164., title, &value);
+        let unit = x + cv.measure(Font::Semibold, 73., &value) + 13.;
+        cv.text(
+            Font::Semibold,
+            19.,
+            unit,
+            208.,
+            if snap.hr.beat_pulse && !p.still {
+                p.accent
+            } else {
+                detail
+            },
+            "BPM",
+        );
+        if text_action(
+            cv,
+            p,
+            Rect::new(746., 124., 177., 38.),
+            "Watch details",
+            inp,
+        ) {
+            self.go(Page::Device);
+        }
+        if snap.hr.history.len() > 1 {
+            let area = Rect::new(62., 274., 856., 216.);
+            draw_chart(cv, p, area, &snap.hr.history);
+        } else {
+            center(
+                cv,
+                Font::Regular,
+                16.,
+                349.,
+                detail,
+                "The graph starts with the next reading.",
+            );
+        }
+        let stats = [
+            (
+                "30 s average",
+                (snap.hr.avg_bpm > 0).then(|| format!("{} bpm", snap.hr.avg_bpm)),
+            ),
+            (
+                "Range",
+                (snap.hr.min_bpm > 0)
+                    .then(|| format!("{}–{} bpm", snap.hr.min_bpm, snap.hr.max_bpm)),
+            ),
+            ("HRV", snap.hr.hrv_ms.map(|v| format!("{v:.0} ms"))),
+            ("Blood oxygen", cw.spo2.map(|v| format!("{v}%"))),
+        ];
+        let count = stats.iter().filter(|(_, v)| v.is_some()).count().max(1);
+        for (i, (k, v)) in stats
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .enumerate()
+        {
+            let tx = x + 830. * i as f32 / count as f32;
+            cv.text(Font::Regular, 14., tx, 537., detail, k);
+            cv.text(Font::Semibold, 22., tx, 566., title, &v);
+        }
+        UiAction::None
+    }
+
+    pub(super) fn output(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        w: Rect,
+        snap: &AppSnapshot,
+        inp: InputState,
+    ) -> UiAction {
+        cv.rounded(w, 24., p.panel, 255);
+        cv.text(
+            Font::Semibold,
+            27.,
+            w.x + 20.,
+            w.y + 22.,
+            p.fg,
+            "VRChat output & chatbox",
+        );
+        cv.text(
+            Font::Regular,
+            15.,
+            w.x + 20.,
+            w.y + 66.,
+            p.muted,
+            "These channels run separately from your custom OSC rules.",
+        );
+        cv.fill(Rect::new(w.x + 20., w.y + 112., w.w - 40., 1.), p.line, 255);
+        let act = self.draw_pulse_osc(cv, p, Rect::new(w.x, w.y + 126., w.w, 193.), snap, inp);
+        cv.fill(Rect::new(w.x + 20., w.y + 346., w.w - 40., 1.), p.line, 255);
+        cv.text(Font::Semibold, 18., w.x + 20., w.y + 376., p.fg, "Routing");
+        cv.text(
+            Font::Regular,
+            15.,
+            w.x + 20.,
+            w.y + 414.,
+            p.muted,
+            "Auto checks the active avatar for matching parameters. All sends every selected pack.",
+        );
+        cv.text(
+            Font::Regular,
+            15.,
+            w.x + 20.,
+            w.y + 444.,
+            p.muted,
+            "Use OSC rules to map a single signal to a specific address.",
+        );
+        act
+    }
+
+    pub(super) fn device(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        w: Rect,
+        snap: &AppSnapshot,
+        inp: InputState,
+    ) -> UiAction {
+        cv.rounded(w, 24., p.panel, 255);
+        let x = w.x + 40.;
+        let y = w.y + 35.;
+        let cw = snap.watch.link.connected();
+        let reason = snap.watch.link.status_text();
+        let busy = matches!(
+            &snap.watch.link,
+            LinkState::Connecting(_) | LinkState::Pairing(_)
+        );
+        let auth = status_is_auth(reason);
+        let heading = if busy {
+            "Connecting to Watch D3"
+        } else if cw.is_some() {
+            "Watch D3 connected"
+        } else {
+            "Watch D3 offline"
+        };
+        cv.text(Font::Semibold, 27., x, y, p.fg, heading);
+        let help = if auth {
+            "Check that Windows and your D3 are paired over Bluetooth, then try reconnecting."
+        } else if cw.is_some() {
+            "Pulse receives watch data over Bluetooth."
+        } else {
+            "Keep your D3 nearby. To set up a new connection, choose Pair watch."
+        };
+        cv.text(Font::Regular, 16., x, y + 53., p.muted, help);
+        if !busy {
+            if let Some(device) = cw {
+                for (i, (label, action)) in [
+                    ("Reconnect", UiAction::Watch(WatchCmd::Connect)),
+                    ("Sync time", UiAction::Watch(WatchCmd::SyncTime)),
+                    (
+                        if device.finding {
+                            "Stop ring"
+                        } else {
+                            "Find watch"
+                        },
+                        UiAction::Watch(WatchCmd::FindWatch(!device.finding)),
+                    ),
+                    ("Reset stats", UiAction::ResetStats),
+                    ("Disconnect", UiAction::Watch(WatchCmd::Disconnect)),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if draw_btn(
+                        cv,
+                        p,
+                        Rect::new(x + i as f32 * 164., y + 99., 151., 41.),
+                        label,
+                        false,
+                        i == 4,
+                        inp,
+                    ) {
+                        return action;
+                    }
+                }
+            } else {
+                if draw_btn(
+                    cv,
+                    p,
+                    Rect::new(x, y + 99., 185., 43.),
+                    "Connect watch",
+                    true,
+                    false,
+                    inp,
+                ) {
+                    return UiAction::Watch(WatchCmd::Connect);
+                }
+                if draw_btn(
+                    cv,
+                    p,
+                    Rect::new(x + 197., y + 99., 170., 43.),
+                    "Pair watch",
+                    false,
+                    false,
+                    inp,
+                ) {
+                    return UiAction::Watch(WatchCmd::PairWatch);
+                }
+            }
+        }
+        cv.fill(Rect::new(x, y + 185., w.w - 80., 1.), p.line, 255);
+        cv.text(Font::Semibold, 18., x, y + 211., p.fg, "Connection details");
+        // Preserve the actual error, including the last WSA code, and wrap on
+        // character boundaries. No tokens, personal identifiers or logs are read.
+        let mut line = String::new();
+        let mut ty = y + 250.;
+        for ch in reason.chars() {
+            if ch == '\n' || cv.measure(Font::Regular, 15., &line) >= w.w - 99. {
+                cv.text(Font::Regular, 15., x, ty, p.muted, &line);
+                ty += 23.;
+                line.clear();
+                if ty > y + 440. {
+                    break;
+                }
+                if ch == '\n' {
+                    continue;
+                }
+            }
+            line.push(ch);
+        }
+        cv.text(Font::Regular, 15., x, ty, p.muted, &line);
+        UiAction::None
+    }
+
+    pub(super) fn tools(&mut self, cv: &mut Canvas, p: Paint, inp: InputState) -> UiAction {
+        let menu = Rect::new(486., 72., 328., 486.);
+        if inp.clicked && !menu.contains(inp.mx, inp.my) {
+            self.overlay = Overlay::None;
+            return UiAction::None;
+        }
+        cv.rounded(
+            Rect::new(menu.x - 2., menu.y + 3., menu.w + 4., menu.h + 2.),
+            23.,
+            0,
+            33,
+        );
+        cv.rounded(menu, 21., p.panel, 255);
+        cv.ring(menu, 21., 0.9, p.line);
+        let x = menu.x + 11.;
+        let width = menu.w - 22.;
+        for (i, (page, label)) in [
+            (Page::Device, "Watch connection"),
+            (Page::Alerts, "Alerts & notifications"),
+            (Page::Health, "Health & alarms"),
+            (Page::Studio, "Screen Studio"),
+            (Page::Faces, "Watch faces"),
+            (Page::Media, "Audio & apps"),
+            (Page::Output, "VRChat output & chatbox"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = Rect::new(x, menu.y + 11. + i as f32 * 43., width, 42.);
+            cv.register(row);
+            let hover = row.contains(inp.mx, inp.my);
+            if hover || self.page == page {
+                cv.rounded(row, 12., p.raised, 255);
+            }
+            liquid::glyph(
+                cv,
+                page,
+                x + 12.,
+                row.y + 12.,
+                if self.page == page { p.accent } else { p.fg },
+            );
+            cv.text(Font::Semibold, 15., x + 43., row.y + 13., p.fg, label);
+            cv.polyline(
+                &[
+                    (x + 282., row.y + 17.),
+                    (x + 286., row.y + 21.),
+                    (x + 282., row.y + 25.),
+                ],
+                1.3,
+                p.muted,
+                false,
+            );
+            if hover && inp.clicked {
+                self.go(page);
+                return UiAction::None;
+            }
+        }
+        cv.fill(
+            Rect::new(x + 12., menu.y + 322., width - 24., 1.),
+            p.line,
+            255,
+        );
+        if liquid::toggle(
+            cv,
+            p,
+            Rect::new(x + 12., menu.y + 331., width - 24., 42.),
+            "Start with Windows",
+            self.startup,
+            inp,
+        ) {
+            return UiAction::ToggleStartup;
+        }
+        for (i, (label, action)) in [
+            ("Open data folder", UiAction::OpenFolder),
+            ("Quit Pulse", UiAction::Quit),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = Rect::new(x, menu.y + 381. + 45. * i as f32, width, 42.);
+            cv.register(item);
+            let hover = item.contains(inp.mx, inp.my);
+            if hover {
+                cv.rounded(item, 12., p.raised, 255);
+            }
+            cv.text(
+                Font::Semibold,
+                14.,
+                x + 12.,
+                item.y + 13.,
+                if i == 0 { p.fg } else { p.err },
+                label,
+            );
+            if hover && inp.clicked {
+                self.overlay = Overlay::None;
+                return action;
+            }
+        }
+        UiAction::None
+    }
+}

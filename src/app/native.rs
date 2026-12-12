@@ -1,19 +1,39 @@
-//! Native per-pixel compositing for Windows. No CS_OWNDC, desktop capture,
-//! global alpha, click-through window or external renderer. The same DIB is
-//! used by the production layered window and the GDI composition audit.
+//! DWM Desktop Acrylic, redirected premultiplied GDI surface and opaque
+//! fallback. No desktop capture, injected input or global window alpha.
 use super::*;
 use std::collections::VecDeque;
 
-const LAYERED: u32 = 0x80000;
+// DWM owns the real backdrop; the process never samples a desktop DC.
+// REDIRECTIONBITMAP_ALPHA arrived in Windows 11 24H2 (26100).
+// SYSTEMBACKDROP_TYPE = TRANSIENTWINDOW requests Desktop Acrylic.
+// Requiring BOTH prevents a crisp transparent window on unsupported hosts.
+const SYSTEM_BACKDROP: u32 = 38;
+const REDIRECTION_ALPHA: u32 = 39;
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmGetWindowAttribute(hwnd: H, attr: u32, dst: *mut u32, len: u32) -> i32;
+    fn DwmIsCompositionEnabled(flag: *mut i32) -> i32;
+}
+fn material(hwnd: H) -> bool {
+    let set = |a, v: u32| unsafe { DwmSetWindowAttribute(hwnd, a, (&raw const v).cast(), 4) == 0 };
+    let mut comp = 0;
+    let mut got = 0;
+    let ok = unsafe { DwmIsCompositionEnabled(&mut comp) } == 0
+        && comp != 0
+        && set(REDIRECTION_ALPHA, 1)
+        && set(SYSTEM_BACKDROP, 3)
+        && unsafe { DwmGetWindowAttribute(hwnd, SYSTEM_BACKDROP, &mut got, 4) } == 0
+        && got == 3;
+    if !ok {
+        let _ = set(SYSTEM_BACKDROP, 1);
+        let _ = set(REDIRECTION_ALPHA, 0);
+    }
+    ok
+}
+
 const POPUP: u32 = 0x80000000;
 const CLASS_NAME: &str = "NyadesPulse.LiquidSurface";
 const OVER: u32 = 0x01ff0000; // AC_SRC_OVER | flags=0 | ConstantAlpha=255 | AC_SRC_ALPHA
-const ULW_ALPHA: u32 = 2;
-#[repr(C)]
-struct Size {
-    cx: i32,
-    cy: i32,
-}
 #[repr(C)]
 struct Info {
     size: u32,
@@ -64,17 +84,7 @@ unsafe extern "system" {
 }
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn UpdateLayeredWindow(
-        hwnd: H,
-        dst: H,
-        pos: *const Point,
-        size: *const Size,
-        dc: H,
-        src: *const Point,
-        color: u32,
-        blend: *const u32,
-        flags: u32,
-    ) -> i32;
+    fn MsgWaitForMultipleObjectsEx(n: u32, p: *const H, ms: u32, mask: u32, flags: u32) -> u32;
     fn GetDC(hwnd: H) -> H;
     fn ReleaseDC(hwnd: H, dc: H) -> i32;
     fn GetForegroundWindow() -> H;
@@ -156,12 +166,20 @@ impl Dib {
         if pixels.len() != self.w * self.h {
             return Err("Incorrect frame size".into());
         }
+        // Most runs in this UI are solid. Avoid repeating three integer
+        // multiplies for identical translucent pixels on the same scanline.
+        let mut last = 0;
+        let mut packed = 0;
         for (src, dst) in pixels.iter().copied().zip(self.pixels()) {
-            *dst = if layered {
-                premultiply(src)
-            } else {
-                src | 0xff00_0000
-            };
+            if src != last || !layered {
+                packed = if layered {
+                    premultiply(src)
+                } else {
+                    src | 0xff00_0000
+                };
+                last = src;
+            }
+            *dst = packed;
         }
         Ok(())
     }
@@ -177,24 +195,25 @@ impl Dib {
         Ok(dst.pixels().to_vec())
     }
     fn put(&self, hwnd: H) -> bool {
-        let size = Size {
-            cx: self.w as i32,
-            cy: self.h as i32,
-        };
-        let origin = Point::default();
-        let blend = OVER;
         unsafe {
-            UpdateLayeredWindow(
-                hwnd,
+            let dc = GetDC(hwnd);
+            if dc == 0 {
+                return false;
+            }
+            let ok = BitBlt(
+                dc,
                 0,
-                std::ptr::null(),
-                &raw const size,
+                0,
+                self.w as i32,
+                self.h as i32,
                 self.dc,
-                &raw const origin,
                 0,
-                &raw const blend,
-                ULW_ALPHA,
-            ) != 0
+                0,
+                0x00cc0020,
+            );
+            let flush = GdiFlush();
+            let _ = ReleaseDC(hwnd, dc);
+            ok != 0 && flush != 0
         }
     }
 }
@@ -227,6 +246,8 @@ enum Event {
     Press(Key),
     Blur,
     LostCapture,
+    Repaint,
+    Material,
     Close,
 }
 thread_local! {
@@ -266,6 +287,14 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
     let y = i32::from((l >> 16) as i16);
     match msg {
         0x0010 => post(Event::Close),
+        0x000f => {
+            post(Event::Repaint);
+            return unsafe { DefWindowProcW(h, msg, w, l) };
+        }
+        0x031e | 0x031a | 0x001a => {
+            post(Event::Material);
+            return unsafe { DefWindowProcW(h, msg, w, l) };
+        }
         0x0201 => {
             unsafe {
                 let _ = SetCapture(h);
@@ -330,7 +359,8 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
 pub(super) struct Surface {
     pub(super) hwnd: H,
     dib: Dib,
-    pub(super) layered: bool,
+    pub(super) layered: bool, // true only when the DWM Acrylic contract succeeds
+    pub(super) dirty: bool,
     down: bool,
     high: Option<u16>,
     visible: bool,
@@ -362,7 +392,7 @@ impl Surface {
         let hwnd = unsafe {
             let _ = RegisterClassW(&raw const wc);
             CreateWindowExW(
-                LAYERED | 0x40000,
+                if preview { 0x08000080 } else { 0x40000 },
                 cls.as_ptr(),
                 title.as_ptr(),
                 POPUP,
@@ -383,7 +413,8 @@ impl Surface {
         Ok(Self {
             hwnd,
             dib,
-            layered: true,
+            layered: material(hwnd),
+            dirty: true,
             down: false,
             high: None,
             visible: false,
@@ -423,14 +454,8 @@ impl Surface {
             self.dib = Dib::new(w, h)?;
         }
         self.dib.write(cv.pixels(), self.layered)?;
-        if self.layered && !self.dib.put(self.hwnd) {
-            // Unsupported composition: drop the style, then present fully opaque.
-            self.layered = false;
-            unsafe {
-                let flags = GetWindowLongW(self.hwnd, -20);
-                let _ = SetWindowLongW(self.hwnd, -20, flags & !(LAYERED as i32));
-            }
-            self.dib.write(cv.pixels(), false)?;
+        if !self.dib.put(self.hwnd) {
+            return Err("Window presentation failed".into());
         }
         if !self.visible {
             unsafe {
@@ -438,21 +463,20 @@ impl Surface {
             }
             self.visible = true;
         }
-        if !self.layered {
-            unsafe {
-                let dc = GetDC(self.hwnd);
-                if dc == 0 {
-                    return Err("GetDC failed".into());
-                }
-                let ok = BitBlt(dc, 0, 0, w as i32, h as i32, self.dib.dc, 0, 0, 0x00cc0020);
-                let _ = ReleaseDC(self.hwnd, dc);
-                let _ = GdiFlush();
-                if ok == 0 {
-                    return Err("Window presentation failed".into());
-                }
-            }
-        }
         Ok(())
+    }
+
+    pub(super) fn wait(&self, timeout: Duration) {
+        if timeout.is_zero() || EVENTS.with(|q| !q.borrow().is_empty()) {
+            return;
+        }
+        let ms = timeout.as_millis().clamp(1, 250) as u32;
+        // Queue-aware wait: mouse/keyboard wake us immediately, including
+        // an already queued WM_CHAR following a key press.
+        let result = unsafe { MsgWaitForMultipleObjectsEx(0, std::ptr::null(), ms, 0x04ff, 4) };
+        if result == u32::MAX {
+            thread::sleep(Duration::from_millis(8));
+        }
     }
 
     pub(super) fn poll(&mut self, ui: &mut UiState, scale: f32) -> Option<(InputState, UiAction)> {
@@ -501,7 +525,12 @@ impl Surface {
             ui.window_blur();
         }
         while let Some(event) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
+            self.dirty = true;
             match event {
+                Event::Repaint => {}
+                Event::Material => {
+                    self.layered = material(self.hwnd);
+                }
                 Event::Close => return None,
                 Event::Blur => {
                     self.down = false;
@@ -575,9 +604,7 @@ pub(super) fn prove(cv: &Canvas) -> Result<(Vec<u32>, Vec<u32>), String> {
     let mut surface = Surface::new(w, h, &WorkArea::default(), true)?;
     surface.dib.write(cv.pixels(), true)?;
     if !surface.dib.put(surface.hwnd) {
-        return Err(format!("UpdateLayeredWindow: {}", unsafe {
-            GetLastError()
-        }));
+        return Err(format!("DIB presentation: {}", unsafe { GetLastError() }));
     }
     if unsafe { IsWindowVisible(surface.hwnd) != 0 || GetForegroundWindow() == surface.hwnd }
         || surface.size() != (w, h)
@@ -607,7 +634,7 @@ pub(super) fn prove(cv: &Canvas) -> Result<(Vec<u32>, Vec<u32>), String> {
 mod tests {
     use super::*;
     #[test]
-    fn hidden_windows_layered_surface_and_two_real_gdi_backgrounds() -> Result<(), String> {
+    fn hidden_windows_redirected_surface_and_two_real_gdi_backgrounds() -> Result<(), String> {
         let mut cv = Canvas::new()?;
         cv.begin(360, 200, 1., 0x090b0f);
         cv.backdrop(0x0b111d, 0x152030, 0x6ddbda, 45, false);

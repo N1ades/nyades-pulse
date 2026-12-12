@@ -29,13 +29,8 @@ pub(super) fn selection(
         r
     };
     cv.rounded(part, part.h.min(34.) * 0.42, f, 255);
-    if on {
-        cv.ring(
-            part,
-            part.h.min(34.) * 0.42,
-            1.4,
-            theme::blend(p.accent, p.panel, 0.27),
-        );
+    if on && p.solid {
+        cv.ring(part, part.h.min(34.) * 0.42, 1., p.accent);
     }
     let col = theme::legible(if on { p.accent } else { p.fg }, &[f]);
     cv.text_clip(Font::Semibold, 14., part, col, label, true);
@@ -141,10 +136,10 @@ pub(super) fn rail_paint(p: Paint) -> Paint {
     if theme::is_dark(p.bg) {
         Paint {
             fg: 0xffffff,
-            muted: 0xf0f6ff,
+            muted: 0xe7e7ec,
             ok: 0xc2ffe6,
             err: 0xffe6e9,
-            line: 0x637790,
+            line: 0x53535b,
             ..p
         }
     } else {
@@ -162,7 +157,7 @@ pub(super) fn list_item(cv: &mut Canvas, p: Paint, item: Rect, on: bool, hover: 
     if !p.solid {
         if on {
             cv.lens(item, false);
-            return 0x071325;
+            return rail_paint(p).fg;
         }
         if hover {
             cv.rounded(item, item.h * 0.5, p.fg, 15);
@@ -188,12 +183,24 @@ pub(super) fn list_item(cv: &mut Canvas, p: Paint, item: Rect, on: bool, hover: 
     theme::legible(if on { p.accent } else { p.fg }, &[fill])
 }
 
-fn glyph(cv: &mut Canvas, page: Page, x: f32, y: f32, color: u32) {
+pub(super) fn glyph(cv: &mut Canvas, page: Page, x: f32, y: f32, color: u32) {
     let mut path = |points: &[(f32, f32)]| {
         let points: Vec<_> = points.iter().map(|(a, b)| (x + a, y + b)).collect();
         cv.polyline(&points, 1.55, color, false);
     };
     match page {
+        Page::Device => {
+            for j in [0., 9.] {
+                for k in [0., 9.] {
+                    cv.ring(
+                        Rect::new(x + 1.5 + j, y + 1.5 + k, 6., 6.),
+                        1.8,
+                        1.35,
+                        color,
+                    );
+                }
+            }
+        }
         Page::Pulse => path(&[
             (0., 9.),
             (4., 9.),
@@ -226,7 +233,7 @@ fn glyph(cv: &mut Canvas, page: Page, x: f32, y: f32, color: u32) {
             path(&[(2., 6.), (2., 3.), (4., 1.)]);
             path(&[(12., 1.), (13., 3.), (13., 4.)]);
         }
-        Page::Rules => {
+        Page::Rules | Page::Output => {
             path(&[(2., 4.), (6., 4.), (9., 9.), (13., 14.), (16., 14.)]);
             path(&[(2., 14.), (6., 14.), (12., 4.), (16., 4.)]);
             path(&[(14., 2.), (16., 4.), (14., 6.)]);
@@ -291,6 +298,14 @@ fn glyph(cv: &mut Canvas, page: Page, x: f32, y: f32, color: u32) {
 }
 
 impl UiState {
+    pub(super) fn nav_target(&self) -> f32 {
+        match self.page {
+            Page::Pulse => 0.,
+            Page::Contacts => 1.,
+            Page::Rules | Page::Output => 2.,
+            _ => 3.,
+        }
+    }
     pub(super) fn draw_tabs(
         &mut self,
         cv: &mut Canvas,
@@ -299,88 +314,87 @@ impl UiState {
         _: &AppSnapshot,
         inp: InputState,
     ) {
-        let labels = [
-            "Pulse",
-            "Touch",
-            "OSC rules",
-            "Alerts",
-            "Health",
-            "Studio",
-            "Faces",
-            "Media",
-        ];
-        let target = PAGES.iter().position(|&x| x == self.page).unwrap_or(0) as f32;
-        let dt = inp
-            .now
-            .saturating_duration_since(self.lens_at)
-            .as_secs_f32();
-        self.lens_at = inp.now;
-        self.lens_pos = if p.still || self.focus.by_keyboard || self.lens_pos < 0. || dt > 0.25 {
-            target
+        let labels = ["Pulse", "Touch", "OSC", "Tools"];
+        let pages = [Page::Pulse, Page::Contacts, Page::Rules, Page::Device];
+        let now = inp.now;
+        let target = self.nav_target();
+        let delta = now.saturating_duration_since(self.lens_at).as_secs_f32();
+        self.lens_at = now;
+        if p.still
+            || self.focus.by_keyboard
+            || self.lens_pos < 0.
+            || (target - self.lens_pos).abs() < 0.002
+        {
+            self.lens_pos = target;
         } else {
-            self.lens_pos + (target - self.lens_pos) * (1. - (-31. * dt).exp())
-        };
-        let w = (r.w - 12.) / 8.;
-        let left = r.x + 6.;
-        let slider = Rect::new(left + self.lens_pos * w + 1., r.y + 5., w - 2., r.h - 10.);
-        let selected = theme::blend(p.raised, p.accent, 0.24);
+            self.lens_pos += (target - self.lens_pos) * (1. - (-36. * delta.min(0.038)).exp());
+        }
+        let left = r.x + 4.;
+        let width = (r.w - 8.) / 4.;
+        let slider = Rect::new(left + self.lens_pos * width, r.y + 4., width, r.h - 8.);
+        let dark = theme::is_dark(p.bg);
         if p.solid {
-            cv.rounded(r, 25., p.raised, 255);
-            cv.rounded(slider, slider.h * 0.5, selected, 255);
-            cv.ring(
+            cv.rounded(r, r.h * 0.5, p.raised, 255);
+            cv.rounded(
                 slider,
                 slider.h * 0.5,
-                1.05,
-                theme::blend(selected, p.accent, 0.42),
+                theme::blend(p.panel, p.fg, 0.16),
+                255,
             );
         } else {
+            cv.toolbar(r);
             cv.lens(slider, true);
         }
-        let current = self.page;
         let start = cv.controls.len();
-        for (i, (page, label)) in PAGES.iter().copied().zip(labels).enumerate() {
-            let item = Rect::new(left + i as f32 * w + 1., r.y + 5., w - 2., r.h - 10.);
+        for (i, (page, label)) in pages.into_iter().zip(labels).enumerate() {
+            let item = Rect::new(left + i as f32 * width, r.y + 4., width, r.h - 8.);
             cv.register(item);
             let hover = item.contains(inp.mx, inp.my);
-            if hover && page != current {
-                cv.rounded(item, item.h / 2., p.fg, if inp.down { 32 } else { 16 });
+            if hover && i as f32 != target {
+                cv.rounded(item, item.h * 0.5, p.fg, if inp.down { 24 } else { 13 });
             }
-            let col = if !p.solid {
-                if (self.lens_pos - i as f32).abs() < 0.5 {
-                    0x071325
-                } else {
-                    rail_paint(p).fg
-                }
-            } else if page == current {
-                theme::legible(p.accent, &[selected, p.raised])
-            } else {
-                p.fg
-            };
+            let ink = if dark { 0xffffff } else { 0x17171a };
             let text_w = cv.measure(Font::Semibold, 14., label);
-            let gx = (item.x + (item.w - text_w - 26.) / 2.).round();
-            glyph(cv, page, gx, (item.y + item.h / 2. - 9.).round(), col);
+            let gx =
+                (item.x + (item.w - text_w - 26. - if i == 3 { 10. } else { 0. }) * 0.5).round();
+            glyph(cv, page, gx, (item.y + item.h * 0.5 - 9.).round(), ink);
             cv.text(
                 Font::Semibold,
                 14.,
                 gx + 26.,
-                item.y + (item.h - 14.) / 2. - 0.5,
-                col,
+                item.y + (item.h - 14.) * 0.5 - 0.5,
+                ink,
                 label,
             );
-            if hover && inp.clicked && current != page {
+            if i == 3 {
+                let x = gx + text_w + 31.;
+                let y = item.y + item.h * 0.5;
+                cv.polyline(
+                    &[(x, y - 1.), (x + 3.5, y + 2.), (x + 7., y - 1.)],
+                    1.45,
+                    ink,
+                    false,
+                );
+            }
+            // Small, truthfully scoped running indicators do not turn an
+            // armed alert into a claim that the watch is currently connected.
+            if (i == 1 && self.settings.contact.active) || (i == 2 && self.settings.rules.live) {
+                cv.dot(item.x + item.w - 10., item.y + item.h / 2., 2.7, p.accent);
+            }
+            if hover && inp.clicked {
                 self.commit_edit();
-                if self.active_edit.is_none() {
-                    self.page = page;
-                    self.confirm = None;
-                    self.test_capture = None;
-                    self.notice = Notice::Idle;
+                if self.active_edit.is_some() {
+                    continue;
+                }
+                if i == 3 {
+                    self.overlay = Overlay::Tools;
+                } else if self.page != page {
+                    self.go(page);
                 }
             }
         }
-        // Navigation, workspace controls, then window actions. Never hide on first Tab.
-        let tabs = cv.controls.split_off(start);
-        let header = std::mem::replace(&mut cv.controls, tabs);
-        self.header_controls = header;
+        let nav = cv.controls.split_off(start);
+        self.header_controls = std::mem::replace(&mut cv.controls, nav);
     }
 
     pub(super) fn appearance(&mut self, cv: &mut Canvas, p: Paint, m: Rect, inp: InputState) {

@@ -1,6 +1,7 @@
 //! Native Windows tray + HiDPI per-pixel-alpha surface.
 
 mod native;
+mod frame;
 use crate::canvas::Canvas;
 use crate::config::{self, Settings};
 use crate::runtime::Runtime;
@@ -159,7 +160,9 @@ unsafe extern "system" {
     fn ShowWindowAsync(hwnd: H, cmd: i32) -> i32;
     fn DestroyWindow(hwnd: H) -> i32;
     fn ReleaseCapture() -> i32;
+    #[cfg(test)]
     fn GetWindowLongW(hwnd: H, idx: i32) -> i32;
+    #[cfg(test)]
     fn SetWindowLongW(hwnd: H, idx: i32, val: i32) -> i32;
     fn SetWindowPos(hwnd: H, after: H, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn LoadImageW(inst: H, name: *const u16, ty: u32, cx: i32, cy: i32, flags: u32) -> H;
@@ -450,17 +453,23 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         if sm_ico != 0 { let _ = SendMessageW(hwnd, 0x0080, 0, sm_ico); }
     }
 
+    let mut frames=frame::Frames::default();
     loop {
         let start=Instant::now();
         let before=ui.settings.clone();
         let (pw,ph)=surface.size();
         let scale=(pw as f32/LOGICAL_W).min(ph as f32/LOGICAL_H).max(0.5);
         let Some((inp,key_act))=surface.poll(&mut ui,scale) else {break};
-        if surface.minimized(){thread::sleep(Duration::from_millis(60));continue;}
+        if surface.minimized(){surface.dirty=true;surface.wait(Duration::from_millis(160));continue;}
         if surface.size()!=(pw,ph){ui.window_blur();continue;}
         let snap=rt.snapshot();
+        if !frames.should_paint(&ui,&snap,inp,(pw,ph),std::mem::take(&mut surface.dirty)) {
+            surface.wait(frame::Frames::wait_for(&ui));
+            continue;
+        }
         ui.sync(&snap);
         cv.begin(pw as u32,ph as u32,scale,ui.settings.theme.palette()[0]);
+        let settle_key=ui.settle_key();
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
         let act = if matches!(ui_act, UiAction::None) { key_act } else { ui_act };
 
@@ -474,14 +483,16 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
             }
         }
 
+        let follow=settle_key || inp.clicked || ui.settings!=before || !matches!(act, UiAction::None);
         if handle_ui_action(act, hwnd, &mut ui, rt) {
             return Ok(());
         }
 
-        let was_layered=surface.layered;
         surface.present(&cv)?;
-        if was_layered&&!surface.layered{ui.set_info("Windows transparency unavailable. Using an opaque window.");}
-        thread::sleep(Duration::from_millis(16).saturating_sub(start.elapsed()));
+        // Some immediate-mode controls mutate state after their own paint.
+        // Settle them before waiting, rather than delaying that state a full tick.
+        if follow {surface.dirty=true;continue;}
+        surface.wait(frame::Frames::wait_for(&ui).saturating_sub(start.elapsed()));
     }
     if let Err(e)=ui.settings.save(){log_error(&format!("Settings not saved on close: {e}"));}
     Ok(())

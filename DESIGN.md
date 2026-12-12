@@ -4,12 +4,18 @@ The owner pinned Apple's Liquid Glass principles. This is a Windows adaptation,
 not Apple's framework. Code-led, not a marketing mock-up. Someone taking off a
 VR headset in a dim room should find the right trigger and verify it quickly.
 
-**First viewport.** Keep the ECG signature and the existing desktop destinations.
-A floating, subtly tinted navigation lens sits over a deep blue-black backdrop.
-A refracted selection and fine optical rim separate navigation from content.
-Use one soft surface for related content, not a dashboard of translucent cards.
-High contrast text, matte fields, generous focus outlines, one emphasized action.
-Separate green/amber/red semantics from the user's hue shift.
+**First viewport.** One next action when offline. With a watch, display only
+available information. An empty graph is never a substitute for connection
+status. The compact navigation group contains Pulse, Touch, OSC and Tools.
+One gesture reaches the everyday pages. Advanced tools and destructive
+actions remain out of the way until requested. A permanently visible sidebar
+would have increased discovery at the cost of competing with the task.
+Appearance and standard window actions are separate from navigation.
+
+Native Windows Desktop Acrylic replaces the synthetic wallpaper. Selection
+is neutral and low-contrast relative to the action layer; the ink does not
+invert during movement. Hue shift changes the action color, not warnings.
+A message-driven gate avoids drawing identical frames. See HIG-AUDIT.md.
 
 **Interaction.** A compact selector + focused inspector wins over an editable
 wall of eight raw paths. Show chosen receiver, actual status and contact state,
