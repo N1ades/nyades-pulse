@@ -2383,7 +2383,11 @@ impl UiState {
                 }
                 let hex = format!("#{cur:06X}");
                 self.input(cv, p, EditField::CustomHex, Rect::new(menu_r.x + 12.0, menu_r.y + 152.0, menu_r.w - 24.0, 32.0), &hex, "#RRGGBB", inp);
-                cv.surface(Rect::new(menu_r.x + 12.0, menu_r.y + 194.0, menu_r.w - 24.0, 28.0), cur, p.line);
+                let sample=Rect::new(menu_r.x+12.,menu_r.y+194.,menu_r.w-24.,28.);
+                cv.surface(sample,cur,p.line);
+                if cfg!(feature="rust-glass-study") && cv.glass[4]<0.36 {
+                    cv.line(sample.x+12.,sample.y+14.,sample.x+sample.w-12.,sample.y+14.,2.5,cur);
+                }
             }
             Overlay::Tools|Overlay::None => {}
         }
@@ -2476,6 +2480,13 @@ fn draw_color_swatches(cv: &mut Canvas, p: Paint, r: Rect, current: u32, inp: In
         let sel = (current & 0xFF_FFFF) == (c & 0xFF_FFFF);
         let hov = sr.contains(inp.mx, inp.my);
         cv.surface(sr, c, if sel { p.accent } else if hov { p.fg } else { p.line });
+        if cfg!(feature="rust-glass-study") && cv.glass[4]<0.36 {
+            // Semantic color samples, not paper. Preserve the actual hue even
+            // against a busy desktop, and keep the selection independent of it.
+            let y=sr.y+sr.h*0.5;
+            cv.line(sr.x+6.,y,sr.x+sr.w-6.,y,2.4,c);
+            if sel {cv.dot(sr.x+sr.w-5.,sr.y+5.,2.1,p.fg);}
+        }
         if sel {
             cv.border(Rect::new(sr.x + 1.0, sr.y + 1.0, sr.w - 2.0, sr.h - 2.0), p.accent);
         }
@@ -2513,9 +2524,13 @@ fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, dang
     // Upstream's specular hotspot can transiently wash out the white ink.
     // Tint only the material, so the pressed treatment fades with the paper.
     if mirrored && primary && p.on_accent==0xffffff {
-        cv.rounded(r,r.h*0.5,0,100);
+        cv.rounded(r,r.h*0.5,0,123);
     }
-    let text=if mirrored&&primary {p.on_accent} else {theme::legible(fg,&[fill])};
+    let clear=cfg!(feature="rust-glass-study")&&cv.glass[4]<0.36;
+    if clear && (hov||primary) {
+        cv.ring(rect,radius,if pressed{2.1}else{1.15},if danger{p.err}else{p.accent});
+    }
+    let text=if clear&&!danger {p.fg} else if mirrored&&primary {p.on_accent} else {theme::legible(fg,&[fill])};
     cv.text_clip(Font::Semibold,if r.h>=34.{14.}else{13.},if mirrored{r}else{rect},text,label,true);
     inp.clicked && hov
 }

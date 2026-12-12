@@ -160,14 +160,17 @@ pub(super) fn segment(
         cv.rounded(r, 8.5, track, 255);
     }
     for (i, &label) in labels.iter().enumerate() {
-        let item = if mirrored {
+        // The hit region must not jump at the clear/solid/material boundary.
+        // Inset only the fallback visual, not the registered segment cell.
+        let full_hit=cfg!(feature="rust-glass-study") && cv.origin>0.;
+        let item = if mirrored || full_hit {
             let w = r.w / count;
             Rect::new(r.x + w * i as f32, r.y, w, r.h)
         } else {
             Rect::new(r.x + 3. + width * i as f32, r.y + 2., width, r.h - 4.)
         };
         cv.register(item);
-        let hover = item.contains(inp.mx, inp.my) && (!mirrored || inp.mx < item.x + item.w);
+        let hover = item.contains(inp.mx, inp.my) && (!(mirrored||full_hit) || inp.mx < item.x + item.w);
         let chosen = i == current;
         if mirrored {
             let ink = if theme::is_dark(p.bg) {
@@ -205,6 +208,7 @@ pub(super) fn segment(
             }
             continue;
         }
+        let item=if full_hit {item.inflate(-2.)} else {item};
         let fill = if chosen {
             if theme::is_dark(p.bg) {
                 theme::blend(p.panel, p.fg, 0.25)
@@ -592,6 +596,9 @@ impl UiState {
                     p.edge
                 },
             );
+            if cfg!(feature="rust-glass-study") && cv.glass[4]<0.36{
+                cv.line(r.x+12.,r.y+r.h-5.,r.x+r.w-12.,r.y+r.h-5.,2.2,c);
+            }
             cv.text_clip(Font::Semibold, 12.5, r, theme::ink(c), lbl, true);
             if inp.clicked && r.contains(inp.mx, inp.my) {
                 self.overlay = Overlay::ColorPicker(i);

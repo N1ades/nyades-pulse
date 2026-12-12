@@ -1006,9 +1006,12 @@ mod tests {
     fn segment_cells_match_the_visible_track_edges() {
         let snap = crate::study::Study::new(Default::default()).snapshot();
         let mut cv = Canvas::new().unwrap();
+        for (opacity,solid) in [(0,false),(20,false),(70,false),(100,false),(0,true)] {
         for scale in [1., 1.25, 1.5] {
             let mut u = UiState::new(Default::default(), false);
             u.page = Page::Contacts;
+            u.settings.theme.background_opacity=opacity;
+            u.settings.theme.reduce_transparency=solid;
             render(&mut u, &mut cv, scale, &snap, neutral());
             let hit = InputState {
                 mx: 190.1,
@@ -1028,7 +1031,28 @@ mod tests {
             ] {
                 render(&mut u, &mut cv, scale, &snap, frame);
             }
-            assert_eq!(u.settings.contact.trigger, crate::contact::Trigger::Release);
+            assert_eq!(u.settings.contact.trigger, crate::contact::Trigger::Release,"scale={scale}, opacity={opacity}");
+        }
+    }
+        }
+    #[cfg(feature="rust-glass-study")]
+    #[test]
+    fn clear_swatch_strokes_keep_each_palette_colour_and_selection(){
+        let mut cv=Canvas::new().unwrap();
+        cv.begin(1220,700,1.,0xfafafa);
+        cv.start_workspace(true);
+        cv.glass[4]=0.;
+        cv.pixels.fill(0);
+        cv.begin_ink();
+        let p=Paint::from(Settings::default().theme);
+        let rect=Rect::new(0.,0.,546.,30.);
+        let _=super::super::draw_color_swatches(&mut cv,p,rect,super::super::COLOR_SWATCHES[3],neutral());
+        for (i,&c) in super::super::COLOR_SWATCHES.iter().enumerate(){
+            let w=(rect.w-6.*(super::super::COLOR_SWATCHES.len()-1)as f32)/super::super::COLOR_SWATCHES.len() as f32;
+            let x=(RAIL+i as f32*(w+6.)+w*0.5).round()as usize;
+            let a=(4..26).filter(|&y|cv.pixels()[1220*y+x]==(c|0xff000000)).count();
+            assert!((1..=4).contains(&a),"missing or solid swatch {i}: {a}");
+            assert_eq!(cv.pixels()[1220*8+x]>>24,0);
         }
     }
     #[cfg(feature = "rust-glass-study")]

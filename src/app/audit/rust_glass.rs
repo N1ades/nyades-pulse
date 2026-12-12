@@ -129,31 +129,29 @@ pub(super) fn run() -> Result<(), String> {
                 ui.settings.theme.background_opacity=70;
                 if scale == 1.5 && matches!(page, Page::Contacts | Page::Rules) {
                     let before = ui.settings.clone();
-                    for state in 0..=2 {
-                        let test = InputState {
-                            mx: 891.,
-                            my: 624.,
-                            pressed: state == 1,
-                            down: state == 1,
-                            ..inp
-                        };
-                        render(&mut cv, &mut ui, &s, test, scale, true);
-                        if state < 2 {
-                            for _ in 0..10 {
-                                win.probe(&cv, false)?;
-                            }
-                            let phase = if state == 0 { "hover" } else { "down" };
-                            snap(&format!("{k}-{phase}"), &mut cv, &mut win, true)?;
-                            for a in [0,20] {
-                                ui.settings.theme.background_opacity=a;
-                                render(&mut cv,&mut ui,&s,InputState{pressed:false,..test},scale,true);
-                                snap(&format!("{k}-{phase}-a{a}"), &mut cv, &mut win,true)?;
+                    // Drive uninterrupted, independent gestures for each
+                    // opacity. Rebuilding the branch between hover and press
+                    // would discard the widget's ownership of the gesture.
+                    for a in [70,0,20] {
+                        ui.settings.theme.background_opacity=a;
+                        render(&mut cv,&mut ui,&s,inp,scale,true);
+                        settle(&mut win,&cv)?;
+                        for state in 0..=2 {
+                            let test=InputState{
+                                mx:891.,my:624.,pressed:state==1,down:state==1,..inp
+                            };
+                            render(&mut cv,&mut ui,&s,test,scale,true);
+                            for _ in 0..10 {win.probe(&cv,false)?;}
+                            if state<2 {
+                                let phase=if state==0 {"hover"}else{"down"};
+                                let suffix=if a==70 {String::new()}else{format!("-a{a}")};
+                                snap(&format!("{k}-{phase}{suffix}"),&mut cv,&mut win,true)?;
                                 win.host_status()?;
                             }
-                            ui.settings.theme.background_opacity=70;
                         }
+                        ui.window_blur();
                     }
-                    ui.window_blur();
+                    ui.settings.theme.background_opacity=70;
                     if ui.settings != before {
                         return Err("Action dispatched without release".to_owned());
                     }
