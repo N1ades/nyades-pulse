@@ -48,7 +48,7 @@ impl Source {
             Self::Average => "Average BPM",
             Self::Battery => "Battery %",
             Self::Hrv => "HRV (ms)",
-            Self::Beat => "Beat pulse",
+            Self::Beat => "HR update",
             Self::Link => "Watch link",
             Self::Steps => "Steps",
             Self::Calories => "Calories",
@@ -481,6 +481,7 @@ pub struct Program {
     sender: Option<UdpSocket>,
     port: u16,
     recent: VecDeque<Instant>,
+    next_row:usize,
     pub echo_mask:u8,
 }
 impl Program {
@@ -587,9 +588,10 @@ impl Program {
                 m.schedule(r, value, now);
             }
         }
-        // Never delay an edge waiting for another receive. The periodic flush
-        // also delivers the latest follow state after a quiet cooldown.
-        self.flush_scope(now,Some(src));
+        // Normally flush this source immediately. At saturation, wait for the
+        // end-of-tick round-robin *after* all sensors have had their updates.
+        // Otherwise the first busy source steals each freed slot indefinitely.
+        if self.recent.len()<MAX_PER_SECOND {self.flush_scope(now,Some(src));}
     }
 
     pub fn flush(&mut self, now:Instant) {self.flush_scope(now,None);}
@@ -602,7 +604,11 @@ impl Program {
         {
             self.recent.pop_front();
         }
-        for (r, m) in &mut self.rows {
+        let len=self.rows.len();
+        let start=self.next_row;
+        for step in 0..len {
+            let index=(start+step)%len;
+            let (r,m)=&mut self.rows[index];
             if scope.is_some_and(|s|s!=r.source) || !m.due(r, now) {
                 continue;
             }
@@ -619,6 +625,7 @@ impl Program {
                 }
                 continue;
             }
+            self.next_row=(index+1)%len;
             self.recent.push_back(now);
             m.last = Some(now);
             m.rate_limited = false;
@@ -682,6 +689,41 @@ mod tests {
             ..Rule::example(0)
         });
         cfg
+    }
+
+    #[test]
+    fn noisy_sources_do_not_starve_a_quiet_release() -> std::io::Result<()> {
+        for noisy in [2,3,7] {
+            let rx=UdpSocket::bind("127.0.0.1:0")?;
+            rx.set_nonblocking(true)?;
+            let mut cfg=config();
+            cfg.rules.port=rx.local_addr()?.port();
+            cfg.rules.rows=(0..=noisy).map(|i|{
+                cfg.contact.zones[i].enabled=true;
+                let mut row=Rule{source:Source::Zone(i),enabled:true,cooldown_ms:50,..Rule::example(i)};
+                if i<noisy {row.kind=OscParamType::Float;row.when=Condition::Change;row.mapping=Mapping::Source;}
+                row
+            }).collect();
+            let mut p=Program::default();
+            p.configure(&cfg);
+            let start=Instant::now();
+            let quiet=Source::Zone(noisy);
+            for i in 0..=noisy {p.sample(Source::Zone(i),0.,start);}
+            p.sample(quiet,1.,start);
+            for tick in 3..500 {
+                let t=start+Duration::from_millis(tick*20);
+                for i in 0..noisy {
+                    p.sample(Source::Zone(i),((tick+1)%100)as f32/100.,t);
+                }
+                if tick==49 {p.sample(quiet,0.,t);}
+                p.flush(t);
+                assert!(p.recent.len()<=MAX_PER_SECOND);
+                if tick>=100 {
+                    assert_eq!(p.rows[noisy].1.sent,Some(OscVal::Bool(false)),"{noisy} noisy inputs");
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
