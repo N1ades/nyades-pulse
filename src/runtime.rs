@@ -3,7 +3,7 @@
 
 use crate::config::{OscFlags, Settings};
 use crate::contact::{ContactInput, ContactStatus};
-use crate::osc::{ChannelView, OscDiscovery, OscEngine, Telemetry};
+use crate::osc::{OscDiscovery, OscEngine, Telemetry};
 use crate::watch::{self, WatchCmd, WatchControl, WatchEvent, WatchSnapshot};
 use std::collections::VecDeque;
 use std::sync::{

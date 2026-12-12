@@ -1,13 +1,14 @@
 [package]
 name = "nyades-pulse"
-version = "0.3.0-rc.3"
+version = "0.3.0-rc.4"
 edition = "2024"
 publish = false
 
 [features]
-default=[]
+default=["rust-glass-ui"]
 study=[]
-rust-glass-study=["study", "dep:rust-glass"]
+rust-glass-ui=["dep:rust-glass"]
+rust-glass-study=["study","rust-glass-ui"]
 
 [profile.study]
 inherits="release"

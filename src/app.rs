@@ -195,15 +195,11 @@ unsafe extern "system" {
     fn DwmSetWindowAttribute(hwnd: H, attr: u32, val: *const std::ffi::c_void, sz: u32) -> i32;
 }
 
-pub fn audit_composites(cv:&Canvas)->Result<(Vec<u32>,Vec<u32>),String>{
-    native::prove(cv)
-}
-
-pub fn log_error(msg: &str) {
-    if let Ok(dir) = config::data_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("last-error.txt"), msg);
-    }
+#[cfg(not(feature="study"))]
+mod failure;
+pub fn log_error(_msg: &str) {
+    #[cfg(not(feature="study"))]
+    if let Ok(dir) = config::data_dir() { let _=failure::write_to(&dir,_msg); }
 }
 
 unsafe extern "system" fn tray_proc(hwnd: H, msg: u32, w: usize, l: isize) -> isize {
@@ -484,7 +480,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         ui.sync(&snap);
         cv.begin(pw as u32,ph as u32,scale,ui.settings.theme.palette()[0]);
         cv.start_workspace(surface.focused());
-        #[cfg(feature="rust-glass-study")] { cv.rg_fallback=!surface.material_ready(); }
+        #[cfg(feature="rust-glass-ui")] { cv.rg_fallback=!surface.material_ready(); }
         let settle_key=ui.settle_key();
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
         // Escape is read before the worker snapshot. Don't turn a stale
@@ -514,7 +510,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         // Some immediate-mode controls mutate state after their own paint.
         // Settle them before waiting, rather than delaying that state a full tick.
         if follow {surface.dirty=true;continue;}
-        #[cfg(feature="rust-glass-study")]
+        #[cfg(feature="rust-glass-ui")]
         if surface.material_motion() {
             surface.dirty=true;
             surface.wait(Duration::from_millis(8).saturating_sub(start.elapsed()));

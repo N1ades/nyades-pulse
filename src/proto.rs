@@ -142,19 +142,6 @@ impl Tlv {
         })
     }
 
-    pub fn describe(&self) -> String {
-        self.items
-            .iter()
-            .map(|(t, v)| {
-                if v.is_empty() {
-                    format!("{t:02X}=∅")
-                } else {
-                    format!("{t:02X}={}", crypto::hex_encode(v))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -391,6 +378,7 @@ pub fn json_escape(s: &str) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct LinkInfo {
     pub slice_size: usize,
+    #[allow(dead_code)] // Decoded for protocol compatibility; the RFCOMM writer uses slice_size.
     pub mtu: usize,
     pub auth_version: u8,
     pub support_type: u8,
@@ -1771,7 +1759,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_audit_renders_cleanly() {
+    fn settings_keep_notification_preference_across_restarts() {
         let mut s = Settings::default();
         s.theme.index = 4;
         s.watch.weather_city = "Tokyo".into();
@@ -1780,14 +1768,16 @@ mod tests {
         assert_eq!(rt.theme.index, 4);
         assert_eq!(rt.watch.weather_city, "Tokyo");
         assert_eq!(rt.watch.weather_temp_c, 7);
-        assert!(rt.watch.flags.has(crate::config::WatchFlags::WIN_NOTIFS));
-        // Existing legacy settings.ini without win_notifs= defaults WIN_NOTIFS to ON
+        assert!(!rt.watch.flags.has(crate::config::WatchFlags::WIN_NOTIFS));
+        // Existing legacy flags are retained, but do not grant new access.
         let legacy = Settings::parse("watch_flags=118\n");
-        assert!(legacy.watch.flags.has(crate::config::WatchFlags::WIN_NOTIFS));
+        assert!(!legacy.watch.flags.has(crate::config::WatchFlags::WIN_NOTIFS));
+        let enabled = Settings::parse("watch_flags=118\nwin_notifs=1\n");
+        assert!(enabled.watch.flags.has(crate::config::WatchFlags::WIN_NOTIFS));
         // Explicit win_notifs=0 stays OFF across restarts
         let off = Settings::parse("watch_flags=118\nwin_notifs=0\n");
         assert!(!off.watch.flags.has(crate::config::WatchFlags::WIN_NOTIFS));
-        assert!(crate::ui::render_audit_bmps().is_ok());
+        // All ten production pages are exercised without disk or GUI in ui::production_tests.
     }
 
     #[test]

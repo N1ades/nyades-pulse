@@ -320,8 +320,7 @@ impl WatchFlags {
             | Self::FIND_PC
             | Self::AUTO_HR
             | Self::TRUSLEEP
-            | Self::AUTO_SPO2
-            | Self::WIN_NOTIFS,
+            | Self::AUTO_SPO2,
     );
 
     pub fn has(self, bit: u16) -> bool {
@@ -555,18 +554,15 @@ impl Settings {
 
     pub fn parse(raw: &str) -> Self {
         let mut cfg = Self::default();
-        let mut saw_win_notifs = false;
-        for line in raw.lines() {
+        // Legacy flags may express an existing choice. A dedicated key takes priority;
+        // a malformed or conflicting duplicate must never silently turn forwarding on.
+        let mut mirror: Option<bool> = None;
+        for line in raw.trim_start_matches('\u{feff}').lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let kt = k.trim();
                 let vt = v.trim();
                 if kt == "win_notifs" {
-                    saw_win_notifs = true;
-                    if vt == "0" {
-                        cfg.watch.flags.0 &= !WatchFlags::WIN_NOTIFS;
-                    } else {
-                        cfg.watch.flags.0 |= WatchFlags::WIN_NOTIFS;
-                    }
+                    mirror = Some(mirror.unwrap_or(true) && vt == "1");
                 } else {
                     cfg.apply_kv(kt, vt);
                 }
@@ -580,8 +576,9 @@ impl Settings {
             }
         }
         if cfg.rules.invalid_file { cfg.rules.live=false; }
-        if !saw_win_notifs {
-            cfg.watch.flags.0 |= WatchFlags::WIN_NOTIFS;
+        if let Some(enabled) = mirror {
+            if enabled { cfg.watch.flags.0 |= WatchFlags::WIN_NOTIFS; }
+            else { cfg.watch.flags.0 &= !WatchFlags::WIN_NOTIFS; }
         }
         if cfg.osc.bpm_min + 10 > cfg.osc.bpm_max {
             cfg.osc.bpm_max = (cfg.osc.bpm_min + 10).min(BPM_SCALE_MAX);
@@ -614,7 +611,7 @@ impl Settings {
                 }
             }
             "theme" => if let Ok(i) = v.parse::<u8>() { self.theme.index = i.min(6); },
-            "background_opacity"=>if let Ok(n)=v.parse::<u8>(){self.theme.background_opacity=n.clamp(if cfg!(feature="rust-glass-study"){0}else{20},100);},
+            "background_opacity"=>if let Ok(n)=v.parse::<u8>(){self.theme.background_opacity=n.clamp(if cfg!(feature="rust-glass-ui"){0}else{20},100);},
             "hue_shift" => if let Ok(n)=v.parse::<i16>(){self.theme.hue_shift=n.clamp(-180,180);},
             "reduce_motion" => self.theme.reduce_motion=v=="1",
             "reduce_transparency" => self.theme.reduce_transparency=v=="1",

@@ -110,14 +110,14 @@ impl UiState {
             if self.armed(key, inp.now) {
                 "Confirm forget?"
             } else {
-                "Forget pairing"
+                "Forget session"
             },
             false,
             true,
             inp,
         ) && self.arm(
             key,
-            "Click Forget pairing again within 4s to forget the watch session.",
+            "Click Forget session again to clear Pulse keys on this PC. Windows pairing stays.",
             inp.now,
         ) {
             return UiAction::Watch(WatchCmd::ForgetSession);

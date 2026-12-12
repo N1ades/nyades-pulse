@@ -15,11 +15,57 @@ pub(super) enum Phase {
     PairRequired,
     WindowsError,
     Missing,
+    AccountMissing,
+    AccountMismatch,
+    Setup,
+    Locked,
+    Session,
+    Unverified,
     Connected,
 }
 
 impl Phase {
     fn from(link: &LinkState) -> Self {
+        if let LinkState::Disconnected(reason) = link {
+            if reason.contains("Huawei ID required.") {
+                return Self::AccountMissing;
+            }
+            if reason.contains("Huawei ID mismatch.") {
+                return Self::AccountMismatch;
+            }
+            if reason.contains("Watch D3 setup required.") {
+                return Self::Setup;
+            }
+            if reason.contains("Watch D3 locked.") {
+                return Self::Locked;
+            }
+            if reason.contains("Saved Pulse session")
+                || reason.contains("Could not save Pulse session")
+            {
+                return Self::Session;
+            }
+            if [
+                "Huawei ID not confirmed.",
+                "D3 reply",
+                "D3 declined",
+                "Watch D3 declined",
+                "Unprotected D3",
+                "D3 verification",
+                "D3 account service",
+                "D3 authentication",
+                "Missing D3",
+                "HiChain",
+                "Could not verify protected",
+                "Timeout waiting for watch reply",
+                "D3 setup",
+                "D3 security",
+            ]
+            .iter()
+            .any(|needle| reason.contains(needle))
+            {
+                return Self::Unverified;
+            }
+        }
         if let LinkState::Disconnected(reason) = link
             && (reason.contains("No selected D3.")
                 || reason
@@ -49,6 +95,12 @@ impl Phase {
     }
     pub(super) fn title(self) -> &'static str {
         match self {
+            Self::AccountMissing => "Add your Huawei ID",
+            Self::AccountMismatch => "The Huawei ID doesn’t match",
+            Self::Setup => "Finish setup on Watch D3",
+            Self::Locked => "Unlock Watch D3",
+            Self::Session => "Check your Pulse session",
+            Self::Unverified => "Couldn’t verify Watch D3",
             Self::Missing => "Add your D3 in Windows",
             Self::Idle => "Watch D3 is offline",
             Self::Opening => "Connecting to Watch D3",
@@ -65,6 +117,18 @@ impl Phase {
         match self {
             Self::Missing => {
                 "Choose Add device, then Bluetooth and Watch D3. Return here when paired."
+            }
+            Self::AccountMissing => {
+                "Save the numeric ID used on your D3, then return to Connection."
+            }
+            Self::AccountMismatch => {
+                "Use the ID for the account on your D3. Pulse won’t switch accounts."
+            }
+            Self::Setup => "Finish setup in Huawei Health and on the watch, then reconnect.",
+            Self::Locked => "Unlock your watch, keep it near the PC and try again.",
+            Self::Session => "Check Connection details. Pulse kept your Windows pairing.",
+            Self::Unverified => {
+                "Check Connection details and retry. Pulse didn’t reset your watch."
             }
             Self::Idle => "Keep your watch nearby with Bluetooth on.",
             Self::Opening => "Checking the connection. No action needed yet.",
@@ -104,6 +168,7 @@ impl Phase {
             Self::WindowsError => "Pairing failed in the demo",
             Self::Missing => "No demo watch selected",
             Self::Connected => "Demo watch connected",
+            _ => "Demo connection needs attention",
         }
     }
     pub(super) fn screen_tip(self) -> &'static str {
@@ -133,6 +198,8 @@ impl Phase {
     pub(super) fn primary(self) -> &'static str {
         match self {
             Self::Windows | Self::Opening | Self::Confirmation => "Cancel",
+            Self::AccountMissing | Self::AccountMismatch => "Open Huawei ID",
+            Self::Locked | Self::Setup | Self::Session | Self::Unverified => "Retry connection",
             Self::Missing => "Open Bluetooth",
             Self::Timeout => "Retry confirmation",
             Self::RadioError => "Reconnect",
@@ -153,7 +220,7 @@ impl Phase {
                 "If Windows shows nothing, cancel, check Bluetooth on your PC and D3, then retry pairing."
             }
             Self::Confirmation => {
-                "Wake your D3. If nothing appears, cancel and choose Tools > Watch connection > Pair watch."
+                "Wake your D3. If nothing appears, cancel and choose Connection > Pair watch."
             }
             _ => {
                 "Pulse is still connecting. If it stalls, cancel, wake the D3 and try connecting again."
@@ -201,6 +268,18 @@ impl Flow {
 }
 
 impl UiState {
+    pub(super) fn connection_primary(&mut self) -> UiAction {
+        if matches!(
+            self.connection.phase,
+            Phase::AccountMissing | Phase::AccountMismatch
+        ) {
+            self.go(Page::Media);
+            self.account_draft.clear();
+            self.begin_edit(EditField::AccountId, "");
+            return UiAction::None;
+        }
+        self.connection.primary()
+    }
     pub(super) fn observe_connection(&mut self, link: &LinkState) {
         if self.connection.observe(link)
             && matches!(self.page, Page::Pulse | Page::Device | Page::Alerts)
@@ -250,6 +329,30 @@ mod tests {
                 "rfcomm",
             ] {
                 assert!(!description.contains(unsafe_text));
+            }
+        }
+    }
+    #[test]
+    fn protected_failures_never_become_an_automatic_pair() {
+        for (msg, phase) in [
+            ("Huawei ID mismatch.", Phase::AccountMismatch),
+            ("Huawei ID required.", Phase::AccountMissing),
+            ("Watch D3 setup required.", Phase::Setup),
+            ("Watch D3 locked.", Phase::Locked),
+            ("Saved Pulse session rejected.", Phase::Session),
+            ("D3 reply 01/31 empty", Phase::Unverified),
+            ("Huawei ID not confirmed.", Phase::Unverified),
+        ] {
+            for reason in [
+                msg.into(),
+                format!("Watch idle ({msg})"),
+                format!("Pair failed: {msg}"),
+            ] {
+                let mut f = Flow::default();
+                f.observe(&LinkState::Disconnected(reason));
+                assert_eq!(f.phase, phase);
+                assert!(!f.phase.pairs() && !f.phase.busy());
+                assert!(!matches!(f.primary(), UiAction::Watch(WatchCmd::PairWatch)));
             }
         }
     }

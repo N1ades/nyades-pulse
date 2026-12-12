@@ -70,7 +70,7 @@ pub(super) fn toggle(
 ) -> bool {
     cv.register(r);
     let hover = r.contains(inp.mx, inp.my);
-    let width=if cfg!(feature="rust-glass-study") && cv.origin>0. {42.}else{34.};
+    let width=if cfg!(feature="rust-glass-ui") && cv.origin>0. {42.}else{34.};
     let sw = Rect::new(r.x + r.w - width, r.y + (r.h - 19.) / 2., width, 19.);
     let base = if on {
         p.accent
@@ -95,7 +95,7 @@ pub(super) fn toggle(
         label,
         false,
     );
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     if cv.mirror(crate::rust_layer::Control::Toggle {
         r: sw,
         on,
@@ -128,7 +128,7 @@ pub(super) fn toggle(
         },
         0xffffff,
     );
-    #[cfg(feature="rust-glass-study")]
+    #[cfg(feature="rust-glass-ui")]
     if cv.split && cv.glass[4]<0.36 {
         cv.dot(x,sw.y+9.5,2.7,if on {p.accent}else{p.fg});
     }
@@ -147,14 +147,14 @@ pub(super) fn segment(
     let width = (r.w - 6.) / count;
     let mut choice = None;
     let track = theme::blend(p.panel, p.fg, 0.128);
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     let mirrored = cv.mirror(crate::rust_layer::Control::Segments {
         r,
         choice: current,
         labels: labels.iter().map(|label| (*label).to_owned()).collect(),
         track,
     });
-    #[cfg(not(feature = "rust-glass-study"))]
+    #[cfg(not(feature = "rust-glass-ui"))]
     let mirrored = false;
     if !mirrored {
         cv.rounded(r, 8.5, track, 255);
@@ -162,7 +162,7 @@ pub(super) fn segment(
     for (i, &label) in labels.iter().enumerate() {
         // The hit region must not jump at the clear/solid/material boundary.
         // Inset only the fallback visual, not the registered segment cell.
-        let full_hit=cfg!(feature="rust-glass-study") && cv.origin>0.;
+        let full_hit=cfg!(feature="rust-glass-ui") && cv.origin>0.;
         let item = if mirrored || full_hit {
             let w = r.w / count;
             Rect::new(r.x + w * i as f32, r.y, w, r.h)
@@ -596,7 +596,7 @@ impl UiState {
                     p.edge
                 },
             );
-            if cfg!(feature="rust-glass-study") && cv.glass[4]<0.36{
+            if cfg!(feature="rust-glass-ui") && cv.glass[4]<0.36{
                 cv.line(r.x+12.,r.y+r.h-5.,r.x+r.w-12.,r.y+r.h-5.,2.2,c);
             }
             cv.text_clip(Font::Semibold, 12.5, r, theme::ink(c), lbl, true);
@@ -631,7 +631,7 @@ impl UiState {
         cv.register(rail);
         let accent = self.settings.theme.original()[3];
         let flat = theme::hue(accent, 1) == accent || accent == 0xffffff || accent == 0;
-        let thin = cfg!(feature="rust-glass-study") && cv.glass[4]<0.36;
+        let thin = cfg!(feature="rust-glass-ui") && cv.glass[4]<0.36;
         for i in 0..180 {
             let c = theme::hue(if flat { 0x6ddbd9 } else { accent }, i * 2 - 180);
             cv.fill(
@@ -694,7 +694,7 @@ impl UiState {
                 "Background opacity",
                 &text,
                 &mut value,
-                if cfg!(feature="rust-glass-study"){0.}else{20.},
+                if cfg!(feature="rust-glass-ui"){0.}else{20.},
                 100.,
                 inp,
             ) {
@@ -707,7 +707,7 @@ impl UiState {
             x,
             y + 231.,
             p.muted,
-            if p.solid {"Reduce transparency keeps fills opaque."} else if cfg!(feature="rust-glass-study") {"0% hides fills. Labels and outlines remain."}else{"Only the backdrop fades. Fields stay opaque."},
+            if p.solid {"Reduce transparency keeps fills opaque."} else if cfg!(feature="rust-glass-ui") {"0% hides fills. Labels and outlines remain."}else{"Only the backdrop fades. Fields stay opaque."},
         );
     }
 }

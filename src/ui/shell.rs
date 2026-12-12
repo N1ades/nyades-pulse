@@ -173,11 +173,11 @@ fn underlay(cv: &mut Canvas, p: Paint, snap: &AppSnapshot, home: bool) {
     if !home || points.len() < 2 || !snap.hr.live || snap.watch.link.connected().is_none() {
         return;
     }
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     let clear = cv.glass[4] < 0.36;
-    #[cfg(not(feature="rust-glass-study"))]
+    #[cfg(not(feature="rust-glass-ui"))]
     let clear = false;
-    #[cfg(feature="rust-glass-study")]
+    #[cfg(feature="rust-glass-ui")]
     let key = [
         cv.size().0 as u32,
         cv.size().1 as u32,
@@ -187,7 +187,7 @@ fn underlay(cv: &mut Canvas, p: Paint, snap: &AppSnapshot, home: bool) {
         p.solid as u32 | ((clear as u32)<<1),
         cv.origin.to_bits(),
     ];
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     if cv.plot_cache.key == key
         && cv.plot_cache.samples == *points
         && cv.plot_cache.image.len() == cv.pixels.len()
@@ -221,7 +221,7 @@ fn underlay(cv: &mut Canvas, p: Paint, snap: &AppSnapshot, home: bool) {
         if !clear {cv.dot(x, y, 7.5, p.bg);}
         cv.dot(x, y, if clear { 3. } else {5.25}, signal(p));
     }
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     {
         cv.plot_cache.key = key;
         cv.plot_cache.samples.clone_from(points);
@@ -266,7 +266,7 @@ impl UiState {
             .saturating_duration_since(self.lens_at)
             .as_secs_f32();
         self.lens_at = inp.now;
-        self.lens_pos = if cfg!(feature = "rust-glass-study")
+        self.lens_pos = if cfg!(feature = "rust-glass-ui")
             || p.still
             || !cv.window_active
             || self.focus.by_keyboard
@@ -408,7 +408,7 @@ impl UiState {
             0.,
             if p.still { 0. } else { 1. },
         ];
-        #[cfg(feature = "rust-glass-study")]
+        #[cfg(feature = "rust-glass-ui")]
         {
             cv.glass[18] = if p.solid {1.}else{0.};
             cv.rg_blocked = self.overlay != Overlay::None;
@@ -427,13 +427,13 @@ impl UiState {
         if page == Page::Contacts {
             cv.rounded(
                 Rect::new(
-                    if cfg!(feature = "rust-glass-study") {
+                    if cfg!(feature = "rust-glass-ui") {
                         24.
                     } else {
                         -16.
                     },
                     touch::ROW_TOP + self.touch_zone as f32 * touch::ROW_STEP,
-                    if cfg!(feature = "rust-glass-study") {
+                    if cfg!(feature = "rust-glass-ui") {
                         487.
                     } else {
                         527.
@@ -446,7 +446,7 @@ impl UiState {
             );
         } else if page == Page::Rules && self.editor.selected < 8 {
             let y = rules_view::ROW_TOP + self.editor.selected as f32 * rules_view::ROW_STEP;
-            if cfg!(feature = "rust-glass-study") {
+            if cfg!(feature = "rust-glass-ui") {
                 cv.rounded(Rect::new(24., y, 252., 36.), 9., p.accent, 255);
             } else {
                 cv.rounded(Rect::new(-16., y, 292., 36.), 18., p.accent, 255);
@@ -455,9 +455,9 @@ impl UiState {
         std::mem::swap(&mut cv.content, &mut cv.pixels);
         cv.pixels.resize(wpx * hpx, 0);
         cv.pixels.fill(0);
-        #[cfg(feature = "rust-glass-study")]
+        #[cfg(feature = "rust-glass-ui")]
         cv.begin_ink();
-        #[cfg(feature = "rust-glass-study")]
+        #[cfg(feature = "rust-glass-ui")]
         if cv.split && cv.glass[4]<0.36 {
             // At clear settings the data stroke is semantic ink, not part of
             // the opacity-adjusted glass. Suppress the chart's decorative area.
@@ -471,7 +471,7 @@ impl UiState {
             }
             cv.ring(Rect::new(left(25.),self.lens_pos-16.5,198.,33.),10.,1.4,p.accent);
         }
-        #[cfg(feature = "rust-glass-study")]
+        #[cfg(feature = "rust-glass-ui")]
         if cv.rg_fallback || cv.glass[4]<0.36 {
             cv.rounded(Rect::new(left(14.), 14., 220., 672.), 32., p.panel, 255);
             cv.rounded(
@@ -590,9 +590,9 @@ impl UiState {
             "Offline"
         };
         cv.fill(Rect::new(left(35.), 608., 178., 1.), ink, 40);
-        let sim = Rect::new(left(25.), 617., 198., 56.);
         #[cfg(feature = "study")]
         {
+            let sim = Rect::new(left(25.), 617., 198., 56.);
             cv.register(sim);
             if sim.contains(inp.mx, inp.my) {
                 cv.rounded(sim, 14., ink, if inp.down { 32 } else { 16 });
@@ -790,7 +790,7 @@ impl UiState {
                 cv.dot(x, y, 6.25, p.bg);
                 cv.dot(x, y, 4.5, signal(p));
                 let tip = Rect::new((x - 77.).clamp(10., 762.), (y - 80.).max(156.), 154., 45.);
-                #[cfg(feature="rust-glass-study")]
+                #[cfg(feature="rust-glass-ui")]
                 cv.cut_ink(tip);
                 cv.rounded(tip, 14., p.panel, 255);
                 cv.ring(tip, 14., 1., p.line);
@@ -1001,7 +1001,7 @@ mod tests {
             }
         }
     }
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     #[test]
     fn segment_cells_match_the_visible_track_edges() {
         let snap = crate::study::Study::new(Default::default()).snapshot();
@@ -1035,7 +1035,7 @@ mod tests {
         }
     }
         }
-    #[cfg(feature="rust-glass-study")]
+    #[cfg(feature="rust-glass-ui")]
     #[test]
     fn clear_swatch_strokes_keep_each_palette_colour_and_selection(){
         let mut cv=Canvas::new().unwrap();
@@ -1055,7 +1055,7 @@ mod tests {
             assert_eq!(cv.pixels()[1220*8+x]>>24,0);
         }
     }
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     #[test]
     fn no_gpu_keeps_the_same_ui_and_hits_without_mirrors() {
         let snap = crate::study::Study::new(Default::default()).snapshot();
@@ -1093,7 +1093,7 @@ mod tests {
         }
         assert!(u.settings.contact.zones[0].enabled);
     }
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     #[test]
     fn chart_physical_to_model_exactly_once_and_live_cache() {
         let mut snap = crate::study::Study::new(Default::default()).snapshot();
@@ -1126,7 +1126,7 @@ mod tests {
             assert_eq!(u.read_index, None);
         }
     }
-    #[cfg(feature="rust-glass-study")]
+    #[cfg(feature="rust-glass-ui")]
     #[test]
     fn background_full_range_and_mouse_to_keyboard() {
         for a in [0,1,19,20,45,70,99,100] {
@@ -1400,7 +1400,7 @@ mod tests {
             let surface = Paint::from(u.settings.theme);
             assert_eq!(
                 col(229, y),
-                if cfg!(feature = "rust-glass-study") {
+                if cfg!(feature = "rust-glass-ui") {
                     surface.bg
                 } else {
                     surface.accent

@@ -51,14 +51,14 @@ pub struct Canvas {
     pub(crate) content:Vec<u32>,
     pub(crate) glass:[f32;24],
     pub(crate) window_active:bool,
-    #[cfg(feature="rust-glass-study")] pub(crate) mirrors:Vec<crate::rust_layer::Control>,
-    #[cfg(feature="rust-glass-study")] pub(crate) rg_fallback:bool,
-    #[cfg(feature="rust-glass-study")] pub(crate) plot_cache:crate::rust_layer::PlotCache,
-    #[cfg(feature="rust-glass-study")] pub(crate) rg_blocked:bool,
-    #[cfg(feature="rust-glass-study")] pub(crate) surfaces:Vec<u32>,
-    #[cfg(feature="rust-glass-study")] pub(crate) split:bool,
-    #[cfg(feature="rust-glass-study")] pub(crate) in_popup:bool,
-    #[cfg(feature="rust-glass-study")] pub(crate) rg_down:bool,
+    #[cfg(feature="rust-glass-ui")] pub(crate) mirrors:Vec<crate::rust_layer::Control>,
+    #[cfg(feature="rust-glass-ui")] pub(crate) rg_fallback:bool,
+    #[cfg(feature="rust-glass-ui")] pub(crate) plot_cache:crate::rust_layer::PlotCache,
+    #[cfg(feature="rust-glass-ui")] pub(crate) rg_blocked:bool,
+    #[cfg(feature="rust-glass-ui")] pub(crate) surfaces:Vec<u32>,
+    #[cfg(feature="rust-glass-ui")] pub(crate) split:bool,
+    #[cfg(feature="rust-glass-ui")] pub(crate) in_popup:bool,
+    #[cfg(feature="rust-glass-ui")] pub(crate) rg_down:bool,
     pub controls: Vec<Rect>,
     fonts: [FontRef<'static>; 4],
     fallback: Option<FontVec>,
@@ -84,37 +84,47 @@ fn load_system_fallback() -> Option<FontVec> {
     None
 }
 
-pub(crate) const FONT_REGULAR: &[u8] = include_bytes!("../assets/realtimetextroundedtest-regular.otf");
-pub(crate) const FONT_SEMIBOLD: &[u8] = include_bytes!("../assets/realtimetextroundedtest-semibold.otf");
-pub(crate) const FONT_BRAND: &[u8] = include_bytes!("../assets/NEMESYS-Regular.ttf");
+// Licensed through the user's OS. Never embed or distribute Windows font files.
+fn system_font(weight: usize) -> &'static [u8] {
+    use std::sync::OnceLock;
+    static REG:OnceLock<Vec<u8>>=OnceLock::new();
+    static SEMI:OnceLock<Vec<u8>>=OnceLock::new();
+    static BRAND:OnceLock<Vec<u8>>=OnceLock::new();
+    let (slot, files)=match weight {
+        2=>(&BRAND,["segoeuib.ttf","seguisb.ttf","arialbd.ttf"]),
+        1=>(&SEMI,["seguisb.ttf","segoeuib.ttf","arialbd.ttf"]),
+        _=>(&REG,["segoeui.ttf","arial.ttf","tahoma.ttf"]),
+    };
+    slot.get_or_init(|| {
+        let fonts=std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+            .unwrap_or_else(||std::path::PathBuf::from(r"C:\Windows")).join("Fonts");
+        files.iter().find_map(|file|std::fs::read(fonts.join(file)).ok()).unwrap_or_default()
+    })
+}
 pub(crate) const FONT_SYMBOLS: &[u8] = include_bytes!("../assets/BeyondSymbols.ttf");
 
 impl Canvas {
     pub fn new() -> Result<Self, String> {
         let load = |bytes: &'static [u8]| FontRef::try_from_slice(bytes).map_err(|e| format!("Font load: {e}"));
-        static REG: std::sync::OnceLock<Vec<u8>>=std::sync::OnceLock::new();
-        static BOLD:std::sync::OnceLock<Vec<u8>>=std::sync::OnceLock::new();
-        let sys=REG.get_or_init(||std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").unwrap_or_default());
-        let semibold=BOLD.get_or_init(||std::fs::read(r"C:\Windows\Fonts\seguisb.ttf").unwrap_or_default());
         Ok(Self {
             w: 1,
             h: 1,
             scale: 1.0,
             pixels: vec![0],
             optics:Default::default(),origin:0.,content:Vec::new(),glass:[0.;24],window_active:true,
-            #[cfg(feature="rust-glass-study")] mirrors:Vec::new(),
-            #[cfg(feature="rust-glass-study")] rg_down:false,
-            #[cfg(feature="rust-glass-study")] rg_fallback:false,
-            #[cfg(feature="rust-glass-study")] plot_cache:Default::default(),
-            #[cfg(feature="rust-glass-study")] rg_blocked:false,
-            #[cfg(feature="rust-glass-study")] surfaces:Vec::new(),
-            #[cfg(feature="rust-glass-study")] split:false,
-            #[cfg(feature="rust-glass-study")] in_popup:false,
+            #[cfg(feature="rust-glass-ui")] mirrors:Vec::new(),
+            #[cfg(feature="rust-glass-ui")] rg_down:false,
+            #[cfg(feature="rust-glass-ui")] rg_fallback:false,
+            #[cfg(feature="rust-glass-ui")] plot_cache:Default::default(),
+            #[cfg(feature="rust-glass-ui")] rg_blocked:false,
+            #[cfg(feature="rust-glass-ui")] surfaces:Vec::new(),
+            #[cfg(feature="rust-glass-ui")] split:false,
+            #[cfg(feature="rust-glass-ui")] in_popup:false,
             controls:Vec::new(),
             fonts: [
-                load(sys).or_else(|_|load(FONT_REGULAR))?,
-                load(semibold).or_else(|_|load(FONT_SEMIBOLD))?,
-                load(FONT_BRAND)?,
+                load(system_font(0))?,
+                load(system_font(1)).or_else(|_|load(system_font(0)))?,
+                load(system_font(2)).or_else(|_|load(system_font(0)))?,
                 load(FONT_SYMBOLS)?,
             ],
             fallback: load_system_fallback(),
@@ -124,7 +134,7 @@ impl Canvas {
 
     pub fn begin(&mut self, w: u32, h: u32, scale: f32, bg: u32) {
         self.optics=Default::default();self.glass=[0.;24];self.origin=0.;
-        #[cfg(feature="rust-glass-study")]{self.mirrors.clear();self.rg_blocked=false;self.rg_down=false;self.split=false;self.in_popup=false;}
+        #[cfg(feature="rust-glass-ui")]{self.mirrors.clear();self.rg_blocked=false;self.rg_down=false;self.split=false;self.in_popup=false;}
         self.w = w.max(1);
         self.h = h.max(1);
         let sc = scale.clamp(0.5, 3.0);
@@ -181,13 +191,13 @@ impl Canvas {
 
     // The matte paint plane is separate from semantic ink. Compositing
     // nested fills HERE avoids accidental double alpha on cards and fields.
-    #[cfg(feature="rust-glass-study")]
+    #[cfg(feature="rust-glass-ui")]
     pub(crate) fn begin_ink(&mut self){
         self.split=!self.rg_fallback;
         self.surfaces.resize(self.pixels.len(),0);
         self.surfaces.fill(0);
     }
-    #[cfg(feature="rust-glass-study")]
+    #[cfg(feature="rust-glass-ui")]
     pub(crate) fn cut_ink(&mut self,r:Rect){
         if !self.split{return;}
         let x0=self.sx(self.origin+r.x).clamp(0,self.w as i32)as usize;
@@ -200,7 +210,7 @@ impl Canvas {
         }
     }
     pub fn fill(&mut self, r: Rect, rgb: u32, alpha: u8) {
-        #[cfg(feature="rust-glass-study")]
+        #[cfg(feature="rust-glass-ui")]
         if self.split && r.w.min(r.h)>2.5 {
             std::mem::swap(&mut self.pixels,&mut self.surfaces);
             self.fill_plane(r,rgb,alpha);
@@ -290,7 +300,7 @@ impl Canvas {
         }
     }
     pub fn rounded(&mut self,r:Rect,radius:f32,rgb:u32,alpha:u8){
-        #[cfg(feature="rust-glass-study")]
+        #[cfg(feature="rust-glass-ui")]
         if self.split && r.w.min(r.h)>2.5 {
             std::mem::swap(&mut self.pixels,&mut self.surfaces);
             self.rect_layer(r,radius,0.,rgb,alpha);
@@ -328,7 +338,7 @@ impl Canvas {
 
     /// Blits an opaque/alpha `BGRA8` image scaled cleanly into logical rect `r`.
     pub fn blit_bgra(&mut self, r: Rect, src_w: u32, src_h: u32, bgra: &[u8]) {
-        #[cfg(feature="rust-glass-study")]
+        #[cfg(feature="rust-glass-ui")]
         if self.split {
             std::mem::swap(&mut self.pixels,&mut self.surfaces);
             self.blit_plane(r,src_w,src_h,bgra);
@@ -377,7 +387,7 @@ impl Canvas {
         let r=Rect::new(cx-radius,cy-radius,2.*radius,2.*radius);
         // Small dots are state marks. A larger control knob becomes an
         // outline instead of an opaque chip when the paper is transparent.
-        #[cfg(feature="rust-glass-study")]
+        #[cfg(feature="rust-glass-ui")]
         if self.split && radius>6.5 {self.rounded(r,radius,rgb,255);return;}
         self.rect_layer(r,radius,0.,rgb,255);
     }
@@ -532,6 +542,7 @@ impl Canvas {
         self.text(font, px, x, y, rgb, &shown);
     }
 
+    #[cfg(feature="study")]
     pub fn save_composite(&mut self,path:&std::path::Path,mut frame:Vec<u32>)->Result<(),String>{
         if frame.len()!=self.pixels.len(){return Err("Audit size changed".into());}
         std::mem::swap(&mut self.pixels,&mut frame);
@@ -634,7 +645,7 @@ pub fn draw_text_onto_bgra(
     if text.is_empty() || w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
         return;
     }
-    let Ok(f_main) = FontRef::try_from_slice(if brand_font { FONT_BRAND } else { FONT_SEMIBOLD }) else {
+    let Ok(f_main) = FontRef::try_from_slice(system_font(if brand_font {2} else {1})) else {
         return;
     };
     let Ok(f_sym) = FontRef::try_from_slice(FONT_SYMBOLS) else {

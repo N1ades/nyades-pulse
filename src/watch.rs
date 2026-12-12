@@ -1,15 +1,14 @@
 //! Strictly typed Huawei Watch D3 RFCOMM worker.
 //! Uses discriminated unions (`LinkState`, `WearState`, `TransferState`, `WatchCmd`),
-//! verifies `7F == RESULT_OK` on every command, and logs non-secret wire traces to `watch.log`.
+//! Verify D3 setup before publishing a connected state. Never persist wire payloads.
 
 mod account;
 use account::{AccountEdit,format_account_hint,persist_account_id};
 use crate::config::{self, WatchFlags};
 use crate::crypto::{self, aes_cbc_decrypt, aes_gcm_decrypt, aes_gcm_encrypt, hkdf_sha256, hmac_sha256, sha256};
 use crate::proto::{
-    self, FitnessTotals, GalleryPhoto, GalleryVideo, HICHAIN_GROUP_ID, InstalledFace, LinkInfo,
-    LiveWeather, NotifStyle, Packet, PacketParser, ProductInfo, RESULT_OK, Tlv, WatchAlarm,
-    WatchApp, WatchFaceLayout, WatchSong,
+    self, FitnessTotals, HICHAIN_GROUP_ID, LinkInfo,
+    LiveWeather, NotifStyle, Packet, PacketParser, ProductInfo, RESULT_OK, Tlv, WatchFaceLayout,
 };
 use crate::studio::{self, ScreenDesign};
 use crate::win::{self, RfcommStream};
@@ -26,17 +25,25 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const KNOWN_SERVICES: &[u8] = &[
-    0x01, 0x02, 0x04, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0F, 0x14, 0x16, 0x17, 0x18, 0x19, 0x1A,
-    0x1B, 0x20, 0x25, 0x27, 0x28, 0x2A, 0x2B, 0x2E, 0x30, 0x32, 0x33, 0x34, 0x35, 0x37,
-];
-
 mod api;
 pub use api::*;
 
+impl WatchSnapshot {
+    /// Saving corrects the missing-ID prompt, but never starts a connection by itself.
+    pub(crate) fn account_edited(&mut self,saved:bool) {
+        self.account_linked=saved;
+        self.account_hint=if saved{"Saved"}else{"Not set"}.to_owned();
+        if saved && matches!(&self.link,LinkState::Disconnected(reason)
+            if reason.contains("Huawei ID required.")||reason.contains("Huawei ID mismatch.")) {
+            self.link=LinkState::Disconnected("Huawei ID saved. Choose Connect watch to retry.".into());
+        }
+    }
+}
+
 impl Default for WatchSnapshot {
     fn default() -> Self {
-        let acct = load_account_id();
+        #[cfg(not(test))] let acct = load_account_id();
+        #[cfg(test)] let acct = String::new();
         let (account_linked, account_hint) = format_account_hint(&acct);
         Self { link: LinkState::default(), account_linked, account_hint }
     }
@@ -55,6 +62,7 @@ pub struct WatchControl {
     stop: Arc<AtomicBool>,
     cancel_transfer: Arc<AtomicBool>,
     cancel_connect: Arc<AtomicBool>,
+    pair_pending: Arc<AtomicBool>,
 }
 
 impl WatchControl {
@@ -72,7 +80,9 @@ impl WatchControl {
             // Wake any in-flight 0x28 upload immediately (worker thread may be blocked inside upload loop).
             self.cancel_transfer.store(true, Ordering::Relaxed);
         }
-        let _ = self.tx.send(cmd);
+        let pairing=matches!(cmd,WatchCmd::PairWatch);
+        if pairing && self.pair_pending.swap(true,Ordering::AcqRel) { return; }
+        if self.tx.send(cmd).is_err() && pairing {self.pair_pending.store(false,Ordering::Release);}
     }
 
     pub fn stop(&self) {
@@ -91,24 +101,28 @@ pub fn spawn(
     let cancel_transfer = Arc::new(AtomicBool::new(false));
     let cancel_connect = Arc::new(AtomicBool::new(false));
     let pair_cancel = cancel_connect.clone();
+    let pair_pending=Arc::new(AtomicBool::new(false));
+    let pending=pair_pending.clone();
     let s2 = stop.clone();
     let c2 = cancel_transfer.clone();
     let _ = thread::Builder::new()
         .name("watch-d3".into())
-        .spawn(move || worker_loop(&rx, &s2, &c2, &pair_cancel, initial_flags, initial_city, &emit));
-    WatchControl { tx, stop, cancel_transfer, cancel_connect }
+        .spawn(move || worker_loop(&rx, &s2, &c2, &pair_cancel, &pending, initial_flags, initial_city, &emit));
+    WatchControl { tx, stop, cancel_transfer, cancel_connect, pair_pending }
 }
 
 // ---------------------------------------------------------------------------
-// Local Session & Account Storage + Non-Secret Wire Log
+// Local session and account storage
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Default,Clone)]
 struct SessionStore {
     device_id: String,
     last_addr: String,
     last_name: String,
     tokens: Vec<(String, String)>,
+    blocked: bool,
+    revision: Option<[u8;32]>,
 }
 
 impl SessionStore {
@@ -135,69 +149,15 @@ fn session_path() -> Result<PathBuf, String> {
     Ok(config::data_dir()?.join("watch_d3_session.json"))
 }
 
+mod storage;
+
 fn load_session() -> SessionStore {
-    let mut store = SessionStore::default();
-    if let Ok(p) = session_path()
-        && let Ok(raw) = fs::read_to_string(&p)
-    {
-        let b = raw.as_bytes();
-        store.device_id = proto::json_str(b, "device_id").unwrap_or_default();
-        store.last_addr = proto::json_str(b, "last_watch_addr").unwrap_or_default();
-        store.last_name = proto::json_str(b, "last_watch_name").unwrap_or_default();
-        if let Some(pos) = raw.find("\"tokens\"")
-            && let Some(ob) = raw.get(pos..).and_then(|s| s.find('{'))
-            && let Some(body) = raw.get(pos + ob + 1..)
-            && let Some(cb) = body.find('}')
-            && let Some(inner) = body.get(..cb)
-        {
-            for part in inner.split(',') {
-                let p = part.trim();
-                let Some((k_raw, v_raw)) = p.split_once("\":") else { continue };
-                let ks = k_raw.trim().trim_start_matches('"');
-                let vs = v_raw.trim().trim_matches('"');
-                if parse_mac(ks).is_some()
-                    && !vs.is_empty()
-                    && vs.len() <= 256
-                    && vs.bytes().all(|b| b.is_ascii_hexdigit())
-                    && !store.tokens.iter().any(|(k, _)| k.eq_ignore_ascii_case(ks))
-                {
-                    store.tokens.push((ks.to_owned(), vs.to_owned()));
-                }
-            }
-        }
-    }
-    if store.device_id.len() != 32 {
-        let mut r = [0u8; 16];
-        let _ = crypto::random_bytes(&mut r);
-        store.device_id = crypto::hex_encode(&r).to_ascii_lowercase();
-        let _ = save_session(&store);
-    }
-    store
+    session_path().and_then(|path|storage::load(&path))
+        .unwrap_or_else(|_|SessionStore{blocked:true,..Default::default()})
 }
 
-fn save_session(s: &SessionStore) -> Result<(), String> {
-    let dir = config::data_dir()?;
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut out = format!(
-        "{{\n  \"device_id\": \"{}\",\n  \"last_watch_addr\": \"{}\",\n  \"last_watch_name\": \"{}\",\n  \"tokens\": {{",
-        proto::json_escape(&s.device_id),
-        proto::json_escape(&s.last_addr),
-        proto::json_escape(&s.last_name),
-    );
-    for (i, (k, v)) in s.tokens.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "\n    \"{}\": \"{}\"", proto::json_escape(k), proto::json_escape(v));
-    }
-    if !s.tokens.is_empty() {
-        out.push_str("\n  ");
-    }
-    out.push_str("}\n}\n");
-    let path = dir.join("watch_d3_session.json");
-    let tmp = dir.join("watch_d3_session.json.tmp");
-    fs::write(&tmp, out).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+fn save_session(s:&mut SessionStore)->Result<(),String> {
+    storage::save(s,&session_path()?)
 }
 
 fn load_account_id() -> String {
@@ -207,15 +167,6 @@ fn load_account_id() -> String {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_default()
-}
-
-fn log_wire(msg: &str) {
-    if let Ok(dir) = config::data_dir() {
-        let _ = fs::create_dir_all(&dir);
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join("watch.log")) {
-            let _ = writeln!(f, "[{}] {msg}", unix_secs());
-        }
-    }
 }
 
 fn format_mac(mac: u64) -> String {
@@ -264,7 +215,6 @@ impl Ctx<'_> {
     }
     fn notice(&self, msg: impl Into<String>) {
         let s = msg.into();
-        log_wire(&format!("NOTICE: {s}"));
         (self.emit)(WatchEvent::Notice(s));
     }
 }
@@ -294,12 +244,15 @@ enum HrStreamMode {
 struct Session {
     rfcomm: RfcommStream,
     parser: PacketParser,
+    negotiating: bool,
+    verified_info: ProductInfo,
     inbox: VecDeque<Packet>,
     link: LinkInfo,
     key: Option<Vec<u8>>,
     dev_id: Vec<u8>,
     mac_str: String,
     name: String,
+    notifications_ready:bool,
     notif_seq: u32,
     p2p_seq: u16,
     active_call_id: u32,
@@ -326,12 +279,15 @@ impl Session {
         Self {
             rfcomm,
             parser: PacketParser::default(),
+            negotiating:true,
+            verified_info:ProductInfo::default(),
             inbox: VecDeque::new(),
             link: LinkInfo { slice_size: 244, mtu: 20, auth_version: 1, support_type: 4, encrypt_method: 0 },
             key: None,
             dev_id: dev_id.as_bytes().to_vec(),
             mac_str: format_mac(mac),
             name,
+            notifications_ready:false,
             notif_seq: 100,
             p2p_seq: 1,
             active_call_id: 0,
@@ -359,6 +315,7 @@ impl Session {
     }
 
     fn send_raw(&self, sid: u8, cid: u8, raw: &[u8], enc: bool, sliced: bool) -> Result<(), String> {
+        if !d3::may_send(sid,cid,enc) {return Err("This operation is not supported by Pulse.".into());}
         let body = if enc {
             let k = self.key.as_deref().ok_or("Session not encrypted")?;
             proto::encrypt_body(raw, k, self.link.uses_gcm())?
@@ -380,16 +337,17 @@ impl Session {
         self.send_raw(sid, cid, &tlv.serialize(), enc, sliced)
     }
 
-    fn pump(&mut self) -> Result<Vec<Packet>, String> {
+    fn wire_packets(&mut self) -> Result<Vec<Packet>, String> {
         let mut buf = [0u8; 4096];
         let n = self.rfcomm.read_chunk(&mut buf)?;
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        let pkts = self.parser.feed(buf.get(..n).unwrap_or(&[]));
-        let k = self.key.as_deref();
-        let gcm = self.link.uses_gcm();
-        Ok(pkts.into_iter().map(|p| proto::decrypt_packet(p, k, gcm)).collect())
+        Ok(if n==0{ Vec::new() }else{ self.parser.feed(buf.get(..n).unwrap_or_default()) })
+    }
+
+    fn pump(&mut self) -> Result<Vec<Packet>, String> {
+        let pkts=self.wire_packets()?;
+        let k=self.key.as_deref();
+        let gcm=self.link.uses_gcm();
+        Ok(pkts.into_iter().map(|p|proto::decrypt_packet(p,k,gcm)).collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -401,11 +359,7 @@ impl Session {
 
     fn request_ok(&mut self, sid: u8, cid: u8, tlv: &Tlv, sliced: bool, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
         let pkt = self.request(sid, cid, tlv, true, sliced, timeout, ctx)?;
-        let desc = pkt.tlv.as_ref().map_or_else(|| "-".into(), Tlv::describe);
-        log_wire(&format!("REQ {sid:02X}/{cid:02X} -> {desc}"));
-        if !pkt.ok() {
-            return Err(format!("Watch returned error 0x{:X} for {sid:02X}/{cid:02X}", pkt.result_code().unwrap_or(0)));
-        }
+        d3::check_d3_code(&pkt)?;
         Ok(pkt)
     }
 
@@ -415,6 +369,16 @@ impl Session {
             ctx.check_attempt()?;
             if ctx.stop.load(Ordering::Relaxed) {
                 return Err("Stopped".into());
+            }
+            if self.negotiating {
+                // In particular, never dispatch unsolicited events or service an unrelated
+                // request while verifying a device. Reject plaintext before decrypt_packet
+                // has a chance to erase the envelope distinction.
+                if let Some(packet)=self.wire_packets()?.into_iter().find(|p|(p.sid,p.cid)==(sid,cid)) {
+                    ctx.check_attempt()?;
+                    return d3::verified_reply(packet,self.key.as_deref(),self.link.uses_gcm());
+                }
+                continue;
             }
             if let Some(pos) = self.inbox.iter().position(|p| p.sid == sid && p.cid == cid)
                 && let Some(pkt) = self.inbox.remove(pos)
@@ -464,7 +428,6 @@ impl Session {
                     let now = Instant::now();
                     self.last_hr_beat = Some(now);
                     self.last_bpm_03 = Some((bpm, now));
-                    log_wire(&format!("HR 19/03 bpm={bpm}"));
                     (ctx.emit)(WatchEvent::LiveBeat { bpm, rr_ms: 0 });
                 }
             }
@@ -476,8 +439,6 @@ impl Session {
             }
             // 02/* Watch notification / call action feedback (e.g. Reject/Mute pressed on watch)
             (0x02, cid) => {
-                let desc = pkt.tlv.as_ref().map_or_else(|| "-".into(), Tlv::describe);
-                log_wire(&format!("NOTIF RX 02/{cid:02X} {desc}"));
                 if matches!(cid, 0x02 | 0x03 | 0x05)
                     && let Some(w) = ctx.snap.link.connected_mut()
                     && w.call_id.is_some()
@@ -547,12 +508,7 @@ impl Session {
                         if cmd_id == 2
                             && let Some(data) = tlv.get(0x07)
                         {
-                            log_wire(&format!("ICON P2P RX: {}", String::from_utf8_lossy(data)));
                             self.p2p_icon_inbox.push_back(data.to_vec());
-                        } else {
-                            let code = tlv.get_u64(0x08).unwrap_or(0);
-                            let seq = tlv.get_u64(0x02).unwrap_or(0);
-                            log_wire(&format!("ICON P2P ACK seq={seq} code=0x{code:X}"));
                         }
                     }
                 }
@@ -583,7 +539,6 @@ impl Session {
             Some((b03, ts)) if ts.elapsed() <= Duration::from_secs(12) && b03.abs_diff(raw_bpm) > 15 => b03,
             _ => raw_bpm,
         };
-        log_wire(&format!("HR 19/05 n={} bpm={bpm}", valid.len()));
         for rr in valid {
             (ctx.emit)(WatchEvent::LiveBeat { bpm, rr_ms: rr });
         }
@@ -623,7 +578,7 @@ impl Session {
         }
         let raw = pt.get(0x01).ok_or("HiChain missing JSON")?.to_vec();
         if proto::json_str(&raw, "groupErrorMsg").is_some() || proto::json_i64(&raw, "groupErrorMsg").is_some() {
-            return Err("Pairing token expired — click Pair Watch".into());
+            return Err("Saved Pulse session rejected.".into());
         }
         if let Some(ec) = proto::json_i64(&raw, "errorCode")
             && ec != 0
@@ -725,7 +680,6 @@ impl Session {
         }
         ctx.snap.link = watch_prompt_after_send(self.send(0x01, 0x2C, &Tlv::new().empty(1), false, false))?;
         ctx.push();
-        log_wire("D3 CONFIRM: 01/2C sent; awaiting watch reply");
         let pin_pkt = self.wait_for(0x01, 0x2C, Duration::from_secs(60), ctx)
             .map_err(|e| if e == "Timeout waiting for watch reply 01/2C" { WATCH_TIMEOUT.to_owned() } else { e })?;
         ctx.check_attempt()?;
@@ -741,65 +695,55 @@ impl Session {
         Ok((tok, key))
     }
 
-    fn handshake(&mut self, store: &mut SessionStore, force_pair: bool, ctx: &mut Ctx<'_>) -> Result<(), String> {
-        let lp = self.request(0x01, 0x01, &Tlv::new().empty(1).empty(2).empty(3).empty(4), false, false, Duration::from_secs(8), ctx)?;
-        self.link = LinkInfo::parse(lp.tlv.as_ref().ok_or("LinkParams malformed")?);
-        log_wire(&format!("LinkParams slice={} mtu={} gcm={}", self.link.slice_size, self.link.mtu, self.link.uses_gcm()));
-
-        let mode = if self.link.support_type == 4 { 4 } else { 2 };
-        let mut sn = Tlv::new().u8(1, mode).u8(2, 1).add(5, self.dev_id.clone()).u8(3, 1).u8(4, 0);
-        if mode == 4 {
-            sn = sn.empty(6).str(7, "SM-S918B");
+    fn handshake(&mut self, store: &mut SessionStore, explicit: bool, ctx: &mut Ctx<'_>) -> Result<(), String> {
+        let lp = self.request(1,1,&Tlv::new().empty(1).empty(2).empty(3).empty(4),false,false,Duration::from_secs(8),ctx)?;
+        d3::check_d3_code(&lp)?;
+        let params=lp.tlv.as_ref().ok_or("LinkParams malformed")?;
+        if !params.items.iter().any(|(tag,v)|matches!(tag,2|3|5|7|12)&&!v.is_empty()) {
+            return Err("Missing D3 link parameters.".into());
         }
-        if self.link.encrypt_method == 1 {
-            sn = sn.u8(0x0D, 1);
-        }
-        let _ = self.request(0x01, 0x33, &sn, false, false, Duration::from_secs(8), ctx)?;
+        self.link=LinkInfo::parse(params);
+        if self.link.support_type != 4 {return Err("Unsupported D3 authentication mode.".into());}
+        let mut sn=Tlv::new().u8(1,4).u8(2,1).add(5,self.dev_id.clone()).u8(3,1).u8(4,0)
+            .empty(6).str(7,"SM-S918B");
+        if self.link.encrypt_method==1 { sn=sn.u8(0x0D,1); }
+        let route = d3::select_route(||self.request(1,0x33,&sn,false,false,Duration::from_secs(8),ctx))?;
         ctx.check_attempt()?;
-
-        let (tok, session_key) = if let Some(t) = store.get_token(&self.mac_str) {
-            match self.run_hichain(2, &t, ctx) {
-                Ok(k) => (t, k),
-                Err(e) if allow_fresh(force_pair, Some(&e)) => self.run_fresh_hichain_pair(ctx)?,
-                Err(e) if allow_fresh(true, Some(&e)) => return Err(PAIR_REQUIRED.into()),
-                Err(e) => return Err(e),
+        let mut account=None;
+        let (tok,session_key)=match d3::authorize(route,store.get_token(&self.mac_str),explicit)? {
+            d3::Auth::Pair=>{
+                // The watch can replace its key as soon as the PIN flow succeeds.
+                // Don't start that operation when the local account is missing.
+                let id=load_account_id();
+                d3::validated_account(&id)?;
+                account=Some(id);
+                self.run_fresh_hichain_pair(ctx)?
+            },
+            d3::Auth::Resume(tok)=>{
+                // A failed reconnect never turns into a new pairing on the same socket.
+                let key=self.run_hichain(2,&tok,ctx)?;
+                (tok,key)
             }
-        } else if allow_fresh(force_pair, None) {
-            self.run_fresh_hichain_pair(ctx)?
-        } else {
-            return Err(PAIR_REQUIRED.into());
         };
         ctx.check_attempt()?;
-        self.key = Some(session_key);
-        if store.get_token(&self.mac_str).as_deref() != Some(tok.as_slice()) {
-            store.set_token(&self.mac_str, &self.name, &tok);
-            let _ = save_session(store);
+        self.key=Some(session_key);
+        ctx.snap.link=LinkState::Connecting("Verifying Watch D3 and the saved Huawei ID.".into());
+        ctx.push();
+        let clock=proto::build_time_sync(unix_secs() as u32,win::local_tz_offset_secs());
+        self.verified_info=d3::post_auth(
+            |s,c,t| self.request(s,c,t,true,false,Duration::from_secs(6),ctx),
+            ||account.unwrap_or_else(load_account_id),&clock,
+        )?;
+        ctx.check_attempt()?;
+        // Never replace a working entry until the complete authenticated exchange succeeded.
+        if store.get_token(&self.mac_str).as_deref()!=Some(tok.as_slice()) {
+            let mut candidate=store.clone();
+            candidate.set_token(&self.mac_str,&self.name,&tok);
+            ctx.check_attempt()?;
+            save_session(&mut candidate).map_err(|_|"Could not save Pulse session.".to_owned())?;
+            *store=candidate;
         }
-
-        // Mandatory Watch D3 setup (exact order verified with Watch D3: 01/05 -> 01/03 -> 01/37 -> 1A/05 -> 01/30 -> 01/3E)
-        let _ = self.sync_time(ctx);
-        let sc_inner = Tlv::new()
-            .u8(2, 0x01)
-            .add(3, vec![0x30, 0x37, 0x3E])
-            .u8(2, 0x1A)
-            .add(3, vec![0x05, 0x06]);
-        let _ = self.request(0x01, 0x03, &Tlv::new().sub(0x81, &sc_inner), true, false, Duration::from_secs(5), ctx);
-        let _ = self.request(0x01, 0x37, &Tlv::new().empty(1), true, false, Duration::from_secs(5), ctx);
-        let acct = load_account_id();
-        if !acct.is_empty()
-            && let Ok(ar) = self.request(0x1A, 0x05, &Tlv::new().str(1, &acct).u8(3, 1), true, false, Duration::from_secs(6), ctx)
-        {
-            log_wire(&format!("REQ 1A/05 -> {}", ar.tlv.as_ref().map_or_else(|| "-".into(), Tlv::describe)));
-        }
-        let ts = unix_millis().to_string();
-        let mut agr = Tlv::new();
-        for name in ["software_update_service_statement", "device_information_management", "user_license_agreement"] {
-            agr = agr.sub(0x82, &Tlv::new().str(3, name).u8(4, 1).str(5, "20230508-20230508-0-0").str(6, &ts));
-        }
-        if let Ok(ag) = self.request(0x01, 0x30, &Tlv::new().sub(0x81, &agr), true, false, Duration::from_secs(5), ctx) {
-            log_wire(&format!("REQ 01/30 -> {}", ag.tlv.as_ref().map_or_else(|| "-".into(), Tlv::describe)));
-        }
-        let _ = self.request(0x01, 0x3E, &Tlv::new().u8(1, 1).str(2, &self.name).u8(3, 0), true, false, Duration::from_secs(2), ctx);
+        self.negotiating=false;
         Ok(())
     }
 
@@ -808,15 +752,16 @@ impl Session {
     // -----------------------------------------------------------------------
 
     fn enable_notifications(&mut self, ctx: &mut Ctx<'_>) -> Result<(), String> {
+        if self.notifications_ready {return Ok(());}
         let nstate = Tlv::new().sub(0x81, &Tlv::new().u8(2, 1).u8(3, 1));
         let _ = self.request_ok(0x02, 0x04, &nstate, false, Duration::from_secs(4), ctx)?;
-        // 02/08 {01: 1} disables silent-when-not-wearing so notifications physically vibrate!
-        let _ = self.request_ok(0x02, 0x08, &Tlv::new().u8(1, 1), false, Duration::from_secs(4), ctx)?;
+        // Preserve the owner's watch settings, including silence off the wrist.
         let sw = proto::build_app_switches(proto::BUILTIN_NOTIF_PACKAGES);
         let _ = self.request_ok(0x02, 0x0B, &sw, true, Duration::from_secs(5), ctx)?;
         for &p in proto::BUILTIN_NOTIF_PACKAGES {
             self.registered_pkgs.insert(p.to_owned());
         }
+        self.notifications_ready=true;
         Ok(())
     }
 
@@ -840,20 +785,9 @@ impl Session {
         {
             w.battery = Some(b.min(100) as u8);
         }
-        let mut pi = Tlv::new();
-        for t in [1u8, 2, 3, 5, 7, 9, 0x0A, 0x0B, 0x0F] {
-            pi = pi.empty(t);
-        }
-        if let Ok(p) = self.request(0x01, 0x07, &pi, true, false, Duration::from_secs(4), ctx)
-            && let Some(t) = &p.tlv
-        {
-            w.info = ProductInfo::parse(t);
-            if !w.info.name.is_empty() && !w.info.name.starts_with("com.") {
-                w.name.clone_from(&w.info.name);
-            }
-        }
-        let _ = self.request(0x01, 0x02, &Tlv::new().add(1, KNOWN_SERVICES.to_vec()), true, false, Duration::from_secs(4), ctx);
-        let _ = self.enable_notifications(ctx);
+        w.info = self.verified_info.clone();
+        if !w.info.name.is_empty() && !w.info.name.starts_with("com.") {w.name.clone_from(&w.info.name);}
+        if ctx.flags.has(WatchFlags::WIN_NOTIFS){let _=self.enable_notifications(ctx);}
 
         ctx.snap.link = LinkState::Connected(Box::new(w));
         self.refresh_health(ctx);
@@ -1039,9 +973,9 @@ impl Session {
             && self.last_hr_beat.is_none_or(|t| t.elapsed() >= Duration::from_secs(45));
         if self.hr_mode == HrStreamMode::Off || silent {
             self.last_hr_attempt = Some(Instant::now());
-            let (tlv, tag_lbl) = match want {
-                HrStreamMode::SilentBpm => (Tlv::new().u8(1, 1).u8(2, 2), "silent 19/03"),
-                HrStreamMode::ActiveRri => (Tlv::new().u8(1, 3), "active RRI 19/05"),
+            let tlv = match want {
+                HrStreamMode::SilentBpm => Tlv::new().u8(1, 1).u8(2, 2),
+                HrStreamMode::ActiveRri => Tlv::new().u8(1, 3),
                 HrStreamMode::Off => return,
             };
             match self.request_ok(0x19, 0x01, &tlv, false, Duration::from_secs(4), ctx) {
@@ -1052,11 +986,9 @@ impl Session {
                     if let Some(w) = ctx.snap.link.connected_mut() {
                         w.bg_hr_active = true;
                     }
-                    log_wire(&format!("HR stream opened ({tag_lbl})"));
                     ctx.push();
                 }
-                Err(e) => {
-                    log_wire(&format!("HR open ({tag_lbl}) deferred: {e}"));
+                Err(_) => {
                     self.hr_backoff = Duration::from_secs(15);
                 }
             }
@@ -1107,7 +1039,7 @@ impl Session {
             unix_millis(),
         );
         let _ = self.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx)?;
-        Ok(format!("Delivered '{}' ({}) to Watch D3 (confirmed).", t, style.label()))
+        Ok(format!("Watch D3 replied to the {} notification. Check your watch.", style.label()))
     }
 
     fn send_win_toast(&mut self, toast: &win::WinToast, ctx: &mut Ctx<'_>) -> Result<(), String> {
@@ -1158,14 +1090,8 @@ impl Session {
             return;
         }
         let sw = proto::build_app_switches(&[pkg]);
-        match self.request_ok(0x02, 0x0B, &sw, false, Duration::from_secs(4), ctx) {
-            Ok(_) => {
-                log_wire(&format!("NOTIF SWITCH 02/0B registered {pkg}"));
-                self.registered_pkgs.insert(pkg.to_owned());
-            }
-            Err(e) => {
-                log_wire(&format!("NOTIF SWITCH 02/0B failed ({pkg}): {e}"));
-            }
+        if self.request_ok(0x02, 0x0B, &sw, false, Duration::from_secs(4), ctx).is_ok() {
+            self.registered_pkgs.insert(pkg.to_owned());
         }
     }
 
@@ -1180,28 +1106,23 @@ impl Session {
             return;
         }
         let Some(probe_bgra) = win::extract_app_icon_bgra(&toast.primary_id, &toast.icon_uri, 96, 96) else {
-            log_wire(&format!("ICON SKIP {} (no Windows icon found)", toast.pkg));
             self.synced_icon_pkgs.insert(toast.pkg.clone());
             return;
         };
         let hash = proto::p2p_icon_hash(&toast.pkg, &probe_bgra);
         self.p2p_icon_inbox.clear();
         let query = proto::build_p2p_icon_query_json(&toast.pkg, &toast.app, &hash);
-        log_wire(&format!("ICON P2P TX 6001 pkg={} app={} hash={hash}", toast.pkg, toast.app));
-        if let Err(e) = self.send_p2p_icon_json(&query) {
-            log_wire(&format!("ICON P2P TX failed ({}): {e}", toast.pkg));
+        if self.send_p2p_icon_json(&query).is_err() {
             return;
         }
         for _ in 0..3u8 {
             let Some(reply) = self.wait_p2p_icon_reply(Duration::from_millis(2800), ctx) else {
-                log_wire(&format!("ICON P2P TIMEOUT pkg={}", toast.pkg));
                 break;
             };
             let msg_type = proto::json_i64(&reply, "msgType").unwrap_or(0);
             let ret_code = proto::json_i64(&reply, "retCode").unwrap_or(0);
             if msg_type == 6001 {
                 if matches!(ret_code, 10004 | 10005) {
-                    log_wire(&format!("ICON CACHED/BUILTIN pkg={} ret={ret_code}", toast.pkg));
                     break;
                 }
                 if matches!(ret_code, 10001..=10003) {
@@ -1211,7 +1132,6 @@ impl Session {
                         .unwrap_or_else(|| win::resize_bgra_alpha(&probe_bgra, 96, 96, iw, ih));
                     let bin = proto::encode_photo_bin(iw as u16, ih as u16, &bgra, 0);
                     let fname = proto::p2p_icon_filename(&hash, &toast.pkg, ret_code);
-                    log_wire(&format!("ICON UPLOAD {fname} ({iw}x{ih}, {}B, ret={ret_code})", bin.len()));
                     let meta = UploadMeta::P2p {
                         src_pkg: proto::P2P_ICON_SRC_PKG,
                         dst_pkg: proto::P2P_ICON_DST_PKG,
@@ -1222,14 +1142,11 @@ impl Session {
                         Ok(()) => {
                             let done_code = proto::p2p_icon_done_code(ret_code);
                             let done_json = proto::build_p2p_icon_result_json(&toast.pkg, &hash, done_code);
-                            log_wire(&format!("ICON P2P TX 6002 pkg={} ret={done_code}", toast.pkg));
-                            if let Err(e) = self.send_p2p_icon_json(&done_json) {
-                                log_wire(&format!("ICON P2P TX 6002 failed: {e}"));
+                            if self.send_p2p_icon_json(&done_json).is_err() {
                                 break;
                             }
                         }
-                        Err(e) => {
-                            log_wire(&format!("ICON UPLOAD ERR ({}): {e}", toast.pkg));
+                        Err(_) => {
                             let err_json = proto::build_p2p_icon_result_json(&toast.pkg, &hash, 10009);
                             let _ = self.send_p2p_icon_json(&err_json);
                             break;
@@ -1237,15 +1154,9 @@ impl Session {
                     }
                     continue;
                 }
-                log_wire(&format!("ICON P2P 6001 ret={ret_code} pkg={}", toast.pkg));
                 break;
             }
             if msg_type == 6002 {
-                if ret_code == 10011 {
-                    log_wire(&format!("ICON SYNCED OK pkg={}", toast.pkg));
-                } else {
-                    log_wire(&format!("ICON P2P 6002 ret={ret_code} pkg={}", toast.pkg));
-                }
                 break;
             }
         }
@@ -1269,16 +1180,12 @@ impl Session {
             match self.send_win_toast(&toast, ctx) {
                 Ok(()) => {
                     let summary = format!("{} · {}", toast.app, short_title);
-                    log_wire(&format!("WIN NOTIF -> Watch D3 [{}] {}", toast.pkg, summary));
                     if let Some(w) = ctx.snap.link.connected_mut() {
                         w.last_win_notif = summary;
                     }
                     ctx.push();
                 }
-                Err(e) => {
-                    log_wire(&format!("WIN NOTIF push failed ({}): {e}", toast.app));
-                    break;
-                }
+                Err(_) => break,
             }
         }
     }
@@ -1385,7 +1292,6 @@ impl Session {
                 && let Some(mt) = &mp.tlv
             {
                 let idx = mt.get_u64(1).unwrap_or(0) as u16;
-                log_wire(&format!("MUSIC 25/09 post-upload metadata req idx={idx} title={title}"));
                 let ans = Tlv::new()
                     .u16(1, idx)
                     .str(3, &title.chars().take(72).collect::<String>())
@@ -1431,14 +1337,12 @@ impl Session {
         let mut last_activity = Instant::now();
         while Instant::now() < deadline {
             if ctx.stop.load(Ordering::Relaxed) || (show_ui && ctx.cancel_transfer.load(Ordering::Relaxed)) {
-                log_wire(&format!("XFER CANCELLED by user (fid={fid}) — aborting 28/08 & resetting link"));
                 let _ = self.send(0x28, 0x08, &Tlv::new().u8(1, fid).u32(0x7F, 0x0001_86A1), true, false);
                 let _ = self.send(0x28, 0x07, &Tlv::new().u32(0x7F, 0x0001_86A1).u8(1, fid), true, false);
                 self.reset_link = true;
                 return Err("Transfer cancelled — clearing Watch D3 screen…".into());
             }
             if last_activity.elapsed() >= stall_limit {
-                log_wire(&format!("XFER STALLED (fid={fid}, pct={last_pct}%) — aborting"));
                 let _ = self.send(0x28, 0x08, &Tlv::new().u8(1, fid).u32(0x7F, 0x0001_86A1), true, false);
                 let _ = self.send(0x28, 0x07, &Tlv::new().u32(0x7F, 0x0001_86A1).u8(1, fid), true, false);
                 if show_ui {
@@ -1470,7 +1374,6 @@ impl Session {
                 last_activity = Instant::now();
                 if let (Some(t), UploadMeta::Music(title, artist)) = (&pkt.tlv, meta) {
                     let idx = t.get_u64(1).unwrap_or(0) as u16;
-                    log_wire(&format!("MUSIC 25/09 metadata req idx={idx} title={title}"));
                     let ans = Tlv::new()
                         .u16(1, idx)
                         .str(3, &title.chars().take(72).collect::<String>())
@@ -1488,14 +1391,12 @@ impl Session {
             match pkt.cid {
                 0x03 => {
                     fid = tlv.get(1).and_then(|v| v.first().copied()).unwrap_or(0);
-                    log_wire(&format!("XFER 28/03 hash req fid={fid}"));
                     self.send(0x28, 0x03, &Tlv::new().u8(1, fid).add(3, hash.to_vec()), true, false)?;
                 }
                 0x04 => {
                     unit = (tlv.get_u64(5).unwrap_or(200) as usize).max(32);
                     let no_enc = tlv.get_u64(9) == Some(1);
                     enc_chunks = !no_enc;
-                    log_wire(&format!("XFER 28/04 params fid={fid} unit={unit} enc={enc_chunks}"));
                     let mut ack = Tlv::new().u32(0x7F, RESULT_OK).u8(1, fid);
                     if no_enc { ack = ack.u8(9, 1); }
                     self.send(0x28, 0x04, &ack, true, false)?;
@@ -1527,7 +1428,6 @@ impl Session {
                     }
                 }
                 0x07 => {
-                    log_wire(&format!("XFER 28/07 complete fid={fid}"));
                     let _ = self.send(0x28, 0x07, &Tlv::new().u32(0x7F, RESULT_OK).u8(1, fid), true, false);
                     if let UploadMeta::Music(title, artist) = meta {
                         self.wait_music_post_meta(title, artist, ctx);
@@ -1536,7 +1436,6 @@ impl Session {
                 }
                 0x08 => {
                     let code = tlv.get_u64(0x7F).unwrap_or(0);
-                    log_wire(&format!("XFER 28/08 rejected code={code}"));
                     return Err(format!("Watch rejected upload (code {code})"));
                 }
                 _ => {}
@@ -1583,7 +1482,6 @@ impl Session {
         let (max_n, mut photos) = gread.tlv.as_ref().map_or((20, Vec::new()), proto::parse_gallery_photos);
         let opt = gread.tlv.as_ref().and_then(|t| t.get_u64(0x0B)).map_or(1, |v| v as i32);
         let bin = proto::encode_photo_bin(sw, sh, &bgra, opt);
-        log_wire(&format!("STUDIO PHOTO '{}' cur={}/{max_n} opt={opt} bin={}B ({sw}x{sh})", design.name, photos.len(), bin.len()));
 
         let cap = usize::from(max_n.max(1));
         while photos.len() >= cap {
@@ -1734,13 +1632,6 @@ impl Session {
             if let Some(w) = ctx.snap.link.connected_mut() { w.transfer = TransferState::Idle; }
             ctx.push();
         })?;
-        log_wire(&format!(
-            "STUDIO VIDEO '{}' mp4={}B overlay={} ({secs}s, {sw}x{sh})",
-            design.name,
-            mp4_bytes.len(),
-            overlay.is_some(),
-        ));
-
         let mut vreq = Tlv::new();
         for t in 1u8..=0x15 { vreq = vreq.empty(t); }
         let vread = self.request(0x27, 0x0F, &vreq, true, false, Duration::from_secs(6), ctx)?;
@@ -1915,6 +1806,7 @@ impl Session {
 // ---------------------------------------------------------------------------
 
 fn resolve_watch(store: &SessionStore, gate: win::ConnectGate<'_>) -> Result<(u64, String), String> {
+    if store.blocked {return Err("Saved Pulse session unreadable. Original file kept.".into());}
     if !store.last_addr.is_empty() {
         let mac = parse_mac(&store.last_addr).filter(|m| *m != 0)
             .ok_or("Windows pairing failed: check the saved Watch D3 in Bluetooth settings.")?;
@@ -1928,10 +1820,6 @@ fn retry_transport(error: &str) -> bool {
     // Restore an out-of-range connection, but never loop on an auth/link
     // failure, a declined prompt, or an interrupted pairing ceremony.
     error.contains("WSA 10060") || error.contains("WSA 10054")
-}
-
-fn allow_fresh(explicit: bool, error: Option<&str>) -> bool {
-    explicit && error.is_none_or(|e| e.starts_with("Pairing token expired") || e.starts_with("HiChain rejected ("))
 }
 
 fn watch_prompt_after_send(write: Result<(), String>) -> Result<LinkState, String> {
@@ -1960,18 +1848,10 @@ fn open_watch(
     ctx.snap.link = LinkState::Connecting("Checking Windows Bluetooth for Watch D3.".into());
     ctx.push();
     let (mac, name) = resolve_watch(store, gate)?;
-    let pairing = win::ensure_os_paired(mac, explicit_pair, gate, || {
+    win::ensure_os_paired(mac, explicit_pair, gate, || {
         ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
         ctx.push();
-        log_wire("OS PAIR: waiting for Windows consent");
-    });
-    match pairing {
-        Ok(info) => log_wire(&format!("OS PAIR OK: {info}")),
-        Err(e) => {
-            log_wire(&format!("OS PAIR STOP: {e}"));
-            return Err(e);
-        }
-    }
+    })?;
     if !explicit_pair && store.get_token(&format_mac(mac)).is_none() {
         return Err(PAIR_REQUIRED.into());
     }
@@ -1995,6 +1875,7 @@ fn worker_loop(
     stop: &AtomicBool,
     cancel_transfer: &AtomicBool,
     cancel_connect: &AtomicBool,
+    pair_pending:&AtomicBool,
     initial_flags: WatchFlags,
     initial_city: String,
     emit: &Arc<dyn Fn(WatchEvent) + Send + Sync>,
@@ -2029,6 +1910,7 @@ fn worker_loop(
                         if prev_wn != flags.has(WatchFlags::WIN_NOTIFS) {
                             s.notif_watcher.reset_watermark();
                             if flags.has(WatchFlags::WIN_NOTIFS) {
+                                let _ = s.enable_notifications(&mut ctx);
                                 let _ = s.notif_watcher.poll();
                             }
                         }
@@ -2040,8 +1922,7 @@ fn worker_loop(
                     }else{AccountEdit::Clear};
                     match config::data_dir().and_then(|dir|persist_account_id(&dir,edit)) {
                         Ok(saved)=>{
-                            ctx.snap.account_linked=saved;
-                            ctx.snap.account_hint=if saved{"Saved"}else{"Not set"}.to_owned();
+                            ctx.snap.account_edited(saved);
                             ctx.push();
                             ctx.notice(if saved{"Huawei ID saved on this PC."}else{"Huawei ID cleared from this PC."});
                         }
@@ -2049,14 +1930,21 @@ fn worker_loop(
                     }
                 }
                 WatchCmd::ForgetSession => {
-                    if let Some(s) = active.take() { s.rfcomm.close_now(); }
-                    store.tokens.clear();
-                    store.last_addr.clear();
-                    let _ = save_session(&store);
-                    auto = false;
-                    ctx.snap.link = LinkState::Disconnected("Session cleared · Click Pair Watch".into());
+                    let mut candidate=store.clone();
+                    let selected=candidate.last_addr.clone();
+                    candidate.tokens.retain(|(mac,_)|!mac.eq_ignore_ascii_case(&selected));
+                    candidate.last_addr.clear();
+                    candidate.last_name.clear();
+                    if save_session(&mut candidate).is_err(){
+                        ctx.notice("Could not forget the Pulse session. The previous session was kept.");
+                        continue;
+                    }
+                    store=candidate;
+                    if let Some(s)=active.take(){s.rfcomm.close_now();}
+                    auto=false;
+                    ctx.snap.link=LinkState::Disconnected("Pulse session removed. Windows pairing was kept.".into());
                     ctx.push();
-                    ctx.notice("Cleared saved Watch D3 pairing token.");
+                    ctx.notice("Forgot the selected Pulse session on this PC.");
                 }
                 WatchCmd::Disconnect => {
                     auto = false;
@@ -2096,6 +1984,7 @@ fn worker_loop(
                             auto = false; // no hidden retries after an explicit pairing attempt
                         }
                     }
+                    pair_pending.store(false,Ordering::Release);
                 }
                 WatchCmd::CancelTransfer => {
                     ctx.cancel_transfer.store(false, Ordering::Relaxed);
@@ -2105,6 +1994,14 @@ fn worker_loop(
                         && event.valid_at(Instant::now())
                         && ctx.snap.link.connected().is_some_and(ConnectedWatch::ready_for_contact_alert)
                     {
+                        if let Err(e)=s.enable_notifications(&mut ctx) {
+                            ctx.notice(format!("Could not prepare watch alerts: {e}"));
+                            continue;
+                        }
+                        if !event.valid_at(Instant::now()){
+                            ctx.notice("Alert expired while preparing notifications. Nothing sent. Try again.");
+                            continue;
+                        }
                         match s.send_notification(NotifStyle::App, event.title, event.label(), &mut ctx) {
                             Ok(_) => ctx.notice(format!("D3 replied to {}: {}. Check your wrist; vibration follows watch settings.", event.title, event.label())),
                             Err(e) => ctx.notice(format!("Watch contact alert failed: {e}")),
@@ -2138,7 +2035,7 @@ fn worker_loop(
                     Ok(mut s) => {
                         s.maintain_bg_hr(&mut ctx);
                         active = Some(s);
-                        ctx.notice("Watch D3 connected via RFCOMM — streaming live HR.");
+                        ctx.notice("Watch D3 verified. Waiting for heart rate.");
                     }
                     Err(_) if ctx.cancel_connect.load(Ordering::Acquire) || stop.load(Ordering::Acquire) => {
                         auto = false; // Disconnect publishes the final state; cancellation is not a failure.
@@ -2185,7 +2082,6 @@ fn worker_loop(
         };
 
         if let Some(e) = err {
-            log_wire(&format!("DISCONNECTED: {e}"));
             active = None;
             ctx.snap.link = LinkState::Disconnected(format!("Reconnecting ({e})…"));
             ctx.push();
@@ -2223,7 +2119,6 @@ fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<Str
                 s.active_call_id = id;
                 let tlv = proto::build_call_state(id, 0x01, unix_secs(), unix_millis());
                 let _ = s.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx)?;
-                log_wire(&format!("CALL VIBRATE START id={id}"));
                 if let Some(w) = ctx.snap.link.connected_mut() { w.call_id = Some(id); }
                 ctx.push();
                 Ok("Incoming call vibrate started — click Stop Call Vibrate to hang up.".into())
@@ -2237,7 +2132,6 @@ fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<Str
                 let del_tlv = proto::build_delete_notification(id);
                 let _ = s.send(0x02, 0x06, &del_tlv, true, false);
                 s.active_call_id = 0;
-                log_wire(&format!("CALL VIBRATE STOP id={id} (0x0C + 0x0D)"));
                 if let Some(w) = ctx.snap.link.connected_mut() { w.call_id = None; }
                 ctx.push();
                 Ok("Stopped call vibrate.".into())
@@ -2252,6 +2146,7 @@ fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<Str
             Ok(format!("Watch locale set to {locale} ({}).", if imperial { "Imperial" } else { "Metric" }))
         }
         WatchCmd::SendNotification { style, title, text } => {
+            s.enable_notifications(ctx)?;
             s.send_notification(style, &title, &text, ctx)
         }
         WatchCmd::PushWeather { city, temp_c, icon } => s.push_weather(&city, temp_c, icon, ctx),
@@ -2370,82 +2265,6 @@ fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<Str
     }
 }
 
-/// Autonomous end-to-end live hardware self-test against connected Watch D3 in ONE RFCOMM session.
-/// Tests: Weather 1-click push, Photo #1 (HR widget), Photo #2 (Battery widget), Video (slot #1 + cover PNG),
-/// and Music (MP3/WAV auto-convert + post-upload `25/09` metadata + `25/05` verification).
-pub fn run_live_selftest(video_path: &str, audio_path: &str) -> Result<(), String> {
-    let mut store = load_session();
-    let stop = AtomicBool::new(false);
-    let cancel = AtomicBool::new(false);
-    let emit: Arc<dyn Fn(WatchEvent) + Send + Sync> = Arc::new(|_| {});
-    let mut ctx = Ctx {
-        snap: WatchSnapshot::default(),
-        flags: WatchFlags(0),
-        weather_city: "Moscow".into(),
-        stop: &stop,
-        cancel_transfer: &cancel,
-        cancel_connect: &cancel,
-        attempt: None,
-        emit: &emit,
-    };
-    let mut report = String::new();
-    let mut record = |name: &str, res: Result<String, String>| -> Result<(), String> {
-        match res {
-            Ok(msg) => {
-                let _ = writeln!(report, "[PASS] {name}: {msg}");
-                log_wire(&format!("SELFTEST PASS {name}: {msg}"));
-                Ok(())
-            }
-            Err(e) => {
-                let _ = writeln!(report, "[FAIL] {name}: {e}");
-                log_wire(&format!("SELFTEST FAIL {name}: {e}"));
-                Err(format!("{name}: {e}"))
-            }
-        }
-    };
-
-    let mut sess = connect_watch(&mut store, false, &mut ctx)?;
-    let run = (|| -> Result<(), String> {
-        record("1. Live Open-Meteo Weather Fetch & Push", sess.fetch_and_push_live_weather("Москва", &mut ctx))?;
-        let presets = studio::builtin_presets();
-        let d1 = presets.first().cloned().unwrap_or_default();
-        let d2 = presets.get(1).cloned().unwrap_or_default();
-        record("2. Studio Photo Screen Push ('Nyades Studio', 4 widgets)", sess.push_studio_photo(&d1, &mut ctx))?;
-        record("3. Instant Photo Layout Sync (<1s, Style 4 + TL + 4 corners)", sess.apply_studio_layout(false, &d2.layout, &mut ctx))?;
-        if !video_path.is_empty() {
-            let mut dv = d1.clone();
-            dv.name = "Studio Video HUD".into();
-            dv.mode = studio::ScreenMode::Video;
-            dv.bg_kind = studio::BgKind::Video;
-            video_path.clone_into(&mut dv.bg_path);
-            dv.clip_secs = 4;
-            record("4. Studio Video Screen Push (HUD overlay + 30fps H.264)", sess.push_studio_video(&dv, &mut ctx))?;
-            record("5. Instant Video Layout Sync (<1s)", sess.apply_studio_layout(true, &d2.layout, &mut ctx))?;
-        }
-        if !audio_path.is_empty() {
-            let p = Path::new(audio_path);
-            let stem = p.file_stem().map_or_else(|| "Selftest".into(), |s| s.to_string_lossy().into_owned());
-            let (fname, bytes) = win::prepare_watch_audio(p, &stem, "Nyades Pulse")?;
-            sess.upload_file(&bytes, &fname, 2, UploadMeta::Music(&stem, "Nyades Pulse"), "Selftest audio", &mut ctx)?;
-            sess.refresh_music(&mut ctx);
-            let songs = ctx.snap.link.connected().map_or(0, |w| w.songs.len());
-            let found = ctx.snap.link.connected().is_some_and(|w| w.songs.iter().any(|s| s.title.contains(&stem)));
-            if !found {
-                return Err(format!("6. Music: uploaded {fname} but not found in 25/05 ({songs} songs)"));
-            }
-            record("6. Music upload + 25/09 + 25/05 verify", Ok(format!("Uploaded '{fname}', verified in Watch D3 library ({songs} tracks)")))?;
-        }
-        Ok(())
-    })();
-
-    sess.rfcomm.close_now();
-    if let Ok(dir) = config::data_dir() {
-        let _ = fs::create_dir_all(&dir);
-        let _ = fs::write(dir.join("selftest.log"), &report);
-    }
-    run
-}
-
 #[cfg(test)]
 mod pairing_status_tests {
     use super::{LinkState, WatchPrompt};
@@ -2480,11 +2299,28 @@ mod pairing_flow_tests {
     #[test]
     fn disconnect_reaches_a_blocked_worker_before_it_reads_its_queue() {
         let (tx,rx)=mpsc::channel();
-        let control=WatchControl { tx, stop:Arc::default(), cancel_transfer:Arc::default(), cancel_connect:Arc::default() };
+        let control=WatchControl { tx, stop:Arc::default(), cancel_transfer:Arc::default(), cancel_connect:Arc::default(), pair_pending:Arc::default() };
         control.send(WatchCmd::Disconnect);
         assert!(control.cancel_connect.load(Ordering::Acquire));
         assert!(matches!(rx.try_recv(),Ok(WatchCmd::Disconnect)));
         assert!(!control.cancel_transfer.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn rapid_repeat_and_closed_channel_do_not_leave_a_second_pair() {
+        let (tx,rx)=mpsc::channel();
+        let control=WatchControl{tx,stop:Arc::default(),cancel_transfer:Arc::default(),cancel_connect:Arc::default(),pair_pending:Arc::default()};
+        control.send(WatchCmd::PairWatch);
+        control.send(WatchCmd::PairWatch);
+        assert!(matches!(rx.try_recv(),Ok(WatchCmd::PairWatch)));
+        assert!(rx.try_recv().is_err());
+        control.send(WatchCmd::Disconnect);
+        assert!(control.cancel_connect.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(),Ok(WatchCmd::Disconnect)));
+        control.pair_pending.store(false,Ordering::Release);
+        drop(rx);
+        control.send(WatchCmd::PairWatch);
+        assert!(!control.pair_pending.load(Ordering::Acquire));
     }
 
     #[test]
@@ -2494,14 +2330,10 @@ mod pairing_flow_tests {
     }
 
     #[test]
-    fn fresh_authorization_requires_explicit_intent_and_no_transport_error() {
-        assert!(!allow_fresh(false,None));
-        assert!(!allow_fresh(false,Some("Pairing token expired - click Pair Watch")));
-        assert!(allow_fresh(true,None));
-        assert!(allow_fresh(true,Some("Pairing token expired - click Pair Watch")));
-        for err in ["Timeout waiting for watch reply 01/28","RFCOMM connect failed (WSA 10051)",
-                    "HiChain watch token mismatch","Connection cancelled.","HiChain malformed"] {
-            assert!(!allow_fresh(true,Some(err)));
+    fn reconnect_can_never_start_a_pin_even_after_explicit_pair() {
+        for explicit in [false,true] {
+            assert!(d3::authorize(d3::Route::Reconnect,None,explicit).is_err());
+            assert!(matches!(d3::authorize(d3::Route::Reconnect,Some(vec![0]),explicit), Ok(d3::Auth::Resume(_))));
         }
     }
 
@@ -2514,3 +2346,5 @@ mod pairing_flow_tests {
         assert!(retry_transport("RFCOMM connect failed (WSA 10060)"));
     }
 }
+
+mod d3;

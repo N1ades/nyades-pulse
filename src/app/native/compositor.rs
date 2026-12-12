@@ -73,11 +73,11 @@ pub(super) struct Scene {
     size: (u32, u32),
     composer: Compositor,
     pipeline: Pass,
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     pub(super) glass: crate::rust_layer::Engine,
     pub presents: usize,
     bands: Vec<SpriteVisual>,
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     host_strength: f32,
 }
 fn request(host: H) -> Result<()> {
@@ -157,10 +157,10 @@ impl Scene {
         let pipeline = Pass::new(dev, w, h)?;
         let scene = Self {
             pipeline,
-            #[cfg(feature = "rust-glass-study")]
+            #[cfg(feature = "rust-glass-ui")]
             glass: Default::default(),
             bands,
-            #[cfg(feature = "rust-glass-study")]
+            #[cfg(feature = "rust-glass-ui")]
             host_strength: -1.,
             presents: 0,
             target,
@@ -263,7 +263,7 @@ impl Scene {
         let sc = params[2];
         // Never keep a cached host tint at 1%, or a host brush at either endpoint.
         // Opacity changes independently of the geometric aperture.
-        #[cfg(feature = "rust-glass-study")]
+        #[cfg(feature = "rust-glass-ui")]
         let active = {
             let k = if params[4] > 0. && params[4] < 1. && params[18] < 0.5 { params[4] } else { 0. };
             if self.host_strength != k {
@@ -274,7 +274,7 @@ impl Scene {
             }
             k>0.
         };
-        #[cfg(not(feature = "rust-glass-study"))]
+        #[cfg(not(feature = "rust-glass-ui"))]
         let active=params[4]<1.;
         self.aperture(active.then_some(Rect::new(
             14. * sc,
@@ -284,12 +284,12 @@ impl Scene {
         )))?;
         unsafe {
             let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            #[cfg(feature = "rust-glass-study")]
+            #[cfg(feature = "rust-glass-ui")]
             let back = self
                 .glass
                 .draw(back, front, params)
                 .map_err(|why| Error::new(E_FAIL, why))?;
-            #[cfg(not(feature = "rust-glass-study"))]
+            #[cfg(not(feature = "rust-glass-ui"))]
             let back =
                 std::slice::from_raw_parts(back.as_ptr().cast::<u8>(), std::mem::size_of_val(back));
             let result = self
@@ -308,9 +308,9 @@ impl Drop for Scene {
     }
 }
 fn compile(entry: &'static [u8], target: &'static [u8]) -> Result<Vec<u8>> {
-    #[cfg(not(feature = "rust-glass-study"))]
+    #[cfg(not(feature = "rust-glass-ui"))]
     let source = include_bytes!("material.hlsl");
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     let source = include_bytes!("compose_glass.hlsl");
     let (mut code, mut error) = (None, None);
     unsafe {
@@ -348,7 +348,7 @@ fn compile(entry: &'static [u8], target: &'static [u8]) -> Result<Vec<u8>> {
 struct Textures {
     back: ID3D11Texture2D,
     ink: ID3D11Texture2D,
-    #[cfg(feature = "rust-glass-study")]
+    #[cfg(feature = "rust-glass-ui")]
     fills: ID3D11Texture2D,
     views: [Option<ID3D11ShaderResourceView>; 3],
 }
@@ -390,17 +390,17 @@ impl Textures {
     fn new(dev: &ID3D11Device, w: u32, h: u32) -> Result<Self> {
         let back = texture(dev, w, h, false)?;
         let ink = texture(dev, w, h, false)?;
-        #[cfg(feature = "rust-glass-study")]
+        #[cfg(feature = "rust-glass-ui")]
         let fills = texture(dev,w,h,false)?;
         let mut views = [None, None, None];
         unsafe {
             dev.CreateShaderResourceView(&back, None, Some(&raw mut views[0]))?;
             dev.CreateShaderResourceView(&ink, None, Some(&raw mut views[1]))?;
-            #[cfg(feature = "rust-glass-study")]
+            #[cfg(feature = "rust-glass-ui")]
             dev.CreateShaderResourceView(&fills,None,Some(&raw mut views[2]))?;
         }
         Ok(Self { back, ink, views,
-            #[cfg(feature = "rust-glass-study")]
+            #[cfg(feature = "rust-glass-ui")]
             fills
         })
     }
@@ -468,7 +468,7 @@ impl Pass {
             let t = &self.textures;
             ctx.UpdateSubresource(&t.back, 0, None, back.as_ptr().cast(), w * 4, 0);
             ctx.UpdateSubresource(&t.ink, 0, None, ink.pixels().as_ptr().cast(), w * 4, 0);
-            #[cfg(feature = "rust-glass-study")]
+            #[cfg(feature = "rust-glass-ui")]
             {
                 if ink.surfaces.len()!=w as usize*h as usize {return Err(Error::new(E_FAIL,"Fill plane size"));}
                 ctx.UpdateSubresource(&t.fills, 0, None, ink.surfaces.as_ptr().cast(), w * 4, 0);

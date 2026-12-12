@@ -759,7 +759,7 @@ impl UiState {
             if self.active_edit.is_some()&&!stop{inp.clicked=false;}
         }
         let p = Paint::from(self.settings.theme);
-        #[cfg(feature="rust-glass-study")]
+        #[cfg(feature="rust-glass-ui")]
         let p=if cv.rg_fallback {Paint{solid:true,still:true,..p}}else{p};
         let (w, h) = cv.logical_size();
         if !inp.down {
@@ -812,7 +812,7 @@ impl UiState {
 
         if !self.expanded||self.page==Page::Output{self.page_context(cv,p,main_inp,snap);}
         // Commit active text input when clicking outside any text box
-        if main_inp.clicked && !self.hover_input && self.active_edit.is_some() {
+        if owner==(self.page,self.overlay) && main_inp.clicked && !self.hover_input && self.active_edit.is_some() {
             self.commit_edit();
         }
 
@@ -960,7 +960,7 @@ impl UiState {
         }else if draw_btn(cv,p,main,if cw.is_some() { "Disconnect" } else {self.connection.phase.primary()},cw.is_none(),cw.is_some(),inp) {
             if cw.is_some(){ return UiAction::Watch(WatchCmd::Disconnect); }
             if !busy {self.go(Page::Pulse);}
-            return self.connection.primary();
+            return self.connection_primary();
         }
         if draw_btn(cv,p,Rect::new(c1.x + 28.0 + hw,c1.y + 78.0,hw,36.0),"Watch connection",false,false,inp){
             self.go(Page::Device);
@@ -2352,7 +2352,7 @@ impl UiState {
         }
         let (w,h)=cv.logical_size();
         let _=(w,h);
-        #[cfg(feature="rust-glass-study")]
+        #[cfg(feature="rust-glass-ui")]
         {cv.in_popup=true;cv.cut_ink(menu_r);}
         cv.rounded(menu_r,18.,p.panel,255);
         cv.ring(menu_r,18.,0.9,p.line);
@@ -2385,7 +2385,7 @@ impl UiState {
                 self.input(cv, p, EditField::CustomHex, Rect::new(menu_r.x + 12.0, menu_r.y + 152.0, menu_r.w - 24.0, 32.0), &hex, "#RRGGBB", inp);
                 let sample=Rect::new(menu_r.x+12.,menu_r.y+194.,menu_r.w-24.,28.);
                 cv.surface(sample,cur,p.line);
-                if cfg!(feature="rust-glass-study") && cv.glass[4]<0.36 {
+                if cfg!(feature="rust-glass-ui") && cv.glass[4]<0.36 {
                     cv.line(sample.x+12.,sample.y+14.,sample.x+sample.w-12.,sample.y+14.,2.5,cur);
                 }
             }
@@ -2419,7 +2419,7 @@ impl UiState {
         let mut fg=if active || !val.is_empty(){p.fg}else{p.muted};
         if active && self.focus.selected{
             cv.rounded(r.inflate(-4.),6.,p.accent,50);
-            #[cfg(feature="rust-glass-study")]
+            #[cfg(feature="rust-glass-ui")]
             if cv.split && cv.glass[4]<0.36 {
                 let w=cv.measure(Font::Regular,14.,&text).min(r.w-20.);
                 cv.line(r.x+10.,r.y+r.h-5.,r.x+10.+w,r.y+r.h-5.,1.4,p.accent);
@@ -2480,7 +2480,7 @@ fn draw_color_swatches(cv: &mut Canvas, p: Paint, r: Rect, current: u32, inp: In
         let sel = (current & 0xFF_FFFF) == (c & 0xFF_FFFF);
         let hov = sr.contains(inp.mx, inp.my);
         cv.surface(sr, c, if sel { p.accent } else if hov { p.fg } else { p.line });
-        if cfg!(feature="rust-glass-study") && cv.glass[4]<0.36 {
+        if cfg!(feature="rust-glass-ui") && cv.glass[4]<0.36 {
             // Semantic color samples, not paper. Preserve the actual hue even
             // against a busy desktop, and keep the selection independent of it.
             let y=sr.y+sr.h*0.5;
@@ -2513,9 +2513,9 @@ fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, dang
     };
     let rect=if pressed&&!p.still {r.inflate(-0.75)}else{r};
     let radius=if cv.origin>0.&&r.h<=41.{8.}else{r.h*0.5};
-    #[cfg(feature="rust-glass-study")]
+    #[cfg(feature="rust-glass-ui")]
     let mirrored=!danger && cv.mirror(crate::rust_layer::Control::Button{r,primary});
-    #[cfg(not(feature="rust-glass-study"))]let mirrored=false;
+    #[cfg(not(feature="rust-glass-ui"))]let mirrored=false;
     if !mirrored {
         cv.rounded(rect,radius,fill,255);
         if primary && !p.solid && cv.origin==0.&&r.h>=40. {cv.shoulder(rect,false);}
@@ -2526,7 +2526,7 @@ fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, dang
     if mirrored && primary && p.on_accent==0xffffff {
         cv.rounded(r,r.h*0.5,0,123);
     }
-    let clear=cfg!(feature="rust-glass-study")&&cv.glass[4]<0.36;
+    let clear=cfg!(feature="rust-glass-ui")&&cv.glass[4]<0.36;
     if clear && (hov||primary) {
         cv.ring(rect,radius,if pressed{2.1}else{1.15},if danger{p.err}else{p.accent});
     }
@@ -2602,133 +2602,6 @@ fn parse_hm(s: &str) -> (u8, u8) {
 }
 
 /// Renders `HiDPI` (1.25×) offscreen visual-audit BMPs for all pages + all 4 Screen Studio tabs (`--audit`).
-pub fn render_audit_bmps() -> Result<(), String> {
-    crate::config::AUDIT.store(true,std::sync::atomic::Ordering::Relaxed);
-    let mut cv = Canvas::new()?;
-    let mut snap = AppSnapshot::default();
-    snap.hr.live = true;
-    snap.hr.bpm = 78;
-    snap.hr.avg_bpm = 76;
-    snap.hr.min_bpm = 68;
-    snap.hr.max_bpm = 92;
-    snap.hr.hrv_ms = Some(54.0);
-    snap.hr.history = (0..60).map(|i| {
-        let x=i as f32;
-        let bpm=(76. + 2.2*(x*0.7).sin()+4.*(x*0.26).sin()+1.3*(x*1.35).sin()).round() as u16;
-        (if i==59{78}else{bpm},(76.+1.8*(x*0.2).sin()).round() as u16)
-    }).collect();
-    snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
-        name: "HUAWEI WATCH D3".into(),
-        cipher: "AES-GCM",
-        battery: Some(92),
-        wear: crate::watch::WearState::OnWrist,
-        bg_hr_active: true,
-        info: crate::proto::ProductInfo { model: "Riva-B10".into(), firmware: "7.0.0.109".into(), ..Default::default() },
-        screen: (408, 480),
-        now_playing: "Playing · Delacey — Dream It Possible".into(),
-        last_win_notif: "Telegram · Alice".into(),
-        last_weather: "Москва · 0°C (live)".into(),
-        gallery_max: 20,
-        gallery_photos: vec![
-            crate::proto::GalleryPhoto { index: 0, name: "1796708601850.png".into(), layout: 3, color: "#01FFFFFF".into() },
-            crate::proto::GalleryPhoto { index: 1, name: "1796708745946.png".into(), layout: 3, color: "#01FFFFFF".into() },
-        ],
-        video_max: 11,
-        faces: vec![
-            crate::proto::InstalledFace { name: "2183837673".into(), version: "2.10.9014".into(), face_type: 0x1A, expand_type: 0, title: String::new() },
-            crate::proto::InstalledFace { name: "2183837713".into(), version: "2.10.9014".into(), face_type: 0x2B, expand_type: 0, title: String::new() },
-        ],
-        ..Default::default()
-    }));
-    let inp = InputState { mx: -1.0, my: -1.0, down: false, pressed: false, clicked: false, wheel: 0.0, now: Instant::now() };
-    let out_dir = std::path::Path::new("target/audit");
-    let scale = 1.25f32;
-    let pw = (LOGICAL_W * scale).round() as u32;
-    let ph = (LOGICAL_H * scale).round() as u32;
-    let pages: &[(Page, StudioTab, &str)] = &[
-        (Page::Pulse, StudioTab::Bg, "pulse"),
-        (Page::Pulse, StudioTab::Bg, "idle"),
-        (Page::Pulse, StudioTab::Bg, "error"),
-        (Page::Pulse, StudioTab::Bg, "radio"),
-        (Page::Pulse, StudioTab::Bg, "windows"),
-        (Page::Pulse, StudioTab::Bg, "request"),
-        (Page::Pulse, StudioTab::Bg, "no-prompt"),
-        (Page::Pulse, StudioTab::Bg, "no-device"),
-        (Page::Pulse, StudioTab::Bg, "timeout"),
-        (Page::Pulse, StudioTab::Bg, "pair-failed"),
-        (Page::Pulse, StudioTab::Bg, "tools"),
-        (Page::Device, StudioTab::Bg, "device"),
-        (Page::Output, StudioTab::Bg, "output"),
-        (Page::Alerts, StudioTab::Bg, "alerts"),
-        (Page::Health, StudioTab::Bg, "health"),
-        (Page::Studio, StudioTab::Bg, "studio-bg"),
-        (Page::Studio, StudioTab::Clock, "studio-clock"),
-        (Page::Studio, StudioTab::Widgets, "studio-widgets"),
-        (Page::Studio, StudioTab::Layers, "studio-layers"),
-        (Page::Studio, StudioTab::Wear, "studio-wear"),
-        (Page::Faces, StudioTab::Bg, "faces"),
-        (Page::Media, StudioTab::Bg, "media"),
-        (Page::Contacts, StudioTab::Bg, "contacts"),
-        (Page::Contacts, StudioTab::Bg, "touch-offline"),
-        (Page::Contacts, StudioTab::Bg, "touch-solid"),
-        (Page::Rules, StudioTab::Bg, "rules"),
-        (Page::Rules, StudioTab::Bg, "rules-empty"),
-        (Page::Pulse, StudioTab::Bg, "appearance"),
-    ];
-    for &(pg, stab, label) in pages {
-        let mut st = UiState::new(Settings::default(), true);
-        st.page = pg;
-        st.studio_tab = stab;
-        let mut snap=snap.clone();
-        if label=="rules" {
-            use crate::rules::{Rule,Source,Condition,Mapping};
-            st.settings.contact.zones[0].enabled=true;
-            st.settings.rules.rows.push(Rule{enabled:true,address:"/avatar/parameters/HeadPat".into(),..Rule::example(0)});
-            st.settings.rules.rows.push(Rule{source:Source::Bpm,when:Condition::Change,kind:crate::config::OscParamType::Float,
-                mapping:Mapping::Source,threshold:100.,address:"/lights/pulse".into(),..Rule::example(1)});
-        }
-        if label=="idle" {snap=AppSnapshot::default();}
-        let stage=match label {
-            "radio"=>Some(LinkState::Connecting("Opening RFCOMM.".into())),
-            "windows"=>Some(LinkState::Pairing("Windows Bluetooth: awaiting pairing.".into())),
-            "request"|"no-prompt"=>Some(LinkState::Pairing("Windows connected. Confirm on Watch D3 within 60 seconds.".into())),
-            "timeout"=>Some(LinkState::Disconnected("Pair failed: Watch D3 did not confirm within 60 seconds. Windows pairing was kept.".into())),
-            "pair-failed"=>Some(LinkState::Disconnected("Windows pairing failed: Authentication failed (9).".into())),
-            "no-device"=>Some(LinkState::Disconnected("Windows pairing failed: No selected D3. Add it in Windows Bluetooth first.".into())),
-            _=>None,
-        };
-        if let Some(link)=stage {
-            snap=AppSnapshot::default();
-            snap.watch.link=link;
-            st.observe_connection(&snap.watch.link);
-            st.connection.help=label=="no-prompt";
-            st.settings.theme.background_opacity=20;
-        }
-        if label=="error" || label=="device" || label=="tools" {
-            snap=AppSnapshot::default();
-            snap.watch.link=LinkState::Disconnected("Watch idle (BT auth mismatch (WSA 10013, example))".to_owned());
-            st.settings.theme.hue_shift=93;
-        }
-        if label=="tools" {st.overlay=Overlay::Tools;}
-        if label=="touch-offline" {snap=AppSnapshot::default();st.settings.theme.index=1;}
-        if label=="touch-solid" {st.settings.theme.reduce_transparency=true;}
-        if label=="appearance" {st.overlay=Overlay::ThemeMenu;st.settings.theme.hue_shift=102;}
-        cv.begin(pw, ph, scale, st.settings.theme.palette()[0]);
-        let _ = st.render_and_update(&mut cv, &snap, inp);
-        cv.save_bmp(&out_dir.join(format!("still-{label}.bmp")))?;
-        if matches!(label,"contacts"|"touch-solid"){
-            let (black,white)=crate::app::audit_composites(&cv)?;
-            let name=if label=="contacts"{"backdrop"}else{"solid"};
-            if (black==white)!=(label=="touch-solid"){return Err("Unexpected desktop alpha".into());}
-            cv.save_composite(&out_dir.join(format!("still-{name}-black.bmp")),black)?;
-            cv.save_composite(&out_dir.join(format!("still-{name}-white.bmp")),white)?;
-        }
-    }
-    Ok(())
-}
-
-
-
 #[cfg(test)]
 mod optical_tests {
     use super::*;
@@ -3103,3 +2976,5 @@ fn minimal_home_and_primary_routes()->Result<(),String>{
         Ok(())
     }
 }
+
+#[cfg(all(test,feature="rust-glass-ui",not(feature="study")))] pub(crate) mod production_tests;

@@ -476,8 +476,8 @@ impl Surface {
     pub(super) fn stats(&self)->(usize,usize){
         self.scene.as_ref().map_or((0,0),|s|(s.presents,s.bands()))
     }
-    #[cfg(feature="rust-glass-study")] pub(super) fn material_ready(&self)->bool { self.scene.is_some() }
-    #[cfg(feature="rust-glass-study")] pub(super) fn material_motion(&self)->bool { self.scene.as_ref().is_some_and(|s|s.glass.repaint) }
+    #[cfg(feature="rust-glass-ui")] pub(super) fn material_ready(&self)->bool { self.scene.is_some() }
+    #[cfg(feature="rust-glass-ui")] pub(super) fn material_motion(&self)->bool { self.scene.as_ref().is_some_and(|s|s.glass.repaint) }
     #[cfg(feature="rust-glass-study")] pub(super) fn host_status(&self)-> Result<String,String>{
         self.scene.as_ref().ok_or("GPU compositor unavailable")?.host_status().map_err(|e|e.to_string())
     }
@@ -497,7 +497,7 @@ impl Surface {
             opaque(self.hwnd);
             // Do not show incomplete ink after device loss. The next frame
             // gets all CPU controls; do not replay this frame's input.
-            #[cfg(feature="rust-glass-study")] {self.dirty=true;return Ok(());}
+            #[cfg(feature="rust-glass-ui")] {self.dirty=true;return Ok(());}
         }
         // Lost device: the very same controls and ink on an opaque background.
         if cv.origin>0. && cv.content.len()==cv.pixels().len(){
@@ -513,7 +513,7 @@ impl Surface {
             self.dib = Dib::new(w, h)?;
         }
         self.submit(cv)?;
-        #[cfg(feature="rust-glass-study")] if self.scene.is_none()&&!cv.rg_fallback {return Ok(());}
+        #[cfg(feature="rust-glass-ui")] if self.scene.is_none()&&!cv.rg_fallback {return Ok(());}
         if !self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, 5);

@@ -334,7 +334,7 @@ impl UiState {
                 false,
                 inp,
             ) {
-                return self.connection.primary();
+                return self.connection_primary();
             }
             if phase.busy() {
                 let label = if self.connection.help {
@@ -621,7 +621,7 @@ impl UiState {
                     if !phase.busy() {
                         self.go(Page::Pulse);
                     }
-                    return self.connection.primary();
+                    return self.connection_primary();
                 }
                 if phase.busy() {
                     if draw_btn(
@@ -653,7 +653,7 @@ impl UiState {
                         self.go(Page::Pulse);
                         return UiAction::Watch(WatchCmd::Connect);
                     }
-                } else if !phase.pairs()
+                } else if matches!(phase, connection::Phase::Idle | connection::Phase::RadioError)
                     && draw_btn(
                         cv,
                         p,
@@ -705,7 +705,7 @@ impl UiState {
             0,
             33,
         );
-        #[cfg(feature="rust-glass-study")]
+        #[cfg(feature="rust-glass-ui")]
         {cv.in_popup=true;cv.cut_ink(menu);}
         cv.rounded(menu, 21., p.panel, 255);
         cv.ring(menu, 21., 0.9, p.line);

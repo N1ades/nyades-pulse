@@ -279,8 +279,8 @@ macro_rules! windows_result {
 
 fn is_watch_d3(name: &str) -> bool {
     let normalized = name.to_ascii_lowercase();
-    normalized.split_once("watch d3").is_some_and(|(_, rest)| {
-        !rest.starts_with(|c: char| c.is_ascii_alphanumeric())
+    normalized.split_once("watch d3").is_some_and(|(vendor, rest)| {
+        matches!(vendor.trim(),""|"huawei") && !rest.starts_with(|c: char| c.is_alphanumeric())
     })
 }
 
@@ -342,6 +342,9 @@ pub fn ensure_os_paired(
         return Err("Windows pairing failed: the selected D3 is unavailable.".into());
     }
     let info = device.DeviceInformation().map_err(windows_error)?;
+    if !is_watch_d3(&info.Name().map_err(windows_error)?.to_string()) {
+        return Err("Windows pairing failed: select Watch D3 in Windows Bluetooth first.".into());
+    }
     let pairing = info.Pairing().map_err(windows_error)?;
     let paired = pairing.IsPaired().map_err(windows_error)?;
     let can_pair = !paired && explicit && pairing.CanPair().map_err(windows_error)?;
@@ -353,9 +356,7 @@ pub fn ensure_os_paired(
     }
     gate.check()?;
     // Basic pairing lets the OS present the real consent/PIN ceremony.
-    if !is_watch_d3(&info.Name().map_err(windows_error)?.to_string()) {
-        return Err("Windows pairing failed: select Watch D3 in Windows Bluetooth first.".into());
-    }
+
     let result = windows_result!(gate, {
         let pending = pairing.PairWithProtectionLevelAsync(DevicePairingProtectionLevel::EncryptionAndAuthentication);
         if pending.is_ok() { on_windows_pair(); }
@@ -2224,6 +2225,9 @@ mod pairing_backend_tests {
         assert!(is_watch_d3("HUAWEI WATCH D3-abc"));
         assert!(!is_watch_d3("HUAWEI WATCH D2"));
         assert!(!is_watch_d3("HUAWEI WATCH D30"));
+        assert!(!is_watch_d3("Toy Smartwatch D3"));
+        assert!(!is_watch_d3("HUAWEI WATCH D3S"));
+        assert!(is_watch_d3("Watch D3"));
         assert!(!is_watch_d3("HONOR Watch"));
     }
 
