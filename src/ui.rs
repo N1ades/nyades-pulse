@@ -943,6 +943,7 @@ impl UiState {
         let status = match snap.feedback.status {
             ContactStatus::Disabled => "Off",
             ContactStatus::NoZones => "Choose at least one zone",
+            ContactStatus::Echo => "A zone matches an active Pulse output. Change its address.",
             ContactStatus::Conflict => "Input and output need different ports",
             ContactStatus::PortUnavailable => "Port unavailable: choose a free local port",
             ContactStatus::WatchOffline => "Watch D3 unavailable or busy; contacts are not queued",

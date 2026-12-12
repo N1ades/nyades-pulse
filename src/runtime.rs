@@ -203,7 +203,7 @@ pub struct Runtime {
     watch_snap: Mutex<(WatchSnapshot, u64, String)>,
     app_snap: Mutex<AppSnapshot>,
     watch_ctrl: WatchControl,
-    reset_osc: AtomicBool,
+    sensor_epoch: AtomicU64,
     stopping: AtomicBool,
     contact_epoch: Arc<AtomicU64>,
     receiver:Mutex<ContactInput>,
@@ -232,7 +232,7 @@ impl Runtime {
                 watch_snap,
                 app_snap: Mutex::new(AppSnapshot::default()),
                 watch_ctrl,
-                reset_osc: AtomicBool::new(false),
+                sensor_epoch: AtomicU64::new(0),
                 stopping: AtomicBool::new(false),
                 receiver:Mutex::new(ContactInput::with_epoch(Arc::clone(&epoch))),
                 feedback:Mutex::new(Feedback::default()),
@@ -262,6 +262,10 @@ impl Runtime {
                     if previous.map(|w|(&w.mac_str,w.ready_for_contact_alert())) != next.map(|w|(&w.mac_str,w.ready_for_contact_alert()))
                         && let Ok(mut input)=self.receiver.lock(){
                         input.invalidate_watch();
+                    }
+                    if previous.map(|w|&w.mac_str)!=next.map(|w|&w.mac_str){
+                        self.sensor_epoch.fetch_add(1,Ordering::AcqRel);
+                        if let Ok(mut h)=self.hr.lock(){*h=HrTracker::default();}
                     }
                     g.0 = snap;
                 }
@@ -296,16 +300,12 @@ impl Runtime {
         let wflags = next.watch.flags;
         let wcity = next.watch.weather_city.clone();
         let Ok(mut g) = self.settings.write() else { return };
-        let changed_osc = g.osc != next.osc;
         let changed_watch = g.watch.flags != wflags || g.watch.weather_city != wcity;
         if g.contact != next.contact || g.osc.port != next.osc.port || g.osc.flags != next.osc.flags || g.osc.custom_routes != next.osc.custom_routes {
             self.contact_epoch.fetch_add(1, Ordering::AcqRel);
         }
         *g = next;
         drop(g);
-        if changed_osc {
-            self.reset_osc.store(true, Ordering::Relaxed);
-        }
         if changed_watch {
             self.watch_ctrl.send(WatchCmd::SetWatchPrefs { flags: wflags, weather_city: wcity });
         }
@@ -348,6 +348,7 @@ impl Runtime {
     fn router_loop(&self) {
         use crate::rules::{Source,Program};
         let mut program=Program::default();
+        let mut generation=self.sensor_epoch.load(Ordering::Acquire);
         while !self.stopping.load(Ordering::Acquire) {
             {
                 let Ok(cfg)=self.settings.read() else { break };
@@ -361,6 +362,13 @@ impl Runtime {
                 let status=input.route(&cfg,ready,now,&mut program,|event|{
                     if let Err(reason)=self.watch_ctrl.try_touch(event){ error=Some(reason); }
                 });
+                let sensor_epoch=self.sensor_epoch.load(Ordering::Acquire);
+                if sensor_epoch!=generation {
+                    for source in Source::ALL {
+                        if !matches!(source,Source::Zone(_)|Source::Link){program.clear(Some(source));}
+                    }
+                    generation=sensor_epoch;
+                }
                 if program.stats.active>0 {
                     let hr=self.hr.lock().ok();
                     let active=hr.as_ref().filter(|h|h.live && h.last_beat.is_some_and(|t|
@@ -402,9 +410,12 @@ impl Runtime {
     }
 
     pub fn shutdown(&self) {
-        self.stopping.store(true, Ordering::Relaxed);
+        self.stopping.store(true, Ordering::Release);
+        // Wait for in-flight admissions to finish before invalidating their epoch.
+        let _guard=self.settings.write().ok();
         self.contact_epoch.fetch_add(1, Ordering::AcqRel);
         self.watch_ctrl.stop();
+        drop(_guard);
         thread::sleep(Duration::from_millis(80));
     }
 
@@ -415,24 +426,29 @@ impl Runtime {
         let mut beat_toggle = false;
         let mut last_tick = Instant::now();
         let mut last_tip = String::new();
+        let mut applied=None;
 
         while !self.stopping.load(Ordering::Relaxed) {
             let now = Instant::now();
             let dt = (now - last_tick).as_secs_f32().clamp(0.001, 0.25);
             last_tick = now;
 
-            let cfg = self.settings();
-            if self.reset_osc.swap(false, Ordering::Relaxed) {
+            let planned=self.settings().osc;
+            // HTTP can block. Never hold the settings lock across discovery.
+            disc.poll(planned.port,planned.flags.has(OscFlags::OSCQUERY));
+            let Ok(cfg)=self.settings.read() else {break};
+            if self.stopping.load(Ordering::Acquire){break;}
+            if cfg.osc!=planned {continue;}
+            if applied.as_ref()!=Some(&cfg.osc){
                 osc.reset_cache();
+                applied=Some(cfg.osc.clone());
             }
-
             let (watch_snap, notice_seq, notice) = self
                 .watch_snap
                 .lock()
                 .map(|g| (g.0.clone(), g.1, g.2.clone()))
                 .unwrap_or_default();
 
-            disc.poll(cfg.osc.port, cfg.osc.flags.has(OscFlags::OSCQUERY));
 
             let hr_snap = if let Ok(mut h) = self.hr.lock() {
                 h.check_stale();
@@ -472,6 +488,7 @@ impl Runtime {
                 },
             );
 
+            drop(cfg);
             let snap = AppSnapshot {
                 hr: hr_snap,
                 watch: watch_snap,

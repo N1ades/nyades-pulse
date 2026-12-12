@@ -398,6 +398,7 @@ struct Memory {
     pending: Option<OscVal>,
     rate_limited: bool,
     retry: bool,
+    warming: bool,
 }
 
 impl Memory {
@@ -480,9 +481,19 @@ pub struct Program {
     sender: Option<UdpSocket>,
     port: u16,
     recent: VecDeque<Instant>,
+    pub echo_mask:u8,
 }
 impl Program {
-    pub fn configure(&mut self, cfg: &Settings) -> bool {
+    #[cfg(test)]
+    pub fn configure(&mut self,cfg:&Settings)->bool {
+        self.configure_ingress(cfg,false)
+    }
+
+    pub fn drained(&mut self) {
+        for (_,state) in &mut self.rows {state.warming=false;}
+    }
+
+    pub fn configure_ingress(&mut self, cfg: &Settings, backlog:bool) -> bool {
         if self.seen.as_ref().is_some_and(|s| {
             s.rules == cfg.rules
                 && s.contact.zones == cfg.contact.zones
@@ -494,6 +505,10 @@ impl Program {
             return false;
         }
         let prev = self.seen.replace(cfg.clone());
+        self.echo_mask=0;
+        for (i,z) in cfg.contact.zones.iter().enumerate() {
+            if z.enabled && osc::legacy_writes(&cfg.osc,&z.address) { self.echo_mask|=1<<i; }
+        }
         self.port = cfg.rules.port;
         let mut old = std::mem::take(&mut self.rows);
         let mut new_zone = false;
@@ -528,8 +543,9 @@ impl Program {
                         {
                             old.swap_remove(n).1
                         } else {
-                            new_zone |= matches!(row.source, Source::Zone(_));
-                            Memory::default()
+                            let zone=matches!(row.source,Source::Zone(_));
+                            new_zone |= zone;
+                            Memory {warming:backlog && zone,..Default::default()}
                         };
                         self.rows.push((row.clone(), memory));
                     }
@@ -556,6 +572,7 @@ impl Program {
                 // Invalidate queued values and edge history while retaining rate limits.
                 *m = Memory {
                     last: m.last,
+                    warming:m.warming,
                     ..Default::default()
                 };
             }
@@ -564,7 +581,7 @@ impl Program {
 
     pub fn sample(&mut self, src: Source, raw: f32, now: Instant) {
         for (r, m) in &mut self.rows {
-            if r.source == src
+            if r.source == src && !m.warming
                 && let Some(value) = m.observe(r, raw)
             {
                 m.schedule(r, value, now);
@@ -572,10 +589,12 @@ impl Program {
         }
         // Never delay an edge waiting for another receive. The periodic flush
         // also delivers the latest follow state after a quiet cooldown.
-        self.flush(now);
+        self.flush_scope(now,Some(src));
     }
 
-    pub fn flush(&mut self, now: Instant) {
+    pub fn flush(&mut self, now:Instant) {self.flush_scope(now,None);}
+
+    fn flush_scope(&mut self, now: Instant, scope:Option<Source>) {
         while self
             .recent
             .front()
@@ -584,7 +603,7 @@ impl Program {
             self.recent.pop_front();
         }
         for (r, m) in &mut self.rows {
-            if !m.due(r, now) {
+            if scope.is_some_and(|s|s!=r.source) || !m.due(r, now) {
                 continue;
             }
             let Some(v) = m.pending else { continue };
@@ -706,6 +725,25 @@ mod tests {
             );
         }
         assert_eq!(p.stats.sent, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_different_input_cannot_flush_stale_bpm() ->std::io::Result<()> {
+        let rx=UdpSocket::bind("127.0.0.1:0")?;
+        let mut cfg=config();
+        cfg.rules.port=rx.local_addr()?.port();
+        cfg.rules.rows[0]=Rule{enabled:true,source:Source::Bpm,when:Condition::Change,kind:OscParamType::Int,
+            mapping:Mapping::Source,threshold:100.,..Rule::example(0)};
+        let mut p=Program::default();
+        p.configure(&cfg);
+        let t=Instant::now();
+        p.sample(Source::Bpm,80.,t);
+        p.sample(Source::Bpm,90.,t+Duration::from_millis(1));
+        p.sample(Source::Bpm,100.,t+Duration::from_millis(5));
+        p.sample(Source::Link,1.,t+Duration::from_millis(251));
+        p.sample(Source::Bpm,110.,t+Duration::from_millis(251));
+        assert!(p.stats.last.ends_with("Int 110"),"{}",p.stats.last);
         Ok(())
     }
 

@@ -134,6 +134,7 @@ pub enum ContactStatus {
     Disabled,
     NoZones,
     Conflict,
+    Echo,
     PortUnavailable,
     WatchOffline,
     Listening,
@@ -395,7 +396,7 @@ pub struct ContactInput {
     last_poll: Option<Instant>,
     discard_watch: bool,
     blocked: bool,
-    discard_routes: bool,
+    echo_mask:u8,
     pub observed: Option<(usize, f32, Instant)>,
 }
 
@@ -437,9 +438,8 @@ impl ContactInput {
             .last_poll
             .is_some_and(|then| now.saturating_duration_since(then) > TTL);
         self.last_poll = Some(now);
-        if self.sock.is_some() && (changed || stalled) {
-            self.discard_pending = true;
-        }
+        if self.sock.is_some() && stalled {self.discard_pending=true;}
+        if self.sock.is_some() && changed {self.discard_watch=true;}
         if changed || stalled || self.ready != ready {
             self.gate.reset();
             if !self.ready && ready && self.sock.is_some() {
@@ -483,7 +483,12 @@ impl ContactInput {
         program: &mut crate::rules::Program,
         deliver: impl FnMut(ContactDelivery),
     ) -> ContactStatus {
-        let changed = program.configure(cfg);
+        program.configure_ingress(cfg,self.sock.is_some() && self.cfg.as_ref().is_some_and(|c|c.port==cfg.contact.port));
+        if self.echo_mask!=program.echo_mask {
+            self.gate.reset();
+            self.echo_mask=program.echo_mask;
+            self.discard_watch=self.sock.is_some();
+        }
         let conflict=cfg.contact.port==cfg.osc.port && (cfg.contact.active || program.reads_zones());
         if self.blocked!=conflict {
             self.gate.reset();
@@ -496,10 +501,9 @@ impl ContactInput {
             for z in 0..BODY_ZONES.len(){ program.clear(Some(crate::rules::Source::Zone(z))); }
             return ContactStatus::Conflict;
         }
-        if self.sock.is_some() && changed && program.reads_zones() {
-            self.discard_routes = true;
-        }
-        self.receive(&cfg.contact, ready, now, program, deliver)
+        let status=self.receive(&cfg.contact,ready,now,program,deliver);
+        if self.echo_mask!=0 && matches!(status,ContactStatus::Listening|ContactStatus::WatchOffline){ ContactStatus::Echo }
+        else {status}
     }
 
     #[cfg(test)]
@@ -537,7 +541,7 @@ impl ContactInput {
             self.last_bind_attempt = None;
             self.discard_pending = false;
             self.discard_watch = false;
-            self.discard_routes = false;
+            program.drained();
             return if cfg.active {
                 ContactStatus::NoZones
             } else {
@@ -565,7 +569,7 @@ impl ContactInput {
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     self.discard_pending = false;
                     self.discard_watch = false;
-                    self.discard_routes = false;
+                    program.drained();
                     break;
                 }
                 Err(_) => break,
@@ -597,11 +601,11 @@ impl ContactInput {
                         else {
                             continue;
                         };
-                        if cfg.ambiguous(i) {
+                        if cfg.ambiguous(i) || self.echo_mask & (1<<i)!=0 {
                             continue;
                         }
                         self.observed = Some((i, value, now));
-                        if for_rules && !self.discard_routes {
+                        if for_rules {
                             program.sample(crate::rules::Source::Zone(i), value, now);
                         }
                         if ready
@@ -745,10 +749,44 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_change_while_release_is_in_the_socket_is_not_dropped() ->std::io::Result<()> {
+        for case in 0..4 {
+            use crate::rules::{Rule,Program};
+            let mut cfg=crate::config::Settings::default();
+            cfg.contact=configured(0);
+            let output=UdpSocket::bind("127.0.0.1:0")?;
+            cfg.rules.live=true;
+            cfg.rules.port=output.local_addr()?.port();
+            cfg.rules.rows.push(Rule{enabled:true,..Rule::example(0)});
+            let mut program=Program::default();
+            let mut input=ContactInput::default();
+            let t=Instant::now();
+            input.route(&cfg,false,t,&mut program,|_|{});
+            let dest=input.bound_addr().ok_or(std::io::Error::other("no receiver"))?;
+            let tx=UdpSocket::bind("127.0.0.1:0")?;
+            let (off,on)=sample_packets();
+            tx.send_to(&off,dest)?;
+            tx.send_to(&on,dest)?;
+            input.route(&cfg,false,t,&mut program,|_|{});
+            tx.send_to(&off,dest)?;
+            match case {
+                0=>cfg.contact.cooldown_ms=6000,
+                1=>cfg.contact.zones[7].enabled=true,
+                2=>cfg.contact.active=false,
+                _=>cfg.rules.rows.push(Rule{enabled:true,..Rule::example(1)}),
+            }
+            input.route(&cfg,false,t+Duration::from_millis(20),&mut program,|_|{});
+            program.flush(t+Duration::from_millis(251));
+            assert_eq!(program.stats.sent,2,"{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_echo_is_not_a_touch_even_with_a_ready_watch()->std::io::Result<()> {
         let mut cfg=crate::config::Settings::default();
         cfg.contact=configured(0);
-        cfg.osc.port=0;
+        cfg.osc.port=9000;
         cfg.contact.zones[0].address="/avatar/parameters/VRCOSC/Heartrate/Beat".into();
         let mut program=crate::rules::Program::default();
         let mut input=ContactInput::default();
