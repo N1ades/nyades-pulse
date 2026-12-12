@@ -1,0 +1,12 @@
+service_hex,command_hex,complete,site_count,family,inferred_role,direction_evidence,sources,basis,d3_observed
+0x07,0x01,yes,2,motion_goals,goal payload assembly,settings_write_candidate,11#15787@17/21;11#16083@17/21,11#15787 and 11#16083 -> 11#15725 -> 11#15753 -> 11#15751; goal type and step count; calorie and duration also referenced,no
+0x07,0x21,yes,1,heart_rate,HR zone configuration,settings_write_candidate,11#15766@17/22,11#15766 references student HR threshold data before populating the body; not a resting HR alert,no
+0x08,0x01,yes,2,alarms,event alarm payload assembly,settings_write_candidate,11#14838@7/11;11#14915@7/11,11#14838 and 11#14915 -> 11#14748 -> 11#14747; time repeat title and holiday flag,no
+0x08,0x02,yes,2,alarms,smart alarm payload assembly at one site,settings_write_candidate,11#14865@77/81;11#14903@76/80,11#14903 -> 11#14916 -> 11#14938; index enabled hour minute repeat lead time; second site 11#14865 role not independently resolved,no
+0x08,0x03,yes,1,alarms,alarm module,unknown,11#14929@7/11,Body construction; no independent read/write evidence,no
+0x08,0x04,yes,1,alarms,alarm module,unknown,11#14914@7/11,Body construction; no independent read/write evidence,no
+0x08,0x08,yes,1,alarms,alarm module,unknown,11#14901@7/10,Body construction; do not infer subtype from adjacent numbers,no
+0x17,0x0F,yes,1,heart_rate,AW70 link reporting,other_model,2#21473@60/65,2#21473 contains a device transport call; explicitly AW70-related; do not attribute to WATCH D3,no
+0x17,0x12,yes,1,heart_rate,open/close report,report_control_candidate,2#21441@17/22,2#21441 builds a body and calls device transport; not evidence of an HR sample,no
+0x19,0x03,yes,1,heart_rate,heart-rate response path,outbound_response_candidate,2#21475@28/32,2#21475 calls device transport; no observed device reply,no
+0x19,unknown,no,1,heart_rate,open/close HR path,unresolved_pair,2#21417@30/33,2#21417 calls device transport; command not resolved as a same-block literal; callers 2#21470 and 2#21486 do not establish it by this test,no
