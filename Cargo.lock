@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "nyades-pulse"
-version = "0.3.0-rc.4"
+version = "0.3.0-rc.5"
 dependencies = [
  "ab_glyph",
  "arboard",

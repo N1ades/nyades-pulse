@@ -1,0 +1,70 @@
+# Run from the repository root after a locked Windows x64 release build.
+$ErrorActionPreference = 'Stop'
+$metadata = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
+if ($LASTEXITCODE) { throw 'Cannot read Cargo metadata.' }
+$version = ($metadata.packages | Where-Object id -EQ $metadata.resolve.root).version
+if (!$version) { throw 'Missing package version.' }
+$exe = Join-Path $metadata.target_directory 'release/nyades-pulse.exe'
+$bytes = [IO.File]::ReadAllBytes($exe)
+$pe = [BitConverter]::ToInt32($bytes, 60)
+$strings = [Text.Encoding]::ASCII.GetString($bytes)
+if ([BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664 -or
+    $strings.Contains('target/full-audit') -or $strings.Contains('Preview D3 test') -or
+    !$strings.Contains('Enable zone') -or $strings.Contains($env:USERPROFILE)) {
+    throw 'Expected a Windows x64 production build with remapped paths.'
+}
+
+$root = Join-Path $metadata.target_directory "package-$([guid]::NewGuid())"
+$licenses = Join-Path $root 'licenses'
+New-Item -ItemType Directory -Path $licenses | Out-Null
+Copy-Item -LiteralPath $exe -Destination (Join-Path $root 'Nyades Pulse.exe')
+$readme = Get-Content -Raw -LiteralPath 'docs/windows-readme.txt'
+$readme.Replace('@VERSION@', $version) | Set-Content -LiteralPath (Join-Path $root 'README.txt') -NoNewline -Encoding utf8
+Copy-Item -LiteralPath 'assets/LICENSE-DejaVu.txt' -Destination (Join-Path $licenses 'BeyondSymbols-LICENSE-DejaVu.txt')
+
+$inventory = foreach ($pkg in ($metadata.packages | Sort-Object name, version)) {
+    if ($pkg.id -eq $metadata.resolve.root) { continue }
+    $dir = Split-Path $pkg.manifest_path
+    $notices = @(Get-ChildItem -LiteralPath $dir -File | Where-Object Name -Match '^(license|licence|notice|copyright|unlicense|copying)')
+    if ($notices.Count) {
+        $dest = New-Item -ItemType Directory -Path (Join-Path $licenses "$($pkg.name)-$($pkg.version)")
+        foreach ($notice in $notices) {
+            Copy-Item -LiteralPath $notice.FullName -Destination $dest.FullName
+        }
+    }
+    [pscustomobject]@{
+        package = $pkg.name
+        version = $pkg.version
+        license = $pkg.license
+        link = "https://crates.io/crates/$($pkg.name)/$($pkg.version)"
+        notice_count = $notices.Count
+    }
+}
+$inventory | Export-Csv -LiteralPath (Join-Path $licenses 'inventory.csv') -UseQuotes AsNeeded -NoTypeInformation
+$entries = foreach ($file in (Get-ChildItem -LiteralPath $root -File -Recurse | Sort-Object FullName)) {
+    $path = [IO.Path]::GetRelativePath($root, $file.FullName).Replace('\', '/')
+    "$((Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant())  $path"
+}
+Set-Content -LiteralPath (Join-Path $root 'SHA256SUMS.txt') -Value $entries -Encoding utf8
+$zip = "$root.zip"
+[IO.Compression.ZipFile]::CreateFromDirectory($root, $zip)
+$archive = [IO.Compression.ZipFile]::OpenRead($zip)
+try {
+    if ($archive.Entries.Count -ne $entries.Count + 1) { throw 'Unexpected ZIP contents.' }
+    foreach ($line in $entries) {
+        $hash, $name = $line -split '  ', 2
+        $stream = $archive.GetEntry($name).Open()
+        try {
+            if ((Get-FileHash -InputStream $stream).Hash -ne $hash) { throw "Checksum mismatch for $name" }
+        } finally { $stream.Dispose() }
+    }
+} finally { $archive.Dispose() }
+
+New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+$fileName = "dist/Nyades-Pulse-$version-windows-x64.zip"
+Copy-Item -LiteralPath $zip -Destination $fileName
+Get-FileHash -LiteralPath $fileName | Format-List Path, Hash
+if ($env:GITHUB_ENV) {
+    "PULSE_VERSION=$version" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+    "PULSE_ZIP=$fileName" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+}
