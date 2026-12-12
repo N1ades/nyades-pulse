@@ -88,6 +88,7 @@ pub enum UiAction {
     PickMusic,
     PickApp,
     Watch(WatchCmd),
+    TestTouch(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -850,9 +851,10 @@ impl UiState {
         let x = r.x + 18.0;
         let y = r.y;
         cv.text(Font::Semibold, 17.0, x, y + 14.0, p.fg, "VRChat touch alerts on Watch D3");
-        let status = match snap.contact_status {
+        let status = match snap.feedback.status {
             ContactStatus::Disabled => "Off",
             ContactStatus::NoZones => "Choose at least one zone",
+            ContactStatus::Conflict => "Input and output need different ports",
             ContactStatus::PortUnavailable => "Port unavailable: choose a free local port",
             ContactStatus::WatchOffline => "Watch D3 unavailable or busy; contacts are not queued",
             ContactStatus::Listening => "Listening on this PC; waiting for matching VRChat contacts",
@@ -876,9 +878,7 @@ impl UiState {
         let test_inp = InputState { clicked: inp.clicked && ready, ..inp };
         if draw_btn(cv, p, Rect::new(x + 665.0, y + 58.0, 165.0, 39.0),
             if ready { "Test watch alert" } else { "Watch D3 unavailable" }, false, false, test_inp) {
-            return UiAction::Watch(WatchCmd::SendNotification {
-                style: NotifStyle::App, title: "VRChat touch test".into(), text: "Nyades Pulse test alert".into(),
-            });
+            return UiAction::TestTouch(0);
         }
         if draw_btn(cv, p, Rect::new(x + 840.0, y + 58.0, 72.0, 39.0), "Save", true, false, inp) {
             self.commit_edit();
@@ -2717,7 +2717,7 @@ mod contact_entrypoint_tests {
             hr: Default::default(),
             watch: crate::watch::WatchSnapshot { link, account_linked: false, account_hint: String::new() },
             vrchat_running: false,
-            contact_status: crate::contact::ContactStatus::Disabled,
+            feedback:Default::default(),
             pkt_per_sec: 0.0,
             channels: Vec::new(),
             notice_seq: 0,
@@ -2752,7 +2752,7 @@ mod contact_entrypoint_tests {
             info: crate::proto::ProductInfo { model: "RIV-B10".into(), ..Default::default() },
             ..Default::default()
         }));
-        assert!(matches!(ui.render_and_update(&mut cv, &snap, button), UiAction::Watch(WatchCmd::SendNotification { style: NotifStyle::App, .. })));
+        assert!(matches!(ui.render_and_update(&mut cv, &snap, button), UiAction::TestTouch(0)));
         Ok(())
     }
 }

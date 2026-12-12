@@ -133,6 +133,7 @@ pub enum ContactStatus {
     #[default]
     Disabled,
     NoZones,
+    Conflict,
     PortUnavailable,
     WatchOffline,
     Listening,
@@ -393,6 +394,7 @@ pub struct ContactInput {
     gate: Gate,
     last_poll: Option<Instant>,
     discard_watch: bool,
+    blocked: bool,
     discard_routes: bool,
     pub observed: Option<(usize, f32, Instant)>,
 }
@@ -460,6 +462,12 @@ impl ContactInput {
         stalled
     }
 
+    pub fn invalidate_watch(&mut self) {
+        self.gate.reset();
+        self.ready=false;
+        self.discard_watch=self.sock.is_some();
+    }
+
     pub fn cooldown_left(&self, cfg: &ContactSettings, now: Instant) -> u16 {
         let elapsed = self.gate.last.map_or(u128::MAX, |last| {
             now.saturating_duration_since(last).as_millis()
@@ -476,6 +484,18 @@ impl ContactInput {
         deliver: impl FnMut(ContactDelivery),
     ) -> ContactStatus {
         let changed = program.configure(cfg);
+        let conflict=cfg.contact.port==cfg.osc.port && (cfg.contact.active || program.reads_zones());
+        if self.blocked!=conflict {
+            self.gate.reset();
+            self.observed=None;
+            self.blocked=conflict;
+        }
+        if conflict {
+            self.sock=None;
+            self.last_bind_attempt=None;
+            for z in 0..BODY_ZONES.len(){ program.clear(Some(crate::rules::Source::Zone(z))); }
+            return ContactStatus::Conflict;
+        }
         if self.sock.is_some() && changed && program.reads_zones() {
             self.discard_routes = true;
         }
@@ -721,6 +741,26 @@ mod tests {
         input.route(&cfg, true, now, &mut program, |_| alerts += 1);
         assert!(input.bound_addr().is_none());
         assert_eq!(alerts, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_echo_is_not_a_touch_even_with_a_ready_watch()->std::io::Result<()> {
+        let mut cfg=crate::config::Settings::default();
+        cfg.contact=configured(0);
+        cfg.osc.port=0;
+        cfg.contact.zones[0].address="/avatar/parameters/VRCOSC/Heartrate/Beat".into();
+        let mut program=crate::rules::Program::default();
+        let mut input=ContactInput::default();
+        let now=Instant::now();
+        let mut alerts=0;
+        input.route(&cfg,true,now,&mut program,|_|alerts+=1);
+        if let Some(dest)=input.bound_addr() {
+            let tx=UdpSocket::bind("127.0.0.1:0")?;
+            for ty in [",F",",T"] {tx.send_to(&osc(&cfg.contact.zones[0].address,ty,&[]),dest)?;}
+            input.route(&cfg,true,now,&mut program,|_|alerts+=1);
+        }
+        assert_eq!(alerts,0);
         Ok(())
     }
 

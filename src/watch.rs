@@ -208,6 +208,10 @@ pub struct WatchControl {
 }
 
 impl WatchControl {
+    pub fn try_touch(&self, event:crate::contact::ContactDelivery)->Result<(), &'static str> {
+        self.tx.send(WatchCmd::VrchatTouch(event)).map_err(|_|"Watch service unavailable. Restart Pulse.")
+    }
+
     pub fn send(&self, cmd: WatchCmd) {
         if matches!(cmd, WatchCmd::CancelTransfer) {
             // Wake any in-flight 0x28 upload immediately (worker thread may be blocked inside upload loop).

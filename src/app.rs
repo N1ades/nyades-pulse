@@ -594,6 +594,10 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
                 rt.watch_cmd(WatchCmd::InstallApp(p));
             }
         }
+        UiAction::TestTouch(zone) => match rt.test_touch(zone) {
+            Ok(()) => ui.set_info("Test requested. Waiting for the Watch D3 reply."),
+            Err(reason) => ui.set_err(reason),
+        },
         UiAction::Watch(cmd) => rt.watch_cmd(cmd),
     }
     false

@@ -27,11 +27,19 @@ pub struct HrSnapshot {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct Feedback {
+    pub status: ContactStatus,
+    pub observed: Option<(usize,f32,Instant)>,
+    pub cooldown_ms:u16,
+    pub diagnostics:crate::rules::Diagnostics,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct AppSnapshot {
     pub hr: HrSnapshot,
     pub watch: WatchSnapshot,
     pub vrchat_running: bool,
-    pub contact_status: ContactStatus,
+    pub feedback:Feedback,
     pub pkt_per_sec: f32,
     pub channels: Vec<ChannelView>,
     pub notice_seq: u64,
@@ -198,6 +206,8 @@ pub struct Runtime {
     reset_osc: AtomicBool,
     stopping: AtomicBool,
     contact_epoch: Arc<AtomicU64>,
+    receiver:Mutex<ContactInput>,
+    feedback:Mutex<Feedback>,
 }
 
 impl Runtime {
@@ -215,6 +225,7 @@ impl Runtime {
                 }
             });
             let watch_ctrl = watch::spawn(initial_flags, initial_city, emit);
+            let epoch=Arc::new(AtomicU64::new(0));
             Self {
                 settings: RwLock::new(initial),
                 hr,
@@ -223,10 +234,18 @@ impl Runtime {
                 watch_ctrl,
                 reset_osc: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
-                contact_epoch: Arc::new(AtomicU64::new(0)),
+                receiver:Mutex::new(ContactInput::with_epoch(Arc::clone(&epoch))),
+                feedback:Mutex::new(Feedback::default()),
+                contact_epoch: epoch,
             }
         });
 
+        let router=Arc::clone(&rt);
+        if thread::Builder::new().name("touch-rules".into()).spawn(move||router.router_loop()).is_err()
+            && let Ok(mut f)=rt.feedback.lock() {
+            f.diagnostics.problem=Some("Receiver unavailable. Restart Pulse.");
+            f.status=ContactStatus::PortUnavailable;
+        }
         let r2 = rt.clone();
         let _ = thread::Builder::new()
             .name("osc-loop".into())
@@ -238,6 +257,12 @@ impl Runtime {
         match ev {
             WatchEvent::State(snap) => {
                 if let Ok(mut g) = self.watch_snap.lock() {
+                    let previous=g.0.link.connected();
+                    let next=snap.link.connected();
+                    if previous.map(|w|(&w.mac_str,w.ready_for_contact_alert())) != next.map(|w|(&w.mac_str,w.ready_for_contact_alert()))
+                        && let Ok(mut input)=self.receiver.lock(){
+                        input.invalidate_watch();
+                    }
                     g.0 = snap;
                 }
             }
@@ -273,7 +298,7 @@ impl Runtime {
         let Ok(mut g) = self.settings.write() else { return };
         let changed_osc = g.osc != next.osc;
         let changed_watch = g.watch.flags != wflags || g.watch.weather_city != wcity;
-        if g.contact != next.contact {
+        if g.contact != next.contact || g.osc.port != next.osc.port || g.osc.flags != next.osc.flags || g.osc.custom_routes != next.osc.custom_routes {
             self.contact_epoch.fetch_add(1, Ordering::AcqRel);
         }
         *g = next;
@@ -297,7 +322,83 @@ impl Runtime {
     }
 
     pub fn snapshot(&self) -> AppSnapshot {
-        self.app_snap.lock().map(|g| g.clone()).unwrap_or_default()
+        let mut snap=self.app_snap.lock().map(|g|g.clone()).unwrap_or_default();
+        if let Ok(f)=self.feedback.lock(){snap.feedback=f.clone();}
+        if let Ok(watch)=self.watch_snap.lock(){
+            snap.watch=watch.0.clone();
+            snap.notice_seq=watch.1;
+            snap.notice.clone_from(&watch.2);
+        }
+        snap
+    }
+
+    // Manual alerts enter the very same gate as live touches. Hold the settings
+    // and watch snapshots through admission so a link transition invalidates any
+    // queued delivery before the worker gets a chance to write it.
+    pub fn test_touch(&self, zone:usize)->Result<(), &'static str> {
+        if self.stopping.load(Ordering::Acquire) {return Err("Pulse is closing.");}
+        let cfg=self.settings.read().map_err(|_|"Settings unavailable.")?;
+        let watch=self.watch_snap.lock().map_err(|_|"Watch state unavailable.")?;
+        let ready=watch.0.link.connected().is_some_and(watch::ConnectedWatch::ready_for_contact_alert);
+        let mut input=self.receiver.lock().map_err(|_|"Receiver unavailable.")?;
+        let event=input.manual_test(&cfg.contact,zone,Instant::now(),ready)?;
+        self.watch_ctrl.try_touch(event)
+    }
+
+    fn router_loop(&self) {
+        use crate::rules::{Source,Program};
+        let mut program=Program::default();
+        while !self.stopping.load(Ordering::Acquire) {
+            {
+                let Ok(cfg)=self.settings.read() else { break };
+                let Ok(watch)=self.watch_snap.lock() else { break };
+                let Ok(mut input)=self.receiver.lock() else { break };
+                if self.stopping.load(Ordering::Acquire){ break; }
+                let now=Instant::now();
+                let link=watch.0.link.connected();
+                let ready=link.is_some_and(watch::ConnectedWatch::ready_for_contact_alert);
+                let mut error=None;
+                let status=input.route(&cfg,ready,now,&mut program,|event|{
+                    if let Err(reason)=self.watch_ctrl.try_touch(event){ error=Some(reason); }
+                });
+                if program.stats.active>0 {
+                    let hr=self.hr.lock().ok();
+                    let active=hr.as_ref().filter(|h|h.live && h.last_beat.is_some_and(|t|
+                        now.saturating_duration_since(t)<Duration::from_secs(40)) && link.is_some());
+                    let beat=active.and_then(|h|h.last_beat).map(|t|
+                        f32::from(u8::from(now.saturating_duration_since(t)<Duration::from_millis(120))));
+                    let readings=[
+                        (Source::Link,Some(f32::from(u8::from(link.is_some())))),
+                        (Source::Bpm,active.map(|h|f32::from(h.bpm))),
+                        (Source::Average,active.map(|h|f32::from(h.avg()))),
+                        (Source::Hrv,active.and_then(|h| h.hrv_ms)),
+                        (Source::Beat,beat),
+                        (Source::Battery,link.and_then(|w|w.battery).map(f32::from)),
+                        (Source::Steps,link.map(|w|w.totals.steps as f32)),
+                        (Source::Calories,link.map(|w|w.totals.calories as f32)),
+                    ];
+                    drop(hr);
+                    // Clear absent sensors before any flush, never feed synthetic zeros.
+                    for (src,raw) in readings {
+                        if raw.is_none() { program.clear(Some(src)); }
+                    }
+                    for (src,raw) in readings {
+                        if let Some(value)=raw { program.sample(src,value,now); }
+                    }
+                    program.flush(now);
+                }
+                if let Ok(mut feedback)=self.feedback.lock() {
+                    *feedback=Feedback {
+                        status,
+                        observed:input.observed,
+                        cooldown_ms:input.cooldown_left(&cfg.contact,now),
+                        diagnostics:program.stats.clone(),
+                    };
+                    if let Some(reason)=error { feedback.diagnostics.problem=Some(reason); }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn shutdown(&self) {
@@ -310,7 +411,6 @@ impl Runtime {
     fn osc_loop(&self, on_tip: &Arc<dyn Fn() + Send + Sync>) {
         let Ok(mut osc) = OscEngine::new() else { return };
         let mut disc = OscDiscovery::default();
-        let mut contact = ContactInput::with_epoch(Arc::clone(&self.contact_epoch));
         let mut beat_phase = 0.0f32;
         let mut beat_toggle = false;
         let mut last_tick = Instant::now();
@@ -332,12 +432,6 @@ impl Runtime {
                 .map(|g| (g.0.clone(), g.1, g.2.clone()))
                 .unwrap_or_default();
 
-            let ready = watch_snap.link.connected().is_some_and(watch::ConnectedWatch::ready_for_contact_alert);
-            let contact_status = self.settings.read().map_or(ContactStatus::Disabled, |cfg| {
-                contact.poll(&cfg.contact, ready, Instant::now(), |event| {
-                    self.watch_ctrl.send(WatchCmd::VrchatTouch(event));
-                })
-            });
             disc.poll(cfg.osc.port, cfg.osc.flags.has(OscFlags::OSCQUERY));
 
             let hr_snap = if let Ok(mut h) = self.hr.lock() {
@@ -382,7 +476,7 @@ impl Runtime {
                 hr: hr_snap,
                 watch: watch_snap,
                 vrchat_running: disc.vrchat_running,
-                contact_status,
+                feedback:Feedback::default(),
                 pkt_per_sec: osc.pkt_per_sec,
                 channels: osc.channels.clone(),
                 notice_seq,
