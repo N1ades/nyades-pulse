@@ -3,13 +3,16 @@
 //! generous readable typography (13.5–14px body, 20px Brand headlines), strict discriminated unions.
 
 mod focus;
+mod liquid;
+mod touch;
+mod rules_view;
 use crate::canvas::{Canvas, Font, Rect};
 use crate::config::{OscFlags, RouteMode, Settings, WATCH_LOCALES, WatchFlags};
 use crate::contact::{BODY_ZONES, ContactStatus};
 use crate::proto::{GalleryWidget, NotifStyle, WatchAlarm, WatchFaceLayout};
 use crate::runtime::AppSnapshot;
 use crate::studio::{self, BgKind, COLOR_SWATCHES, FrameKind, ScreenDesign, ScreenMode};
-use crate::theme::{self, NAMES, PRESETS};
+use crate::theme::{self, NAMES};
 use crate::watch::{LinkState, TransferState, WatchCmd};
 use crate::win::{CropSpec, HwtPreview};
 use std::fmt::Write as _;
@@ -17,12 +20,13 @@ use std::time::{Duration, Instant};
 
 pub const LOGICAL_W: f32 = 980.0;
 pub const LOGICAL_H: f32 = 700.0;
-const PAGES:[Page;7]=[Page::Pulse,Page::Alerts,Page::Health,Page::Studio,Page::Faces,Page::Media,Page::Contacts];
+const PAGES:[Page;8]=[Page::Pulse,Page::Contacts,Page::Rules,Page::Alerts,Page::Health,Page::Studio,Page::Faces,Page::Media];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Pulse,
     Contacts,
+    Rules,
     Alerts,
     Health,
     Studio,
@@ -45,7 +49,13 @@ pub enum EditField {
     ContactPort,
     ContactCooldown,
     ContactThreshold,
+    ContactHold,
     ContactAddress(usize),
+    RuleAddress,
+    RulePort,
+    RuleCooldown,
+    RuleThreshold,
+    RuleLiteral,
     ChatboxTpl,
     NotifTitle,
     NotifBody,
@@ -59,10 +69,19 @@ pub enum EditField {
     StudioText,
 }
 
+impl EditField {
+    fn strict(self)->bool {
+        matches!(self,Self::ContactAddress(_)|Self::ContactPort|Self::ContactCooldown
+            |Self::ContactThreshold|Self::ContactHold|Self::OscDest|Self::CustomHex|Self::ClockHex
+            |Self::RuleAddress|Self::RulePort|Self::RuleCooldown|Self::RuleThreshold|Self::RuleLiteral)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overlay {
     None,
     ThemeMenu,
+    RuleSource,
     ColorPicker(usize),
 }
 
@@ -91,6 +110,7 @@ pub enum UiAction {
     PickApp,
     Watch(WatchCmd),
     TestTouch(usize),
+    RepairRules,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +205,13 @@ pub struct UiState {
     pub hover_input: bool,
     pub hover_button:bool,
     focus:focus::Focus,
+    header_controls:Vec<Rect>,
+    lens_at:Instant,
+    lens_pos:f32,
+    touch_zone:usize,
+    test_capture:Option<(usize,String)>,
+    touch_demo:Option<String>,
+    editor:rules_view::Editor,
     pub notice: Notice,
     pub last_notice_seq: u64,
     pub confirm: Option<(String, Instant)>,
@@ -358,6 +385,13 @@ impl UiState {
             hover_input: false,
             hover_button:false,
             focus:Default::default(),
+            header_controls:Vec::new(),
+            lens_at:Instant::now(),
+            lens_pos:-1.,
+            touch_zone:0,
+            test_capture:None,
+            touch_demo:None,
+            editor:Default::default(),
             notice: Notice::Idle,
             last_notice_seq: 0,
             confirm: None,
@@ -420,6 +454,13 @@ impl UiState {
             return;
         }
         if std::mem::take(&mut self.focus.selected){self.edit_buf.clear();}
+        // Keep the entire attempted value. Silently dropping letters or a sixth
+        // digit turns an invalid port or path into a *different*, valid target.
+        if field.strict() {
+            if self.edit_buf.len()<256 {self.edit_buf.push(ch);}
+            else {self.set_err("Input is too long. Use Ctrl+A to replace it.");}
+            return;
+        }
         let ok = match field {
             EditField::CustomHex | EditField::ClockHex => ch.is_ascii_hexdigit() || (ch == '#' && self.edit_buf.is_empty()),
             EditField::OscDest => ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '-'),
@@ -479,8 +520,8 @@ impl UiState {
                         self.set_err("Paste one line, up to 140 characters.");
                     } else if let Some(field)=self.active_edit {
                         let proposed=if self.focus.selected {txt.to_owned()}else{format!("{}{txt}",self.edit_buf)};
-                        if matches!(field,EditField::ContactAddress(_)|EditField::ContactPort|EditField::ContactCooldown
-                            |EditField::ContactThreshold|EditField::OscDest) {
+                        if field.strict() {
+                            if proposed.len()>256 {self.set_err("Too long. Use Ctrl+A to replace this field."); return UiAction::None;}
                             self.edit_buf=proposed;
                             self.focus.selected=false;
                         } else {
@@ -495,6 +536,7 @@ impl UiState {
                     if let Some(i)=PAGES.iter().position(|&p|p==self.page){
                         let index=if key==Key::NextPage{(i+1)%PAGES.len()}else{(i+PAGES.len()-1)%PAGES.len()};
                         self.page=PAGES[index];
+                        self.test_capture=None;
                         self.focus.cancel();
                     }
                 }
@@ -522,6 +564,7 @@ impl UiState {
 
     pub fn window_blur(&mut self){
         self.focus.blur();
+        self.test_capture=None;
         self.drag_slider=None;
         self.drag_crop=None;
         self.confirm=None;
@@ -529,13 +572,22 @@ impl UiState {
 
     fn edit_error(&self,field:EditField,value:&str)->Option<&'static str>{
         let val=value.trim();
+        if field.strict() && value.len()>140 {return Some("Use at most 140 characters.");}
         match field {
+            EditField::CustomHex|EditField::ClockHex=>{
+                let code=val.strip_prefix('#').unwrap_or(val);
+                if code.len()==6 && code.as_bytes().iter().all(u8::is_ascii_hexdigit){None}
+                else {Some("Use six hex digits, for example #6DDBDA. Esc cancels.")}
+            },
+            EditField::RuleAddress|EditField::RulePort|EditField::RuleLiteral|EditField::RuleCooldown|EditField::RuleThreshold=>
+                self.rule_error(field,val),
             EditField::ContactPort=>match val.parse::<u16>() {
                 Ok(n @ 1..) if n!=self.settings.osc.port && (n!=self.settings.rules.port || !self.settings.rules.live)=>None,
                 Ok(1..)=>Some("Use a different port for touch input and OSC output."),
                 _=>Some("Enter a port from 1 to 65535."),
             },
             EditField::ContactCooldown if !matches!(val.parse::<u16>(),Ok(1000..=15000))=>Some("Use a watch cooldown of 1000 to 15000 ms."),
+            EditField::ContactHold if !matches!(val.parse::<u16>(),Ok(0..=2000))=>Some("Use a minimum hold from 0 to 2000 ms."),
             EditField::ContactThreshold if !matches!(val.parse::<u8>(),Ok(25..=90))=>Some("Use a touch threshold of 25 to 90%."),
             EditField::ContactAddress(i)=>{
                 let mut cfg=self.settings.contact.clone();
@@ -565,6 +617,11 @@ impl UiState {
         self.focus.edit_rect=None;
         self.focus.selected=false;
         let val = std::mem::take(&mut self.edit_buf);
+        let val=if field.strict(){val.trim().to_owned()}else{val};
+        if matches!(field,EditField::ContactPort|EditField::ContactThreshold|EditField::ContactHold|EditField::ContactCooldown|EditField::ContactAddress(_)){
+            self.touch_demo=None;
+        }
+        if matches!(self.notice,Notice::Err(_)){self.notice=Notice::Idle;}
         match field {
             EditField::OscDest => {
                 if let Some((h, p)) = val.trim().rsplit_once(':')
@@ -575,6 +632,8 @@ impl UiState {
                     self.settings.osc.port = port;
                 }
             }
+            EditField::RuleAddress|EditField::RulePort|EditField::RuleLiteral|EditField::RuleCooldown|EditField::RuleThreshold=>
+                self.edit_rule_field(field,val),
             EditField::ContactPort => match val.parse::<u16>() {
                 Ok(port @ 1..) => self.settings.contact.port = port,
                 _ => self.set_err("Enter an OSC port from 1 to 65535."),
@@ -583,6 +642,7 @@ impl UiState {
                 Ok(ms @ 1000..=15000) => self.settings.contact.cooldown_ms = ms,
                 _ => self.set_err("Enter a cooldown from 1000 to 15000 ms."),
             },
+            EditField::ContactHold => if let Ok(ms @ 0..=2000)=val.parse(){self.settings.contact.hold_ms=ms;},
             EditField::ContactThreshold => match val.parse::<u8>() {
                 Ok(pct @ 25..=90) => self.settings.contact.threshold_pct = pct,
                 _ => self.set_err("Enter a contact threshold from 25 to 90%."),
@@ -642,7 +702,11 @@ impl UiState {
         let mut inp=self.focus.start(inp);
         if inp.clicked && self.active_edit.is_some() && self.focus.edit_rect.is_none_or(|r|!r.contains(inp.mx,inp.my)) {
             self.commit_edit();
-            if self.active_edit.is_some(){inp.clicked=false;}
+            // An invalid draft must never prevent stopping an active route.
+            let stop=self.overlay==Overlay::None && (
+                (self.page==Page::Rules && self.settings.rules.live && Rect::new(34.,167.,218.,39.).contains(inp.mx,inp.my))
+                || (self.page==Page::Contacts && self.settings.contact.active && Rect::new(779.,127.,162.,38.).contains(inp.mx,inp.my)));
+            if self.active_edit.is_some()&&!stop{inp.clicked=false;}
         }
         let p = Paint::from(self.settings.theme);
         let (w, h) = cv.logical_size();
@@ -669,8 +733,8 @@ impl UiState {
             act = header_act;
         }
 
-        // ── 2. Full-Width Flat Horizontal Tab Bar (directly on bg — NO fake sidebar!) ──
-        let tab_r = Rect::new(16.0, 66.0, w - 32.0, 36.0);
+        // One optical layer over the workspace.
+        let tab_r = Rect::new(16.0, 56.0, w - 32.0, 48.0);
         self.draw_tabs(cv, p, tab_r, snap, main_inp);
 
         // ── 3. Full-Width Open Workspace (1-level flat cards on bg, ZERO boxes-in-boxes) ──
@@ -678,6 +742,7 @@ impl UiState {
         let work_act = match self.page {
             Page::Pulse => self.page_pulse(cv, p, work, snap, main_inp),
             Page::Contacts => self.page_contacts(cv, p, work, snap, main_inp),
+            Page::Rules => self.page_rules(cv, p, work, snap, main_inp),
             Page::Alerts => self.page_alerts(cv, p, work, snap, main_inp),
             Page::Health => self.page_health(cv, p, work, snap, main_inp),
             Page::Studio => self.page_studio(cv, p, work, snap, main_inp),
@@ -709,7 +774,7 @@ impl UiState {
             }
         } else {
             let (ft_txt, ft_col) = match &self.notice {
-                Notice::Idle => ("Esc hides to tray · Watch D3 stays linked in background", p.muted),
+                Notice::Idle => ("Tab: focus   ·   Ctrl+Tab: next page   ·   Esc: hide to tray", p.muted),
                 Notice::Info(s) => (s.as_str(), p.fg),
                 Notice::Ok(s) => (s.as_str(), p.ok),
                 Notice::Err(s) => (s.as_str(), p.err),
@@ -723,10 +788,11 @@ impl UiState {
             act = UiAction::Quit;
         }
 
-        // ── 5. Theme / Color Picker Overlay ──
+        cv.controls.append(&mut self.header_controls);
+        // ── 5. Modal overlays ──
         if self.overlay != Overlay::None {
             cv.controls.clear();
-            self.draw_overlay(cv, p, theme_anchor, inp);
+            self.draw_overlay(cv, p, theme_anchor, InputState{clicked:blocked&&inp.clicked, ..inp});
         }
         self.hover_button=cv.controls.iter().any(|r|r.contains(inp.mx,inp.my));
         self.focus.end(cv,p,owner!=(self.page,self.overlay));
@@ -739,18 +805,17 @@ impl UiState {
 
     fn draw_header(&mut self, cv: &mut Canvas, p: Paint, w: f32, snap: &AppSnapshot, inp: InputState) -> (UiAction, Rect) {
         let top_h = 54.0;
-        cv.fill(Rect::new(1.0, 1.0, w - 2.0, top_h - 1.0), p.panel, 255);
-        cv.fill(Rect::new(1.0, top_h - 1.0, w - 2.0, 1.0), p.line, 255);
+
 
         // Minimalist vector ECG pulse mark
         cv.polyline(
             &[(16.0, 28.0), (21.0, 28.0), (24.0, 21.0), (27.0, 34.0), (30.0, 18.0), (33.0, 31.0), (36.0, 28.0), (40.0, 28.0)],
             2.0,
-            p.fg,
+            p.accent,
             false,
         );
         let brand_x = 48.0;
-        cv.text(Font::Brand, 18.0, brand_x, 18.0, p.fg, "NYADES PULSE");
+        cv.text(Font::Brand, 16.0, brand_x, 19.0, p.fg, "NYADES PULSE");
 
         // Live status pill (green when streaming, amber when linked, muted when idle)
         let (dot_col, pill_txt) = match &snap.watch.link {
@@ -769,10 +834,9 @@ impl UiState {
             LinkState::Connecting(_) | LinkState::Pairing(_) => (p.warn, "Connecting…".into()),
             LinkState::Disconnected(_) => (p.muted, "Watch offline".into()),
         };
-        let pill_x = brand_x + cv.measure(Font::Brand, 18.0, "NYADES PULSE") + 14.0;
+        let pill_x = brand_x + cv.measure(Font::Brand, 16.0, "NYADES PULSE") + 14.0;
         let pill_w = cv.measure(Font::Regular, 12.5, &pill_txt) + 34.0;
         let pill = Rect::new(pill_x, 13.0, pill_w, 28.0);
-        cv.surface(pill, p.raised, p.line);
         cv.dot(pill.x + 12.0, pill.y + 14.0, 4.0, dot_col);
         cv.text(Font::Regular, 12.5, pill.x + 23.0, pill.y + 7.5, p.muted, &pill_txt);
 
@@ -781,7 +845,7 @@ impl UiState {
         cv.register(close_r);
         let close_hov = close_r.contains(inp.mx, inp.my);
         cv.surface(close_r, if close_hov { p.err } else { p.panel }, if close_hov { p.err } else { p.line });
-        let xc = if close_hov { 0xFF_FFFF } else { p.muted };
+        let xc = if close_hov { theme::ink(p.err) } else { p.muted };
         cv.line(close_r.x + 10.0, close_r.y + 10.0, close_r.x + 20.0, close_r.y + 20.0, 1.5, xc);
         cv.line(close_r.x + 20.0, close_r.y + 10.0, close_r.x + 10.0, close_r.y + 20.0, 1.5, xc);
 
@@ -797,7 +861,7 @@ impl UiState {
         let start_clicked = draw_btn(cv, p, start_r, if self.startup { "Startup · On" } else { "Startup · Off" }, false, false, inp);
 
         let theme_r = Rect::new(w - 374.0, 12.0, 152.0, 30.0);
-        let theme_clicked = draw_btn(cv, p, theme_r, &format!("Theme · {}", self.settings.theme.name()), false, false, inp);
+        let theme_clicked = draw_btn(cv, p, theme_r, "Appearance", false, false, inp);
 
         let act = if inp.clicked && close_hov {
             UiAction::Hide
@@ -827,47 +891,6 @@ impl UiState {
     // Full-Width Horizontal Navigation Strip (purpose-built for Nyades Pulse)
     // -----------------------------------------------------------------------
 
-    fn draw_tabs(&mut self, cv: &mut Canvas, p: Paint, r: Rect, snap: &AppSnapshot, inp: InputState) {
-        let cw = snap.watch.link.connected();
-        let faces_lbl = cw.map_or("Faces".into(), |w| format!("Faces ({})", w.faces.len()));
-        let tabs = [
-            (Page::Pulse, "Live Pulse".to_owned()),
-            (Page::Alerts, "Alerts & Weather".to_owned()),
-            (Page::Health, "Health & Alarms".to_owned()),
-            (Page::Studio, "Screen Studio".to_owned()),
-            (Page::Faces, faces_lbl),
-            (Page::Media, "Music & Apps".to_owned()),
-            (Page::Contacts, "VRChat Touch".to_owned()),
-        ];
-        let gap = 8.0;
-        let n = tabs.len() as f32;
-        let tw = (r.w - gap * (n - 1.0)) / n;
-        for (i, (pg, lbl)) in tabs.into_iter().enumerate() {
-            let tr = Rect::new(r.x + (i as f32) * (tw + gap), r.y, tw, r.h);
-            cv.register(tr);
-            let active = self.page == pg;
-            let hov = tr.contains(inp.mx, inp.my);
-            let (fill, stroke, fg) = if active {
-                (p.accent, p.accent, p.on_accent)
-            } else if hov {
-                (p.raised, p.edge, p.fg)
-            } else {
-                (p.panel, p.line, p.muted)
-            };
-            cv.surface(tr, fill, stroke);
-            cv.text_clip(Font::Semibold, 13.0, tr, fg, &lbl, true);
-            if inp.clicked && hov {
-                self.commit_edit();
-                self.page = pg;
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Page 1: Live Pulse Instrument & VRChat OSC (full 948px width!)
-    // -----------------------------------------------------------------------
-
-    #[allow(clippy::too_many_lines)]
     fn page_pulse(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
         let cw = snap.watch.link.connected();
 
@@ -884,13 +907,13 @@ impl UiState {
             (p.muted, "—".into())
         };
         cv.dot(hero.x + 22.0, hero.y + 42.0, 5.5, pdot);
-        let bpm_col = if snap.hr.beat_pulse { p.accent } else { p.fg };
+        let bpm_col = if snap.hr.beat_pulse && !p.still { p.accent } else { p.fg };
         cv.text(Font::Semibold, 46.0, hero.x + 38.0, hero.y + 15.0, bpm_col, &bpm_big);
         let bw_txt = cv.measure(Font::Semibold, 46.0, &bpm_big);
         cv.text(Font::Semibold, 14.0, hero.x + 44.0 + bw_txt, hero.y + 42.0, p.muted, "BPM");
         let sub = cw.map_or_else(
             || snap.watch.link.status_text().to_owned(),
-            |c| format!("{} · {} · {}", c.name, if c.info.firmware.is_empty() { "Watch D3" } else { &c.info.firmware }, c.cipher),
+            |c| format!("{} · {}", c.name, if c.info.firmware.is_empty() { "Watch D3" } else { &c.info.firmware }),
         );
         cv.text_clip(Font::Regular, 12.5, Rect::new(hero.x + 18.0, hero.y + 78.0, 232.0, 22.0), p.muted, &sub, false);
 
@@ -911,7 +934,7 @@ impl UiState {
         // Right: Clean 2x2 quick action buttons
         let ax = hero.x + hero.w - 278.0;
         let qbw = 126.0;
-        if draw_btn(cv, p, Rect::new(ax, hero.y + 16.0, qbw, 36.0), if cw.is_some() { "Reconnect" } else { "Connect" }, true, false, inp) {
+        if draw_btn(cv, p, Rect::new(ax, hero.y + 16.0, qbw, 36.0), if cw.is_some() { "Reconnect" } else { "Connect" }, cw.is_none(), false, inp) {
             return UiAction::Watch(WatchCmd::Connect);
         }
         if draw_btn(cv, p, Rect::new(ax + qbw + 10.0, hero.y + 16.0, qbw, 36.0), "Sync Time", false, false, inp) {
@@ -935,71 +958,8 @@ impl UiState {
         self.draw_pulse_osc(cv, p, Rect::new(w.x, oy, w.w, oh), snap, inp)
     }
 
-    fn page_contacts(&mut self, cv: &mut Canvas, p: Paint, r: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
-        cv.surface(r, p.panel, p.line);
-        let x = r.x + 18.0;
-        let y = r.y;
-        cv.text(Font::Semibold, 17.0, x, y + 14.0, p.fg, "VRChat touch alerts on Watch D3");
-        let status = match snap.feedback.status {
-            ContactStatus::Disabled => "Off",
-            ContactStatus::NoZones => "Choose at least one zone",
-            ContactStatus::Echo => "A zone matches an active Pulse output. Change its address.",
-            ContactStatus::Conflict => "Input and output need different ports",
-            ContactStatus::PortUnavailable => "Port unavailable: choose a free local port",
-            ContactStatus::WatchOffline => "Watch D3 unavailable or busy; contacts are not queued",
-            ContactStatus::Listening => "Listening on this PC; waiting for matching VRChat contacts",
-        };
-        cv.text(Font::Regular, 13.0, x, y + 37.0, p.muted, status);
-        let active = self.settings.contact.active;
-        if draw_btn(cv, p, Rect::new(x, y + 58.0, 110.0, 39.0),
-            if active { "Alerts on" } else { "Alerts off" }, active, false, inp) {
-            self.settings.contact.active = !active;
-        }
-
-        for (ox, label, field, value) in [
-            (130.0, "UDP port", EditField::ContactPort, self.settings.contact.port.to_string()),
-            (253.0, "Cooldown (ms)", EditField::ContactCooldown, self.settings.contact.cooldown_ms.to_string()),
-            (383.0, "Threshold (%)", EditField::ContactThreshold, self.settings.contact.threshold_pct.to_string()),
-        ] {
-            cv.text(Font::Regular, 11.5, x + ox, y + 57.0, p.muted, label);
-            self.input(cv, p, field, Rect::new(x + ox, y + 73.0, 103.0, 24.0), &value, label, inp);
-        }
-        let ready = snap.watch.link.connected().is_some_and(crate::watch::ConnectedWatch::ready_for_contact_alert);
-        let test_inp = InputState { clicked: inp.clicked && ready, ..inp };
-        if draw_btn(cv, p, Rect::new(x + 665.0, y + 58.0, 165.0, 39.0),
-            if ready { "Test watch alert" } else { "Watch D3 unavailable" }, false, false, test_inp) {
-            return UiAction::TestTouch(0);
-        }
-        if draw_btn(cv, p, Rect::new(x + 840.0, y + 58.0, 72.0, 39.0), "Save", true, false, inp) {
-            self.commit_edit();
-            return UiAction::Save;
-        }
-
-        cv.text(Font::Regular, 13.0, x, y + 110.0, p.muted,
-            "Enable OSC in VRChat. Copy the output address from each avatar Contact Receiver. 127.0.0.1 only.");
-        cv.text(Font::Regular, 13.0, x, y + 132.0, p.muted,
-            "Use a free UDP port and match VRChat's output port. Changes apply now; Save keeps them after restart.");
-        for (i, (label, _)) in BODY_ZONES.iter().enumerate() {
-            let Some(route) = self.settings.contact.zones.get(i) else { continue };
-            let enabled = route.enabled;
-            let address = route.address.clone();
-            let ry = y + 164.0 + i as f32 * 36.0;
-            cv.text_clip(Font::Semibold, 13.0, Rect::new(x, ry, 80.0, 32.0), p.fg, label, false);
-            if draw_btn(cv, p, Rect::new(x + 88.0, ry, 62.0, 32.0),
-                if enabled { "On" } else { "Off" }, enabled, false, inp)
-                && let Some(route) = self.settings.contact.zones.get_mut(i) {
-                route.enabled = !enabled;
-            }
-            self.input(cv, p, EditField::ContactAddress(i), Rect::new(x + 163.0, ry, r.w - 199.0, 32.0),
-                &address, "/avatar/parameters/...", inp);
-        }
-        cv.text(Font::Regular, 13.0, x, y + 474.0, p.muted,
-            "One alert per new touch after release. Watch notification, wear and Do Not Disturb settings decide vibration.");
-        UiAction::None
-    }
-
     fn draw_pulse_osc(&mut self, cv: &mut Canvas, p: Paint, r: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
-        let lw = 574.0;
+        let lw = 550.0;
         let osc_r = Rect::new(r.x, r.y, lw, r.h);
         cv.surface(osc_r, p.panel, p.line);
         cv.text(Font::Semibold, 12.0, osc_r.x + 18.0, osc_r.y + 14.0, p.muted, "VRCHAT OSC OUTPUT");
@@ -1015,7 +975,7 @@ impl UiState {
         .into_iter()
         .enumerate()
         {
-            if draw_btn(cv, p, Rect::new(osc_r.x + 18.0 + (i as f32) * (pw + 10.0), osc_r.y + 42.0, pw, 36.0), lbl, self.settings.osc.flags.has(bit), false, inp) {
+            if liquid::selection(cv, p, Rect::new(osc_r.x + 18.0 + (i as f32) * (pw + 10.0), osc_r.y + 42.0, pw, 36.0), lbl, self.settings.osc.flags.has(bit), inp) {
                 self.settings.osc.flags.toggle(bit);
             }
         }
@@ -1023,14 +983,14 @@ impl UiState {
         let dest = format!("{}:{}", self.settings.osc.host, self.settings.osc.port);
         self.input(cv, p, EditField::OscDest, Rect::new(osc_r.x + 18.0, osc_r.y + 90.0, 174.0, 36.0), &dest, "127.0.0.1:9000", inp);
         let q_on = self.settings.osc.flags.has(OscFlags::OSCQUERY);
-        if draw_btn(cv, p, Rect::new(osc_r.x + 202.0, osc_r.y + 90.0, 136.0, 36.0), if q_on { "OSCQuery · On" } else { "OSCQuery · Off" }, q_on, false, inp) {
+        if liquid::selection(cv, p, Rect::new(osc_r.x + 202.0, osc_r.y + 90.0, 130.0, 36.0), if q_on { "OSCQuery · On" } else { "OSCQuery · Off" }, q_on, inp) {
             self.settings.osc.flags.toggle(OscFlags::OSCQUERY);
         }
         let is_auto = self.settings.osc.mode == RouteMode::Auto;
-        if draw_btn(cv, p, Rect::new(osc_r.x + 348.0, osc_r.y + 90.0, 120.0, 36.0), if is_auto { "Mode · Auto" } else { "Mode · All" }, false, false, inp) {
+        if draw_btn(cv, p, Rect::new(osc_r.x + 342.0, osc_r.y + 90.0, 106.0, 36.0), if is_auto { "Mode · Auto" } else { "Mode · All" }, false, false, inp) {
             self.settings.osc.mode = if is_auto { RouteMode::All } else { RouteMode::Auto };
         }
-        if draw_btn(cv, p, Rect::new(osc_r.x + 478.0, osc_r.y + 90.0, osc_r.w - 496.0, 36.0), "Save", true, false, inp) {
+        if draw_btn(cv, p, Rect::new(osc_r.x + 458.0, osc_r.y + 90.0, osc_r.w - 476.0, 36.0), "Save", true, false, inp) {
             self.commit_edit();
             return UiAction::Save;
         }
@@ -2487,46 +2447,24 @@ impl UiState {
 
     fn draw_overlay(&mut self, cv: &mut Canvas, p: Paint, anchor: Rect, inp: InputState) {
         let menu_r = match self.overlay {
-            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 186.0, anchor.y + anchor.h + 6.0, 186.0, 278.0),
+            Overlay::RuleSource=>Rect::new(305.,153.,404.,462.),
+            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 49.0, 366.0, 404.0),
             Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
             Overlay::None => return,
         };
-        if inp.clicked && !menu_r.contains(inp.mx, inp.my) && !anchor.contains(inp.mx, inp.my) {
+        if inp.clicked && !menu_r.contains(inp.mx, inp.my) {
             self.commit_edit();
             self.overlay = Overlay::None;
             return;
         }
-        cv.surface(menu_r, p.panel, p.accent);
+        let (w,h)=cv.logical_size();
+        if !p.solid {cv.fill(Rect::new(1.,1.,w-2.,h-2.),0,95);}
+        cv.rounded(menu_r,18.,p.panel,255);
+        cv.ring(menu_r,18.,1.4,p.edge);
 
         match self.overlay {
-            Overlay::ThemeMenu => {
-                for (i, &name) in NAMES.iter().enumerate() {
-                    let row = Rect::new(menu_r.x + 8.0, menu_r.y + 8.0 + (i as f32) * 28.0, menu_r.w - 16.0, 26.0);
-                    if usize::from(self.settings.theme.index) == i {
-                        cv.fill(row, p.accent, 42);
-                    }
-                    let pal = PRESETS.get(i).copied().unwrap_or(self.settings.theme.custom);
-                    cv.fill(Rect::new(row.x + 6.0, row.y + 6.0, 10.0, 14.0), pal[0], 255);
-                    cv.fill(Rect::new(row.x + 16.0, row.y + 6.0, 10.0, 14.0), pal[3], 255);
-                    cv.border(Rect::new(row.x + 6.0, row.y + 6.0, 20.0, 14.0), p.line);
-                    cv.text_clip(Font::Regular, 13.0, Rect::new(row.x + 34.0, row.y, row.w - 40.0, row.h), p.fg, name, false);
-                    if inp.clicked && row.contains(inp.mx, inp.my) {
-                        self.settings.theme.index = i as u8;
-                        if i < 6 { self.overlay = Overlay::None; }
-                    }
-                }
-                let sy = menu_r.y + 210.0;
-                cv.text(Font::Semibold, 11.0, menu_r.x + 10.0, sy, p.muted, "CUSTOM COLORS");
-                for (s, lbl) in [(0, "BG"), (1, "PNL"), (2, "TXT"), (3, "ACC")] {
-                    let sw = Rect::new(menu_r.x + 10.0 + (s as f32) * 42.0, sy + 20.0, 38.0, 36.0);
-                    let c = self.settings.theme.custom.get(s).copied().unwrap_or(0);
-                    cv.surface(sw, c, p.line);
-                    cv.text_clip(Font::Semibold, 10.5, sw, if theme::is_dark(c) { 0xFF_FFFF } else { 0x00_0000 }, lbl, true);
-                    if inp.clicked && sw.contains(inp.mx, inp.my) {
-                        self.overlay = Overlay::ColorPicker(s);
-                    }
-                }
-            }
+            Overlay::RuleSource=>self.rule_sources(cv,p,menu_r,inp),
+            Overlay::ThemeMenu => self.appearance(cv,p,menu_r,inp),
             Overlay::ColorPicker(slot) => {
                 let lbl = ["Background", "Panel", "Text", "Accent"].get(slot).copied().unwrap_or("Color");
                 cv.text(Font::Semibold, 13.0, menu_r.x + 12.0, menu_r.y + 12.0, p.fg, lbl);
@@ -2575,9 +2513,10 @@ impl UiState {
         cv.rounded(r,10.,p.bg,255);
         cv.ring(r,10.,if active{1.6}else{1.},if invalid{p.err}else if active{p.accent}else if hov{p.edge}else{p.line});
         let mut text=if active { self.edit_buf.clone() } else if val.is_empty(){placeholder.to_owned()}else{val.to_owned()};
-        let fg=if active || !val.is_empty(){p.fg}else{p.muted};
+        let mut fg=if active || !val.is_empty(){p.fg}else{p.muted};
         if active && self.focus.selected{
             cv.rounded(r.inflate(-4.),6.,p.accent,50);
+            fg=theme::legible(fg,&[theme::blend(p.bg,p.accent,50./255.)]);
         }
         if active && !self.focus.selected{
             text.push('|');
@@ -2605,9 +2544,11 @@ impl UiState {
             }
         }
         let frac = ((*val - min) / (max - min).max(1e-4)).clamp(0.0, 1.0);
-        cv.fill(r, p.raised, 255);
-        cv.fill(Rect::new(r.x, r.y, r.w * frac, r.h), p.accent, 78);
-        cv.border(r, if self.drag_slider == Some(id) { p.accent } else { p.line });
+        cv.rounded(r,10.,p.raised,255);
+        let rail=Rect::new(r.x+10.,r.y+r.h-4.,r.w-20.,2.5);
+        cv.rounded(rail,1.25,p.line,255);
+        cv.rounded(Rect::new(rail.x,rail.y,rail.w*frac,rail.h),1.25,p.accent,255);
+        cv.dot(rail.x+rail.w*frac,rail.y+1.25,3.,p.accent);
         cv.text_clip(Font::Regular, 13.0, Rect::new(r.x + 10.0, r.y, r.w * 0.55, r.h), p.fg, label, false);
         let vw = cv.measure(Font::Semibold, 13.0, val_lbl);
         cv.text(Font::Semibold, 13.0, r.x + r.w - 10.0 - vw, r.y + (r.h - 13.0) * 0.5 - 1.0, p.fg, val_lbl);
@@ -2653,7 +2594,7 @@ fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, dang
     let radius=(r.h*0.49).min(18.0);
     cv.rounded(rect,radius,fill,255);
     if fill!=stroke {cv.ring(rect,radius,1.,stroke);}
-    cv.text_clip(Font::Semibold,if r.h>=34.{14.}else{13.},rect,fg,label,true);
+    cv.text_clip(Font::Semibold,if r.h>=34.{14.}else{13.},rect,theme::legible(fg,&[fill]),label,true);
     inp.clicked && hov
 }
 
@@ -2767,11 +2708,25 @@ pub fn render_audit_bmps() -> Result<(), String> {
         (Page::Faces, StudioTab::Bg, "faces"),
         (Page::Media, StudioTab::Bg, "media"),
         (Page::Contacts, StudioTab::Bg, "contacts"),
+        (Page::Contacts, StudioTab::Bg, "touch-offline"),
+        (Page::Rules, StudioTab::Bg, "rules"),
+        (Page::Rules, StudioTab::Bg, "rules-empty"),
+        (Page::Pulse, StudioTab::Bg, "appearance"),
     ];
     for &(pg, stab, label) in pages {
         let mut st = UiState::new(Settings::default(), true);
         st.page = pg;
         st.studio_tab = stab;
+        let mut snap=snap.clone();
+        if label=="rules" {
+            use crate::rules::{Rule,Source,Condition,Mapping};
+            st.settings.contact.zones[0].enabled=true;
+            st.settings.rules.rows.push(Rule{enabled:true,address:"/avatar/parameters/HeadPat".into(),..Rule::example(0)});
+            st.settings.rules.rows.push(Rule{source:Source::Bpm,when:Condition::Change,kind:crate::config::OscParamType::Float,
+                mapping:Mapping::Source,threshold:100.,address:"/lights/pulse".into(),..Rule::example(1)});
+        }
+        if label=="touch-offline" {snap=AppSnapshot::default();st.settings.theme.index=1;}
+        if label=="appearance" {st.overlay=Overlay::ThemeMenu;st.settings.theme.hue_shift=102;}
         cv.begin(pw, ph, scale, st.settings.theme.palette()[0]);
         let _ = st.render_and_update(&mut cv, &snap, inp);
         cv.save_bmp(&out_dir.join(format!("still-{label}.bmp")))?;
@@ -2869,6 +2824,75 @@ mod contact_entrypoint_tests {
     }
 
     #[test]
+    fn hex_fields_require_a_complete_color_not_a_silently_truncated_string(){
+        for value in ["#F","#ff badc0de","#ABFF128","##ABCDEF"] {
+            let mut u=UiState::new(Settings::default(),false);
+            u.overlay=Overlay::ColorPicker(3);
+            let before=u.settings.theme;
+            u.begin_edit(EditField::CustomHex,"#123456");
+            u.on_key(Key::Paste,Some(value));
+            u.commit_edit();
+            assert_eq!(u.active_edit,Some(EditField::CustomHex));
+            assert_eq!(u.edit_buf,value);
+            assert_eq!(before,u.settings.theme);
+        }
+    }
+
+    #[test]
+    fn click_preview_never_applies_a_rule_and_drafts_do_not_change_live_routes()->Result<(),String> {
+        let mut ui=UiState::new(Settings::default(),false);
+        ui.page=Page::Rules;
+        ui.settings.contact.zones[0].enabled=true;
+        let mut cv=Canvas::new()?;
+        let snap=fixture_snapshot(LinkState::default());
+        let mut click=|ui:&mut UiState,mx:f32,my:f32| {
+            cv.begin(980,700,1.,ui.settings.theme.palette()[0]);
+            let p=InputState{mx,my,pressed:true,down:true,clicked:false,wheel:0.,now:Instant::now()};
+            let _=ui.render_and_update(&mut cv,&snap,p);
+            ui.render_and_update(&mut cv,&snap,InputState{pressed:false,down:false,clicked:true,..p})
+        };
+        let _=click(&mut ui,832.,151.); // draft enabled, not live
+        let _=click(&mut ui,386.,550.); // dry preview
+        assert!(ui.settings.rules.rows.is_empty() && !ui.settings.rules.live);
+        assert!(matches!(ui.notice,Notice::Info(ref s) if s.contains("true") && s.contains("false")));
+        assert!(matches!(click(&mut ui,881.,616.),UiAction::Save));
+        assert!(ui.settings.rules.rows[0].enabled && !ui.settings.rules.live);
+        let _=click(&mut ui,228.,190.); // live
+        assert!(ui.settings.rules.live);
+        let live=ui.settings.rules.clone();
+        let _=click(&mut ui,430.,344.); // outgoing path
+        let _=ui.on_key(Key::Paste,Some("/lamp"));
+        let _=ui.on_key(Key::Enter,None);
+        assert_eq!(live,ui.settings.rules);
+        assert!(matches!(click(&mut ui,881.,616.),UiAction::Save));
+        assert_eq!(ui.settings.rules.rows[0].address,"/lamp");
+        Ok(())
+    }
+
+    #[test]
+    fn hue_drag_reset_and_accessibility_toggles_work_through_the_native_entrypoint()->Result<(),String> {
+        let mut ui=UiState::new(Settings::default(),false);
+        let mut cv=Canvas::new()?;
+        let snap=fixture_snapshot(LinkState::default());
+        let mut click=|ui:&mut UiState,mx:f32,my:f32| {
+            cv.begin(980,700,1.,ui.settings.theme.palette()[0]);
+            let p=InputState{mx,my,pressed:true,down:true,clicked:false,wheel:0.,now:Instant::now()};
+            let _=ui.render_and_update(&mut cv,&snap,p);
+            ui.render_and_update(&mut cv,&snap,InputState{pressed:false,down:false,clicked:true,..p})
+        };
+        let _=click(&mut ui,670.,24.);
+        assert_eq!(ui.overlay,Overlay::ThemeMenu);
+        let _=click(&mut ui,670.,292.);
+        assert!(ui.settings.theme.hue_shift>0);
+        let _=click(&mut ui,684.,252.);
+        assert_eq!(ui.settings.theme.hue_shift,0);
+        let _=click(&mut ui,685.,345.);
+        let _=click(&mut ui,685.,382.);
+        assert!(ui.settings.theme.reduce_motion && ui.settings.theme.reduce_transparency);
+        Ok(())
+    }
+
+    #[test]
     fn hue_changes_default_dark_not_status_and_roundtrips_old_settings() {
         let first=Settings::parse("theme=0\nosc_port=9050\n");
         let shifted=Settings::parse("theme=0\nosc_port=9050\nhue_shift=120\nreduce_motion=1\nreduce_transparency=1\n");
@@ -2916,12 +2940,47 @@ mod contact_entrypoint_tests {
     }
 
     #[test]
+    fn typing_a_broken_port_never_turns_it_into_a_different_valid_one() {
+        for input in ["123456","1e4","12б"] {
+            let mut u=UiState::new(Settings::default(),false);
+            u.begin_edit(EditField::ContactPort,"9001");
+            for ch in input.chars(){u.on_char(ch);}
+            u.commit_edit();
+            assert_eq!(u.settings.contact.port,9001);
+            assert_eq!(u.edit_buf,input);
+            assert_eq!(u.active_edit,Some(EditField::ContactPort));
+        }
+        let mut u=UiState::new(Settings::default(),false);
+        u.begin_edit(EditField::ContactPort,"9001");
+        let _=u.on_key(Key::Paste,Some(" 9123 "));
+        u.commit_edit();
+        assert_eq!(u.settings.contact.port,9123);
+    }
+
+    #[test]
+    fn moving_from_an_unavailable_button_to_ready_is_not_an_authorization()->Result<(),String> {
+        let mut ui=UiState::new(Settings::default(),false);
+        ui.page=Page::Contacts;
+        let mut cv=Canvas::new()?;
+        cv.begin(980,700,1.,ui.settings.theme.palette()[0]);
+        let mut snap=fixture_snapshot(LinkState::default());
+        let press=InputState{mx:820.,my:532.,down:true,pressed:true,clicked:false,wheel:0.,now:Instant::now()};
+        let _=ui.render_and_update(&mut cv,&snap,press);
+        snap.watch.link=LinkState::Connected(Box::new(crate::watch::ConnectedWatch{
+            info:crate::proto::ProductInfo{model:"RIV-B10".into(),..Default::default()},..Default::default()
+        }));
+        let release=InputState{down:false,pressed:false,clicked:true,..press};
+        assert!(matches!(ui.render_and_update(&mut cv,&snap,release),UiAction::None));
+        Ok(())
+    }
+
+    #[test]
     fn contact_tab_selects_zone_edits_exact_path_and_only_tests_watch_on_click() -> Result<(), String> {
         let mut ui = UiState::new(Settings::default(), false);
         let mut cv = Canvas::new()?;
         let mut snap = fixture_snapshot(LinkState::Disconnected("fixture".into()));
         let now = Instant::now();
-        let input = InputState { mx: 895.0, my: 85.0, down: false, pressed: false, clicked: true, wheel: 0.0, now };
+        let input = InputState { mx: 181.0, my: 81.0, down: false, pressed: false, clicked: true, wheel: 0.0, now };
         cv.begin(980, 700, 1.0, ui.settings.theme.palette()[0]);
         let mut click=|ui:&mut UiState, snap:&AppSnapshot, input:InputState| {
             let _=ui.render_and_update(&mut cv,snap,InputState{down:true,pressed:true,clicked:false,..input});
@@ -2931,16 +2990,16 @@ mod contact_entrypoint_tests {
         assert_eq!(ui.page, Page::Contacts);
         assert!(!ui.settings.contact.active);
         assert!(ui.settings.contact.zones.iter().all(|r| !r.enabled));
-        let _ = click(&mut ui,&snap, InputState { mx: 70.0, my: 190.0, ..input });
+        let _ = click(&mut ui,&snap, InputState { mx: 893.0, my: 149.0, ..input });
         assert!(ui.settings.contact.active);
-        let _ = click(&mut ui,&snap, InputState { mx: 151.0, my: 295.0, ..input });
+        let _ = click(&mut ui,&snap, InputState { mx: 230.0, my: 190.0, ..input });
         assert!(ui.settings.contact.zones[0].enabled);
         assert!(!ui.settings.contact.zones[1].enabled);
         ui.active_edit = Some(EditField::ContactAddress(0));
         "/avatar/parameters/OnlyThis$Head".clone_into(&mut ui.edit_buf);
         ui.commit_edit();
         assert_eq!(ui.settings.contact.zones[0].address, "/avatar/parameters/OnlyThis$Head");
-        let button = InputState { mx: 779.0, my: 190.0, ..input };
+        let button = InputState { mx: 820.0, my: 532.0, ..input };
         assert!(matches!(click(&mut ui,&snap, button), UiAction::None));
         snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
             info: crate::proto::ProductInfo { model: "RIV-B10".into(), ..Default::default() },

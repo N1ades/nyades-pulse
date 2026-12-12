@@ -78,6 +78,10 @@ pub(crate) const FONT_SYMBOLS: &[u8] = include_bytes!("../assets/BeyondSymbols.t
 impl Canvas {
     pub fn new() -> Result<Self, String> {
         let load = |bytes: &'static [u8]| FontRef::try_from_slice(bytes).map_err(|e| format!("Font load: {e}"));
+        static REG: std::sync::OnceLock<Vec<u8>>=std::sync::OnceLock::new();
+        static BOLD:std::sync::OnceLock<Vec<u8>>=std::sync::OnceLock::new();
+        let sys=REG.get_or_init(||std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").unwrap_or_default());
+        let semibold=BOLD.get_or_init(||std::fs::read(r"C:\Windows\Fonts\seguisb.ttf").unwrap_or_default());
         Ok(Self {
             w: 1,
             h: 1,
@@ -85,8 +89,8 @@ impl Canvas {
             pixels: vec![0],
             controls:Vec::new(),
             fonts: [
-                load(FONT_REGULAR)?,
-                load(FONT_SEMIBOLD)?,
+                load(sys).or_else(|_|load(FONT_REGULAR))?,
+                load(semibold).or_else(|_|load(FONT_SEMIBOLD))?,
                 load(FONT_BRAND)?,
                 load(FONT_SYMBOLS)?,
             ],
@@ -269,42 +273,78 @@ impl Canvas {
 
     pub fn polyline(&mut self, pts: &[(f32, f32)], width: f32, rgb: u32, dashed: bool) {
         let Some(&(x0, y0)) = pts.first() else { return };
-        if pts.len() < 2 {
-            return;
+        if pts.len()<2 {return;}
+        let sc=self.scale;
+        let (mut l,mut t,mut r,mut b)=(x0,y0,x0,y0);
+        for &(x,y) in pts {l=l.min(x);t=t.min(y);r=r.max(x);b=b.max(y);}
+        let ox=((l-width-2.)*sc).floor().clamp(0.,self.w as f32) as usize;
+        let oy=((t-width-2.)*sc).floor().clamp(0.,self.h as f32) as usize;
+        let end_x=((r+width+2.)*sc).ceil().clamp(0.,self.w as f32) as usize;
+        let end_y=((b+width+2.)*sc).ceil().clamp(0.,self.h as f32) as usize;
+        let (w,h)=(end_x.saturating_sub(ox),end_y.saturating_sub(oy));
+        if w==0 || h==0 {return;}
+        let mut pb=PathBuilder::new();
+        pb.move_to(x0*sc-ox as f32, y0*sc-oy as f32);
+        for &(x,y) in pts.iter().skip(1){pb.line_to(x*sc-ox as f32,y*sc-oy as f32);}
+        let Some(path)=pb.finish() else{return};
+        // Rasterize coverage only over the path's bounds rather than allocating
+        // an entire display-sized buffer for each tiny navigation icon.
+        let mut rgba=vec![0u8;w*h*4];
+        if let Some(mut pm)=PixmapMut::from_bytes(&mut rgba,w as u32,h as u32){
+            let mut paint=Paint::default();
+            paint.set_color_rgba8(255,255,255,255);
+            paint.anti_alias=true;
+            let mut stroke=Stroke{width:width*sc,line_cap:tiny_skia::LineCap::Round,
+                line_join:tiny_skia::LineJoin::Round,..Stroke::default()};
+            if dashed{stroke.dash=StrokeDash::new(vec![4.*sc,3.*sc],0.);}
+            pm.stroke_path(&path,&paint,&stroke,Transform::identity(),None);
         }
-        let mut pb = PathBuilder::new();
-        pb.move_to(x0 * self.scale, y0 * self.scale);
-        for &(x, y) in pts.iter().skip(1) {
-            pb.line_to(x * self.scale, y * self.scale);
-        }
-        let Some(path) = pb.finish() else { return };
-        let sc = self.scale;
-        self.skia_draw(|pm| {
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8, 255);
-            paint.anti_alias = true;
-            let mut stroke = Stroke { width: width * sc, ..Stroke::default() };
-            if dashed {
-                stroke.dash = StrokeDash::new(vec![4.0 * sc, 3.0 * sc], 0.0);
+        for (i,pixels) in rgba.chunks_exact(w*4).enumerate(){
+            let row=(oy+i)*self.w as usize+ox;
+            if let Some(dst)=self.pixels.get_mut(row..row+w){
+                for (d,&[_,_,_,a]) in dst.iter_mut().zip(pixels.as_chunks::<4>().0.iter()){
+                    if a!=0 {*d=blend_px(*d,rgb,a);}
+                }
             }
-            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-        });
+        }
     }
 
-    fn skia_draw(&mut self, f: impl FnOnce(&mut PixmapMut<'_>)) {
-        let mut rgba = vec![0u8; self.pixels.len() * 4];
-        if let Some(mut pm) = PixmapMut::from_bytes(&mut rgba, self.w, self.h) {
-            f(&mut pm);
-            let (chunks, _) = rgba.as_chunks::<4>();
-            for (dst, &[r, g, b, a]) in self.pixels.iter_mut().zip(chunks.iter()) {
-                if a == 0 {
-                    continue;
-                }
-                let rgb = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-                *dst = if a == 255 { rgb | 0xFF00_0000 } else { blend_px(*dst, rgb, a) };
+    /// One optical layer, confined to navigation. The bevel and reflected light
+    /// adapt to selection and local luminance. No backdrop blur over fields.
+    pub fn lens(&mut self, r:Rect, tint:u32, base:u32, focus_x:f32) {
+        use crate::theme::{blend,is_dark};
+        let radius=r.h/2.;
+        let dark=is_dark(base);
+        let x0=self.sx(r.x).max(0) as usize;
+        let y0=self.sx(r.y).max(0) as usize;
+        let x1=self.sx(r.x+r.w).min(self.w as i32).max(0) as usize;
+        let y1=self.sx(r.y+r.h).min(self.h as i32).max(0) as usize;
+        let sc=self.scale;
+        let lit=if dark {0xe6fbff}else{0xffffff};
+        let shell=blend(base,lit,if dark{0.036}else{0.18});
+        for py in y0..y1 {
+            let fy=(py as f32+0.5)/sc-r.y;
+            let oy=fy-radius;
+            let fraction=fy/r.h;
+            let edge_light=(1.-fraction).powi(4);
+            let tint_amount=if dark {0.085}else{0.046};
+            let sheen=blend(shell,lit,edge_light*if dark{0.07}else{0.35});
+            let n=py*self.w as usize;
+            let Some(span)=self.pixels.get_mut(n+x0..n+x1)else{continue;};
+            for (ix,dst) in span.iter_mut().enumerate() {
+                let x=((x0+ix)as f32+0.5)/sc;
+                let dx=(r.x+radius-x).max(x-r.x-r.w+radius).max(0.);
+                let depth=radius-(dx*dx+oy*oy).sqrt();
+                if depth < -0.5 {continue;}
+                let light=1./(1.+((x-focus_x)/140.).powi(2));
+                let body=blend(sheen,tint,tint_amount*(0.2+light));
+                let rim=if dark {0.10+edge_light*0.32+0.11*light}else{0.18+edge_light*0.73};
+                let c=blend(body,lit,(1.25-depth).clamp(0.,1.)*rim);
+                *dst=blend_px(*dst,c,((depth*sc+0.5).clamp(0.,1.)*239.)as u8);
             }
         }
     }
+
 
     pub fn measure(&self, font: Font, px: f32, text: &str) -> f32 {
         let spx = px * self.scale;

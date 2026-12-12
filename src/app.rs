@@ -269,10 +269,10 @@ fn style_frameless_dwm(hwnd: H, th: theme::Theme) {
     let to_cr = |rgb: u32| -> u32 { ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF) };
     let cap_cr = to_cr(bg);
     let brd_cr = to_cr(border_rgb);
-    let corner_square: u32 = 1; // DWMWCP_DONOTROUND (sharp 0px studio corners)
+    let rounded: u32 = 2; // DWMWCP_ROUND where supported by DWM
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, 20, (&raw const dark).cast(), 4);
-        let _ = DwmSetWindowAttribute(hwnd, 33, (&raw const corner_square).cast(), 4);
+        let _ = DwmSetWindowAttribute(hwnd, 33, (&raw const rounded).cast(), 4);
         let _ = DwmSetWindowAttribute(hwnd, 34, (&raw const brd_cr).cast(), 4);
         let _ = DwmSetWindowAttribute(hwnd, 35, (&raw const cap_cr).cast(), 4);
     }
@@ -358,6 +358,9 @@ pub fn run(background: bool) -> Result<(), String> {
     let _ = set_tray_icon(hwnd, icon, NIM_DELETE, "");
     unsafe { let _ = DestroyWindow(hwnd); }
     rt.shutdown();
+    // A tray quit may bypass the UI window. Only persist applied settings;
+    // uncommitted editor drafts never reach Runtime.
+    if let Err(e)=rt.settings().save() {log_error(&format!("Settings not saved on exit: {e}"));}
     loop_result
 }
 
@@ -548,7 +551,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         win.update_with_buffer(cv.pixels(), bw, bh).map_err(|e| format!("Present: {e}"))?;
         thread::sleep(Duration::from_millis(8));
     }
-    let _ = ui.settings.save();
+    if let Err(e)=ui.settings.save(){log_error(&format!("Settings not saved on close: {e}"));}
     Ok(())
 }
 
@@ -563,14 +566,23 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
             let _ = ShowWindow(hwnd, 6);
         },
         UiAction::Hide => {
-            let _ = ui.settings.save();
+            if let Err(e)=ui.settings.save(){
+                if ui.settings.rules.invalid_file {log_error(&e);}
+                else {ui.set_err(format!("Save failed: {e}"));return false;}
+            }
             return true;
         }
         UiAction::Quit => {
-            let _ = ui.settings.save();
+            if let Err(e)=ui.settings.save(){log_error(&format!("Settings not saved on stop: {e}"));}
             let th = TRAY_HWND.load(Ordering::Relaxed);
             if th != 0 { unsafe { let _ = PostMessageW(th, WM_QUIT_APP, 0, 0); } }
             return true;
+        }
+        UiAction::RepairRules=>{
+            match ui.settings.repair_rules(){
+                Ok(())=>{rt.update_settings(ui.settings.clone());ui.set_ok("Original backed up in the data folder. Review remaining rules. Output is off.");},
+                Err(e)=>ui.set_err(format!("Backup or repair failed: {e}")),
+            }
         }
         UiAction::Save => {
             match ui.settings.save() {

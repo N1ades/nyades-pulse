@@ -1,0 +1,186 @@
+//! Windows interpretation of a single floating navigation layer.
+use super::*;
+
+pub(super) fn muted_button(cv:&mut Canvas,p:Paint,r:Rect,label:&str) {
+    cv.rounded(r,r.h*0.49,p.raised,255);
+    cv.text_clip(Font::Semibold,14.,r,p.muted,label,true);
+}
+
+pub(super) fn selection(cv:&mut Canvas,p:Paint,r:Rect,label:&str,on:bool,inp:InputState)->bool {
+    cv.register(r);
+    let hover=r.contains(inp.mx,inp.my);
+    let f=if on{theme::blend(p.panel,p.accent,0.17)}
+        else if hover{theme::blend(p.raised,p.fg,0.085)}else{p.raised};
+    let part=if hover&&inp.down&&!p.still {r.inflate(-0.7)}else{r};
+    cv.rounded(part,part.h.min(34.)*0.42,f,255);
+    if on {cv.ring(part,part.h.min(34.)*0.42,1.4,theme::blend(p.accent,p.panel,0.27));}
+    let col=theme::legible(if on{p.accent}else{p.fg},&[f]);
+    cv.text_clip(Font::Semibold,14.,part,col,label,true);
+    hover&&inp.clicked
+}
+
+pub(super) fn toggle(cv:&mut Canvas,p:Paint,r:Rect,label:&str,on:bool,inp:InputState)->bool {
+    cv.register(r);
+    let hover=r.contains(inp.mx,inp.my);
+    let sw=Rect::new(r.x+r.w-42.,r.y+(r.h-23.)/2.,41.,23.);
+    let fill=if on {p.accent}else if hover {p.edge}else{theme::blend(p.panel,p.fg,0.25)};
+    let label_r=Rect::new(r.x,r.y,r.w-41.,r.h);
+    cv.text_clip(Font::Semibold,14.,label_r,if on||hover {p.fg}else{p.muted},label,false);
+    cv.rounded(sw,11.5,fill,255);
+    let x=if on {sw.x+sw.w-11.5}else{sw.x+11.5};
+    cv.dot(x,sw.y+11.5,if hover&&inp.down&&!p.still {9.8}else{8.8},
+        if on{p.on_accent}else{theme::ink(fill)});
+    hover&&inp.clicked
+}
+
+pub(super) fn segment(cv:&mut Canvas,p:Paint,r:Rect,labels:&[&str],current:usize,inp:InputState)->Option<usize> {
+    let count=labels.len().max(1)as f32;
+    let width=(r.w-6.*(count-1.))/count;
+    let mut choice=None;
+    for (i,&label) in labels.iter().enumerate() {
+        let item=Rect::new(r.x+(width+6.)*i as f32,r.y,width,r.h);
+        if selection(cv,p,item,label,current==i,inp){choice=Some(i);}
+    }
+    choice
+}
+
+fn glyph(cv:&mut Canvas,page:Page,x:f32,y:f32,color:u32) {
+    let mut path=|points:&[(f32,f32)]|{
+        let points:Vec<_>=points.iter().map(|(a,b)|(x+a,y+b)).collect();
+        cv.polyline(&points,1.55,color,false);
+    };
+    match page {
+        Page::Pulse=>path(&[(0.,9.),(4.,9.),(7.,2.),(10.,16.),(13.,6.),(15.,9.),(18.,9.)]),
+        Page::Contacts=>{
+            path(&[(4.,11.),(5.,14.),(9.,17.),(12.,17.),(15.,14.),(15.,8.),(12.,7.),(9.,7.),(9.,3.),(8.,2.),(7.,2.),(6.,3.),(6.,11.),(4.,9.),(2.,9.),(2.,10.),(4.,12.)]);
+            path(&[(2.,6.),(2.,3.),(4.,1.)]);path(&[(12.,1.),(13.,3.),(13.,4.)]);
+        }
+        Page::Rules=>{
+            path(&[(2.,4.),(6.,4.),(9.,9.),(13.,14.),(16.,14.)]);
+            path(&[(2.,14.),(6.,14.),(12.,4.),(16.,4.)]);
+            path(&[(14.,2.),(16.,4.),(14.,6.)]);path(&[(14.,12.),(16.,14.),(14.,16.)]);
+        }
+        Page::Alerts=>{
+            path(&[(2.,13.),(4.,10.),(4.,6.),(5.,4.),(7.,2.),(11.,2.),(13.,4.),(14.,6.),(14.,10.),(16.,13.),(2.,13.)]);
+            path(&[(7.,16.),(9.,17.),(11.,16.)]);
+        }
+        Page::Health=>path(&[(9.,16.),(2.,9.),(1.,6.),(2.,3.),(5.,2.),(7.,2.),(9.,4.),(11.,2.),(13.,2.),(16.,3.),(17.,6.),(16.,9.),(9.,16.)]),
+        Page::Studio=>{
+            path(&[(2.,16.),(3.,11.),(13.,1.),(17.,5.),(7.,15.),(2.,16.)]);
+            path(&[(11.,3.),(15.,7.)]);
+        }
+        Page::Faces=>{
+            cv.ring(Rect::new(x+3.,y+3.,12.,12.),3.8,1.6,color);
+            cv.line(x+6.,y+1.,x+12.,y+1.,1.5,color);cv.line(x+6.,y+17.,x+12.,y+17.,1.5,color);
+            cv.line(x+9.,y+6.,x+9.,y+9.,1.5,color);cv.line(x+9.,y+9.,x+11.,y+10.,1.5,color);
+        }
+        Page::Media=>{
+            path(&[(6.,13.),(6.,4.),(15.,2.),(15.,11.)]);path(&[(6.,7.),(15.,5.)]);
+            cv.dot(x+4.,y+14.,2.55,color);cv.dot(x+13.,y+12.,2.55,color);
+        }
+    }
+}
+
+impl UiState {
+    pub(super) fn draw_tabs(&mut self,cv:&mut Canvas,p:Paint,r:Rect,_:&AppSnapshot,inp:InputState) {
+        let labels=["Pulse","Touch","OSC rules","Alerts","Health","Studio","Faces","Media"];
+        let target=PAGES.iter().position(|&x|x==self.page).unwrap_or(0) as f32;
+        let dt=inp.now.saturating_duration_since(self.lens_at).as_secs_f32();
+        self.lens_at=inp.now;
+        self.lens_pos=if p.still || self.focus.by_keyboard || self.lens_pos<0. || dt>0.25 { target }
+            else { self.lens_pos+(target-self.lens_pos)*(1.-(-31.*dt).exp()) };
+        let w=(r.w-12.)/8.;
+        let left=r.x+6.;
+        let slider=Rect::new(left+self.lens_pos*w+1.,r.y+5.,w-2.,r.h-10.);
+        if p.solid {cv.rounded(r,24.,p.raised,255);}
+        else {
+            for i in 1..=4 {
+                let mut shade=r.inflate(i as f32);
+                shade.y+=i as f32*0.7;
+                cv.rounded(shade,shade.h/2.,0,if theme::is_dark(p.bg){9}else{4});
+            }
+            cv.lens(r,p.accent,p.panel,slider.x+w/2.);
+        }
+        let selected=theme::blend(p.raised,p.accent,0.24);
+        cv.rounded(slider,slider.h*0.5,selected,255);
+        cv.ring(slider,slider.h*0.5,1.05,theme::blend(selected,p.accent,0.42));
+        let current=self.page;
+        let start=cv.controls.len();
+        for (i,(page,label)) in PAGES.iter().copied().zip(labels).enumerate() {
+            let item=Rect::new(left+i as f32*w+1.,r.y+5.,w-2.,r.h-10.);
+            cv.register(item);
+            let hover=item.contains(inp.mx,inp.my);
+            if hover && page!=current{cv.rounded(item,item.h/2.,p.fg,if inp.down {32}else{16});}
+            let col=if page==current{theme::legible(p.accent,&[selected,p.raised])}else{p.fg};
+            let text_w=cv.measure(Font::Semibold,14.,label);
+            let gx=(item.x+(item.w-text_w-26.)/2.).round();
+            glyph(cv,page,gx,(item.y+item.h/2.-9.).round(),col);
+            cv.text(Font::Semibold,14.,gx+26.,item.y+(item.h-14.)/2.-0.5,col,label);
+            if hover && inp.clicked && current!=page {
+                self.commit_edit();
+                if self.active_edit.is_none() {
+                    self.page=page;
+                    self.confirm=None;
+                    self.test_capture=None;
+                    self.notice=Notice::Idle;
+                }
+            }
+        }
+        // Navigation, workspace controls, then window actions. Never hide on first Tab.
+        let tabs=cv.controls.split_off(start);
+        let header=std::mem::replace(&mut cv.controls,tabs);
+        self.header_controls=header;
+    }
+
+    pub(super) fn appearance(&mut self,cv:&mut Canvas,p:Paint,m:Rect,inp:InputState) {
+        cv.text(Font::Semibold,19.,m.x+18.,m.y+15.,p.fg,&format!("Appearance  ·  {}",self.settings.theme.name()));
+        let done=Rect::new(m.x+m.w-94.,m.y+11.,78.,34.);
+        if draw_btn(cv,p,done,"Done",true,false,inp){self.overlay=Overlay::None;return;}
+        let x=m.x+18.;
+        let width=m.w-36.;
+        let y=m.y+56.;
+        for (i,name) in NAMES.iter().take(6).enumerate(){
+            let w=(width-12.)/3.;
+            let r=Rect::new(x+(i%3)as f32*(w+6.),y+(i/3)as f32*40.,w,34.);
+            if selection(cv,p,r,name,usize::from(self.settings.theme.index)==i,inp){self.settings.theme.index=i as u8;}
+        }
+        if selection(cv,p,Rect::new(x,y+81.,94.,34.),"Custom",self.settings.theme.index==6,inp){self.settings.theme.index=6;}
+        for (i,lbl) in ["BG","Panel","Text","Tint"].into_iter().enumerate(){
+            let r=Rect::new(x+103.+i as f32*56.,y+81.,51.,34.);
+            let c=self.settings.theme.custom[i];
+            cv.register(r);
+            cv.rounded(r,11.,c,255);
+            cv.ring(r,11.,1.,if r.contains(inp.mx,inp.my){p.accent}else{p.edge});
+            cv.text_clip(Font::Semibold,12.5,r,theme::ink(c),lbl,true);
+            if inp.clicked&&r.contains(inp.mx,inp.my){self.overlay=Overlay::ColorPicker(i);return;}
+        }
+        let y=y+132.;
+        let shift=self.settings.theme.hue_shift;
+        cv.text(Font::Semibold,16.,x,y+7.,p.fg,"Hue shift");
+        cv.text(Font::Semibold,16.,x+98.,y+7.,p.accent,&format!("{shift:+}°"));
+        if draw_btn(cv,p,Rect::new(x+width-93.,y,93.,32.),"Reset hue",false,false,inp){self.settings.theme.hue_shift=0;}
+        let rail=Rect::new(x+7.,y+38.,width-14.,34.);
+        cv.register(rail);
+        let accent=self.settings.theme.original()[3];
+        let flat=theme::hue(accent,1)==accent || accent==0xffffff || accent==0;
+        for i in 0..180 {
+            let c=theme::hue(if flat{0x6ddbd9}else{accent},i*2-180);
+            cv.fill(Rect::new(rail.x+rail.w*f32::from(i)/180.,rail.y+13.,rail.w/180.+0.2,8.),c,255);
+        }
+        let cx=rail.x+rail.w*(f32::from(shift)+180.)/360.;
+        cv.dot(cx,rail.y+17.,11.,p.fg);
+        cv.dot(cx,rail.y+17.,8.,p.bg);
+        cv.dot(cx,rail.y+17.,6.,p.accent);
+        if self.focus.focused(rail)&&self.focus.nudge!=0{
+            self.settings.theme.hue_shift=(shift+i16::from(self.focus.nudge)).clamp(-180,180);
+        }
+        if inp.pressed&&rail.contains(inp.mx,inp.my){self.drag_slider=Some("hue");}
+        if inp.down&&self.drag_slider==Some("hue"){
+            self.settings.theme.hue_shift=(((inp.mx-rail.x)/rail.w).clamp(0.,1.)*360.-180.).round() as i16;
+        }
+        cv.fill(Rect::new(x,y+80.,width,1.),p.line,255);
+        if toggle(cv,p,Rect::new(x,y+91.,width,38.),"Reduce transparency",p.solid,inp){self.settings.theme.reduce_transparency=!p.solid;}
+        if toggle(cv,p,Rect::new(x,y+130.,width,38.),"Reduce motion",p.still,inp){self.settings.theme.reduce_motion=!p.still;}
+        cv.text(Font::Regular,13.,x,y+178.,p.muted,"Live preview. Warnings keep their original colors.");
+    }
+}

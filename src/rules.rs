@@ -174,6 +174,15 @@ impl Rule {
             OscParamType::Bool => "Bool",
         }
     }
+    pub fn literal_error(&self,literal:&str)->Option<&'static str>{
+        let mut row=self.clone();
+        literal.clone_into(&mut row.literal);
+        if row.fixed().is_some(){None}else{Some(match self.kind {
+            OscParamType::Bool=>"Use true or false (1 or 0).",
+            OscParamType::Int=>"Use a signed 32-bit integer.",
+            OscParamType::Float=>"Enter a finite number, e.g. 0.75.",
+        })}
+    }
     fn fixed(&self) -> Option<OscVal> {
         match self.kind {
             OscParamType::Bool => match self.literal.as_str() {
@@ -212,13 +221,7 @@ impl Rule {
         if !(50..=60_000).contains(&self.cooldown_ms) {
             return Err("Use a cooldown of 50 to 60000 ms.");
         }
-        if self.fixed().is_none() {
-            return Err(match self.kind {
-                OscParamType::Bool => "Use true or false (1 or 0).",
-                OscParamType::Int => "Use a signed 32-bit integer.",
-                OscParamType::Float => "Enter a finite number, e.g. 0.75.",
-            });
-        }
+        if let Some(reason)=self.literal_error(&self.literal){return Err(reason);}
         if !exact_address(&self.address) {
             return Err("Use an exact OSC path, e.g. /bridge/touch. No commands or wildcards.");
         }

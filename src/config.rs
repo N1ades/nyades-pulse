@@ -40,6 +40,27 @@ mod rule_migration {
     use crate::config::Settings;
     const ROW:&str="rule=1|z0|both|0.65|b|state|1|250|/avatar/parameters/Test";
     #[test]
+    fn exit_never_overwrites_a_broken_file_without_an_explicit_repair() -> Result<(),String>{
+        let dir=std::env::temp_dir().join(format!("pulse-invalid-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        std::fs::create_dir(&dir).map_err(|e|e.to_string())?;
+        let original=format!("rules_live=1\nrule=broken\n{ROW}\n");
+        let file=dir.join("settings.ini");
+        std::fs::write(&file,&original).map_err(|e|e.to_string())?;
+        let mut cfg=Settings::parse(&original);
+        assert!(cfg.rules.invalid_file&&!cfg.rules.live);
+        assert!(cfg.save_into(&dir).is_err());
+        assert_eq!(std::fs::read_to_string(&file).ok().as_ref(),Some(&original));
+        let backup=cfg.repair_in(&dir)?;
+        assert_eq!(std::fs::read_to_string(&backup).ok().as_ref(),Some(&original));
+        assert!(!cfg.rules.invalid_file&&!cfg.rules.live);
+        let clean=Settings::parse(&std::fs::read_to_string(&file).map_err(|e|e.to_string())?);
+        assert_eq!(clean.rules,cfg.rules);
+        assert_eq!(clean.rules.rows.len(),1);
+        for f in [file,backup]{std::fs::remove_file(f).map_err(|e|e.to_string())?;}
+        std::fs::remove_dir(dir).map_err(|e|e.to_string())
+    }
+    #[test]
     fn supported_rules_are_not_discarded_or_applied_by_default() {
         let cfg=Settings::parse(&format!("osc_port=9234\nrule_port=9312\n{ROW}\n"));
         let saved=cfg.serialize();
@@ -397,12 +418,42 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let dir = data_dir()?;
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        static LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+        let _guard=LOCK.lock().map_err(|_|"Settings locked.")?;
+        self.save_into(&data_dir()?)
+    }
+
+    fn save_into(&self,dir:&std::path::Path) -> Result<(), String> {
+        if self.rules.invalid_file {return Err("Unreadable OSC rules. Use OSC rules → Back up & repair first.".into());}
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let path = dir.join("settings.ini");
         let tmp = dir.join("settings.ini.tmp");
         fs::write(&tmp, self.serialize()).map_err(|e| e.to_string())?;
         fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+
+    pub fn repair_rules(&mut self)->Result<(),String>{
+        self.repair_in(&data_dir()?).map(|_|())
+    }
+
+    fn repair_in(&mut self,dir:&std::path::Path)->Result<PathBuf,String>{
+        use std::io::Write;
+        if !self.rules.invalid_file {return Err("No repair needed.".to_owned());}
+        let data=fs::read(dir.join("settings.ini")).map_err(|e|e.to_string())?;
+        if !Self::parse(std::str::from_utf8(&data).map_err(|e|e.to_string())?).rules.invalid_file {
+            return Err("Settings have changed. Reopen Pulse to review the current file.".to_owned());
+        }
+        let epoch=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let copy=dir.join(format!("settings.before-repair-{epoch}.ini"));
+        let mut file=fs::File::create_new(&copy).map_err(|e|e.to_string())?;
+        file.write_all(&data).and_then(|_|file.sync_all()).map_err(|e|e.to_string())?;
+        drop(file);
+        let mut clean=self.clone();
+        clean.rules.live=false;
+        clean.rules.invalid_file=false;
+        clean.save_into(dir)?;
+        *self=clean;
+        Ok(copy)
     }
 
     pub fn serialize(&self) -> String {
