@@ -13,6 +13,7 @@ mod touch;
 mod custom_output;
 mod history_view;
 mod timeline;
+mod pulse_intervals;
 mod call_test;
 mod studio_sync;
 #[cfg(all(test, feature = "study"))]
@@ -62,7 +63,7 @@ pub enum EditField {
     OscDest,
     ContactPort,
     ContactCooldown,
-    CallOn, CallGap, CallCount,
+    CallOn, CallGap, CallCount, IntervalNumber,
     ContactThreshold,
     ContactHold,
     ContactAddress(usize),
@@ -84,7 +85,7 @@ impl EditField {
     fn strict(self)->bool {
         matches!(self,Self::AccountId|Self::ContactAddress(_)|Self::ContactPort|Self::ContactCooldown
             |Self::ContactThreshold|Self::ContactHold|Self::OscDest|Self::CustomHex|Self::ClockHex
-            |Self::CustomOsc(_)|Self::NormMax|Self::CallOn|Self::CallGap|Self::CallCount)
+            |Self::CustomOsc(_)|Self::NormMax|Self::CallOn|Self::CallGap|Self::CallCount|Self::IntervalNumber)
     }
 }
 
@@ -259,6 +260,7 @@ pub struct UiState {
     pub face_tab: FaceTab,
     pub(crate) history:history_view::HistoryView,
     pub(crate) timeline:timeline::Timeline,
+    interval:pulse_intervals::Panel,
     pub(crate) thumbs:studio::thumbs::Thumbnails,
     slot_target:Option<(u64,bool,String)>,
     layout_scope:Option<u64>,
@@ -448,6 +450,7 @@ impl UiState {
             alarms_dirty: false,
             selected_face: 0,
             face_tab: FaceTab::Photo,
+            interval:Default::default(),
             history:Default::default(),timeline:Default::default(),thumbs:Default::default(),slot_target:None,layout_scope:None,layout_auto:Default::default(),
             studio,
             studio_tab: StudioTab::Bg,
@@ -470,6 +473,7 @@ impl UiState {
     }
 
     pub fn sync(&mut self, snap: &AppSnapshot) {
+        self.interval.sync(snap);
         if snap.notice_seq != self.last_notice_seq && !snap.notice.is_empty() {
             self.last_notice_seq = snap.notice_seq;
             self.notice = if snap.notice.contains("error") || snap.notice.contains("failed") {
@@ -525,6 +529,8 @@ impl UiState {
                     self.focus.cancel();
                 } else if self.page==Page::Studio&&self.layout_auto.next_due().is_some(){
                     self.cancel_layout();
+                } else if self.page==Page::Pulse && self.interval.open{
+                    self.interval.leave();self.focus.cancel();
                 } else if self.page==Page::Pulse && self.timeline.unpin(){
                     self.focus.cancel();
                 } else if self.page==Page::Pulse && self.pin_index.take().is_some(){
@@ -621,6 +627,7 @@ impl UiState {
         self.overlay=Overlay::None;
     }
     pub fn window_blur(&mut self){
+        self.interval.press=None;
         if self.overlay==Overlay::CallTest { self.close_call_sheet(); }
         self.focus.blur();
         self.test_capture=None;
@@ -638,6 +645,7 @@ impl UiState {
             return Some("Use 24-hour time, for example 08:05 or 23:59.");
         }
         match field {
+            EditField::IntervalNumber if self.interval.parse(val).is_none()=>Some("Use a positive whole number that fits the timer."),
             EditField::CallOn if !matches!(val.parse::<u32>(),Ok(1..)) =>Some("Enter a positive duration in whole milliseconds."),
             EditField::CallGap if val.parse::<u32>().is_err() =>Some("Use whole milliseconds, 0 or more. Check for overflow."),
             EditField::CallCount if !matches!(val.parse::<u32>(),Ok(1..=crate::call::timer::MAX_REPEATS)) =>
@@ -695,6 +703,7 @@ impl UiState {
         }
         if matches!(self.notice,Notice::Err(_)){self.notice=Notice::Idle;}
         match field {
+            EditField::IntervalNumber => if let Ok(v)=val.parse(){self.interval.value=v;self.interval.press=None;self.notice=Notice::Idle;},
             EditField::CallOn => if let Ok(v)=val.parse(){self.settings.call.on_ms=v;self.notice=Notice::Idle;},
             EditField::CallGap => if let Ok(v)=val.parse(){self.settings.call.gap_ms=v;self.notice=Notice::Idle;},
             EditField::CallCount => if let Ok(v)=val.parse(){self.settings.call.repeats=v;self.notice=Notice::Idle;},

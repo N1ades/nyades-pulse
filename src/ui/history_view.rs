@@ -296,8 +296,8 @@ impl HistoryView {
             (246., 110.),
             (358., 132.),
             (492., 124.),
-            (618., 258.),
-            (878., 60.),
+            (618., 211.),
+            (831., 108.),
         ];
         for ((x, w), label) in cols.into_iter().zip([
             "Local time",
@@ -325,11 +325,20 @@ impl HistoryView {
                 if i == 0 { 52 } else { 22 },
             );
             let (time, kind) = stamp(r);
-            let q = r.quality.map_or_else(|| "·".to_owned(), |q| q.to_string());
+            let q = match (r.metric, r.quality) {
+                (Metric::Bpm, Some(q)) => format!("Cred. {q}"),
+                (Metric::Rr, Some(q)) => format!("SQI {q}"),
+                _ => "·".to_owned(),
+            };
+            let source = if r.source == crate::history::UNSOLICITED {
+                "No request in that session"
+            } else {
+                r.source
+            };
             let value = r.display_value();
             for (j, ((x, w), label)) in cols
                 .into_iter()
-                .zip([time.as_str(), kind, r.metric.label(), &value, r.source, &q])
+                .zip([time.as_str(), kind, r.metric.label(), &value, source, &q])
                 .enumerate()
             {
                 cv.text_clip(
@@ -431,14 +440,14 @@ impl HistoryView {
             ..Status::default()
         };
         let rows = [
-            (Bpm, 77, "Live HR", None),
+            (Bpm, 77, "Live HR", Some(98)),
             (Rr, 814, "Live RR", Some(81)),
             (Bpm, 74, "Received without request in this session", None),
             (RestingHr, 58, "Watch history", None),
             (Steps, 10523, "Activity total", None),
             (Distance, 7260, "Activity total", None),
-            (Calories, 382, "Activity total", None),
-            (Battery, 91, "Watch status", None),
+            (Bpm, 76, crate::history::PERIODIC, Some(99)),
+            (Bpm, 82, "Watch history", None),
             (Wearing, 1, "Watch status", None),
             (Bpm, 72, "From RR", None),
         ]
@@ -446,8 +455,10 @@ impl HistoryView {
         .enumerate()
         .map(|(i, (metric, value, source, quality))| Row {
             id: 314_159 - i as i64,
+            link_group: 1,
             received_ms: 1_787_473_542_523 - i as i64 * 4_719,
-            measured_ms: None,
+            measured_ms: (source == "Watch history")
+                .then_some(1_787_473_542_523 - i as i64 * 4_719 - 1000),
             metric,
             value,
             source,
@@ -513,6 +524,7 @@ mod tests {
     fn history_panel_never_labels_reception_as_measurement() {
         let mut row = Row {
             id: 2,
+            link_group: 1,
             received_ms: 1_735_689_600_031,
             measured_ms: None,
             metric: Metric::Bpm,

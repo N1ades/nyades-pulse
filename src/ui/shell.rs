@@ -278,7 +278,7 @@ impl UiState {
         let scale = wpx as f32 / OUTER_W;
         let mut act = UiAction::None;
         let live = page == Page::Pulse
-            && !self.archive_plot(snap)
+            && !self.interval.open && !self.archive_plot(snap)
             && self.settings.watch.live_hr
             && self.overlay == Overlay::None
             && snap.hr.live
@@ -392,7 +392,7 @@ impl UiState {
             inp.my,
             inp.mx + RAIL,
             if page == Page::Pulse
-                && !self.archive_plot(snap)
+                && !self.interval.open && !self.archive_plot(snap)
                 && self.settings.watch.live_hr
                 && snap.hr.live
                 && snap.watch.link.connected().is_some()
@@ -414,7 +414,7 @@ impl UiState {
             cv.rg_down = inp.down && !cv.rg_blocked;
             cv.glass[22] = 0.;
         }
-        underlay(cv, p, snap, page == Page::Pulse && self.settings.watch.live_hr && !self.archive_plot(snap));
+        underlay(cv, p, snap, page == Page::Pulse && self.settings.watch.live_hr && !self.interval.open && !self.archive_plot(snap));
         // A matte selection is intentionally subordinate to the commit action.
         // The narrow accent pip below survives a fully transparent background.
         let row_ink=theme::blend(p.panel,p.fg,if theme::is_dark(p.bg){0.135}else{0.095});
@@ -538,7 +538,9 @@ impl UiState {
             }
         }
         let status = if snap.watch.link.connected().is_some() {
-            if !self.settings.watch.live_hr {
+            if let Some(status)=self.interval.sidebar(snap){
+                status
+            } else if !self.settings.watch.live_hr {
                 "Live HR off"
             } else if snap.hr.live {
                 "Connected"

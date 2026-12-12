@@ -10,7 +10,7 @@ fn history_native_proof() -> Result<(), String> {
     let mut win = Surface::new(1220, 700, &WorkArea::default(), true)?;
     assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
     let mut cv = Canvas::new()?;
-    let snap = AppSnapshot {
+    let mut snap = AppSnapshot {
         watch: crate::watch::WatchSnapshot {
             link: LinkState::default(),
             account_linked: false,
@@ -25,7 +25,10 @@ fn history_native_proof() -> Result<(), String> {
         notice_seq: 0,
         notice: String::new(),
     };
-    for key in ["rows", "picker", "error", "empty", "pulse"] {
+    for key in [
+        "rows", "picker", "error", "empty", "pulse", "interval", "sleeping", "paused", "chart",
+    ] {
+        snap.watch.link = LinkState::default();
         let mut ui = UiState::new(Settings::default(), false);
         ui.page = Page::History;
         ui.history.fixture(key);
@@ -33,6 +36,28 @@ fn history_native_proof() -> Result<(), String> {
             ui.page = Page::Pulse;
             ui.settings.watch.live_hr = false;
             ui.timeline.fixture();
+        }
+        if matches!(key, "interval" | "sleeping" | "paused" | "chart") {
+            use crate::watch::{ConnectedWatch, PeriodicHr, contact_gate::ContactDevice};
+            ui.page = Page::Pulse;
+            ui.settings.watch.live_hr = false;
+            ui.timeline.fixture();
+            if key != "chart" {
+                ui.interval_fixture();
+            }
+            let w = ConnectedWatch {
+                periodic_supported: true,
+                layout_session: 91,
+                contact_device: ContactDevice::CurrentD3,
+                periodic_secs: 37,
+                periodic_hr: match key {
+                    "interval" => PeriodicHr::Off,
+                    "paused" => PeriodicHr::Paused,
+                    _ => PeriodicHr::Sleeping,
+                },
+                ..Default::default()
+            };
+            snap.watch.link = LinkState::Connected(Box::new(w));
         }
         for _ in 0..2 {
             ui.sync(&snap);

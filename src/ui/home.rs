@@ -89,7 +89,7 @@ fn watch_mark(cv: &mut Canvas, p: Paint, x: f32, y: f32) {
 impl UiState {
     pub(super) fn go(&mut self, page: Page) {
         if self.page==Page::History && page!=Page::History {self.history.leave();}
-        if self.page==Page::Pulse && page!=Page::Pulse {self.timeline.leave();}
+        if self.page==Page::Pulse && page!=Page::Pulse {self.timeline.leave();self.interval.leave();}
         self.page = page;
         self.custom_picker = None;
         self.rail_folded=shell::expand(page,self.rail_folded);
@@ -285,7 +285,9 @@ impl UiState {
             Rect::new(472., 124., 224., 38.)
         };
         let enabled = self.settings.watch.live_hr;
-        if liquid::toggle(cv, p, control, "Live HR from watch", enabled, inp) {
+        if self.expanded {
+            if let Some(action)=self.interval_toolbar(cv,p,snap,inp,control){return action;}
+        } else if liquid::toggle(cv, p, control, "Live HR from watch", enabled, inp) {
             self.settings.watch.live_hr = !enabled;
             self.pin_index = None;
             self.read_index = None;

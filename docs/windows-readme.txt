@@ -4,6 +4,20 @@ Extract the ZIP. If Pulse is running, choose Options > Quit Pulse.
 Launch Nyades Pulse.exe. To start without reconnecting, use --manual-connect.
 This build reuses the saved Windows pairing and Pulse settings on this PC.
 
+Interval readings
+Connect your watch. On Pulse, turn Live HR off and open Interval.
+Choose a preset or type a positive whole number. Select Seconds or Minutes.
+The unit applies to the number you typed. Check the duration, then click
+Start interval. This starts the first request on this connection only.
+It never starts automatically after reconnecting or restarting.
+
+The interval is a minimum between requests, not a hardware sampling rate.
+Pulse requests Stop after one fresh reading or a 15-second report window.
+The next request also waits for a positive Stop reply. There is no queue
+of missed readings. Click Stop interval to cancel. If a request cannot be
+verified, the schedule pauses. Reconnect before trying again. Other watch
+features can still use the sensor. Pulse cannot confirm that it is off.
+
 Local history
 Pulse records decoded measurements and watch status received on this PC.
 Open History to filter by time or metric, review older pages or refresh.
@@ -12,6 +26,9 @@ a display window, not a retention limit. A saved value is not a live reading.
 Received is the PC time when a reading arrived. Measured is shown only when
 the watch provides a known measurement time. From RR is an estimate based on
 intervals. A point received without a request is not a new sensor request.
+An Interval point is a separate reading requested by Pulse. Watch history is
+a reading saved on the watch. Cred. is the raw watch credibility code, and
+SQI is the RR signal quality index. Neither field is a percentage.
 Turning off Live HR does not erase stored history or enable daily monitoring.
 
 The local SQLite file is %LOCALAPPDATA%\NyadesPulse\history.sqlite3.

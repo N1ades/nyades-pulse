@@ -14,12 +14,16 @@ enum Kind {
     Direct,
     Derived,
     WithoutRequest,
+    Interval,
+    Archive,
     Other,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Point {
     id: i64,
+    group: u32,
+    prior: bool,
     ms: i64,
     bpm: u16,
     kind: Kind,
@@ -36,21 +40,34 @@ impl Point {
             "Live HR" => Kind::Direct,
             "From RR" => Kind::Derived,
             UNSOLICITED => Kind::WithoutRequest,
+            crate::history::PERIODIC => Kind::Interval,
+            crate::history::ARCHIVE => Kind::Archive,
             _ => Kind::Other,
         };
         Some(Self {
             id: row.id,
+            group: row.link_group,
+            prior: false,
             ms: row.measured_ms.unwrap_or(row.received_ms),
             bpm: u16::try_from(row.value).ok()?,
             measured: row.measured_ms.is_some(),
             kind,
-            source: row.source,
+            source: if kind == Kind::WithoutRequest {
+                "No request in recording session"
+            } else {
+                row.source
+            },
         })
     }
     fn joins(self, prev: Self) -> bool {
-        // Never invent continuity between sessions, different time bases,
-        // passive points or stale readings. 40 s is the existing live expiry.
-        self.kind == prev.kind
+        // The dashboard has only a page-local link group and a process
+        // boundary, not a durable connection log. Don't interpolate older
+        // observations, archive/one-shot points or mixed sources.
+        !self.prior
+            && !prev.prior
+            && self.group != 0
+            && self.group == prev.group
+            && self.kind == prev.kind
             && matches!(self.kind, Kind::Direct | Kind::Derived)
             && self.measured == prev.measured
             && self.ms > prev.ms
@@ -156,11 +173,16 @@ impl Timeline {
             self.waiting = false;
             self.failed = reply.is_err();
             if let Ok(page) = reply {
+                let first = self.reader.status().first_new_id;
                 self.rows = page
                     .rows
                     .into_iter()
                     .take(LIMIT)
                     .filter_map(Point::from)
+                    .map(|mut p| {
+                        p.prior = first.is_none_or(|id| p.id < id);
+                        p
+                    })
                     .collect();
                 self.rows.sort_by_key(|r| (r.ms, r.id));
                 self.selected = self
@@ -234,6 +256,20 @@ fn color(p: Paint, kind: Kind) -> u32 {
                 0x006e62
             }
         }
+        Kind::Interval => {
+            if dark {
+                0xffcd6b
+            } else {
+                0x965300
+            }
+        }
+        Kind::Archive => {
+            if dark {
+                0x74beff
+            } else {
+                0x00569f
+            }
+        }
         Kind::Other => p.fg,
     }
 }
@@ -247,6 +283,13 @@ fn marker(cv: &mut Canvas, x: f32, y: f32, kind: Kind, ink: u32, size: f32) {
             ink,
             false,
         ),
+        Kind::Interval => cv.polyline(
+            &[(x, y - r), (x + r, y + r), (x - r, y + r), (x, y - r)],
+            1.8,
+            ink,
+            false,
+        ),
+        Kind::Archive => cv.ring(Rect::new(x - r, y - r, 2. * r, 2. * r), r, 1.8, ink),
         Kind::Derived => cv.ring(Rect::new(x - r, y - r, r * 2., r * 2.), 0.5, 1.8, ink),
         _ => cv.dot(x, y, r, ink),
     }
@@ -335,13 +378,11 @@ impl UiState {
             &format!("Local history · {} readings", self.timeline.rows.len()),
         );
         for (x, k, label) in [
-            (290., Kind::Direct, "Live HR"),
-            (400., Kind::Derived, "From RR"),
-            (
-                523.,
-                Kind::WithoutRequest,
-                "Received without request in this session",
-            ),
+            (280., Kind::Direct, "Live HR"),
+            (388., Kind::Derived, "From RR"),
+            (502., Kind::WithoutRequest, "No request"),
+            (641., Kind::Interval, "Interval"),
+            (756., Kind::Archive, "Watch history"),
         ] {
             marker(cv, x, 175., k, color(p, k), 4.);
             cv.text(R, 13., x + 14., 168., p.fg, label);
@@ -414,7 +455,11 @@ impl UiState {
             } else {
                 "Received"
             },
-            selected.source
+            if selected.prior {
+                format!("{} · Earlier run", selected.source)
+            } else {
+                selected.source.to_owned()
+            }
         );
         cv.text_clip(
             R,
@@ -441,36 +486,40 @@ impl UiState {
         if live {
             return self.live_summary(cv, p, snap);
         }
-        let (label, desc) = match online {
-            None => ("Offline", "These readings are saved on this PC."),
-            Some(w) if !self.settings.watch.live_hr => match w.live_hr_release {
-                LiveHrRelease::Stopping => {
-                    ("Stopping live HR", "Asking the watch to end the stream.")
-                }
-                LiveHrRelease::Acknowledged => (
-                    "Live HR off",
-                    "The watch acknowledged Stop. Other features can still use the sensor.",
-                ),
-                LiveHrRelease::Unverified => (
-                    "Stop not confirmed",
-                    "The watch did not confirm the end of the stream.",
-                ),
-                LiveHrRelease::Idle if w.live_hr_needs_reconnect => (
-                    "Stream status unknown",
-                    "A fresh connection will not request live HR.",
-                ),
-                LiveHrRelease::Idle if w.bg_hr_active => {
-                    ("Stopping live HR", "Waiting to end the stream.")
-                }
+        let (label, desc) = if let Some(state) = self.interval.status(snap) {
+            state
+        } else {
+            match online {
+                None => ("Offline", "These readings are saved on this PC."),
+                Some(w) if !self.settings.watch.live_hr => match w.live_hr_release {
+                    LiveHrRelease::Stopping => {
+                        ("Stopping live HR", "Asking the watch to end the stream.")
+                    }
+                    LiveHrRelease::Acknowledged => (
+                        "Live HR off",
+                        "The watch acknowledged Stop. Other features can still use the sensor.",
+                    ),
+                    LiveHrRelease::Unverified => (
+                        "Stop not confirmed",
+                        "The watch did not confirm the end of the stream.",
+                    ),
+                    LiveHrRelease::Idle if w.live_hr_needs_reconnect => (
+                        "Stream status unknown",
+                        "A fresh connection will not request live HR.",
+                    ),
+                    LiveHrRelease::Idle if w.bg_hr_active => {
+                        ("Stopping live HR", "Waiting to end the stream.")
+                    }
+                    _ => (
+                        "Live HR off",
+                        "No live requests from Pulse. Incoming readings stay in local history.",
+                    ),
+                },
                 _ => (
-                    "Live HR off",
-                    "No live requests from Pulse. Incoming readings stay in local history.",
+                    "Waiting for a new reading",
+                    "Saved values are not current measurements.",
                 ),
-            },
-            _ => (
-                "Waiting for a new reading",
-                "Saved values are not current measurements.",
-            ),
+            }
         };
         cv.text(B, 18., 34., 565., p.fg, label);
         cv.text_clip(
@@ -534,6 +583,8 @@ impl Timeline {
             .rev()
             .map(|i| {
                 let (source, tail) = match i {
+                    14..=20 => ("Watch history", 0),
+                    48..=54 => (crate::history::PERIODIC, 80_000),
                     0..=23 => ("Live HR", 0),
                     24..=37 => ("From RR", 0),
                     38..=43 => (UNSOLICITED, 45_000),
@@ -543,8 +594,10 @@ impl Timeline {
                     .round() as i64;
                 Row {
                     id: i + 1,
+                    link_group: if i <= 45 { 1 } else { 2 },
                     received_ms: 1_787_473_542_523 + i * 5000 + tail,
-                    measured_ms: None,
+                    measured_ms: (source == "Watch history")
+                        .then_some(1_787_473_542_523 + i * 5000 + tail - 100),
                     metric: Metric::Bpm,
                     value: pulse,
                     source,
@@ -559,6 +612,7 @@ impl Timeline {
             }),
             Status {
                 saved: 312,
+                first_new_id: Some(1),
                 running: true,
                 ..Status::default()
             },
@@ -587,6 +641,17 @@ mod tests {
         assert!(!t.rows[39].joins(t.rows[38]));
         assert!(!t.rows[44].joins(t.rows[43]));
         assert!(t.rows[45].joins(t.rows[44]));
+        assert!(t.rows[14].measured && t.rows[14].kind == Kind::Archive);
+        assert!(t.rows[48].kind == Kind::Interval);
+        assert!(!t.rows[49].joins(t.rows[48]));
+        assert!(!t.rows[46].joins(t.rows[45]));
+        assert!(
+            !Point {
+                prior: true,
+                ..t.rows[1]
+            }
+            .joins(t.rows[0])
+        );
         let first = t.rows[0];
         let x = |i: usize| s.x(t.rows[i].ms);
         assert!((x(38) - x(37)) > 9.9 * (x(1) - x(0)));
@@ -606,6 +671,7 @@ mod tests {
         );
         let bad = Row {
             id: 0,
+            link_group: 1,
             received_ms: 0,
             measured_ms: None,
             metric: Metric::Bpm,

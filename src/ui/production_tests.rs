@@ -4,6 +4,7 @@
 use super::*;
 use std::sync::atomic::Ordering;
 mod history_panel;
+mod pulse_interval;
 
 impl UiState {
     pub(crate) fn has_d3_target(&self) -> bool {
