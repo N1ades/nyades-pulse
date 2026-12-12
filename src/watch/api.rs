@@ -50,6 +50,8 @@ pub struct ConnectedWatch {
     pub battery: Option<u8>,
     pub wear: WearState,
     pub bg_hr_active: bool,
+    /// An existing stream has not been confirmed closed. Never reconnect silently.
+    pub live_hr_needs_reconnect: bool,
     pub finding: bool,
     pub call_id: Option<u32>,
     pub totals: FitnessTotals,

@@ -514,6 +514,12 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
 
         if ui.settings != before {
             rt.update_settings(ui.settings.clone());
+            #[cfg(not(feature="study"))]
+            if ui.settings.watch.live_hr != before.watch.live_hr
+                && let Err(e) = config::save_live_hr(ui.settings.watch.live_hr)
+            {
+                ui.set_err(format!("Live HR changed for this session only. Could not save: {e}"));
+            }
             if ui.settings.theme != last_theme {
                 last_theme = ui.settings.theme;
                 style_frameless_dwm(hwnd, last_theme);

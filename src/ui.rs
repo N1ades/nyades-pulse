@@ -1197,7 +1197,7 @@ impl UiState {
 
         let sensor_rows = [
             ("HRV Mode (Watch UI)", "RR intervals · shows \"Measuring…\" on watch", WatchFlags::HRV_RRI),
-            ("Continuous HR", "Optical heart rate throughout the day", WatchFlags::AUTO_HR),
+            ("Continuous HR", "Daily monitoring on the watch, not live HR", WatchFlags::AUTO_HR),
             ("TruSleep", "Track sleep stages and breathing quality", WatchFlags::TRUSLEEP),
             ("Auto SpO2", "Measure blood oxygen periodically", WatchFlags::AUTO_SPO2),
         ];

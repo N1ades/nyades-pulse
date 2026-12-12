@@ -96,7 +96,8 @@ fn fixture(cfg: &Settings) -> ConnectedWatch {
         },
         battery: Some(82),
         wear: WearState::OnWrist,
-        bg_hr_active: cfg.watch.flags.has(WatchFlags::AUTO_HR),
+        bg_hr_active: cfg.watch.live_hr,
+        live_hr_needs_reconnect: false,
         totals: FitnessTotals {
             steps: 7246,
             calories: 328,
@@ -207,7 +208,11 @@ impl Study {
     }
 
     pub fn update_settings(&mut self, settings: Settings) {
-        self.device.bg_hr_active = settings.watch.flags.has(WatchFlags::AUTO_HR);
+        if settings.watch.live_hr != self.cfg.watch.live_hr {
+            self.hr = HrSnapshot::default();
+            self.sampled = Instant::now();
+        }
+        self.device.bg_hr_active = settings.watch.live_hr;
         // A zone edit may clear this meter, but must never bypass the
         // cooldown shared by all zones and manual tests.
         if self.touch.is_some_and(|(zone, _)| {
@@ -307,7 +312,7 @@ impl Study {
             self.note("Connected to the sample watch");
         }
         // A connected watch can finish transfers before its first heart sample.
-        if matches!(self.phase, Stage::Live) {
+        if self.cfg.watch.live_hr && matches!(self.phase, Stage::Live) {
             let n = now.saturating_duration_since(self.sampled).as_secs() / 4;
             for _ in 0..n.min(120) {
                 self.measure();
@@ -448,7 +453,7 @@ impl Study {
             Stage::Timeout => LinkState::Disconnected(crate::watch::WATCH_TIMEOUT.into()),
             Stage::Unpaired => LinkState::Disconnected(crate::watch::PAIR_REQUIRED.into()),
         };
-        let live = matches!(self.phase, Stage::Live);
+        let live = self.cfg.watch.live_hr && matches!(self.phase, Stage::Live);
         let channels = self.channels();
         let mut hr = if live {
             self.hr.clone()
@@ -592,7 +597,6 @@ impl Study {
             } => {
                 self.cfg.watch.flags = flags;
                 self.cfg.watch.weather_city = weather_city;
-                self.device.bg_hr_active = flags.has(WatchFlags::AUTO_HR);
                 self.note("Preferences saved in memory");
             }
             _ if !matches!(self.phase, Stage::Live | Stage::AwaitReading) => {
@@ -671,7 +675,6 @@ impl Study {
                 w.high_hr_bpm = high_hr;
                 w.low_hr_bpm = low_hr;
                 w.step_goal = step_goal;
-                self.device.bg_hr_active = flags.has(WatchFlags::AUTO_HR);
                 self.note("Sensor preferences saved in memory");
             }
             C::SaveAlarms(alarms) => {

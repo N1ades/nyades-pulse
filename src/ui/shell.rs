@@ -281,6 +281,7 @@ impl UiState {
         let scale = wpx as f32 / OUTER_W;
         let mut act = UiAction::None;
         let live = page == Page::Pulse
+            && self.settings.watch.live_hr
             && self.overlay == Overlay::None
             && snap.hr.live
             && snap.watch.link.connected().is_some()
@@ -393,6 +394,7 @@ impl UiState {
             inp.my,
             inp.mx + RAIL,
             if page == Page::Pulse
+                && self.settings.watch.live_hr
                 && snap.hr.live
                 && snap.watch.link.connected().is_some()
                 && snap.hr.history.len() > 1
@@ -419,7 +421,7 @@ impl UiState {
                 0.
             };
         }
-        underlay(cv, p, snap, page == Page::Pulse);
+        underlay(cv, p, snap, page == Page::Pulse && self.settings.watch.live_hr);
         // A matte selection is intentionally subordinate to the commit action.
         // The narrow accent pip below survives a fully transparent background.
         let row_ink=theme::blend(p.panel,p.fg,if theme::is_dark(p.bg){0.135}else{0.095});
@@ -742,6 +744,9 @@ impl UiState {
         // Keep the chart's medical signal red, but do not use its more
         // saturated color for small type on a translucent background.
         cv.text(B, 20., unit, 125., theme::blend(signal(p),ink,0.76), "BPM");
+        if let Some(age) = hr.age_seconds {
+            cv.text(R, 13., 300., 127., subtle, &format!("Received {age}s ago"));
+        }
         let count = hr.history.len();
         if count > 1 {
             let (low, step) = sy(&hr.history);

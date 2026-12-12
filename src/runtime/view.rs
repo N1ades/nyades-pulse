@@ -3,6 +3,8 @@ use crate::{contact::ContactStatus, osc::ChannelView, watch::WatchSnapshot};
 use std::time::Instant;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HrSnapshot {
+    /// Time since receipt on this PC, not the watch measurement timestamp.
+    pub age_seconds: Option<u32>,
     pub live: bool,
     pub bpm: u16,
     pub smoothed_bpm: f32,

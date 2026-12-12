@@ -670,6 +670,54 @@ fn appearance_restart_phases() -> Result<(), String> {
 }
 
 #[test]
+fn live_hr_switch_works_before_connect_and_with_readings() -> Result<(), String> {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let mut f = Surface::new(scale, Settings::default())?;
+        let original = f.ui.settings.clone();
+        let toggle = |f: &mut Surface, state: &str| {
+            assert!(matches!(f.local(902., 97.), UiAction::None));
+            assert!(f.ui.settings.serialize().lines().any(|line| line == state));
+            assert_eq!(f.ui.settings.watch.flags, original.watch.flags);
+            assert_eq!(f.ui.settings.osc, original.osc);
+            assert_eq!(f.ui.settings.rules, original.rules);
+        };
+        toggle(&mut f, "watch_live_hr=0");
+        f.snap.watch.link = LinkState::Connected(Default::default());
+        toggle(&mut f, "watch_live_hr=1");
+        f.snap.hr.live = true;
+        f.snap.hr.bpm = 73;
+        f.snap.hr.history = vec![(72, 72), (73, 72)];
+        toggle(&mut f, "watch_live_hr=0");
+        f.settle();
+        assert_eq!(f.ui.page, Page::Pulse);
+        toggle(&mut f, "watch_live_hr=1");
+    }
+    Ok(())
+}
+
+#[test]
+fn live_hr_reconnect_is_explicit_and_never_interrupts_a_transfer() -> Result<(), String> {
+    let mut f = Surface::new(1.25, Settings::default())?;
+    f.snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
+        bg_hr_active: true,
+        live_hr_needs_reconnect: true,
+        transfer: TransferState::Running { label: "Test".into(), pct: 10 },
+        ..Default::default()
+    }));
+    assert!(matches!(f.local(901., 94.), UiAction::None));
+    assert!(!f.ui.settings.watch.live_hr);
+    assert!(matches!(f.local(490., 466.), UiAction::None));
+    f.ui.go(Page::Pulse);
+    if let Some(w) = f.snap.watch.link.connected_mut() {
+        w.transfer = TransferState::Idle;
+    }
+    f.settle();
+    assert!(matches!(f.local(490., 466.), UiAction::Watch(WatchCmd::Connect)));
+    assert!(!f.ui.settings.watch.live_hr);
+    Ok(())
+}
+
+#[test]
 fn appearance_settings_rows_keep_press_release_and_one_target() -> Result<(), String> {
     for s in [1.0,1.25,1.5] {
         let mut f=Surface::new(s,Settings::parse("background_opacity=0\n"))?;

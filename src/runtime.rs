@@ -135,6 +135,7 @@ impl HrTracker {
 
     fn snapshot(&self, beat_pulse: bool) -> HrSnapshot {
         HrSnapshot {
+            age_seconds: self.last_beat.map(|t| t.elapsed().as_secs().min(40) as u32),
             live: self.live,
             bpm: self.bpm,
             smoothed_bpm: self.smoothed,
@@ -151,6 +152,7 @@ impl HrTracker {
 pub struct Runtime {
     settings: RwLock<Settings>,
     hr: Mutex<HrTracker>,
+    live_hr: Arc<watch::LiveHrGate>,
     watch_snap: Mutex<(WatchSnapshot, u64, String)>,
     app_snap: Mutex<AppSnapshot>,
     watch_ctrl: WatchControl,
@@ -175,11 +177,13 @@ impl Runtime {
                     this.on_watch_event(ev);
                 }
             });
-            let watch_ctrl = watch::spawn(initial_flags, initial_city, emit);
+            let live_hr = Arc::new(watch::LiveHrGate::new(initial.watch.live_hr));
+            let watch_ctrl = watch::spawn(Arc::clone(&live_hr), initial_flags, initial_city, emit);
             let epoch=Arc::new(AtomicU64::new(0));
             Self {
                 settings: RwLock::new(initial),
                 hr,
+                live_hr,
                 watch_snap,
                 app_snap: Mutex::new(AppSnapshot::default()),
                 watch_ctrl,
@@ -222,10 +226,14 @@ impl Runtime {
                     g.0 = snap;
                 }
             }
-            WatchEvent::LiveBeat { bpm, rr_ms } => {
-                let smooth = self.settings.read().map_or(15, |s| s.osc.smooth_pct);
-                if let Ok(mut h) = self.hr.lock() {
-                    h.ingest(bpm, rr_ms, smooth);
+            WatchEvent::LiveBeat { bpm, rr_ms, ticket } => {
+                // Hold read access through ingest. An Off commit drains earlier
+                // callbacks and rejects reports from the old subscription.
+                if let Ok(cfg) = self.settings.read()
+                    && cfg.watch.live_hr && self.live_hr.accepts(ticket)
+                    && let Ok(mut h) = self.hr.lock()
+                {
+                    h.ingest(bpm, rr_ms, cfg.osc.smooth_pct);
                 }
             }
             WatchEvent::LiveWeather { city, temp_c, icon } => {
@@ -253,6 +261,12 @@ impl Runtime {
         let wcity = next.watch.weather_city.clone();
         let Ok(mut g) = self.settings.write() else { return };
         let changed_watch = g.watch.flags != wflags || g.watch.weather_city != wcity;
+        if g.watch.live_hr != next.watch.live_hr {
+            self.live_hr.set(next.watch.live_hr);
+            self.sensor_epoch.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut h) = self.hr.lock() { *h = HrTracker::default(); }
+            if let Ok(mut snap) = self.app_snap.lock() { snap.hr = HrSnapshot::default(); }
+        }
         if g.contact != next.contact || g.osc.port != next.osc.port || g.osc.flags != next.osc.flags || g.osc.custom_routes != next.osc.custom_routes {
             self.contact_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -284,6 +298,14 @@ impl Runtime {
             snap.watch=watch.0.clone();
             snap.notice_seq=watch.1;
             snap.notice.clone_from(&watch.2);
+        }
+        // A slow OSC discovery must not freeze the receipt age or keep a
+        // stale BPM on screen. Read the PC input independently of that loop.
+        if self.live_hr.ticket().is_none() || snap.watch.link.connected().is_none() {
+            snap.hr = HrSnapshot::default();
+        } else if let Ok(mut h) = self.hr.lock() {
+            h.check_stale();
+            snap.hr = h.snapshot(h.live && snap.hr.beat_pulse);
         }
         snap
     }
@@ -445,7 +467,6 @@ impl Runtime {
                 },
             );
 
-            drop(cfg);
             let snap = AppSnapshot {
                 hr: hr_snap,
                 watch: watch_snap,
@@ -461,6 +482,7 @@ impl Runtime {
             if let Ok(mut g) = self.app_snap.lock() {
                 *g = snap;
             }
+            drop(cfg);
             if tip != last_tip {
                 last_tip = tip;
                 on_tip();
@@ -468,4 +490,20 @@ impl Runtime {
             thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+#[test]
+fn live_hr_snapshot_distinguishes_waiting_recent_and_stale() {
+    let mut h = HrTracker::default();
+    assert_eq!(h.snapshot(false).age_seconds, None);
+    h.ingest(74, 0, 15);
+    let recent = h.snapshot(false);
+    assert!(recent.live && recent.bpm == 74 && recent.age_seconds.is_some());
+    h.last_beat = Instant::now().checked_sub(Duration::from_secs(41));
+    h.check_stale();
+    let stale = h.snapshot(false);
+    assert_eq!(stale.age_seconds, Some(40));
+    assert!(!stale.live && stale.bpm == 0 && stale.smoothed_bpm == 0.0);
+    h.ingest(86, 0, 15);
+    assert_eq!(h.snapshot(false).bpm, 86);
 }

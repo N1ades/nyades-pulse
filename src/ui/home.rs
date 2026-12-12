@@ -276,12 +276,28 @@ impl UiState {
         inp: InputState,
     ) -> UiAction {
         let mid = w.x + w.w / 2.;
-        if self.expanded && snap.hr.live && snap.watch.link.connected().is_some() && snap.hr.bpm > 0
+        // The switch belongs to the PC subscription. It must also be reachable
+        // before the first connection and before the first reading.
+        let control = if self.expanded {
+            Rect::new(704., 78., 224., 38.)
+        } else {
+            Rect::new(472., 124., 224., 38.)
+        };
+        let enabled = self.settings.watch.live_hr;
+        if liquid::toggle(cv, p, control, "Live HR from watch", enabled, inp) {
+            self.settings.watch.live_hr = !enabled;
+            self.pin_index = None;
+            self.read_index = None;
+            self.inspected.clear();
+            return UiAction::None;
+        }
+        let live = enabled && snap.hr.live && snap.hr.bpm > 0;
+        if self.expanded && live && snap.watch.link.connected().is_some()
         {
             return self.overview(cv, p, snap, inp);
         }
         if !p.solid && !self.expanded {
-            if snap.hr.live && snap.watch.link.connected().is_some() && snap.hr.bpm > 0 {
+            if live && snap.watch.link.connected().is_some() {
                 cv.protect(Rect::new(57., 124., 853., 472.));
             } else {
                 let half = if self.connection.phase.busy()
@@ -378,7 +394,29 @@ impl UiState {
         let Some(cw) = snap.watch.link.connected() else {
             return UiAction::None;
         };
-        if !snap.hr.live || snap.hr.bpm == 0 {
+        if !enabled {
+            watch_mark(cv, p, mid, 264.);
+            let reconnect = cw.live_hr_needs_reconnect || cw.bg_hr_active;
+            let busy = !matches!(cw.transfer, TransferState::Idle);
+            let detail_text = match (reconnect, busy) {
+                (true, true) => "After the transfer, reconnect to end the previous stream.",
+                (true, false) => "The watch may still send readings. Reconnect to end the previous stream.",
+                (false, _) => "Pulse won't request live readings. Daily monitoring on your watch is unchanged.",
+            };
+            center(cv, Font::Semibold, 31., 357., title, "Live HR is off on this PC");
+            center(cv, Font::Regular, 16., 406., detail, detail_text);
+            if reconnect && !busy {
+                if draw_btn(cv, p, Rect::new(mid - 135., 446., 270., 44.),
+                            "Reconnect without live HR", true, false, inp) {
+                    return UiAction::Watch(WatchCmd::Connect);
+                }
+            } else if text_action(cv, p, Rect::new(mid - 104., 446., 208., 43.),
+                                  "View watch details", inp) {
+                self.go(Page::Device);
+            }
+            return UiAction::None;
+        }
+        if !live {
             watch_mark(cv, p, mid, 264.);
             center(
                 cv,
@@ -401,7 +439,11 @@ impl UiState {
                 if cfg!(feature = "study") {
                     "No sample yet. Change the demo state in the sidebar to show readings."
                 } else {
-                    "Waiting for a heart rate reading."
+                    if snap.hr.age_seconds.is_some() {
+                        "No recent reading. Waiting for new data from your watch."
+                    } else {
+                        "Waiting for a heart rate reading."
+                    }
                 },
             );
             if text_action(
@@ -416,6 +458,9 @@ impl UiState {
             return UiAction::None;
         }
         let x = 72.;
+        if let Some(age) = snap.hr.age_seconds {
+            cv.text(Font::Regular, 13., 298., 133., p.muted, &format!("Received {age}s ago"));
+        }
         let subtitle = cw.battery.map_or_else(
             || "Watch D3".to_owned(),
             |b| format!("Watch D3   ·   {b}% battery"),

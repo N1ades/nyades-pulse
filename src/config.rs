@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[cfg(not(feature="study"))]
 mod appearance;
 #[cfg(not(feature="study"))]
-pub(crate) use appearance::AppearanceSave;
+pub(crate) use appearance::{AppearanceSave, save_live_hr};
 #[cfg(not(feature="study"))]
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -382,6 +382,8 @@ impl Default for OscSettings {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchSettings {
+    /// PC subscription. Independent of the watch's all-day HR measurement setting.
+    pub live_hr: bool,
     pub flags: WatchFlags,
     pub locale: String,
     pub weather_city: String,
@@ -395,6 +397,7 @@ pub struct WatchSettings {
 impl Default for WatchSettings {
     fn default() -> Self {
         Self {
+            live_hr: true,
             flags: WatchFlags::DEFAULT,
             locale: "en-US".into(),
             weather_city: "Moscow".into(),
@@ -540,6 +543,7 @@ impl Settings {
             w.low_hr_bpm,
             w.step_goal,
         );
+        let _ = writeln!(s, "watch_live_hr={}", u8::from(w.live_hr));
         for r in &o.custom_routes {
             let _ = writeln!(
                 s,
@@ -579,7 +583,11 @@ impl Settings {
                     cfg.theme = crate::theme::Theme::legacy();
                     existing_appearance = true;
                 }
-                if kt == "win_notifs" {
+                if kt == "watch_live_hr" {
+                    // Older files have no key and keep automatic streaming. Fail closed
+                    // on malformed values or two conflicting choices in the same file.
+                    cfg.watch.live_hr &= vt == "1";
+                } else if kt == "win_notifs" {
                     mirror = Some(mirror.unwrap_or(true) && vt == "1");
                 } else {
                     cfg.apply_kv(kt, vt);
@@ -684,5 +692,30 @@ impl Settings {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod live_hr_settings_tests {
+    use super::*;
+
+    #[test]
+    fn live_hr_preference_is_not_daily_monitoring_or_output() {
+        for (contents, expected) in [
+            ("", "watch_live_hr=1"),
+            ("watch_live_hr=1\n", "watch_live_hr=1"),
+            ("watch_live_hr=0\n", "watch_live_hr=0"),
+            ("watch_live_hr=0\nwatch_live_hr=1\n", "watch_live_hr=0"),
+            ("watch_live_hr=oops\n", "watch_live_hr=0"),
+        ] {
+            for flags in [0, WatchFlags::AUTO_HR, WatchFlags::HRV_RRI, u16::MAX] {
+                let cfg = Settings::parse(&format!("{contents}watch_flags={flags}\nosc_flags=25\n"));
+                let text = cfg.serialize();
+                assert!(text.lines().any(|line| line == expected), "{expected}");
+                assert_eq!(cfg.watch.flags.0, flags);
+                assert_eq!(cfg.osc.flags.0, 25);
+                assert_eq!(Settings::parse(&text).watch, cfg.watch);
+            }
+        }
     }
 }

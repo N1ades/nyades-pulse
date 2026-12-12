@@ -27,7 +27,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod api;
+mod live;
 pub use api::*;
+pub(crate) use live::LiveHrGate;
 
 impl WatchSnapshot {
     /// Saving corrects the missing-ID prompt, but never starts a connection by itself.
@@ -53,7 +55,7 @@ impl Default for WatchSnapshot {
 #[derive(Clone, Debug)]
 pub enum WatchEvent {
     State(WatchSnapshot),
-    LiveBeat { bpm: u16, rr_ms: u16 },
+    LiveBeat { bpm: u16, rr_ms: u16, ticket: u64 },
     LiveWeather { city: String, temp_c: i8, icon: u8 },
     Notice(String),
 }
@@ -93,6 +95,7 @@ impl WatchControl {
 }
 
 pub fn spawn(
+    live_hr: Arc<LiveHrGate>,
     initial_flags: WatchFlags,
     initial_city: String,
     emit: Arc<dyn Fn(WatchEvent) + Send + Sync>,
@@ -108,7 +111,7 @@ pub fn spawn(
     let c2 = cancel_transfer.clone();
     let _ = thread::Builder::new()
         .name("watch-d3".into())
-        .spawn(move || worker_loop(&rx, &s2, &c2, &pair_cancel, &pending, initial_flags, initial_city, &emit));
+        .spawn(move || worker_loop(&rx, &s2, &c2, &pair_cancel, &pending, &live_hr, initial_flags, initial_city, &emit));
     WatchControl { tx, stop, cancel_transfer, cancel_connect, pair_pending }
 }
 
@@ -196,6 +199,7 @@ fn unix_millis() -> u64 {
 // ---------------------------------------------------------------------------
 
 struct Ctx<'a> {
+    live_hr: &'a LiveHrGate,
     snap: WatchSnapshot,
     flags: WatchFlags,
     weather_city: String,
@@ -262,6 +266,8 @@ struct Session {
     registered_pkgs: HashSet<String>,
     synced_icon_pkgs: HashSet<String>,
     hr_mode: HrStreamMode,
+    hr_ticket: Option<u64>,
+    stream_may_be_open: bool,
     reset_link: bool,
     last_hr_open: Option<Instant>,
     last_hr_beat: Option<Instant>,
@@ -298,6 +304,8 @@ impl Session {
             registered_pkgs: HashSet::new(),
             synced_icon_pkgs: HashSet::new(),
             hr_mode: HrStreamMode::Off,
+            hr_ticket: None,
+            stream_may_be_open: false,
             reset_link: false,
             last_hr_open: None,
             last_hr_beat: None,
@@ -425,13 +433,20 @@ impl Session {
             }
             // 1A/06 Account reset prompt -> NEVER confirm!
             (0x1A, 0x06) => ctx.notice("Safety: ignored watch account-reset prompt (1A/06)."),
+            // A packet from an earlier request is not a new reading after pause.
+            (0x19, 0x03 | 0x05) if self.hr_ticket.is_none_or(|t| !ctx.live_hr.accepts(t)) => {
+                // An unsolicited report alone does not mean Pulse opened a
+                // stream on this link. Do not trap the user in a reconnect loop.
+                self.publish_live_state(ctx);
+            }
             // 19/03 Live Watch-Filtered BPM push (every ~5s; Watch D3 streams continuously without ACK)
             (0x19, 0x03) => {
-                if let Some(bpm) = pkt.tlv.as_ref().and_then(proto::parse_hr_bpm) {
+                if let Some(ticket) = self.hr_ticket
+                    && let Some(bpm) = pkt.tlv.as_ref().and_then(proto::parse_hr_bpm) {
                     let now = Instant::now();
                     self.last_hr_beat = Some(now);
                     self.last_bpm_03 = Some((bpm, now));
-                    (ctx.emit)(WatchEvent::LiveBeat { bpm, rr_ms: 0 });
+                    (ctx.emit)(WatchEvent::LiveBeat { bpm, rr_ms: 0, ticket });
                 }
             }
             // 19/05 Live Background Heart Rate + RR intervals (every ~4s)
@@ -527,6 +542,7 @@ impl Session {
     }
 
     fn on_hr_rri(&mut self, tlv: &Tlv, ctx: &mut Ctx<'_>) {
+        let Some(ticket) = self.hr_ticket else { return };
         let mut valid: Vec<u16> = proto::parse_hr_beats(tlv)
             .into_iter()
             .filter_map(|(rr, sqi)| (sqi >= 50 && (350..=1500).contains(&rr)).then_some(rr))
@@ -543,7 +559,7 @@ impl Session {
             _ => raw_bpm,
         };
         for rr in valid {
-            (ctx.emit)(WatchEvent::LiveBeat { bpm, rr_ms: rr });
+            (ctx.emit)(WatchEvent::LiveBeat { bpm, rr_ms: rr, ticket });
         }
     }
 
@@ -784,6 +800,8 @@ impl Session {
             cipher: if self.link.uses_gcm() { "AES-GCM" } else { "AES-CBC" },
             screen: (408, 480),
             last_win_notif: prev_win_notif,
+            bg_hr_active: self.hr_mode != HrStreamMode::Off,
+            live_hr_needs_reconnect: self.stream_may_be_open && ctx.live_hr.ticket().is_none(),
             ..ConnectedWatch::default()
         };
         if let Ok(p) = self.request(0x01, 0x08, &Tlv::new().empty(1), true, false, Duration::from_secs(4), ctx)
@@ -962,46 +980,49 @@ impl Session {
         ctx.push();
     }
 
+    fn publish_live_state(&self, ctx: &mut Ctx<'_>) {
+        let active = self.hr_mode != HrStreamMode::Off;
+        let reconnect = self.stream_may_be_open && ctx.live_hr.ticket().is_none();
+        if let Some(w) = ctx.snap.link.connected_mut()
+            && (w.bg_hr_active != active || w.live_hr_needs_reconnect != reconnect)
+        {
+            w.bg_hr_active = active;
+            w.live_hr_needs_reconnect = reconnect;
+            ctx.push();
+        }
+    }
+
     fn maintain_bg_hr(&mut self, ctx: &mut Ctx<'_>) {
-        // Default: official Huawei Health `openSilentHeartRateReport` (`19/01 {01: 1, 02: 2}`) -> passive `19/03` BPM every ~5s.
-        // Opt-in HRV Mode: `19/01 {01: 3}` -> raw RR intervals on `19/05` ("Measuring..." on Watch D3).
-        let want = if ctx.flags.has(WatchFlags::HRV_RRI) {
-            HrStreamMode::ActiveRri
-        } else {
-            HrStreamMode::SilentBpm
-        };
-        if self.hr_mode != HrStreamMode::Off && self.hr_mode != want {
-            self.close_hr_stream(ctx);
-            return;
+        let ticket = ctx.live_hr.ticket();
+        if self.hr_ticket != ticket {
+            self.hr_ticket = ticket;
+            self.last_bpm_03 = None;
+            self.last_hr_beat = None;
+            self.publish_live_state(ctx);
         }
-        // Respect cooldown after any open/close so Watch D3 never returns 0x186A4 (BUSY).
-        if self.last_hr_attempt.is_some_and(|t| t.elapsed() < self.hr_backoff) {
-            return;
-        }
+        let cooling = self.last_hr_attempt.is_some_and(|t| t.elapsed() < self.hr_backoff);
         let silent = self.last_hr_open.is_some_and(|t| t.elapsed() >= Duration::from_secs(45))
             && self.last_hr_beat.is_none_or(|t| t.elapsed() >= Duration::from_secs(45));
-        if self.hr_mode == HrStreamMode::Off || silent {
+        let want = match live::intent(ticket, ctx.flags, self.hr_mode, cooling, silent) {
+            // No confirmed D3 acknowledgement for stopping every live mode.
+            // Keep the link intact and let the user choose a normal reconnect.
+            live::Intent::Paused | live::Intent::Wait => return,
+            live::Intent::Switch => return self.close_hr_stream(ctx),
+            live::Intent::Open(want) => want,
+        };
+        let gate = ctx.live_hr;
+        let Some(result) = gate.open(ticket, want, |sid, cid, body| {
             self.last_hr_attempt = Some(Instant::now());
-            let tlv = match want {
-                HrStreamMode::SilentBpm => Tlv::new().u8(1, 1).u8(2, 2),
-                HrStreamMode::ActiveRri => Tlv::new().u8(1, 3),
-                HrStreamMode::Off => return,
-            };
-            match self.request_ok(0x19, 0x01, &tlv, false, Duration::from_secs(4), ctx) {
-                Ok(_) => {
-                    self.hr_mode = want;
-                    self.last_hr_open = Some(Instant::now());
-                    self.hr_backoff = Duration::from_secs(15);
-                    if let Some(w) = ctx.snap.link.connected_mut() {
-                        w.bg_hr_active = true;
-                    }
-                    ctx.push();
-                }
-                Err(_) => {
-                    self.hr_backoff = Duration::from_secs(15);
-                }
-            }
+            // A timeout cannot rule out delivery. A new session clears this.
+            self.stream_may_be_open = true;
+            self.request_ok(sid, cid, body, false, Duration::from_secs(4), ctx)
+        }) else { return };
+        if result.is_ok() {
+            self.hr_mode = want;
+            self.last_hr_open = Some(Instant::now());
         }
+        self.hr_backoff = Duration::from_secs(15);
+        self.publish_live_state(ctx);
     }
 
     fn push_media(&mut self, ctx: &mut Ctx<'_>, force: bool) {
@@ -1906,12 +1927,14 @@ fn worker_loop(
     cancel_transfer: &AtomicBool,
     cancel_connect: &AtomicBool,
     pair_pending:&AtomicBool,
+    live_hr: &LiveHrGate,
     initial_flags: WatchFlags,
     initial_city: String,
     emit: &Arc<dyn Fn(WatchEvent) + Send + Sync>,
 ) {
     let mut store = load_session();
     let mut ctx = Ctx {
+        live_hr,
         snap: WatchSnapshot::default(),
         flags: initial_flags,
         weather_city: initial_city,
@@ -2069,7 +2092,11 @@ fn worker_loop(
                     Ok(mut s) => {
                         s.maintain_bg_hr(&mut ctx);
                         active = Some(s);
-                        ctx.notice("Watch D3 verified. Waiting for heart rate.");
+                        ctx.notice(if ctx.live_hr.ticket().is_some() {
+                            "Watch D3 verified. Waiting for heart rate."
+                        } else {
+                            "Watch D3 connected. Live HR is off on this PC."
+                        });
                     }
                     Err(_) if ctx.cancel_connect.load(Ordering::Acquire) || stop.load(Ordering::Acquire) => {
                         auto = false; // Disconnect publishes the final state; cancellation is not a failure.
