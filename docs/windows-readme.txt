@@ -4,6 +4,24 @@ Extract the ZIP. If Pulse is running, choose Options > Quit Pulse.
 Launch Nyades Pulse.exe. To start without reconnecting, use --manual-connect.
 This build reuses the saved Windows pairing and Pulse settings on this PC.
 
+Local history
+Pulse records decoded measurements and watch status received on this PC.
+Open History to filter by time or metric, review older pages or refresh.
+Pulse plots up to 200 recent heart-rate observations at a time. This is
+a display window, not a retention limit. A saved value is not a live reading.
+Received is the PC time when a reading arrived. Measured is shown only when
+the watch provides a known measurement time. From RR is an estimate based on
+intervals. A point received without a request is not a new sensor request.
+Turning off Live HR does not erase stored history or enable daily monitoring.
+
+The local SQLite file is %LOCALAPPDATA%\NyadesPulse\history.sqlite3.
+It contains private health readings. It is not encrypted by Pulse. Do not
+share the file or its companion files. No tokens, raw packets, notification
+text or plaintext device addresses are stored there. There is no automatic
+deletion or application storage quota. Space on the disk is finite; check
+History for storage errors, pending writes or readings that were not saved.
+The database does not request or import a full archive from the watch.
+
 Touch alerts
 1. Click a zone button on the avatar. Choose Back to edit the back receiver.
    Left and right always refer to the avatar.

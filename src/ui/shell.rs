@@ -5,11 +5,12 @@ use super::*;
 use Font::{Regular as R, Semibold as B};
 
 pub(super) const PLOT: Rect = Rect::new(3., 198., 888., 280.);
-const NAV_Y: [f32; 9] = [105., 141., 177., 258., 294., 330., 366., 447., 483.];
-const NAMES: [&str; 9] = [
+const NAV_Y: [f32; 10] = [105.,141.,177.,213.,294.,330.,366.,402.,483.,519.];
+const NAMES: [&str; 10] = [
     "Pulse",
     "Touch alerts",
     "VRChat output",
+    "History",
     "Connection",
     "Notifications",
     "Health & alarms",
@@ -17,10 +18,11 @@ const NAMES: [&str; 9] = [
     "Screen Studio",
     "Watch faces",
 ];
-const TITLES: [&str; 9] = [
+const TITLES: [&str; 10] = [
     "Heart rate",
     "Touch alerts",
     "VRChat",
+    "History",
     "Your watch",
     "Notifications",
     "Health & alarms",
@@ -28,7 +30,8 @@ const TITLES: [&str; 9] = [
     "Screen Studio",
     "Watch faces",
 ];
-const HINTS: [&str; 9] = [
+const HINTS: [&str; 10] = [
+    "",
     "",
     "",
     "",
@@ -46,13 +49,13 @@ fn index(page: Page) -> usize {
     PAGES.iter().position(|v| *v == page).unwrap_or(0)
 }
 fn group(i: usize) -> usize {
-    match i { 0..=2 => 0, 3..=6 => 1, _=>2 }
+    i/4
 }
 fn inset(idx: usize, fold: u8) -> f32 {
-    (if idx>=1 && fold&1!=0 {108.} else {0.}) + (if idx>=2 && fold&2!=0 {144.}else{0.})
+    (if idx>=1 && fold&1!=0 {144.} else {0.}) + (if idx>=2 && fold&2!=0 {144.}else{0.})
 }
 fn heading(i: usize, fold: u8) -> Rect {
-    Rect::new(left(14.), [56.,209.,398.][i] - inset(i, fold), 212., 28.)
+    Rect::new(left(14.), [56.,245.,434.][i] - inset(i, fold), 212., 28.)
 }
 pub(super) fn expand(page: Page, fold: u8) -> u8 {
     fold & !(1 << group(index(page)))
@@ -275,6 +278,7 @@ impl UiState {
         let scale = wpx as f32 / OUTER_W;
         let mut act = UiAction::None;
         let live = page == Page::Pulse
+            && !self.archive_plot(snap)
             && self.settings.watch.live_hr
             && self.overlay == Overlay::None
             && snap.hr.live
@@ -388,6 +392,7 @@ impl UiState {
             inp.my,
             inp.mx + RAIL,
             if page == Page::Pulse
+                && !self.archive_plot(snap)
                 && self.settings.watch.live_hr
                 && snap.hr.live
                 && snap.watch.link.connected().is_some()
@@ -409,7 +414,7 @@ impl UiState {
             cv.rg_down = inp.down && !cv.rg_blocked;
             cv.glass[22] = 0.;
         }
-        underlay(cv, p, snap, page == Page::Pulse && self.settings.watch.live_hr);
+        underlay(cv, p, snap, page == Page::Pulse && self.settings.watch.live_hr && !self.archive_plot(snap));
         // A matte selection is intentionally subordinate to the commit action.
         // The narrow accent pip below survives a fully transparent background.
         let row_ink=theme::blend(p.panel,p.fg,if theme::is_dark(p.bg){0.135}else{0.095});
@@ -453,7 +458,7 @@ impl UiState {
         for (k, target) in PAGES.iter().copied().enumerate() {
             let g = group(k);
             let visible = folded & (1 << g) == 0;
-            if matches!(k,0|3|7) {
+            if matches!(k,0|4|8) {
                 let h = heading(g, folded);
                 cv.register(h);
                 let hover = h.contains(inp.mx, inp.my);
@@ -790,6 +795,14 @@ impl UiState {
             );
         }
         cv.fill(Rect::new(left, 538., 892., 1.), ink, 29);
+        self.live_summary(cv,p,snap)
+    }
+
+    pub(super) fn live_summary(&self,cv:&mut Canvas,p:Paint,snap:&AppSnapshot)->UiAction {
+        let hr=&snap.hr;
+        let ink=theme_ink(p.bg);
+        let subtle=p.muted;
+        let left=36.;
         let range = if hr.min_bpm > 0 {
             format!("{}–{}", hr.min_bpm, hr.max_bpm)
         } else {
@@ -1232,8 +1245,8 @@ mod tests {
         render(&mut u, &mut cv, 1., &snap, neutral());
         assert_eq!(u.page, Page::Pulse);
         assert_eq!(u.rail_folded, 0b010);
-        assert!(u.focus.hit(left(100.), 398.).is_none());
-        assert_eq!(u.focus.hit(left(100.), NAV_Y[7]-144.),Some(item(7,0b010)));
+        assert!(u.focus.hit(left(100.), 434.).is_none());
+        assert_eq!(u.focus.hit(left(100.), NAV_Y[8]-144.),Some(item(8,0b010)));
         for _ in 0..index(Page::Device) {
             u.on_key(Key::NextPage, None);
         }

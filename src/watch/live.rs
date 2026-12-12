@@ -82,6 +82,15 @@ impl LiveHrGate {
         (n & 1 == 1).then_some(n)
     }
 
+    pub(crate) fn off_generation(&self) -> Option<u64> {
+        let n = self.0.load(Ordering::Acquire);
+        (n & 1 == 0).then_some(n)
+    }
+
+    pub(crate) fn accepts_unrequested(&self, initial_off: Option<u64>) -> bool {
+        initial_off.is_some() && self.off_generation() == initial_off
+    }
+
     pub(crate) fn accepts(&self, ticket: u64) -> bool {
         self.ticket() == Some(ticket)
     }
@@ -246,6 +255,21 @@ mod live_hr_tests {
             }
         }
         assert_eq!(sends, 6);
+    }
+
+    #[test]
+    fn only_a_fresh_off_session_can_supply_unsolicited_history() {
+        let gate = LiveHrGate::new(false);
+        let fresh = gate.off_generation();
+        assert!(gate.accepts_unrequested(fresh));
+        assert!(!gate.accepts_unrequested(None));
+        gate.set(true);
+        assert!(!gate.accepts_unrequested(fresh));
+        let active = gate.ticket().unwrap_or_default();
+        gate.set(false);
+        assert!(!gate.accepts(active));
+        assert!(!gate.accepts_unrequested(fresh));
+        assert!(gate.accepts_unrequested(gate.off_generation()));
     }
 
     #[test]

@@ -53,7 +53,8 @@ impl Frames {
                     ||ui.layout_auto.next_due().is_some_and(|due|now>=due),
                 Page::Faces=>ui.face_tab==crate::ui::FaceTab::Video&&ui.thumbs.dirty(now),
                 Page::Media => elapsed >= Duration::from_millis(180),
-                Page::Pulse => old.hr != snap.hr,
+                Page::History => ui.history.dirty(elapsed),
+                Page::Pulse => old.hr != snap.hr || (ui.history_chart_active() && ui.timeline.dirty(now)),
                 _ => {
                     old.hr != snap.hr
                         || old.vrchat_running != snap.vrchat_running

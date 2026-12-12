@@ -156,6 +156,7 @@ pub struct Runtime {
     watch_snap: Mutex<(WatchSnapshot, u64, String)>,
     app_snap: Mutex<AppSnapshot>,
     watch_ctrl: WatchControl,
+    history: crate::history::Recorder,
     stopping: AtomicBool,
     contact_epoch: Arc<AtomicU64>,
     receiver:Mutex<ContactInput>,
@@ -177,6 +178,7 @@ impl Runtime {
                 }
             });
             let live_hr = Arc::new(watch::LiveHrGate::new(initial.watch.live_hr));
+            let history = crate::history::Recorder::start();
             let watch_ctrl = watch::spawn(Arc::clone(&live_hr), initial_flags, initial_city, emit);
             let epoch=Arc::new(AtomicU64::new(0));
             Self {
@@ -186,6 +188,7 @@ impl Runtime {
                 watch_snap,
                 app_snap: Mutex::new(AppSnapshot::default()),
                 watch_ctrl,
+                history,
                 stopping: AtomicBool::new(false),
                 receiver:Mutex::new(ContactInput::with_epoch(Arc::clone(&epoch))),
                 feedback:Mutex::new(Feedback::default()),
@@ -222,15 +225,33 @@ impl Runtime {
                     g.0 = snap;
                 }
             }
-            WatchEvent::LiveBeat { bpm, rr_ms, ticket } => {
-                // Hold read access through ingest. An Off commit drains earlier
-                // callbacks and rejects reports from the old subscription.
+            WatchEvent::LiveBeat { bpm, intervals, ticket, readings } => {
+                // Both consumers use the same guard. An Off commit drains
+                // the admitted callback. Late reports cannot enter the DB.
                 if let Ok(cfg) = self.settings.read()
                     && cfg.watch.live_hr && self.live_hr.accepts(ticket)
-                    && let Ok(mut h) = self.hr.lock()
+                    && !self.stopping.load(Ordering::Acquire)
                 {
-                    h.ingest(bpm, rr_ms, cfg.osc.smooth_pct);
+                    self.history.record(readings);
+                    if let Some(bpm) = bpm && let Ok(mut h) = self.hr.lock() {
+                        if intervals.is_empty() {
+                            h.ingest(bpm, 0, cfg.osc.smooth_pct);
+                        } else {
+                            for rr in intervals { h.ingest(bpm, rr, cfg.osc.smooth_pct); }
+                        }
+                    }
                 }
+            }
+            WatchEvent::WithoutRequest { epoch, readings } => {
+                if let Ok(cfg) = self.settings.read() && !cfg.watch.live_hr
+                    && self.live_hr.accepts_unrequested(Some(epoch))
+                    && !self.stopping.load(Ordering::Acquire) {
+                    // History only. Do not wake the tracker or forward via OSC.
+                    self.history.record(readings);
+                }
+            }
+            WatchEvent::Readings(readings) => {
+                if !self.stopping.load(Ordering::Acquire) { self.history.record(readings); }
             }
             WatchEvent::LiveWeather { city, temp_c, icon } => {
                 if let Ok(mut g) = self.settings.write() {
@@ -379,6 +400,7 @@ impl Runtime {
         while self.call_queued() && start.elapsed()<Duration::from_millis(2400) {
             thread::sleep(Duration::from_millis(10));
         }
+        self.history.shutdown();
         thread::sleep(Duration::from_millis(80));
     }
 

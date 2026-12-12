@@ -12,6 +12,7 @@ mod canvas;
 mod config;
 mod contact;
 mod crypto;
+mod history;
 mod osc;
 mod proto;
 #[cfg_attr(feature="study",path="study_runtime.rs")]

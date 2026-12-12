@@ -88,6 +88,8 @@ fn watch_mark(cv: &mut Canvas, p: Paint, x: f32, y: f32) {
 
 impl UiState {
     pub(super) fn go(&mut self, page: Page) {
+        if self.page==Page::History && page!=Page::History {self.history.leave();}
+        if self.page==Page::Pulse && page!=Page::Pulse {self.timeline.leave();}
         self.page = page;
         self.custom_picker = None;
         self.rail_folded=shell::expand(page,self.rail_folded);
@@ -210,6 +212,7 @@ impl UiState {
     ) {
         let (label, next) = match self.page {
             Page::Output => ("VRChat output", None),
+            Page::History => ("History", None),
             Page::Device => ("Watch connection", None),
             Page::Alerts => ("Alerts & notifications", None),
             Page::Health => ("Health & alarms", None),
@@ -289,6 +292,7 @@ impl UiState {
             self.inspected.clear();
             return UiAction::None;
         }
+        if self.archive_plot(snap) {return self.history_plot(cv,p,snap,inp);}
         let live = enabled && snap.hr.live && snap.hr.bpm > 0;
         if self.expanded && live && snap.watch.link.connected().is_some()
         {
@@ -703,7 +707,7 @@ impl UiState {
     }
 
     pub(super) fn tools(&mut self, cv: &mut Canvas, p: Paint, inp: InputState) -> UiAction {
-        let menu = Rect::new(486., 72., 328., 486.);
+        let menu = Rect::new(486., 72., 328., 529.);
         if inp.clicked && !menu.contains(inp.mx, inp.my) {
             self.overlay = Overlay::None;
             return UiAction::None;
@@ -728,6 +732,7 @@ impl UiState {
             (Page::Faces, "Watch faces"),
             (Page::Media, "Audio & apps"),
             (Page::Output, "VRChat output & chatbox"),
+            (Page::History, "History"),
         ]
         .into_iter()
         .enumerate()
@@ -762,14 +767,14 @@ impl UiState {
             }
         }
         cv.fill(
-            Rect::new(x + 12., menu.y + 322., width - 24., 1.),
+            Rect::new(x + 12., menu.y + 365., width - 24., 1.),
             p.line,
             255,
         );
         if liquid::toggle(
             cv,
             p,
-            Rect::new(x + 12., menu.y + 331., width - 24., 42.),
+            Rect::new(x + 12., menu.y + 374., width - 24., 42.),
             if cfg!(feature = "study") {
                 "Simulate startup"
             } else {
@@ -801,7 +806,7 @@ impl UiState {
         .into_iter()
         .enumerate()
         {
-            let item = Rect::new(x, menu.y + 381. + 45. * i as f32, width, 42.);
+            let item = Rect::new(x, menu.y + 424. + 45. * i as f32, width, 42.);
             cv.register(item);
             let hover = item.contains(inp.mx, inp.my);
             if hover {

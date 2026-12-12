@@ -3,6 +3,7 @@
 #![cfg(all(test, feature = "rust-glass-ui", not(feature = "study")))]
 use super::*;
 use std::sync::atomic::Ordering;
+mod history_panel;
 
 impl UiState {
     pub(crate) fn has_d3_target(&self) -> bool {
@@ -133,17 +134,18 @@ fn studio_text_is_an_optional_user_layer() -> Result<(), String> {
 }
 
 #[test]
-fn production_nine_routes_in_the_full_shell_and_solid_fallback() -> Result<(), String> {
+fn production_ten_routes_in_the_full_shell_and_solid_fallback() -> Result<(), String> {
     let pages = [
         (Page::Pulse, 105.),
         (Page::Contacts, 141.),
         (Page::Output, 177.),
-        (Page::Device, 258.),
-        (Page::Alerts, 294.),
-        (Page::Health, 330.),
-        (Page::Media, 366.),
-        (Page::Studio, 447.),
-        (Page::Faces, 483.),
+        (Page::History, 213.),
+        (Page::Device, 294.),
+        (Page::Alerts, 330.),
+        (Page::Health, 366.),
+        (Page::Media, 402.),
+        (Page::Studio, 483.),
+        (Page::Faces, 519.),
     ];
     for (scale, fallback) in [(1., false), (1.25, false), (1.5, false), (1.25, true)] {
         let mut f = Surface::new(scale, Settings::parse("background_opacity=20\n"))?;
@@ -174,7 +176,13 @@ fn production_options_and_opacity_keep_preferences_separate() -> Result<(), Stri
     let mut f = Surface::new(1.5, Settings::parse("background_opacity=20\n"))?;
     assert!(matches!(f.local(709., 35.), UiAction::None));
     assert_eq!(f.ui.overlay, Overlay::Tools);
-    assert!(matches!(f.local(738., 424.), UiAction::ToggleStartup));
+    // The eighth menu row now opens local history. Startup follows the divider.
+    assert!(matches!(f.local(738., 424.), UiAction::None));
+    assert_eq!(f.ui.page,Page::History);
+    assert_eq!(f.ui.overlay,Overlay::None);
+    assert!(matches!(f.local(709.,35.), UiAction::None));
+    assert_eq!(f.ui.overlay,Overlay::Tools);
+    assert!(matches!(f.local(738.,467.), UiAction::ToggleStartup));
     assert!(!f.ui.startup); // this test never dispatches anything to Windows
     if f.ui.overlay != Overlay::None {
         assert!(matches!(f.ui.on_key(Key::Escape, None), UiAction::None));
@@ -589,7 +597,7 @@ fn production_archived_rules_are_inert_in_navigation_and_editing() -> Result<(),
         assert!(matches!(f.ui.on_key(Key::NextPage,None),UiAction::None));
         assert_eq!(f.ui.page,Page::Output);
         f.settle();
-        assert_eq!(PAGES.len(),9);
+        assert_eq!(PAGES.len(),10);
         assert!(f.ui.settings.serialize().contains(source));
         assert!(matches!(f.ui.on_key(Key::PreviousPage,None),UiAction::None));
         assert_eq!(f.ui.page,Page::Contacts);
@@ -790,14 +798,14 @@ fn appearance_settings_rows_keep_press_release_and_one_target() -> Result<(), St
     for s in [1.0,1.25,1.5] {
         let mut f=Surface::new(s,Settings::parse("background_opacity=0\n"))?;
         for (page,row,x,y,bit) in [
-            (Page::Alerts,294.,895.,136.,WatchFlags::AUTO_WEATHER),
-            (Page::Alerts,294.,894.,424.,WatchFlags::WIN_NOTIFS),
-            (Page::Alerts,294.,640.,463.,WatchFlags::MEDIA_BRIDGE),
-            (Page::Alerts,294.,844.,463.,WatchFlags::FIND_PC),
-            (Page::Health,330.,400.,271.,WatchFlags::HRV_RRI),
-            (Page::Health,330.,400.,317.,WatchFlags::AUTO_HR),
-            (Page::Health,330.,400.,363.,WatchFlags::TRUSLEEP),
-            (Page::Health,330.,400.,409.,WatchFlags::AUTO_SPO2),
+            (Page::Alerts,330.,895.,136.,WatchFlags::AUTO_WEATHER),
+            (Page::Alerts,330.,894.,424.,WatchFlags::WIN_NOTIFS),
+            (Page::Alerts,330.,640.,463.,WatchFlags::MEDIA_BRIDGE),
+            (Page::Alerts,330.,844.,463.,WatchFlags::FIND_PC),
+            (Page::Health,366.,400.,271.,WatchFlags::HRV_RRI),
+            (Page::Health,366.,400.,317.,WatchFlags::AUTO_HR),
+            (Page::Health,366.,400.,363.,WatchFlags::TRUSLEEP),
+            (Page::Health,366.,400.,409.,WatchFlags::AUTO_SPO2),
         ] {
             f.nav(page,row);
             let before=f.ui.settings.clone();

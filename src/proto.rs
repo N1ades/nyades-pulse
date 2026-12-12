@@ -678,31 +678,32 @@ pub struct FitnessTotals {
     pub distance_m: u32,
 }
 
-pub fn parse_fitness_totals(tlv: &Tlv) -> FitnessTotals {
-    let mut tot = FitnessTotals::default();
+/// Each total is independent. A missing tag is not a zero.
+pub fn fitness_fields(tlv: &Tlv) -> [Option<u32>; 3] {
+    let mut totals: [Option<u32>; 3] = [None; 3];
     if let Some(outer) = tlv.get(0x81).and_then(Tlv::parse) {
         for (t, v) in outer.items {
-            if t == 0x83
-                && let Some(p) = Tlv::parse(&v)
-            {
-                tot.steps = tot.steps.saturating_add(p.get_u64(0x05).unwrap_or(0) as u32);
-                tot.calories = tot.calories.saturating_add(p.get_u64(0x06).unwrap_or(0) as u32);
-                tot.distance_m = tot.distance_m.saturating_add(p.get_u64(0x07).unwrap_or(0) as u32);
+            if t == 0x83 && let Some(p) = Tlv::parse(&v) {
+                for (field, tag) in totals.iter_mut().zip([5, 6, 7]) {
+                    if let Some(value) = p.get_u64(tag).and_then(|n| u32::try_from(n).ok()) {
+                        *field = Some(field.unwrap_or_default().saturating_add(value));
+                    }
+                }
             }
         }
     }
-    tot
+    totals
 }
 
-pub fn parse_health_samples(tlv: &Tlv) -> (Option<u8>, Option<u8>) {
-    let (mut spo2, mut rhr) = (None, None);
-    let Some(outer) = tlv.get(0x81).and_then(Tlv::parse) else {
-        return (spo2, rhr);
-    };
-    for (t, v) in outer.items {
-        if t != 0x84 {
-            continue;
-        }
+/// Visit every record, not just the last value in a reply. This layout does
+/// not establish a timestamp. The original slice is borrowed for dedup only.
+pub fn visit_health_samples(
+    tlv: &Tlv,
+    mut visit: impl FnMut(usize, &[u8], Option<u8>, Option<u8>),
+) {
+    let Some(outer) = tlv.get(0x81).and_then(Tlv::parse) else { return };
+    for (index, (t, v)) in outer.items.into_iter().enumerate() {
+        if t != 0x84 { continue; }
         let Some(data) = Tlv::parse(&v).and_then(|e| e.get(0x06).map(<[u8]>::to_vec)) else {
             continue;
         };
@@ -722,6 +723,7 @@ pub fn parse_health_samples(tlv: &Tlv) -> (Option<u8>, Option<u8>) {
                 i += if matches!(shift, 5 | 6) { 1 } else { 2 };
             }
         }
+        let (mut spo2, mut rhr) = (None, None);
         for shift in 0..8u8 {
             if (b2 & (1 << shift)) != 0 {
                 let Some(&val) = data.get(i) else { break };
@@ -733,11 +735,11 @@ pub fn parse_health_samples(tlv: &Tlv) -> (Option<u8>, Option<u8>) {
                 }
             }
         }
+        if spo2.is_some() || rhr.is_some() { visit(index, &v, spo2, rhr); }
     }
-    (spo2, rhr)
 }
 
-pub fn parse_hr_beats(tlv: &Tlv) -> Vec<(u16, u8)> {
+pub fn parse_hr_beats(tlv: &Tlv) -> Vec<(u16, Option<u8>)> {
     let Some(outer) = tlv.get(0x82).and_then(Tlv::parse) else {
         return Vec::new();
     };
@@ -746,20 +748,24 @@ pub fn parse_hr_beats(tlv: &Tlv) -> Vec<(u16, u8)> {
         .into_iter()
         .filter(|(t, _)| *t == 0x83)
         .filter_map(|(_, v)| Tlv::parse(&v))
-        .filter_map(|b| Some((b.get_u64(0x04)? as u16, b.get_u64(0x05).unwrap_or(0) as u8)))
+        .filter_map(|b| {
+            let rr = u16::try_from(b.get_u64(4)?).ok()?;
+            let quality = b.get_u64(5).and_then(|v| u8::try_from(v).ok());
+            Some((rr, quality))
+        })
         .collect()
 }
 
-/// Parses direct watch-filtered BPM packets pushed on `0x19/0x03` (`81 -> 82 -> tag 03`).
-pub fn parse_hr_bpm(tlv: &Tlv) -> Option<u16> {
-    let outer = tlv.get(0x81).and_then(Tlv::parse)?;
-    outer
-        .items
-        .into_iter()
+/// Direct watch-filtered BPM. Only the first value feeds the existing
+/// real-time indicator; the history preserves all valid observations.
+pub fn hr_readings(tlv: &Tlv) -> Vec<u16> {
+    let Some(outer) = tlv.get(0x81).and_then(Tlv::parse) else { return Vec::new() };
+    outer.items.into_iter()
         .filter(|(t, _)| *t == 0x82)
         .filter_map(|(_, v)| Tlv::parse(&v))
-        .filter_map(|b| b.get_u64(0x03).map(|n| n as u16))
-        .find(|&bpm| (30..=230).contains(&bpm))
+        .filter_map(|b| u16::try_from(b.get_u64(3)?).ok())
+        .filter(|bpm| (30..=230).contains(bpm))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

@@ -11,6 +11,8 @@ mod account;
 mod input_fields;
 mod touch;
 mod custom_output;
+mod history_view;
+mod timeline;
 mod call_test;
 mod studio_sync;
 #[cfg(all(test, feature = "study"))]
@@ -30,7 +32,7 @@ pub const LOGICAL_W:f32=980.;
 pub const RAIL:f32=240.;
 pub const OUTER_W:f32=LOGICAL_W+RAIL;
 pub const LOGICAL_H: f32 = 700.0;
-const PAGES:[Page;9]=[Page::Pulse,Page::Contacts,Page::Output,Page::Device,Page::Alerts,Page::Health,Page::Media,Page::Studio,Page::Faces];
+const PAGES:[Page;10]=[Page::Pulse,Page::Contacts,Page::Output,Page::History,Page::Device,Page::Alerts,Page::Health,Page::Media,Page::Studio,Page::Faces];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -38,6 +40,7 @@ pub enum Page {
     Contacts,
     Device,
     Output,
+    History,
     Alerts,
     Health,
     Studio,
@@ -254,6 +257,8 @@ pub struct UiState {
     pub alarms_dirty: bool,
     pub selected_face: usize,
     pub face_tab: FaceTab,
+    pub(crate) history:history_view::HistoryView,
+    pub(crate) timeline:timeline::Timeline,
     pub(crate) thumbs:studio::thumbs::Thumbnails,
     slot_target:Option<(u64,bool,String)>,
     layout_scope:Option<u64>,
@@ -443,7 +448,7 @@ impl UiState {
             alarms_dirty: false,
             selected_face: 0,
             face_tab: FaceTab::Photo,
-            thumbs:Default::default(),slot_target:None,layout_scope:None,layout_auto:Default::default(),
+            history:Default::default(),timeline:Default::default(),thumbs:Default::default(),slot_target:None,layout_scope:None,layout_auto:Default::default(),
             studio,
             studio_tab: StudioTab::Bg,
             wear: crate::wear_layout::Design::default(),
@@ -514,10 +519,14 @@ impl UiState {
                 } else if self.overlay != Overlay::None {
                     self.focus.cancel();
                     self.overlay = Overlay::None;
+                } else if self.page==Page::History && std::mem::take(&mut self.history.picker){
+                    self.focus.cancel();
                 } else if self.page==Page::Output && self.custom_picker.take().is_some(){
                     self.focus.cancel();
                 } else if self.page==Page::Studio&&self.layout_auto.next_due().is_some(){
                     self.cancel_layout();
+                } else if self.page==Page::Pulse && self.timeline.unpin(){
+                    self.focus.cancel();
                 } else if self.page==Page::Pulse && self.pin_index.take().is_some(){
                     self.read_index=None;
                 } else if self.confirm.as_ref().is_some_and(|(key,_)|key==account::CLEAR){
@@ -806,6 +815,7 @@ impl UiState {
         let mut act = UiAction::None;
 
         self.expanded=cv.origin>0.;
+        if self.expanded && self.page==Page::Pulse { self.timeline.update(inp.now); }
         let (header_act,theme_anchor)=if self.expanded{
             self.workspace(cv,p,w,snap,main_inp)
         }else{
@@ -825,6 +835,7 @@ impl UiState {
             Page::Pulse => self.page_pulse(cv, p, work, snap, main_inp),
             Page::Device => self.device(cv,p,work,snap,main_inp),
             Page::Output => self.output(cv,p,work,snap,main_inp),
+            Page::History => self.history.render(cv,p,main_inp,self.expanded),
             Page::Contacts => self.page_contacts(cv, p, work, snap, main_inp),
             Page::Alerts => self.page_alerts(cv, p, work, snap, main_inp),
             Page::Health => self.page_health(cv, p, work, snap, main_inp),
