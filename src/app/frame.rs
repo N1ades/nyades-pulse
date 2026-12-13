@@ -54,6 +54,7 @@ impl Frames {
                 Page::Faces=>ui.face_tab==crate::ui::FaceTab::Video&&ui.thumbs.dirty(now),
                 Page::Media => elapsed >= Duration::from_millis(180),
                 Page::History => ui.history.dirty(elapsed),
+                Page::Motion => ui.motion.dirty(),
                 Page::Pulse => old.hr != snap.hr || (ui.history_chart_active() && ui.timeline.dirty(now)),
                 _ => {
                     old.hr != snap.hr

@@ -5,8 +5,8 @@ use super::*;
 use Font::{Regular as R, Semibold as B};
 
 pub(super) const PLOT: Rect = Rect::new(3., 198., 888., 280.);
-const NAV_Y: [f32; 10] = [105.,141.,177.,213.,294.,330.,366.,402.,483.,519.];
-const NAMES: [&str; 10] = [
+const NAV_Y: [f32; 11] = [105.,141.,177.,213.,294.,330.,366.,402.,438.,519.,555.];
+const NAMES: [&str; 11] = [
     "Pulse",
     "Touch alerts",
     "VRChat output",
@@ -15,10 +15,11 @@ const NAMES: [&str; 10] = [
     "Notifications",
     "Health & alarms",
     "Audio & apps",
+    "Accelerometer",
     "Screen Studio",
     "Watch faces",
 ];
-const TITLES: [&str; 10] = [
+const TITLES: [&str; 11] = [
     "Heart rate",
     "Touch alerts",
     "VRChat",
@@ -27,10 +28,11 @@ const TITLES: [&str; 10] = [
     "Notifications",
     "Health & alarms",
     "Audio & apps",
+    "Accelerometer",
     "Screen Studio",
     "Watch faces",
 ];
-const HINTS: [&str; 10] = [
+const HINTS: [&str; 11] = [
     "",
     "",
     "",
@@ -39,6 +41,7 @@ const HINTS: [&str; 10] = [
     "Messages, weather and controls for your PC.",
     "Your activity, heart rate monitoring and alarms.",
     "Manage music, applications, PC audio and your Huawei ID.",
+    "Read motion from the watch while this page is in focus.",
     "Design a photo or video background and set its layout.",
     "Organize gallery slots and installed watch faces.",
 ];
@@ -49,13 +52,13 @@ fn index(page: Page) -> usize {
     PAGES.iter().position(|v| *v == page).unwrap_or(0)
 }
 fn group(i: usize) -> usize {
-    i/4
+    if i<4 {0} else if i<9 {1} else {2}
 }
 fn inset(idx: usize, fold: u8) -> f32 {
-    (if idx>=1 && fold&1!=0 {144.} else {0.}) + (if idx>=2 && fold&2!=0 {144.}else{0.})
+    (if idx>=1 && fold&1!=0 {144.} else {0.}) + (if idx>=2 && fold&2!=0 {180.}else{0.})
 }
 fn heading(i: usize, fold: u8) -> Rect {
-    Rect::new(left(14.), [56.,245.,434.][i] - inset(i, fold), 212., 28.)
+    Rect::new(left(14.), [56.,245.,470.][i] - inset(i, fold), 212., 28.)
 }
 pub(super) fn expand(page: Page, fold: u8) -> u8 {
     fold & !(1 << group(index(page)))
@@ -460,7 +463,7 @@ impl UiState {
         for (k, target) in PAGES.iter().copied().enumerate() {
             let g = group(k);
             let visible = folded & (1 << g) == 0;
-            if matches!(k,0|4|8) {
+            if matches!(k,0|4|9) {
                 let h = heading(g, folded);
                 cv.register(h);
                 let hover = h.contains(inp.mx, inp.my);
@@ -1254,7 +1257,7 @@ mod tests {
         assert_eq!(u.page, Page::Pulse);
         assert_eq!(u.rail_folded, 0b010);
         assert!(u.focus.hit(left(100.), 434.).is_none());
-        assert_eq!(u.focus.hit(left(100.), NAV_Y[8]-144.),Some(item(8,0b010)));
+        assert_eq!(u.focus.hit(left(100.), NAV_Y[9]-180.),Some(item(9,0b010)));
         for _ in 0..index(Page::Device) {
             u.on_key(Key::NextPage, None);
         }

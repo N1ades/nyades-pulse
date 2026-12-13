@@ -68,6 +68,7 @@ pub enum LiveHrRelease {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectedWatch {
+    pub motion: acc_api::View,
     /// Local generation, never a persistent hardware identifier.
     pub layout_session:u64,
     pub layout_reply:Option<crate::studio::layout_auto::AutoReply>,
@@ -120,6 +121,8 @@ pub struct ConnectedWatch {
     pub apps: Vec<WatchApp>,
 }
 
+#[path = "acc_api.rs"]
+pub mod acc_api;
 #[path = "contact_gate.rs"]
 pub(crate) mod contact_gate;
 
@@ -207,6 +210,7 @@ pub struct WatchSnapshot {
 
 #[derive(Clone, Debug)]
 pub enum WatchCmd {
+    StartMotion(acc_api::Request),
     ResumeLive { session: u64, interruption: u64 },
     StartPeriodic { session: u64, interval_secs: u64 },
     StopPeriodic { session: u64 },

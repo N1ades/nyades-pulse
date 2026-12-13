@@ -88,6 +88,7 @@ fn watch_mark(cv: &mut Canvas, p: Paint, x: f32, y: f32) {
 
 impl UiState {
     pub(super) fn go(&mut self, page: Page) {
+        if page!=Page::Motion {self.cancel_motion();}
         if self.page==Page::History && page!=Page::History {self.history.leave();}
         if self.page==Page::Pulse && page!=Page::Pulse {self.timeline.leave();self.interval.leave();}
         self.page = page;
@@ -213,6 +214,7 @@ impl UiState {
         let (label, next) = match self.page {
             Page::Output => ("VRChat output", None),
             Page::History => ("History", None),
+            Page::Motion => ("Accelerometer", None),
             Page::Device => ("Watch connection", None),
             Page::Alerts => ("Alerts & notifications", None),
             Page::Health => ("Health & alarms", None),

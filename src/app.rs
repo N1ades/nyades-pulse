@@ -491,6 +491,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         #[cfg(not(feature="study"))]
         let was_call=ui.overlay==crate::ui::Overlay::CallTest;
         let poll=surface.poll(&mut ui,scale);
+        if poll.is_none() || surface.minimized() || !surface.focused() || surface.size() != (pw,ph) { ui.cancel_motion(); }
         #[cfg(not(feature="study"))]
         {
             if poll.is_none() || surface.minimized() || surface.size() != (pw,ph)
@@ -560,6 +561,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         }
 
         let follow=settle_key || inp.clicked || (ui.page==crate::ui::Page::Studio && inp.wheel!=0.) || ui.settings!=before || !matches!(act, UiAction::None);
+        if matches!(&act, UiAction::Quit | UiAction::Hide | UiAction::Minimize) { ui.cancel_motion(); }
         if matches!(&act, UiAction::Quit | UiAction::Hide | UiAction::Minimize)
             && let Err(message)=draft.tick(&ui.studio,Instant::now(),false,true,crate::studio::save_draft) {
             ui.set_err(message);

@@ -14,6 +14,7 @@ mod custom_output;
 mod history_view;
 mod timeline;
 mod pulse_intervals;
+mod motion;
 mod call_test;
 mod studio_sync;
 #[cfg(all(test, feature = "study"))]
@@ -33,7 +34,7 @@ pub const LOGICAL_W:f32=980.;
 pub const RAIL:f32=240.;
 pub const OUTER_W:f32=LOGICAL_W+RAIL;
 pub const LOGICAL_H: f32 = 700.0;
-const PAGES:[Page;10]=[Page::Pulse,Page::Contacts,Page::Output,Page::History,Page::Device,Page::Alerts,Page::Health,Page::Media,Page::Studio,Page::Faces];
+const PAGES:[Page;11]=[Page::Pulse,Page::Contacts,Page::Output,Page::History,Page::Device,Page::Alerts,Page::Health,Page::Media,Page::Motion,Page::Studio,Page::Faces];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -47,6 +48,7 @@ pub enum Page {
     Studio,
     Faces,
     Media,
+    Motion,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,6 +263,7 @@ pub struct UiState {
     pub(crate) history:history_view::HistoryView,
     pub(crate) timeline:timeline::Timeline,
     interval:pulse_intervals::Panel,
+    pub(crate) motion:motion::Panel,
     pub(crate) thumbs:studio::thumbs::Thumbnails,
     slot_target:Option<(u64,bool,String)>,
     layout_scope:Option<u64>,
@@ -451,6 +454,7 @@ impl UiState {
             selected_face: 0,
             face_tab: FaceTab::Photo,
             interval:Default::default(),
+            motion:Default::default(),
             history:Default::default(),timeline:Default::default(),thumbs:Default::default(),slot_target:None,layout_scope:None,layout_auto:Default::default(),
             studio,
             studio_tab: StudioTab::Bg,
@@ -474,6 +478,7 @@ impl UiState {
 
     pub fn sync(&mut self, snap: &AppSnapshot) {
         self.interval.sync(snap);
+        self.motion.sync(snap);
         if snap.notice_seq != self.last_notice_seq && !snap.notice.is_empty() {
             self.last_notice_seq = snap.notice_seq;
             self.notice = if snap.notice.contains("error") || snap.notice.contains("failed") {
@@ -523,6 +528,8 @@ impl UiState {
                 } else if self.overlay != Overlay::None {
                     self.focus.cancel();
                     self.overlay = Overlay::None;
+                } else if self.page==Page::Motion {
+                    self.cancel_motion();
                 } else if self.page==Page::History && std::mem::take(&mut self.history.picker){
                     self.focus.cancel();
                 } else if self.page==Page::Output && self.custom_picker.take().is_some(){
@@ -626,7 +633,9 @@ impl UiState {
         self.edit_buf.clear();
         self.overlay=Overlay::None;
     }
+    pub(crate) fn cancel_motion(&mut self){self.motion.cancel();}
     pub fn window_blur(&mut self){
+        self.cancel_motion();
         self.interval.press=None;
         if self.overlay==Overlay::CallTest { self.close_call_sheet(); }
         self.focus.blur();
@@ -813,6 +822,7 @@ impl UiState {
         }
         self.hover_input = false;
         let blocked = self.overlay != Overlay::None;
+        if blocked || self.page!=Page::Motion {self.cancel_motion();}
         if blocked { self.confirm=None; self.test_capture=None; }
         let main_inp = InputState {
             clicked: inp.clicked && !blocked,
@@ -845,6 +855,7 @@ impl UiState {
             Page::Device => self.device(cv,p,work,snap,main_inp),
             Page::Output => self.output(cv,p,work,snap,main_inp),
             Page::History => self.history.render(cv,p,main_inp,self.expanded),
+            Page::Motion => self.page_motion(cv,p,snap,main_inp),
             Page::Contacts => self.page_contacts(cv, p, work, snap, main_inp),
             Page::Alerts => self.page_alerts(cv, p, work, snap, main_inp),
             Page::Health => self.page_health(cv, p, work, snap, main_inp),

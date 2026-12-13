@@ -33,6 +33,8 @@ mod live;
 mod periodic;
 mod wrist;
 mod wrist_link;
+mod acc;
+mod acc_link;
 #[cfg(test)]
 mod wrist_integration;
 pub use api::*;
@@ -71,6 +73,7 @@ pub enum WatchEvent {
 }
 
 pub struct WatchControl {
+    motion: std::sync::Mutex<Option<acc_api::Request>>,
     tx: mpsc::Sender<WatchCmd>,
     stop: Arc<AtomicBool>,
     cancel_transfer: Arc<AtomicBool>,
@@ -85,6 +88,17 @@ impl WatchControl {
     }
 
     pub fn send(&self, cmd: WatchCmd) {
+        if let WatchCmd::StartMotion(req)=cmd {
+            let Ok(mut gate)=self.motion.lock() else {req.finish();return};
+            if self.stop.load(Ordering::Acquire) || req.cancelled()
+                || gate.as_ref().is_some_and(|r|!r.done()) {
+                if gate.as_ref().is_none_or(|r|r.serial!=req.serial) { req.finish(); }
+                return;
+            }
+            *gate=Some(req.clone());
+            if self.tx.send(WatchCmd::StartMotion(req.clone())).is_err(){req.finish();}
+            return;
+        }
         // Cancellation is out of band: the sole RFCOMM owner may currently
         // be waiting for a pulse deadline. Never queue Stop behind a transfer.
         self.pulse.cancel(None);
@@ -102,7 +116,12 @@ impl WatchControl {
         if self.tx.send(cmd).is_err() && pairing {self.pair_pending.store(false,Ordering::Release);}
     }
 
+    pub fn motion_pending(&self) -> bool {
+        self.motion.lock().is_ok_and(|gate|gate.as_ref().is_some_and(|r|!r.done()))
+    }
+
     pub fn stop(&self) {
+        if let Ok(gate)=self.motion.lock() && let Some(req)=gate.as_ref(){ req.cancel(); }
         self.pulse.cancel(None);
         self.cancel_transfer.store(true, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
@@ -127,7 +146,7 @@ pub fn spawn(
     let _ = thread::Builder::new()
         .name("watch-d3".into())
         .spawn(move || worker_loop(&rx, &s2, &c2, &pair_cancel, &pending, &live_hr, initial_flags, initial_city, &emit));
-    WatchControl { tx, stop, cancel_transfer, cancel_connect, pair_pending, pulse:Default::default() }
+    WatchControl { tx, stop, cancel_transfer, cancel_connect, pair_pending, pulse:Default::default(), motion:Default::default() }
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +283,10 @@ enum HrStreamMode {
 }
 
 struct Session {
+    motion: acc::Motion,
+    motion_capable: bool,
+    #[cfg(test)]
+    motion_wire: Option<acc_link::tests::Wire>,
     #[cfg(test)]
     wrist_wire: Option<wrist_integration::Wire>,
     rfcomm: RfcommStream,
@@ -311,6 +334,10 @@ impl Session {
         Self {
             rfcomm,
             #[cfg(test)]
+            motion_wire: None,
+            motion: acc::Motion::default(),
+            motion_capable: false,
+            #[cfg(test)]
             wrist_wire: None,
             parser: PacketParser::default(),
             negotiating:true,
@@ -357,7 +384,13 @@ impl Session {
     }
 
     fn send_raw(&self, sid: u8, cid: u8, raw: &[u8], enc: bool, sliced: bool) -> Result<(), String> {
+        if self.motion.transport_lost {return Err("Motion channel closed.".into());}
         if !d3::may_send(sid,cid,enc) {return Err("This operation is not supported by Pulse.".into());}
+        if sid==48 && (!sliced || !self.motion_allowed() || !self.motion.permits(raw)) {
+            return Err("Not the current motion command.".into());
+        }
+        #[cfg(test)]
+        if let Some(io)=&self.motion_wire {return io.write(sid,cid,raw,enc,sliced);}
         #[cfg(test)]
         if let Some(io) = &self.wrist_wire {return io.write(sid, cid, raw, enc);}
         let body = if enc {
@@ -382,18 +415,28 @@ impl Session {
     }
 
     fn wire_packets(&mut self) -> Result<Vec<Packet>, String> {
+        #[cfg(test)]
+        if let Some(io)=&mut self.motion_wire {return io.read();}
         let mut buf = [0u8; 4096];
         let n = self.rfcomm.read_chunk(&mut buf)?;
         Ok(if n==0{ Vec::new() }else{ self.parser.feed(buf.get(..n).unwrap_or_default()) })
     }
 
     fn pump(&mut self) -> Result<Vec<Packet>, String> {
+        if self.motion.transport_lost {return Err("Motion channel closed.".into());}
         #[cfg(test)]
         if let Some(io) = &mut self.wrist_wire {return io.read();}
         let pkts=self.wire_packets()?;
-        let k=self.key.as_deref();
-        let gcm=self.link.uses_gcm();
-        Ok(pkts.into_iter().map(|p|proto::decrypt_packet(p,k,gcm)).collect())
+        let mut other=Vec::with_capacity(pkts.len());
+        let now=Instant::now();
+        for packet in pkts {
+            if packet.sid==48 && matches!(packet.cid,1|2) {
+                self.motion_packet(packet,now);
+            } else {
+                other.push(proto::decrypt_packet(packet,self.key.as_deref(),self.link.uses_gcm()));
+            }
+        }
+        Ok(other)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -436,6 +479,9 @@ impl Session {
                 return Ok(pkt);
             }
             let mut pkts = self.pump()?.into_iter();
+            // The same pump services HR, notifications and file transfers.
+            // Cancellation/Stop remains available while awaiting other replies.
+            self.drive_motion(ctx, false);
             while let Some(pkt) = pkts.next() {
                 if pkt.sid == sid && pkt.cid == cid {
                     // A read can end with both the Start result and a report.
@@ -815,7 +861,7 @@ impl Session {
         ctx.snap.link=LinkState::Connecting("Verifying Watch D3 and the saved Huawei ID.".into());
         ctx.push();
         let clock=proto::build_time_sync(unix_secs() as u32,win::local_tz_offset_secs());
-        (self.verified_info, self.periodic_supported)=d3::post_auth(
+        (self.verified_info, self.periodic_supported, self.motion_capable)=d3::post_auth(
             |s,c,t| self.request(s,c,t,true,false,Duration::from_secs(6),ctx),
             ||account.unwrap_or_else(load_account_id),&clock,
         )?;
@@ -860,6 +906,7 @@ impl Session {
         let prev_finding=ctx.snap.link.connected().is_some_and(|w|w.finding);
         static FACE_SESSION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let mut w = ConnectedWatch {
+            motion: self.motion.view,
             finding:prev_finding,
             layout_session:FACE_SESSION.fetch_add(1,Ordering::Relaxed),
             name: self.name.clone(),
@@ -2046,6 +2093,7 @@ fn open_watch(
     // Re-use that evidence only after the encrypted handshake and account checks.
     // A user-facing name is not a second transport authorization.
     sess.authenticated_d3_endpoint=true;
+    if sess.motion_allowed() { sess.motion.supported(); }
     sess.bind_wrist(ctx);
     // A report on a fresh link that never requested a stream is not a
     // report from a link that started live HR and then turned it off.
@@ -2093,6 +2141,22 @@ fn worker_loop(
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(cmd) = rx.try_recv() {
+            if let WatchCmd::StartMotion(req)=cmd {
+                if let Some(s)=active.as_mut() { s.begin_motion(req,&mut ctx); }
+                else {req.finish();}
+                continue;
+            }
+            if let Some(s)=active.as_mut() && s.motion.view.active() {
+                if matches!(cmd, WatchCmd::Disconnect | WatchCmd::Connect | WatchCmd::ForgetSession
+                    | WatchCmd::PairWatch | WatchCmd::RefreshAll | WatchCmd::CallPulse(_)
+                    | WatchCmd::FindWatch(true) | WatchCmd::FetchLiveWeather(_)
+                    | WatchCmd::PushStudioPhoto(_) | WatchCmd::PushStudioVideo(_)
+                    | WatchCmd::InstallHwt { .. } | WatchCmd::UploadMusic(_) | WatchCmd::InstallApp(_)) {
+                    s.end_motion(&mut ctx);
+                } else {
+                    s.drive_motion(&mut ctx, false);
+                }
+            }
             if let Some(s) = active.as_mut() { s.settle_wrist(&mut ctx); }
             if let WatchCmd::ResumeLive { session, interruption } = cmd {
                 if let Some(s) = active.as_mut() {
@@ -2260,6 +2324,7 @@ fn worker_loop(
 
         let err = if let Some(s) = active.as_mut() {
             s.settle_wrist(&mut ctx);
+            s.drive_motion(&mut ctx, true);
             let manual_stop = s.call_timer.active().is_some();
             if !manual_stop || ctx.live_hr.ticket().is_none() {
                 s.maintain_bg_hr(&mut ctx);
@@ -2271,7 +2336,7 @@ fn worker_loop(
             if !manual_stop && !s.periodic.in_flight() {
                 s.push_media(&mut ctx, false);
                 s.poll_win_notifs(&mut ctx);
-                if ctx.flags.has(WatchFlags::AUTO_WEATHER)
+                if !s.motion.view.active() && ctx.flags.has(WatchFlags::AUTO_WEATHER)
                     && !ctx.weather_city.trim().is_empty()
                     && s.last_auto_weather.is_none_or(|t| t.elapsed() >= Duration::from_mins(30))
                 {
@@ -2289,6 +2354,7 @@ fn worker_loop(
             match if manual_stop {s.pump_while_waiting_for_stop()} else {s.pump()} {
                 Ok(pkts) => {
                     for p in pkts { s.on_unsolicited(p, &mut ctx); }
+                    s.drive_motion(&mut ctx, true);
                     s.settle_wrist(&mut ctx);
                     if s.periodic.in_flight() { s.service_periodic(&mut ctx, false); }
                     None
@@ -2300,6 +2366,7 @@ fn worker_loop(
         };
 
         if let Some(e) = err {
+            if let Some(s)=active.as_mut() { s.motion.link_lost(); }
             active = None;
             ctx.snap.link = LinkState::Disconnected(format!("Reconnecting ({e})…"));
             ctx.push();
@@ -2307,7 +2374,7 @@ fn worker_loop(
         }
     }
 
-    if let Some(s) = active.take() { s.close_link(); }
+    if let Some(mut s) = active.take() { s.end_motion(&mut ctx); s.close_link(); }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2495,7 +2562,7 @@ mod pairing_flow_tests {
     #[test]
     fn disconnect_reaches_a_blocked_worker_before_it_reads_its_queue() {
         let (tx,rx)=mpsc::channel();
-        let control=WatchControl { tx, stop:Arc::default(), cancel_transfer:Arc::default(), cancel_connect:Arc::default(), pair_pending:Arc::default(), pulse:Default::default() };
+        let control=WatchControl { motion:Default::default(), tx, stop:Arc::default(), cancel_transfer:Arc::default(), cancel_connect:Arc::default(), pair_pending:Arc::default(), pulse:Default::default() };
         control.send(WatchCmd::Disconnect);
         assert!(control.cancel_connect.load(Ordering::Acquire));
         assert!(matches!(rx.try_recv(),Ok(WatchCmd::Disconnect)));
@@ -2505,7 +2572,7 @@ mod pairing_flow_tests {
     #[test]
     fn rapid_repeat_and_closed_channel_do_not_leave_a_second_pair() {
         let (tx,rx)=mpsc::channel();
-        let control=WatchControl{tx,stop:Arc::default(),cancel_transfer:Arc::default(),cancel_connect:Arc::default(),pair_pending:Arc::default(),pulse:Default::default()};
+        let control=WatchControl{motion:Default::default(),tx,stop:Arc::default(),cancel_transfer:Arc::default(),cancel_connect:Arc::default(),pair_pending:Arc::default(),pulse:Default::default()};
         control.send(WatchCmd::PairWatch);
         control.send(WatchCmd::PairWatch);
         assert!(matches!(rx.try_recv(),Ok(WatchCmd::PairWatch)));

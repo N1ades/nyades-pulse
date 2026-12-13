@@ -7,6 +7,7 @@ pub(super) fn may_send(sid: u8, cid: u8, protected: bool) -> bool {
     match (sid, cid) {
         (1, 0x30 | 0x3e) | (0x1a, 6) => false,
         (0x1a, 5) => protected,
+        (48, cmd) => cmd == 2 && protected,
         _ => true,
     }
 }
@@ -330,7 +331,7 @@ pub(super) fn post_auth(
     mut exchange: impl FnMut(u8, u8, &Tlv) -> Result<Packet, String>,
     account: impl FnOnce() -> String,
     time_sync: &Tlv,
-) -> Result<(ProductInfo, bool), String> {
+) -> Result<(ProductInfo, bool, bool), String> {
     let mut request = |s, c, body: &Tlv| -> Result<Packet, String> {
         let p = exchange(s, c, body)?;
         if (p.sid, p.cid) != (s, c) {
@@ -387,7 +388,7 @@ pub(super) fn post_auth(
         return Err("D3 setup status not confirmed.".into());
     }
     // Observe the existing authorization result. No extra capability requests.
-    Ok((info, has(0x19, 0x01)))
+    Ok((info, has(0x19, 0x01), has(48, 1)))
 }
 
 #[cfg(test)]

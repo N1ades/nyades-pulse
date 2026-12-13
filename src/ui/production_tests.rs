@@ -5,6 +5,7 @@ use super::*;
 use std::sync::atomic::Ordering;
 mod history_panel;
 mod pulse_interval;
+mod motion;
 
 impl UiState {
     pub(crate) fn has_d3_target(&self) -> bool {
@@ -135,7 +136,7 @@ fn studio_text_is_an_optional_user_layer() -> Result<(), String> {
 }
 
 #[test]
-fn production_ten_routes_in_the_full_shell_and_solid_fallback() -> Result<(), String> {
+fn production_eleven_routes_in_the_full_shell_and_solid_fallback() -> Result<(), String> {
     let pages = [
         (Page::Pulse, 105.),
         (Page::Contacts, 141.),
@@ -145,8 +146,9 @@ fn production_ten_routes_in_the_full_shell_and_solid_fallback() -> Result<(), St
         (Page::Alerts, 330.),
         (Page::Health, 366.),
         (Page::Media, 402.),
-        (Page::Studio, 483.),
-        (Page::Faces, 519.),
+        (Page::Motion, 438.),
+        (Page::Studio, 519.),
+        (Page::Faces, 555.),
     ];
     for (scale, fallback) in [(1., false), (1.25, false), (1.5, false), (1.25, true)] {
         let mut f = Surface::new(scale, Settings::parse("background_opacity=20\n"))?;

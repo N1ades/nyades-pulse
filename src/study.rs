@@ -542,6 +542,7 @@ impl Study {
         self.tick(now);
         // Never keep account IDs, paths, message payloads or source media.
         match cmd {
+            C::StartMotion(req) => {req.finish(); self.note("Accelerometer requires a connected watch.")},
             C::ResumeLive { .. } => self.note("Live HR requires a connected watch."),
             C::StartPeriodic { .. } | C::StopPeriodic { .. } => {
                 self.note("Interval requests require a connected watch.")

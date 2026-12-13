@@ -4,6 +4,17 @@ Extract the ZIP. If Pulse is running, choose Options > Quit Pulse.
 Launch Nyades Pulse.exe. To start without reconnecting, use --manual-connect.
 This build reuses the saved Windows pairing and Pulse settings on this PC.
 
+Watch > Accelerometer
+Use Start while the watch is connected. Pulse reads the sensor list for this
+connection. It starts only one identified accelerometer. X, Y and Z are signed
+raw counts, not g or m/s^2. The displayed rate is the number of samples per
+second received on the PC. It does not set the sensor frequency.
+Use Stop before leaving. Leaving this page, switching apps or minimizing
+Pulse also requests Stop. If Pulse cannot verify Stop, check the watch and
+reconnect. Reopening the page or reconnecting never restarts the stream.
+Motion samples stay in memory during the view. Pulse does not store them in
+History, write them to a file or send them to OSC or VRChat.
+
 When you take off your watch
 If the watch reports that it is off your wrist, Pulse asks it to stop
 only a live or interval stream opened by Pulse on that connection.

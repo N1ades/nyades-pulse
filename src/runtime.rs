@@ -432,7 +432,8 @@ impl Runtime {
         self.watch_ctrl.stop();
         drop(_guard);
         let start=Instant::now();
-        while self.call_queued() && start.elapsed()<Duration::from_millis(2400) {
+        while (self.call_queued() && start.elapsed()<Duration::from_millis(2400))
+            || (self.watch_ctrl.motion_pending() && start.elapsed()<Duration::from_secs(5)) {
             thread::sleep(Duration::from_millis(10));
         }
         self.history.shutdown();
