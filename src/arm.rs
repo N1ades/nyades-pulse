@@ -205,10 +205,12 @@ impl Timing {
 mod trial;
 #[cfg(test)]
 pub(crate) use trial::tests::{make as demo, paced as demo_tilt, plateau as demo_plateau};
-pub(crate) use trial::{TailAudit, TailResult};
+pub(crate) use trial::{RestRates, TailAudit, TailResult};
 
 #[cfg(test)]
 pub(crate) use trial::tests::drift::{Form as DemoTail, signal as demo_tail};
 #[cfg(test)]
 pub(crate) use trial::tests::noise::{Stress as DemoStress, sweep as demo_sweep};
+#[cfg(test)]
+pub(crate) use trial::tests::rate::{Stress as DemoRate, burst as demo_rate};
 pub(crate) use trial::{Capture, Criterion, Issue, Phase, Progress, Report, RestGate};

@@ -40,6 +40,10 @@ macro_rules! names {
 names!(pub(crate) enum EventKind {
     Start => "start", Phase => "phase", Reason => "reason", Accept => "accept",
     Retry => "retry", Timeout => "timeout", Stop => "stop",
+    // One-second limiter keys must distinguish transitory movement, a
+    // single noisy rest and a final non-overlapping pair of witnesses.
+    RotationWindow => "rotation_window", RestWindow => "rest_window",
+    PairedWindows => "paired_windows",
 });
 names!(pub(crate) enum Phase {
     Prepare => "prepare", Still => "still", Turn => "turn", Hold => "hold",
@@ -52,7 +56,8 @@ names!(pub(crate) enum Quality {
 });
 names!(pub(crate) enum MetricKind {
     Degrees => "deg", Counts => "counts", Milliseconds => "ms",
-    Pairs => "pairs", Percent => "percent", RadiansPerSecond => "rad/s",
+    Pairs => "pairs",
+    Above => "samples", Percent => "percent", RadiansPerSecond => "rad/s",
 });
 
 /// The input string is never retained. Only this fixed code list is emitted.
@@ -125,6 +130,16 @@ impl Reason {
             "F7",
             "F8",
             "F9",
+            "V1",
+            "V2",
+            "V3",
+            "V4",
+            "V5",
+            "V6",
+            "V7",
+            "V8",
+            "V9",
+            "V10",
             "X1",
             "X2",
             "X3",
@@ -209,7 +224,14 @@ pub(crate) struct Event {
 
 impl Event {
     fn priority(self) -> bool {
-        !matches!(self.kind, EventKind::Phase | EventKind::Reason)
+        !matches!(
+            self.kind,
+            EventKind::Phase
+                | EventKind::Reason
+                | EventKind::RotationWindow
+                | EventKind::RestWindow
+                | EventKind::PairedWindows
+        )
     }
 }
 
@@ -926,6 +948,23 @@ mod tests {
             assert!(text.ends_with('\n'));
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn provisional_checks_cannot_suppress_paired_window_metrics() {
+        let t = Instant::now();
+        let mut throttle = Throttle::default();
+        for code in ["V8", "V9", "V10"] {
+            for kind in [
+                EventKind::RotationWindow,
+                EventKind::RestWindow,
+                EventKind::PairedWindows,
+            ] {
+                let e = event(kind, Reason::from_code(code));
+                assert!(throttle.admit(e, t));
+                assert!(!throttle.admit(e, t));
+            }
+        }
     }
 
     #[test]

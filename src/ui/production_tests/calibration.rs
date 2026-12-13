@@ -965,10 +965,33 @@ fn arm_log_native_proof() {
             f.settle();
         }));
     }
+    use crate::arm::DemoRate;
+    for mode in [DemoRate::Isolated, DemoRate::Tremor] {
+        runs.extend(peak_wizard_events(mode, true));
+    }
+
     let file = crate::diagnostics::proof_file(&runs);
     let lines = std::fs::read_to_string(file).unwrap();
-    for code in ["F3", "F4", "F8", "S3"] {
+    for code in ["F3", "F4", "F8", "S3", "H4p", "V1", "V2", "V8", "V9", "V10"] {
         assert!(lines.contains(&format!("\"reason\":\"{code}\"")));
+    }
+
+    for code in ["V8", "V9", "V10"] {
+        // Both admitted and rejected paired windows have their stats. The
+        // earlier moving packet must not eat them in the sink's limiter.
+        let key = format!("\"reason\":\"{code}\"");
+        assert_eq!(
+            lines
+                .lines()
+                .filter(|l| l.contains(&key) && l.contains("\"operation\":\"paired_windows\""))
+                .count(),
+            2
+        );
+        assert!(
+            lines
+                .lines()
+                .any(|l| l.contains(&key) && l.contains("\"operation\":\"rest_window\""))
+        );
     }
 
     assert!(lines.contains("\"reason\":\"R7d\""));
@@ -1181,5 +1204,177 @@ fn wrist_logs_epoch_bias_rescue_cannot_hide_duplicate_or_gap() {
         assert!(!events.iter().any(|e| {
             e.kind == E::Accept || e.phase == Phase::Complete || e.reason == Reason::from_code("F4")
         }));
+    }
+}
+
+fn drive_peak(f: &mut Surface, feed: &Feed, mode: crate::arm::DemoRate) {
+    use crate::arm::DemoRate;
+    let mut i = 0u64;
+    let accepts = mode == DemoRate::Isolated;
+    // The real Stop button syncs at wall time; finish non-accepted virtual
+    // traces at that instant instead of jumping 8.2s backwards on a click.
+    let t = if accepts {
+        Instant::now()
+    } else {
+        Instant::now() - std::time::Duration::from_millis(81 * 1015 / 10)
+    };
+    'outer: for step in 0..3 {
+        let mut advanced = false;
+        for k in -12..70 {
+            let mode = if step == 0 { mode } else { DemoRate::Quiet };
+            let rows = crate::arm::demo_rate(t, i, k, step, mode);
+            i += 1;
+            let at = rows[0].received;
+            feed.push(rows);
+            f.ui.motion.wizard.tick(at, Some(77));
+            if feed.cancelled() {
+                assert!(accepts && step == 2, "{mode:?} stopped on step {step}");
+                break 'outer;
+            }
+
+            // Retry can also ask to return face up. Only Prepare at the new
+            // step proves the previous movement was accepted.
+            let expected = ["Return to face up", "Face the watch toward you"];
+            if step < 2
+                && f.ui.arm_status() == "Set the starting position"
+                && f.ui.arm_feedback(at).2 == expected[step]
+            {
+                advanced = true;
+                break;
+            }
+        }
+        if !accepts {
+            assert_eq!(step, 0);
+            assert!(!advanced, "{mode:?} incorrectly accepted the first turn");
+            break;
+        }
+        assert!(
+            step < 2 && advanced,
+            "step {step} never advanced: {}",
+            f.ui.arm_status()
+        );
+    }
+}
+
+fn peak_wizard_events(
+    mode: crate::arm::DemoRate,
+    verified: bool,
+) -> Vec<crate::diagnostics::Event> {
+    use crate::arm::DemoRate;
+    crate::diagnostics::testing(|| {
+        let mut f = enter(1.25).unwrap();
+        let feed = launch(&mut f);
+        drive_peak(&mut f, &feed, mode);
+        if mode == DemoRate::Isolated {
+            assert!(feed.cancelled(), "the third turn did not request Stop");
+        } else {
+            assert!(
+                !feed.cancelled(),
+                "a local rejection must not change the radio request"
+            );
+            // User cancels via the same Stop button used by the real wizard.
+            assert!(matches!(f.local(800., 550.), UiAction::None));
+            assert!(feed.cancelled(), "Stop was not forwarded");
+        }
+        assert_eq!(f.ui.arm_status(), "Stopping both sensors");
+        assert!(matches!(f.local(810., 625.), UiAction::None));
+        assert!(f.ui.arm_export_state().is_none());
+
+        if verified {
+            feed.finish(true);
+        } else {
+            // Accelerometer confirms Stop; gyro does not.
+            feed.missed_stop(false);
+        }
+        f.settle();
+        if !verified {
+            assert_eq!(f.ui.arm_status(), "Stop not verified");
+        } else if mode == DemoRate::Isolated {
+            assert!(matches!(
+                f.ui.arm_status(),
+                "Three turns checked" | "Sensor fit only"
+            ));
+        } else {
+            assert_eq!(f.ui.arm_status(), "Calibration cancelled");
+        }
+        if !verified || mode != DemoRate::Isolated {
+            assert!(matches!(f.local(810., 625.), UiAction::None));
+            assert!(f.ui.arm_export_state().is_none());
+        }
+    })
+}
+
+#[test]
+fn wrist_logs_isolated_rest_peak_recovered_only_after_confirmed_stop() {
+    use crate::arm::DemoRate;
+    use crate::diagnostics::{EventKind as E, MetricKind, Phase, Quality as Q, Reason};
+    for verified in [true, false] {
+        let events = peak_wizard_events(DemoRate::Isolated, verified);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.step == Some(1) && e.reason == Reason::from_code("H4p"))
+        );
+        let before = events
+            .iter()
+            .position(|e| e.reason == Reason::from_code("V1"))
+            .unwrap_or_else(|| panic!("missing original peak: {events:#?}"));
+        let after = events
+            .iter()
+            .position(|e| e.reason == Reason::from_code("V2"))
+            .unwrap_or_else(|| panic!("missing recovered peak: {events:#?}"));
+        assert!(before < after);
+        assert_eq!(events[before].step, Some(1));
+        assert_eq!(events[after].step, Some(1));
+        let original = events[before].metric.expect("original rest peak");
+        let effective = events[after].metric.expect("effective rest peak");
+        for m in [original, effective] {
+            assert_eq!(m.kind, MetricKind::RadiansPerSecond);
+            assert_eq!(m.threshold, Some(0.05));
+        }
+        assert!(
+            original.value > 0.05 && (0.075..0.115).contains(&original.value),
+            "{original:?}"
+        );
+        assert!((0. ..=0.05).contains(&effective.value), "{effective:?}");
+        let accepted: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == E::Accept)
+            .map(|e| e.step.unwrap())
+            .collect();
+        assert_eq!(accepted, [1, 2, 3]);
+        let stop = events.iter().position(|e| e.kind == E::Stop).unwrap();
+        assert_eq!(
+            events[stop].quality,
+            if verified { Q::Verified } else { Q::Unverified }
+        );
+        let complete = events.iter().position(|e| e.phase == Phase::Complete);
+        if verified {
+            assert!(complete.is_some_and(|p| p > stop));
+        } else {
+            assert!(complete.is_none(), "one ACK exposed a result: {events:#?}");
+        }
+    }
+}
+
+#[test]
+fn wrist_logs_real_yaw_and_tremor_cannot_use_isolated_peak_rescue() {
+    use crate::arm::DemoRate;
+    use crate::diagnostics::{EventKind as E, Phase, Quality as Q, Reason};
+    for mode in [DemoRate::LongYaw, DemoRate::SparseYaw, DemoRate::Tremor] {
+        let events = peak_wizard_events(mode, true);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == E::Stop && e.quality == Q::Verified)
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.kind == E::Accept
+                    || e.phase == Phase::Complete
+                    || e.reason == Reason::from_code("V2")
+            }),
+            "{mode:?} exposed a rescued turn or export: {events:#?}"
+        );
     }
 }

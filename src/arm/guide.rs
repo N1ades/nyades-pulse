@@ -2,6 +2,8 @@
 //! stamps and every in-motion pair go into the independent trajectory check.
 //! Never compare the user to a nominal right angle or train on the control.
 use super::*;
+#[path = "rate.rs"]
+mod rate;
 #[path = "tail.rs"]
 mod tail;
 use crate::arm::calibration::NaturalError as ErrArc;
@@ -122,19 +124,21 @@ impl Trial {
         self.phase = Phase::Retry;
     }
 
-    fn wait_at_end(&mut self, gate: RestGate, pose: Rest, end: usize) {
+    fn wait_at_end(&mut self, gate: RestGate, pose: Rest, end: usize, previous: Option<Witness>) {
         self.phase = Phase::Hold;
         self.ui.gate = gate;
         self.ui.issue = Some(Issue::Still);
         // Only two nonoverlapping, fully qualified rest windows at the
         // same support direction and sensor zero may end a stuck hold.
         // This is a conservative rejection, NEVER a path to acceptance.
-        if let Some(first) = self.still
+        if let Some(first) = previous
             && first.gate == gate
             && same_rest(first.pose, pose, self.raw.len() - end)
         {
             if end >= first.through {
                 self.reject(Issue::Bias);
+            } else {
+                self.still = Some(first);
             }
             return;
         }
@@ -255,6 +259,7 @@ impl Trial {
         self.ui.angle = latest;
         self.ui.tilt = latest;
         self.ui.check = Check::default();
+        self.ui.rates = None;
         self.ui.gate = RestGate::Window;
         if self.phase == Phase::Still {
             if latest.is_some_and(|d| d <= MOVE) {
@@ -311,6 +316,10 @@ impl Trial {
             }
         };
         let pre = base;
+        // A failure witness is valid only on the next equivalent check.
+        // Paused arcs instead keep their own frozen movement boundary.
+        let prior_wait = self.still.take();
+        self.still = prior_wait.filter(|w| w.gate == RestGate::Pause);
         // 'away' is a sensitive START trigger in raw counts. It cannot
         // distinguish a small quantization pulse from sustained rotation.
         // Never discard readings or use that trigger as an end-of-turn veto.
@@ -325,7 +334,7 @@ impl Trial {
                 norm(sub(post.b, pre.b)),
                 pre.peak_rate + post.peak_rate + 3_f64.sqrt(),
             ));
-            self.wait_at_end(RestGate::Rotation, post, end);
+            self.wait_at_end(RestGate::Rotation, post, end, prior_wait);
             return Ok(None);
         }
         let current_end = end;
@@ -396,20 +405,20 @@ impl Trial {
             self.align(n);
             return Ok(None);
         }
-        let rate = norm(sub(post.b, pre.b));
-        let support = self.raw[self.before * n..end]
-            .iter()
-            .map(|p| signed(p.gyro).map_or(0., |v| norm(sub(v, pre.b)) * p.dt()))
-            .sum::<f64>();
-        if support < 1e-8 {
+        let Some(mut candidate) = self.reference(n, pre, post, end) else {
             self.reject(Issue::NoMotion);
             return Ok(None);
-        }
-        let predicted_gain = deg.to_radians() / support;
+        };
+        let predicted_gain = deg.to_radians() / candidate.support;
+        let rate = norm(sub(post.b, pre.b));
+        let mut timed = false;
         let peak = post.peak_rate * predicted_gain;
         let shift = rate * predicted_gain;
         if peak > 0.05 || shift > 0.04 {
             self.ui.check = Check::window(&self.raw[end..], n);
+            if peak > 0.05 {
+                self.ui.rates = rate::observe(&self.raw[end..], pre, post, predicted_gain);
+            }
             self.ui.check.metric = Some(if peak > 0.05 {
                 Criterion::Rate(peak, 0.05)
             } else {
@@ -423,14 +432,24 @@ impl Trial {
                 self.ui.issue = Some(Issue::Still);
                 return Ok(None);
             }
-            let why = if post.peak_rate * predicted_gain > 0.05 {
-                RestGate::Noise
-            } else {
-                RestGate::Zero
+            if peak <= 0.05 {
+                self.wait_at_end(RestGate::Zero, post, end, prior_wait);
+                return Ok(None);
+            }
+            let Some(recovered) = self.impulse(n, pre, current_post, current_end, prior_wait)
+            else {
+                return Ok(None);
             };
-            self.wait_at_end(why, post, current_end);
-            return Ok(None);
+            candidate = recovered;
+            timed = true;
         }
+        let rate::Motion {
+            end,
+            post,
+            deg,
+            support,
+        } = candidate;
+        let rate = norm(sub(post.b, pre.b));
         // A very slow braking tail can stay under the single-sample
         // threshold yet bias a long integral. Test the shift that using
         // the end rest would introduce into the mean-zero integral.
@@ -444,7 +463,7 @@ impl Trial {
         let mut rescue_end = None;
         self.ui.check = Check::window(&self.raw[end..], n);
         self.ui.check.metric = Some(Criterion::Percent(50. * rate * duration / support, 1.));
-        if away_end || self.probe.is_some() || drifting {
+        if (away_end && !timed) || self.probe.is_some() || drifting {
             // Freeze the first eligible cutoff. Confirm small or ambiguous
             // rates over disjoint gravity-stable windows, never by dropping
             // outliers or letting later rest inflate the movement integral.
@@ -485,6 +504,7 @@ impl Trial {
                         tail::qualify(&self.raw[start..end], n, pre, post, deg, &mut reduced)
                     };
                     self.fallback = Some(TailAudit {
+                        rates: None,
                         step: (self.index + 1) as u8,
                         original,
                         reduced,
@@ -505,7 +525,7 @@ impl Trial {
         self.probe = None;
         let turn = match self.evaluate(pre, post, end) {
             Ok(t) => t,
-            Err(Issue::Short) if rescue_end.is_none() => {
+            Err(Issue::Short) if rescue_end.is_none() && !timed => {
                 // A short *resting* arc is an intermediate hold. Preserve
                 // its start and all motion; do not make a new radio request.
                 // A settled return can still re-arm at the original pose.
@@ -572,6 +592,9 @@ impl Trial {
         // Re-evaluate the *actual* integrated rate at each endpoint.
         // The independent fit recomputes these checks against the shared gain.
         let gain = turn.reference_degrees().to_radians() / norm(turn.raw);
+        if timed && let Some(audit) = self.fallback.as_mut() {
+            audit.reduced.metric = Some(Criterion::Rate(post.verified_rate * gain, 0.05));
+        }
         if !gain.is_finite() || pre.peak_rate * gain > 0.05 {
             self.ui.check = Check::window(&self.raw[..self.before * n], n);
             self.ui.check.metric = Some(Criterion::Rate(pre.peak_rate * gain, 0.05));
@@ -580,10 +603,10 @@ impl Trial {
         }
         // Turn::natural also checks both fitted peak rates and relative
         // zero. Never accept a mismatch if its internal contract changes.
-        if post.peak_rate * gain > 0.05 || rate * gain > 0.04 {
-            if post.peak_rate * gain > 0.05 {
+        if post.verified_rate * gain > 0.05 || rate * gain > 0.04 {
+            if post.verified_rate * gain > 0.05 {
                 self.ui.gate = RestGate::Noise;
-                self.ui.check.metric = Some(Criterion::Rate(post.peak_rate * gain, 0.05));
+                self.ui.check.metric = Some(Criterion::Rate(post.verified_rate * gain, 0.05));
             } else {
                 self.ui.gate = RestGate::Zero;
                 self.ui.check.metric = Some(Criterion::Rate(rate * gain, 0.04));

@@ -311,3 +311,49 @@ of oscillating measured acceleration and a constant axis-aligned rate
 offset; F3 8.661309%, F4 0.880795%. Equivalent elapsed time with rotation
 about gravity is rejected. This is a counterexample to treating all
 elapsed time as motion, not a reconstruction of a wearer's gesture.
+
+## rc.26: distinguish isolated endpoint transients from rotation
+
+The ordinary peak limit stays at 0.05 rad/s. A pending noisy window
+cannot vote a second time after intervening drift or a changed pose.
+When the endpoint extends an earlier plateau, the disjointness check
+uses the actual sample ranges, not the label of the rolling suffix.
+
+Only a peak failure can invoke a second, conservative proof. Require
+two adjacent full rests, at least 50 pairs and at least 500 ms on **both**
+device clocks each. Freeze their shared boundary, so jitter between a
+499 and a 500 ms suffix cannot skip a packet. Keep all signed samples,
+including the peaks. The rate calculations use measured packet intervals
+shared across a packet, not assumed 100 Hz or host arrival times.
+A discontinuity, unmatched sensor packet or unverified aggregate can
+never bridge two rests.
+
+Use the worse bound against both the starting and ending gyro means:
+
+* Greatest time-weighted RMS on any 50 ms interval, <= 0.05 rad/s.
+* A conservative bound on *any* interior signed angular excursion:
+  norm of the component-wise ranges of all prefix integrals, including
+  the origin. Limit 0.05 rad/s times 50 ms (about 0.14324 degrees).
+  An outward and returning rotation cannot cancel out of this check.
+* At most one sample above the original rate per independent rest.
+  Across their boundary, two such samples must be >= 500 ms apart.
+
+The validation rate retains all three constraints when the shared
+gain is known. A shift in the zero, significant signed drift, a pause
+within the active segment or inconsistent orientation still disqualifies
+this alternative. It cannot be stacked with the drift recovery path.
+All movement samples, the independent third check, the two Stop replies,
+quiet-tail verification and explicit profile export remain required.
+
+WristCalibration V1 is the triggering peak. V2 is a recovered local step
+only, never a saved profile. V3 rejects excess RMS; V4 excursion; V5
+repeated samples or insufficient separation; V6 invalid rest, reference
+or drift; V7 geometry or unconfirmed step. On an available current or
+paired window, V8/V9/V10 give the RMS in rad/s, excursion bound in
+degrees, and maximum count per constituent rest. The operation records
+rotation_window, rest_window, or paired_windows. These are throttled
+separately so an early sample cannot suppress the paired test. An
+individual metric is not the final step verdict. They contain no
+axis vectors, timestamps from the sensors, or stored motion samples.
+The recorded peaks alone do not identify their physical cause. Replay
+uses synthetic signals with equal maxima and different time histories.

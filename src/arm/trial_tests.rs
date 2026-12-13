@@ -843,6 +843,8 @@ pub(crate) mod drift;
 mod natural;
 #[path = "trial_noise_tests.rs"]
 pub(crate) mod noise;
+#[path = "trial_rate_tests.rs"]
+pub(crate) mod rate;
 
 // Invented batches with exact 100 ms clocks. A full, quiet first pose,
 // a two-second turn and a switchable inertial tail. No sensor logs.

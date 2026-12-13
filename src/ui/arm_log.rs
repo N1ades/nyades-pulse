@@ -163,7 +163,43 @@ impl Session {
             self.last = Some((self.step, phase, reason));
         }
     }
-    // Two aggregate decisions for the same attempt and step. F4 marks
+    fn rate_stats(
+        &self,
+        now: Instant,
+        source: Kind,
+        ms: u32,
+        pairs: u32,
+        r: crate::arm::RestRates,
+    ) {
+        for (code, kind, value, limit) in [
+            ("V8", Unit::RadiansPerSecond, r.rms, 0.05),
+            ("V9", Unit::Degrees, r.excursion_deg, r.limit_deg),
+            ("V10", Unit::Above, f64::from(r.max_events), 1.),
+        ] {
+            self.send(
+                now,
+                source,
+                Phase::Hold,
+                Reason::from_code(code),
+                if value > limit {
+                    Quality::Rejected
+                } else {
+                    Quality::Waiting
+                },
+                Some(Metric {
+                    kind,
+                    value,
+                    threshold: Some(limit),
+                }),
+                Some(Window {
+                    ms,
+                    pairs,
+                    packet: None,
+                }),
+            );
+        }
+    }
+    // Two aggregate decisions for the same attempt and step. F4/V2 mark
     // an admitted turn only, not a profile or either sensor's Stop ACK.
     pub(super) fn tail_check(
         &mut self,
@@ -182,14 +218,31 @@ impl Session {
             Gravity => "F7",
             Spin => "F8",
             Geometry | Recovered => "F9",
+            Sparse if valid => "V2",
+            Energy => "V3",
+            Excursion => "V4",
+            Recurrent => "V5",
+            Inconsistent => "V6",
+            Sparse | Pose => "V7",
         };
         self.step = a.step;
+        if let Some(r) = a.rates {
+            self.rate_stats(now, Kind::PairedWindows, a.reduced.ms, a.reduced.pairs, r);
+        }
         for (code, check, quality) in [
-            ("F3", a.original, Quality::Waiting),
+            (
+                if decision.starts_with("V") {
+                    "V1"
+                } else {
+                    "F3"
+                },
+                a.original,
+                Quality::Waiting,
+            ),
             (
                 decision,
                 a.reduced,
-                if decision == "F4" {
+                if matches!(decision, "F4" | "V2") {
                     Quality::Accepted
                 } else {
                     Quality::Rejected
@@ -408,6 +461,16 @@ impl Session {
             pairs: p.check.pairs,
         });
         self.send(now, kind, phase, reason, quality, metric, window);
+        if cue == Cue::Hold
+            && let Some(r) = p.rates
+        {
+            let source = if p.gate == RestGate::Rotation {
+                Kind::RotationWindow
+            } else {
+                Kind::RestWindow
+            };
+            self.rate_stats(now, source, p.check.ms, p.check.pairs, r);
+        }
     }
 }
 

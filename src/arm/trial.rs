@@ -142,9 +142,22 @@ struct Witness {
     gate: RestGate,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RestRates {
+    pub rms: f64,
+    pub excursion_deg: f64,
+    pub max_events: u32,
+    pub limit_deg: f64,
+}
 // Scalar decision evidence only. A successful segment is not a verified profile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum TailResult {
+    Pose,
+    Sparse,
+    Energy,
+    Excursion,
+    Recurrent,
+    Inconsistent,
     Recovered,
     NoPlateau,
     Budget,
@@ -154,6 +167,7 @@ pub(crate) enum TailResult {
 }
 #[derive(Clone, Copy)]
 pub(crate) struct TailAudit {
+    pub rates: Option<RestRates>,
     pub step: u8,
     pub original: Check,
     pub reduced: Check,
@@ -192,6 +206,7 @@ impl Check {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Progress {
+    pub rates: Option<RestRates>,
     pub check: Check,
     pub angle: Option<f64>,
     // Unsigned gravity-vector change from the starting rest. This is
@@ -407,6 +422,7 @@ impl Trial {
                 // and accepted turns. No sample from this run crosses the gap.
                 self.reject(Issue::Batch);
                 self.ui.check = Check::default();
+                self.ui.rates = None;
                 self.ui.gate = RestGate::Window;
                 self.partial = None;
                 self.before = 0;
@@ -423,6 +439,10 @@ impl Trial {
                         && (self.index >= usize::from(item.step) || result.is_some())
                     {
                         item.outcome = TailResult::Recovered;
+                    } else if item.outcome == TailResult::Pose
+                        && (self.index >= usize::from(item.step) || result.is_some())
+                    {
+                        item.outcome = TailResult::Sparse;
                     }
                     stats.fallback = Some(item);
                 }

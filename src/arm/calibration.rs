@@ -81,6 +81,10 @@ pub struct Rest {
     pub(super) a: V,
     pub(super) b: V,
     pub(super) peak_rate: f64,
+    // Equals the actual peak unless two independent, timed quiet witnesses
+    // have separately bounded energy, excursion and repeated point peaks.
+    // Always retain peak_rate for the raw motion detector.
+    pub(super) verified_rate: f64,
     pub(super) creep: bool,
 }
 impl Rest {
@@ -135,6 +139,7 @@ impl Rest {
             a,
             b,
             peak_rate,
+            verified_rate: peak_rate,
             creep,
         })
     }
@@ -329,7 +334,7 @@ impl Fit {
         for (error, turn) in out.errors.iter_mut().zip([a, b].into_iter().chain(holdout)) {
             for block in [turn.a, turn.b] {
                 if (norm(block.a) / one_g - 1.).abs() > 0.05
-                    || block.peak_rate * gain > 0.05
+                    || block.verified_rate * gain > 0.05
                     || norm(sub(block.b, zero)) * gain > 0.02
                 {
                     return None;
@@ -512,8 +517,8 @@ impl Turn {
             return Err(TooFast);
         }
         let local = angle / total;
-        if a.peak_rate * local > 0.05
-            || b.peak_rate * local > 0.05
+        if a.verified_rate * local > 0.05
+            || b.verified_rate * local > 0.05
             || norm(sub(a.b, b.b)) * local > 0.04
         {
             return Err(Bias);
