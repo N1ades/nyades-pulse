@@ -66,6 +66,88 @@ pub enum ArmPhase {
     Unavailable,
     Unverified,
 }
+/// Observer only: no wire payload, identifiers, wall clocks or sample values.
+/// Stored on this request; never used to authorize another operation.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct StopLane {
+    pub required: bool,
+    pub tried: bool,
+    pub written: bool,
+    pub code: Option<u16>,
+    pub elapsed_ms: u32,
+    pub before_ack: u32,
+    pub after_ack: u32,
+    pub in_tail: u32,
+    pub last_after_ms: u32,
+    pub duplicates: u16,
+    pub late_starts: u16,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct StopDetail {
+    /// Index 0 = accelerometer; index 1 = gyroscope.
+    pub sensors: [StopLane; 2],
+    pub timed_out: bool,
+    pub lost: bool,
+    pub closed: bool,
+    pub issue: &'static str,
+    pub trigger: &'static str,
+}
+impl StopDetail {
+    pub fn cause(self) -> &'static str {
+        if !self.issue.is_empty() {
+            return self.issue;
+        }
+        if self.lost {
+            return "The connection ended before Stop was verified.";
+        }
+        let missing = self.sensors.map(|s| s.required && s.code.is_none());
+        if self.timed_out {
+            return match missing {
+                [true, true] => "Neither sensor confirmed Stop within 3200 ms.",
+                [true, false] => "Accelerometer Stop timed out after 3200 ms.",
+                [false, true] => "Gyroscope Stop timed out after 3200 ms.",
+                _ => "Stop verification timed out.",
+            };
+        }
+        if self.closed {
+            return "Stop acknowledged. No further samples in the quiet window.";
+        }
+        "Stop has not been verified."
+    }
+    pub fn lines(self) -> [String; 2] {
+        std::array::from_fn(|i| {
+            let name = ["ACC", "GYRO"][i];
+            let s = self.sensors[i];
+            let state = if !s.required {
+                "not needed".into()
+            } else if !s.tried {
+                "not sent".into()
+            } else if !s.written {
+                "write failed".into()
+            } else if let Some(code) = s.code {
+                format!("{code} in {} ms", s.elapsed_ms)
+            } else if self.timed_out {
+                format!("no reply in {} ms", s.elapsed_ms)
+            } else {
+                format!("sent, no reply ({} ms)", s.elapsed_ms)
+            };
+            let mut line = format!(
+                "{name}: {state} | data before/after ACK: {}/{} | tail: {}",
+                s.before_ack, s.after_ack, s.in_tail
+            );
+            if s.after_ack > 0 {
+                line.push_str(&format!(" (+{} ms)", s.last_after_ms));
+            }
+            if s.duplicates > 0 {
+                line.push_str(&format!(" | duplicate: {}", s.duplicates));
+            }
+            if s.late_starts > 0 {
+                line.push_str(&format!(" | late Start: {}", s.late_starts));
+            }
+            line
+        })
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct ArmView {
     pub session: u64,
@@ -76,6 +158,7 @@ pub struct ArmView {
     pub fresh: bool,
     pub start_ack: [bool; 2],
     pub stop_ack: [bool; 2],
+    pub stop_detail: StopDetail,
     /// A valid release after a stream fault is not a valid calibration.
     pub clean_stop: bool,
     pub note: &'static str,
@@ -215,6 +298,7 @@ impl Submission {
             data
         })
     }
+    #[cfg(test)]
     pub(in crate::watch) fn update(
         &self,
         phase: ArmPhase,
@@ -223,10 +307,22 @@ impl Submission {
         note: &'static str,
         clean: bool,
     ) {
+        self.publish_view(phase, starts, stops, note, clean, StopDetail::default())
+    }
+    pub(in crate::watch) fn publish_view(
+        &self,
+        phase: ArmPhase,
+        starts: [bool; 2],
+        stops: [bool; 2],
+        note: &'static str,
+        clean: bool,
+        detail: StopDetail,
+    ) {
         let mut data = self.shared();
         data.view.phase = phase;
         data.view.start_ack = starts;
         data.view.stop_ack = stops;
+        data.view.stop_detail = detail;
         data.view.clean_stop = clean && phase == ArmPhase::Stopped;
         data.view.note = note;
         if phase != ArmPhase::Streaming {

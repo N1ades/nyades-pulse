@@ -248,6 +248,9 @@ pub(in crate::watch) struct Engine {
     sent: [bool; 4],
     ack: [Option<u16>; 4],
     note: &'static str,
+    diag: crate::watch::arm_api::StopDetail,
+    writes: [Option<Instant>; 2],
+    replies: [Option<Instant>; 2],
     bad_stop: bool,
     clean_stop: bool,
     join: Join,
@@ -257,6 +260,11 @@ pub(in crate::watch) struct Engine {
     high_water: [u64; 2],
     torn: Cell<bool>,
     pub(in crate::watch) blocked: bool,
+}
+fn delay(now: Instant, start: Option<Instant>) -> u32 {
+    start.map_or(0, |t| {
+        u32::try_from(now.saturating_duration_since(t).as_millis()).unwrap_or(u32::MAX)
+    })
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -313,18 +321,24 @@ impl Engine {
     fn publish(&mut self, phase: ArmPhase) {
         self.phase = phase;
         if let Some(j) = &self.job {
-            j.update(
+            j.publish_view(
                 phase,
                 [self.ack[0] == Some(200), self.ack[1] == Some(200)],
                 [self.ack[3] == Some(200), self.ack[2] == Some(200)],
                 self.note,
                 self.clean_stop,
+                self.diag,
             );
         }
     }
     fn finish(&mut self, phase: ArmPhase, note: &'static str) {
         self.clean_stop = phase == ArmPhase::Stopped && self.note.is_empty();
-        self.note = note;
+        self.diag.closed = phase == ArmPhase::Stopped;
+        self.note = if phase == ArmPhase::Unverified {
+            self.diag.cause()
+        } else {
+            note
+        };
         self.blocked |= phase == ArmPhase::Unverified;
         self.list = List::default();
         self.join = Join::default();
@@ -338,6 +352,7 @@ impl Engine {
     pub(in crate::watch) fn disconnected(&mut self) {
         if self.active() {
             if self.sent[0] || self.sent[1] {
+                self.diag.lost = true;
                 self.finish(
                     ArmPhase::Unverified,
                     "Connection lost. The watch did not confirm both stops.",
@@ -361,6 +376,11 @@ impl Engine {
             return;
         }
         self.note = why;
+        self.diag.trigger = if why.is_empty() {
+            "Requested stop."
+        } else {
+            why
+        };
         if !self.sent[0] && !self.sent[1] {
             // With an outstanding catalogue there is no CSeq to distinguish
             // delayed descriptors from a new query on the same connection.
@@ -384,6 +404,9 @@ impl Engine {
     pub(in crate::watch) fn invalid(&mut self, now: Instant, reason: &'static str) {
         if matches!(self.phase, ArmPhase::Stopping | ArmPhase::Tail) {
             self.bad_stop = true;
+            if self.diag.issue.is_empty() {
+                self.diag.issue = reason;
+            }
             self.note = reason;
             self.publish(self.phase);
         } else {
@@ -417,10 +440,15 @@ impl Engine {
                 ArmPhase::Catalogue => self.invalid(now, "The sensor list was incomplete."),
                 ArmPhase::Starting => self.close(now, "The watch did not confirm both starts."),
                 ArmPhase::Waiting => self.close(now, "No paired sensor frames arrived."),
-                ArmPhase::Stopping if self.stops_sent() => self.finish(
-                    ArmPhase::Unverified,
-                    "Stop not verified. Check the watch before reconnecting.",
-                ),
+                ArmPhase::Stopping if self.stops_sent() => {
+                    self.diag.timed_out = true;
+                    for k in 0..2 {
+                        if self.diag.sensors[k].code.is_none() {
+                            self.diag.sensors[k].elapsed_ms = delay(now, self.writes[k]);
+                        }
+                    }
+                    self.finish(ArmPhase::Unverified, "");
+                }
                 ArmPhase::Tail if self.bad_stop || !self.stops_confirmed() => self.finish(
                     ArmPhase::Unverified,
                     "Sensor data or an unexpected reply followed Stop.",
@@ -520,7 +548,18 @@ impl Engine {
         }
         match op {
             Write::Catalogue => self.listed = true,
-            Write::Op(i) => self.sent[i] = true, // attempted, even on ambiguous write
+            Write::Op(i) => {
+                self.sent[i] = true; // attempted, even on ambiguous write
+                let k = SENSOR[i];
+                let lane = &mut self.diag.sensors[k];
+                if i < 2 {
+                    lane.required = true;
+                } else {
+                    lane.tried = true;
+                    lane.written = ok;
+                    self.writes[k] = Some(now);
+                }
+            }
         }
         if !ok {
             self.invalid(now, "The sensor command could not be confirmed.");
@@ -542,25 +581,47 @@ impl Engine {
     }
     fn control(&mut self, b: &[u8], now: Instant) {
         let Some((i, code)) = self.header(b) else {
-            self.invalid(now, "Unmatched control reply.");
+            let reason =
+                match super::response(b, self.ids[0]).or_else(|| super::response(b, self.ids[1])) {
+                    Some((seq, _)) if seq.checked_sub(self.seq).is_some_and(|n| n < 4) => {
+                        "Reply did not match the sensor."
+                    }
+                    Some(_) => "Reply did not match this command sequence.",
+                    None => "Unreadable or conflicting sensor reply.",
+                };
+            self.invalid(now, reason);
             return;
         };
         if matches!(self.phase, ArmPhase::Stopping | ArmPhase::Tail) && i < 2 {
             // A late Start cannot satisfy or suppress either Stop.
+            let slot = &mut self.diag.sensors[SENSOR[i]];
+            slot.late_starts = slot.late_starts.saturating_add(1);
             return;
         }
         if !self.sent[i] || self.ack[i].is_some() || (i < 2) != (self.phase == ArmPhase::Starting) {
-            self.invalid(now, "Repeated or unexpected sensor reply.");
+            if i >= 2 && self.ack[i].is_some() {
+                let slot = &mut self.diag.sensors[SENSOR[i]];
+                slot.duplicates = slot.duplicates.saturating_add(1);
+                self.invalid(now, "Repeated Stop reply.");
+            } else {
+                self.invalid(now, "Unexpected sensor reply.");
+            }
             return;
         }
         self.ack[i] = Some(code);
+        if i >= 2 {
+            let k = SENSOR[i];
+            self.replies[k] = Some(now);
+            self.diag.sensors[k].code = Some(code);
+            self.diag.sensors[k].elapsed_ms = delay(now, self.writes[k]);
+        }
         if code != 200 {
             self.invalid(
                 now,
                 if i < 2 {
                     "Start declined."
                 } else {
-                    "Stop declined."
+                    ["Accelerometer declined Stop.", "Gyroscope declined Stop."][SENSOR[i]]
                 },
             );
             return;
@@ -638,6 +699,21 @@ impl Engine {
                 }
             }
             ArmPhase::Stopping | ArmPhase::Tail => {
+                for (i, p) in parts.iter().enumerate() {
+                    if p.is_none() {
+                        continue;
+                    }
+                    let lane = &mut self.diag.sensors[i];
+                    if self.ack[3 - i] == Some(200) {
+                        lane.after_ack = lane.after_ack.saturating_add(1);
+                        lane.last_after_ms = delay(now, self.replies[i]);
+                        if self.phase == ArmPhase::Tail {
+                            lane.in_tail = lane.in_tail.saturating_add(1);
+                        }
+                    } else {
+                        lane.before_ack = lane.before_ack.saturating_add(1);
+                    }
+                }
                 if parts
                     .iter()
                     .enumerate()

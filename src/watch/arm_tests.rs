@@ -519,3 +519,153 @@ fn arm_clock_wire_rejects_bad_pairs_by_specific_reason_while_host_times_may_coin
         }
     }
 }
+
+#[test]
+fn arm_stop_report_does_not_conflate_missing_and_declined() {
+    let mut notes = Vec::new();
+    for missing in [true, false] {
+        let (mut e, r, t) = live();
+        r.stop();
+        close(&mut e, t);
+        e.input(2, &status(20003, 200), t);
+        if !missing {
+            e.input(2, &status(20002, 503), t);
+        }
+        e.step(t + STOP_BUDGET, false);
+        let v = r.view(t + STOP_BUDGET);
+        assert!(e.blocked && v.phase == ArmPhase::Unverified);
+        notes.push(v.note);
+    }
+    assert_ne!(
+        notes[0], notes[1],
+        "a negative reply must not be reported as a timeout"
+    );
+}
+
+#[test]
+fn arm_stop_report_does_not_conflate_duplicate_and_tail_data() {
+    let mut notes = Vec::new();
+    for packet in [false, true] {
+        let (mut e, r, t) = live();
+        r.stop();
+        close(&mut e, t);
+        e.input(2, &status(20003, 200), t);
+        e.input(2, &status(20002, 200), t);
+        if packet {
+            e.input(1, &frame(71, 214, 10), t);
+        } else {
+            e.input(2, &status(20002, 200), t);
+        }
+        e.step(t + QUIET, false);
+        let v = r.view(t + QUIET);
+        assert!(e.blocked && v.phase == ArmPhase::Unverified);
+        notes.push(v.note);
+    }
+    assert_ne!(notes[0], notes[1], "a duplicate is not a data frame");
+}
+
+#[test]
+fn arm_stop_report_is_observational_for_order_cancel_and_timing() {
+    for mode in 0..15 {
+        let (mut e, r, t) = live();
+        let at = |ms| t + Duration::from_millis(ms);
+        r.stop();
+        r.stop(); // repeated focus and window signals cannot send a third command
+        close(&mut e, t);
+        e.input(1, &frame(71, 214, 10), at(4));
+        e.input(1, &frame(32, 215, 10), at(4));
+        e.input(2, &status(20000, 200), at(8)); // late Start is not Stop
+        e.input(2, &status(20002, 200), at(12));
+        let phase = r.view(at(12));
+        assert_eq!(phase.phase, ArmPhase::Stopping);
+        assert_eq!(phase.stop_ack, [false, true]);
+        assert!(!phase.fresh && r.drain(at(12)).is_empty());
+        match mode {
+            0 => e.input(1, &frame(71, 316, 10), at(16)), // pending ACC only
+            1 => e.input(1, &frame(32, 316, 10), at(16)), // after own ACK, before both
+            2 => e.input(2, &status(20002, 200), at(16)),
+            3 => e.input(2, &status(20100, 200), at(16)),
+            4 => e.input(2, &status(20003, 403), at(16)),
+            5 => e.disconnected(),
+            6 => e.input(2, b"bad envelope", at(16)),
+            7 => e.input(
+                2,
+                b"\x00\x02DMSDP/1.0 200 OK\r\nCSeq: 20003\r\nDataSessionID: 32\r\n\r\n",
+                at(16),
+            ),
+            8 => e.invalid(at(16), "Could not verify the protected sensor reply."),
+            9 => e.input(1, &frame(90, 316, 10), at(16)),
+            10 => e.input(2, &status(20003, 200), at(3200)), // deadline, cannot verify
+            11 => e.input(2, &status(20003, 200), at(3199)), // just before
+            12..=14 => (),
+            _ => unreachable!(),
+        }
+        if !matches!(mode, 4 | 5 | 10 | 11 | 14) {
+            e.input(2, &status(20003, 200), at(24));
+        }
+        if mode == 12 {
+            e.input(1, &frame(71, 317, 10), at(28));
+        }
+        if mode == 13 {
+            e.input(1, &frame(32, 317, 10), at(28));
+        }
+        assert!(e.step(at(4000), false).is_none());
+        let v = r.view(at(4000));
+        let d = v.stop_detail;
+        assert!(!v.fresh);
+        assert!(r.drain(at(4000)).is_empty());
+        assert_eq!(v.phase == ArmPhase::Stopped, matches!(mode, 0 | 11));
+        assert_eq!(d.closed, matches!(mode, 0 | 11));
+        assert_eq!(e.blocked, !d.closed);
+        assert_eq!(d.sensors[0].before_ack, if mode == 0 { 2 } else { 1 });
+        assert_eq!(d.sensors[1].before_ack, 1);
+        assert_eq!(d.sensors[0].late_starts, 1);
+        assert_eq!(d.sensors[1].elapsed_ms, 12);
+        assert_eq!(d.sensors[0].after_ack, u32::from(mode == 12));
+        assert_eq!(d.sensors[1].after_ack, u32::from(matches!(mode, 1 | 13)));
+        assert_eq!(d.sensors[1].in_tail, u32::from(mode == 13));
+        assert_eq!(d.sensors[0].in_tail, u32::from(mode == 12));
+        assert_eq!(d.sensors[1].duplicates, u16::from(mode == 2));
+        assert_eq!(d.lost, mode == 5);
+        assert_eq!(d.timed_out, matches!(mode, 4 | 10 | 14));
+        match mode {
+            1 => assert_eq!(d.sensors[1].last_after_ms, 4),
+            2 => assert!(d.cause().contains("Repeated Stop")),
+            3 => assert!(d.cause().contains("sequence")),
+            4 => assert!(d.cause().contains("declined") && d.sensors[0].code == Some(403)),
+            5 => assert!(d.cause().contains("connection")),
+            6 => assert!(d.cause().contains("Unreadable")),
+            7 => assert!(d.cause().contains("did not match the sensor")),
+            8 => assert!(d.cause().contains("protected")),
+            9 => assert!(d.cause().contains("Unrecognized")),
+            10 | 14 => assert!(d.cause().contains("Accelerometer Stop timed out")),
+            11 => assert_eq!(d.sensors[0].elapsed_ms, 3199),
+            12 => assert_eq!(d.sensors[0].last_after_ms, 4),
+            13 => assert_eq!(d.sensors[1].last_after_ms, 16),
+            _ => (),
+        }
+        let text = d.lines().join(" ");
+        for forbidden in [
+            "20000", "20002", "20003", "session", "slot", "DMSDP", "CSeq",
+        ] {
+            assert!(!text.contains(forbidden));
+        }
+        assert!(!e.active());
+        assert!(e.step(at(8000), true).is_none());
+    }
+}
+
+#[test]
+fn arm_stop_report_does_not_invent_release_for_untouched_sensor() {
+    let (mut e, r, t) = discover();
+    expect_op(&mut e, t, 0, true);
+    r.stop();
+    expect_op(&mut e, t, 3, true);
+    e.input(2, &status(20003, 200), t);
+    e.step(t + QUIET, true);
+    let v = r.view(t + QUIET);
+    assert_eq!(v.stop_ack, [true, false]);
+    assert!(v.stop_detail.closed);
+    assert_eq!(v.stop_detail.sensors[0].code, Some(200));
+    assert_eq!(v.stop_detail.sensors[1], Default::default());
+}
