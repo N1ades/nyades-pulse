@@ -164,14 +164,64 @@ impl Turn {
 /// accelerometer basis. The third independent rotation is never part of fitting.
 #[derive(Clone, Copy)]
 pub struct Fit {
-    #[cfg(test)]
-    pub(crate) one_g: f64,
-    pub(crate) gain: f64,
-    #[cfg(test)]
-    zero: V,
-    gyro: [V; 3],
-    acc: [V; 3],
-    residual: f64,
+    pub(super) one_g: f64,
+    pub(super) gain: f64,
+    pub(super) zero: V,
+    pub(super) gyro: [V; 3],
+    pub(super) acc: [V; 3],
+    /// Vector errors in radians. Index 2 is the independent holdout.
+    pub(super) errors: V,
+    pub(super) case: Option<CaseAxes>,
+}
+impl std::fmt::Debug for Fit {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Fit(<redacted>)")
+    }
+}
+
+/// Screen frame inferred from the *named* 90 degree calibration poses.
+/// This is not a strap alignment, a heading, or a side assignment.
+#[derive(Clone, Copy)]
+pub(super) struct CaseAxes {
+    /// Proper orthonormal basis: 3 o'clock, 12 o'clock, screen normal.
+    pub(super) axes: [V; 3],
+    /// Sign of the endpoint support-force convention in this fitted frame.
+    pub(super) support_sign: i8,
+}
+impl CaseAxes {
+    fn estimate(a: Turn, b: Turn, check: Turn) -> Option<Self> {
+        // Use the two training turns only. The last two endpoints must
+        // independently confirm the first and second edge directions.
+        let z = unit(add(unit(a.a.a)?, unit(b.a.a)?))?;
+        let right = unit(b.b.a)?;
+        let x = unit(sub(right, mul(z, dot(z, right))))?;
+        let top = unit(cross(z, x))?;
+        let support_sign = if dot(top, unit(a.b.a)?) < 0. {
+            -1_i8
+        } else {
+            1_i8
+        };
+        let s = f64::from(support_sign);
+        let twelve = mul(top, s);
+        // A bad reference pose invalidates the case transform only. It
+        // cannot change the prior gain, gyro basis, bias or vector residuals.
+        for (pose, expected) in [
+            (a.a, z),
+            (b.a, z),
+            (a.b, twelve),
+            (b.b, x),
+            (check.a, twelve),
+            (check.b, x),
+        ] {
+            if dot(unit(pose.a)?, expected) < 6_f64.to_radians().cos() {
+                return None;
+            }
+        }
+        Some(Self {
+            axes: [mul(x, s), top, mul(z, s)],
+            support_sign,
+        })
+    }
 }
 impl Fit {
     pub fn train(a: Turn, b: Turn, holdout: Turn) -> Option<Self> {
@@ -189,16 +239,16 @@ impl Fit {
         let one_g = rest.iter().map(|x| norm(x.a)).sum::<f64>() / 4.;
         let zero = mul(rest.iter().fold([0.; 3], |x, y| add(x, y.b)), 0.25);
         let mut out = Self {
-            #[cfg(test)]
             one_g,
             gain,
             gyro,
             acc,
-            #[cfg(test)]
             zero,
-            residual: 0.,
+            errors: [0.; 3],
+            case: CaseAxes::estimate(a, b, holdout),
         };
-        for turn in [a, b, holdout] {
+        let transform = out;
+        for (error, turn) in out.errors.iter_mut().zip([a, b, holdout]) {
             for block in [turn.a, turn.b] {
                 if (norm(block.a) / one_g - 1.).abs() > 0.05
                     || block.peak_rate * gain > 0.05
@@ -207,11 +257,11 @@ impl Fit {
                     return None;
                 }
             }
-            let err = norm(sub(out.map(turn.raw), mul(turn.physical, turn.angle)));
+            let err = norm(sub(transform.map(turn.raw), mul(turn.physical, turn.angle)));
             if err > 3_f64.to_radians() || err > 0.05 * turn.angle {
                 return None;
             }
-            out.residual = out.residual.max(err);
+            *error = err;
         }
         Some(out)
     }
@@ -231,7 +281,7 @@ impl Fit {
         self.one_g
     }
     pub fn max_error_deg(&self) -> f64 {
-        self.residual.to_degrees()
+        self.errors.into_iter().fold(0., f64::max).to_degrees()
     }
     #[cfg(test)]
     pub fn rate(&self, v: [i16; 3]) -> Option<V> {

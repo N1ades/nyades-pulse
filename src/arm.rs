@@ -1,9 +1,10 @@
-//! Session-local wrist calibration. No driver, endpoint, settings or disk I/O.
+//! Session-local wrist calibration. File I/O is limited to explicit profile export.
 //! UTC times batches. The other monotonic counter has no proven scale.
 #![forbid(unsafe_code)]
 use crate::watch::arm_api::Pair;
 use std::time::{Duration, Instant};
 mod calibration;
+pub(crate) mod profile;
 use calibration::{Fit, Turn};
 #[cfg(test)]
 mod peer;

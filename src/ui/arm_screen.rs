@@ -1,6 +1,7 @@
 //! Manual, focused calibration only. This code only consumes local motion
 //! pairs. A positive fit never constructs a pose, tracker, or network writer.
 use super::*;
+use crate::arm::profile::{Side, TowardHand, Wear};
 use crate::{
     arm::{Capture, Phase as Cue, Report},
     watch::arm_api::{ArmPhase, ArmRequest},
@@ -9,6 +10,7 @@ use Font::{Regular as R, Semibold as B};
 
 pub(super) const OPEN: Rect = Rect::new(694., 606., 234., 38.);
 const BACK: Rect = Rect::new(32., 606., 168., 38.);
+const SAVE: Rect = Rect::new(706., 606., 194., 38.);
 const START: Rect = Rect::new(706., 522., 194., 50.);
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -40,6 +42,7 @@ pub(crate) struct Wizard {
     problem: Option<&'static str>,
     pending_report: Option<Report>,
     timing: crate::arm::Timing,
+    export: Export,
     owner: u64,
 }
 impl Wizard {
@@ -84,6 +87,7 @@ impl Wizard {
             .map_or((0, Cue::Prepare, 3000), Capture::cue)
     }
     fn end(&mut self, phase: Stage, problem: Option<&'static str>) {
+        self.export = Default::default();
         self.pending = None;
         self.reader = None;
         self.capture = None;
@@ -95,6 +99,7 @@ impl Wizard {
         self.problem = problem;
     }
     pub(super) fn cancel(&mut self) {
+        self.export.armed = false;
         self.switching = None;
         self.entry_press = None;
         self.press = None;
@@ -267,7 +272,7 @@ impl Wizard {
         self.open = true;
         self.press = None;
         self.entry_press = None;
-        if self.stage != Stage::Unverified {
+        if !matches!(self.stage, Stage::Unverified | Stage::Complete) {
             self.end(Stage::Ready, None);
         }
     }
@@ -366,6 +371,7 @@ impl Wizard {
         snap: &AppSnapshot,
         inp: InputState,
         keyboard: bool,
+        key_save: bool,
     ) -> UiAction {
         use Stage::*;
         let ready = self.target(snap);
@@ -376,7 +382,9 @@ impl Wizard {
         };
         cv.surface(Rect::new(32., 113., 896., 96.), p.panel, p.line);
         cv.text(B, 21., 58., 129., p.fg, "Wrist calibration");
-        cv.text(R,14.,58.,166.,p.muted,"Fasten the watch just above your wrist. Move your forearm, not your wrist. Never force a turn.");
+        cv.text(R,14.,58.,166.,p.muted,if self.stage==Complete {
+            "Both sensors stopped. Saving is optional. No raw samples, device identifiers or live pose are included."
+        }else{"Fasten the watch just above your wrist. Move your forearm, not your wrist. Never force a turn."});
         draw_status_pill(
             cv,
             p,
@@ -387,73 +395,87 @@ impl Wizard {
 
         let (step, cue, ms) = self.cue();
         let running = self.stage == Capturing;
-        for (i, (heading, source, dest)) in [
-            ("Raise the 12 edge", "Face up", "12 at top"),
-            ("Raise the 3 edge", "Face up", "3 at top"),
-            ("Rotate the face", "12 at top", "3 at top"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = 32. + i as f32 * 304.;
-            let tile = Rect::new(x, 224., 288., 244.);
-            let active = running && i == step;
-            let done = self.stage == Complete || running && i < step;
-            let color = if done {
-                p.ok
-            } else if active {
-                p.accent
-            } else {
-                p.muted
-            };
-            cv.surface(tile, p.panel, p.line);
-            if active {
-                cv.ring(tile, 18., 2., p.accent);
-            }
-            cv.dot(x + 32., 256., 14., theme::blend(p.panel, color, 0.22));
-            cv.text_clip(
-                B,
-                14.,
-                Rect::new(x + 15., 240., 34., 32.),
-                color,
-                &(i + 1).to_string(),
-                true,
-            );
-            cv.text(B, 17., x + 58., 244., p.fg, heading);
-            let take_start = active && matches!(cue, Cue::Prepare | Cue::Still);
-            let take_end = active && !take_start;
-            miniature(cv, p, x + 72., 334., if i == 2 { 1 } else { 0 }, take_start);
-            miniature(cv, p, x + 216., 334., if i == 0 { 1 } else { 2 }, take_end);
-            cv.line(x + 129., 334., x + 159., 334., 2., color);
-            for a in [-1., 1.] {
-                cv.line(x + 151., 334. + a * 7., x + 159., 334., 2., color);
-            }
-            for (dx, text, highlight) in [(0., source, take_start), (144., dest, take_end)] {
+        let verified = self.pending_report.filter(|_| {
+            self.stage == Complete
+                && self.owner != 0
+                && !self.dirty()
+                && snap
+                    .watch
+                    .link
+                    .connected()
+                    .is_some_and(|w| w.layout_session == self.owner)
+        });
+        if let Some(report) = verified {
+            self.export.draw(cv, p, inp, key_save, report);
+        } else {
+            for (i, (heading, source, dest)) in [
+                ("Raise the 12 edge", "Face up", "12 at top"),
+                ("Raise the 3 edge", "Face up", "3 at top"),
+                ("Rotate the face", "12 at top", "3 at top"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = 32. + i as f32 * 304.;
+                let tile = Rect::new(x, 224., 288., 244.);
+                let active = running && i == step;
+                let done = self.stage == Complete || running && i < step;
+                let color = if done {
+                    p.ok
+                } else if active {
+                    p.accent
+                } else {
+                    p.muted
+                };
+                cv.surface(tile, p.panel, p.line);
+                if active {
+                    cv.ring(tile, 18., 2., p.accent);
+                }
+                cv.dot(x + 32., 256., 14., theme::blend(p.panel, color, 0.22));
                 cv.text_clip(
                     B,
                     14.,
-                    Rect::new(x + dx + 4., 382., 136., 30.),
-                    if highlight { p.accent } else { p.fg },
-                    text,
+                    Rect::new(x + 15., 240., 34., 32.),
+                    color,
+                    &(i + 1).to_string(),
+                    true,
+                );
+                cv.text(B, 17., x + 58., 244., p.fg, heading);
+                let take_start = active && matches!(cue, Cue::Prepare | Cue::Still);
+                let take_end = active && !take_start;
+                miniature(cv, p, x + 72., 334., if i == 2 { 1 } else { 0 }, take_start);
+                miniature(cv, p, x + 216., 334., if i == 0 { 1 } else { 2 }, take_end);
+                cv.line(x + 129., 334., x + 159., 334., 2., color);
+                for a in [-1., 1.] {
+                    cv.line(x + 151., 334. + a * 7., x + 159., 334., 2., color);
+                }
+                for (dx, text, highlight) in [(0., source, take_start), (144., dest, take_end)] {
+                    cv.text_clip(
+                        B,
+                        14.,
+                        Rect::new(x + dx + 4., 382., 136., 30.),
+                        if highlight { p.accent } else { p.fg },
+                        text,
+                        true,
+                    );
+                }
+                cv.line(x + 20., 417., x + 268., 417., 1., p.line);
+                let note = if done {
+                    "Checked"
+                } else if i == 2 {
+                    "Keep the face vertical"
+                } else {
+                    "Finish with the face vertical"
+                };
+                cv.text_clip(
+                    R,
+                    13.,
+                    Rect::new(x + 6., 423., 276., 32.),
+                    color,
+                    note,
                     true,
                 );
             }
-            cv.line(x + 20., 417., x + 268., 417., 1., p.line);
-            let note = if done {
-                "Checked"
-            } else if i == 2 {
-                "Keep the face vertical"
-            } else {
-                "Finish with the face vertical"
-            };
-            cv.text_clip(
-                R,
-                13.,
-                Rect::new(x + 6., 423., 276., 32.),
-                color,
-                note,
-                true,
-            );
         }
         cv.surface(Rect::new(32., 485., 896., 110.), p.panel, p.line);
         cv.dot(62., 519., 4., state_color);
@@ -510,7 +532,8 @@ impl Wizard {
             self.timing = Default::default();
             return UiAction::None;
         }
-        if self.stage == Failed && self.timing.batches != 0 {
+        if verified.is_some() { /* footer belongs to Export */
+        } else if self.stage == Failed && self.timing.batches != 0 {
             for (i, line) in self.timing.lines().iter().enumerate() {
                 cv.text_clip(
                     R,
@@ -548,7 +571,21 @@ impl Wizard {
                 self.cancel();
             }
         } else if let Some(session) = target {
-            if draw_btn(cv, p, START, "Start calibration", true, false, inp) && hit {
+            if draw_btn(
+                cv,
+                p,
+                START,
+                if self.stage == Complete {
+                    "Run again"
+                } else {
+                    "Start calibration"
+                },
+                self.stage != Complete,
+                false,
+                inp,
+            ) && hit
+            {
+                self.export = Default::default();
                 self.press = None;
                 self.pending = Some(session);
                 self.owner = session;
@@ -562,6 +599,188 @@ impl Wizard {
             liquid::muted_button(cv, p, START, "Start calibration");
         }
         UiAction::None
+    }
+}
+
+#[derive(Default)]
+struct Export {
+    side: Option<Side>,
+    edge: Option<TowardHand>,
+    saved: Option<String>,
+    error: Option<&'static str>,
+    armed: bool,
+}
+impl Export {
+    fn wear(&self) -> Result<Option<Wear>, &'static str> {
+        match (self.side, self.edge) {
+            (Some(side), Some(toward_hand)) => Ok(Some(Wear { side, toward_hand })),
+            (None, None) => Ok(None),
+            (None, _) => Err("Choose your wrist or clear the selected edge."),
+            (_, None) => Err("Choose the edge closest to your fingers or clear your wrist."),
+        }
+    }
+    fn draw(&mut self, cv: &mut Canvas, p: Paint, inp: InputState, keyboard: bool, report: Report) {
+        cv.surface(Rect::new(32., 224., 378., 244.), p.panel, p.line);
+        cv.text(B, 18., 56., 244., p.fg, "Turn errors");
+        for (i, label) in [
+            "1   Raise the 12 edge",
+            "2   Raise the 3 edge",
+            "3   Independent check",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y = 287. + i as f32 * 41.;
+            cv.text(R, 15., 56., y, p.fg, label);
+            cv.text(
+                B,
+                15.,
+                301.,
+                y,
+                p.accent,
+                &format!("{:.2}°", report.errors_deg()[i]),
+            );
+        }
+        cv.line(54., 410., 388., 410., 1., p.line);
+        cv.text(
+            R,
+            14.,
+            56.,
+            427.,
+            p.muted,
+            if report.has_case_axes() {
+                "Case axes estimated"
+            } else {
+                "Case axes not established"
+            },
+        );
+        cv.surface(Rect::new(426., 224., 502., 244.), p.panel, p.line);
+        cv.text(B, 18., 450., 244., p.fg, "How you wear the watch");
+        cv.text(
+            R,
+            14.,
+            450.,
+            279.,
+            p.muted,
+            "Optional. Select both fields or leave both blank.",
+        );
+        cv.text(R, 15., 450., 328., p.fg, "Wrist");
+        cv.text(R, 15., 450., 389., p.fg, "Edge nearest");
+        cv.text(R, 15., 450., 409., p.fg, "your fingers");
+        let locked = self.saved.is_some();
+        let mut option = |r: Rect, label: &str, selected: bool| {
+            if locked {
+                if selected {
+                    cv.text_clip(B, 15., r, p.accent, label, true);
+                }
+                false
+            } else {
+                draw_btn(cv, p, r, label, selected, false, inp)
+            }
+        };
+        for (i, (side, label)) in [(Side::Left, "Left"), (Side::Right, "Right")]
+            .into_iter()
+            .enumerate()
+        {
+            let selected = self.side == Some(side);
+            if option(
+                Rect::new(568. + i as f32 * 170., 317., 160., 42.),
+                label,
+                selected,
+            ) {
+                self.side = (!selected).then_some(side);
+                self.error = None;
+            }
+        }
+        for (i, (toward, label)) in [
+            (TowardHand::Twelve, "12"),
+            (TowardHand::Three, "3"),
+            (TowardHand::Six, "6"),
+            (TowardHand::Nine, "9"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = self.edge == Some(toward);
+            if option(
+                Rect::new(568. + i as f32 * 85., 387., 75., 42.),
+                label,
+                selected,
+            ) {
+                self.edge = (!selected).then_some(toward);
+                self.error = None;
+            }
+        }
+        if locked && self.side.is_none() {
+            for y in [317., 387.] {
+                cv.text_clip(
+                    R,
+                    15.,
+                    Rect::new(568., y, 330., 42.),
+                    p.muted,
+                    "Not specified",
+                    true,
+                );
+            }
+        }
+        if inp.pressed {
+            self.armed = SAVE.contains(inp.mx, inp.my);
+        }
+        let hit = self.armed || keyboard;
+        if !inp.down || inp.clicked {
+            self.armed = false;
+        }
+        let wear = self.wear();
+        if locked || wear.is_err() {
+            liquid::muted_button(cv, p, SAVE, if locked { "Saved" } else { "Save profile" });
+        } else if draw_btn(cv, p, SAVE, "Save profile", true, false, inp)
+            && hit
+            && let Ok(wear) = wear
+        {
+            match report.save(wear) {
+                Ok(name) => {
+                    self.saved = Some(name);
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        if let Some(name) = &self.saved {
+            cv.text_clip(
+                B,
+                14.,
+                Rect::new(220., 600., 472., 24.),
+                p.ok,
+                &format!("Saved {name}"),
+                false,
+            );
+            cv.text_clip(
+                R,
+                13.,
+                Rect::new(220., 623., 472., 23.),
+                p.muted,
+                r"%LOCALAPPDATA%\NyadesPulse",
+                false,
+            );
+        } else if let Some(reason) = self.error.or_else(|| wear.err()) {
+            cv.text_clip(
+                R,
+                14.,
+                Rect::new(220., 606., 470., 38.),
+                p.warn,
+                reason,
+                false,
+            );
+        } else {
+            cv.text_clip(
+                R,
+                14.,
+                Rect::new(220., 606., 470., 38.),
+                p.muted,
+                "Export locally. No automatic import or tracking.",
+                false,
+            );
+        }
     }
 }
 // 0: a watch lying flat, with the screen pointing up. 1/2: upright,
@@ -631,6 +850,10 @@ impl UiState {
         }
     }
     #[cfg(test)]
+    pub(crate) fn arm_export_state(&self) -> Option<&'static str> {
+        self.motion.wizard.export.error
+    }
+    #[cfg(test)]
     pub(crate) fn arm_status(&self) -> &'static str {
         if self.motion.wizard.open {
             self.motion.wizard.headline()
@@ -646,6 +869,8 @@ impl UiState {
         inp: InputState,
     ) -> UiAction {
         let keyboard = self.focus.focused(START);
-        self.motion.wizard.draw(cv, p, snap, inp, keyboard)
+        self.motion
+            .wizard
+            .draw(cv, p, snap, inp, keyboard, self.focus.focused(SAVE))
     }
 }

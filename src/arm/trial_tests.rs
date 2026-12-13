@@ -295,3 +295,38 @@ fn arm_clock_reasons_are_specific_and_summary_is_only_differences() {
         assert!(summary.contains("UTC A/G") && summary.contains("Tick A/G"));
     }
 }
+
+#[test]
+fn arm_clock_complete_trial_across_offset_reversal_and_different_tick_units() {
+    // Synthetic motion. Only the aggregate timing of the first 17 pairs
+    // models the short probe: 1624 ms on the device, 1675 ms at the PC.
+    // The remaining turns are predictions, not a physical calibration.
+    let origin = Instant::now();
+    let mut capture = Capture::new((7, 8));
+    let mut report = None;
+    for i in 0_u64..=243 {
+        let ms = i * 1015 / 10;
+        let mut batch = make(origin, (i / 81) * 82 + i % 81, 0);
+        let host = ms + ((i % 17) * 51 / 16);
+        let offset = match i {
+            5 | 40 | 90 => 1,
+            41 | 89 => -1,
+            _ => 0,
+        };
+        for p in &mut batch {
+            p.sequence = i * 10 + u64::from(p.batch_index) + 1;
+            p.received = origin + Duration::from_millis(host);
+            p.utc_ms = 1_800_000_000_000 + ms;
+            p.gyro_utc_ms = p.utc_ms.checked_add_signed(offset).unwrap();
+            p.tick = 50_000 + ms * 1_000;
+            p.gyro_tick = 500 + i;
+        }
+        let now = batch[0].received + Duration::from_millis(8);
+        report = capture.ingest(now, &batch).unwrap();
+        assert_eq!(report.is_some(), i == 243);
+    }
+    let report = report.unwrap();
+    assert!(report.has_case_axes());
+    assert!(report.errors_deg().iter().all(|v| *v < 0.1));
+    assert_eq!(capture.timing().batches, 244);
+}

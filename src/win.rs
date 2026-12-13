@@ -2283,3 +2283,36 @@ mod pairing_backend_tests {
         assert!(pair_error(DevicePairingResultStatus::TooManyConnections).contains("phone"));
     }
 }
+
+/// Accept a direct, fixed local disk only. Do not follow a mapped share or
+/// a SUBST alias while checking the profile path. No directory is opened here.
+#[cfg(feature = "arm-calibration")]
+pub(crate) fn is_local_profile_drive(letter: u8) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn QueryDosDeviceW(name: *const u16, output: *mut u16, size: u32) -> u32;
+    }
+    if !letter.is_ascii_alphabetic() {
+        return false;
+    }
+    let disk = [u16::from(letter.to_ascii_uppercase()), 58, 0];
+    let mut name = [0u16; 4096];
+    // SAFETY: disk is a terminated X: name. name is writable for exactly
+    // the supplied number of UTF-16 code units. The first mapping is current.
+    let len = unsafe { QueryDosDeviceW(disk.as_ptr(), name.as_mut_ptr(), name.len() as u32) };
+    if len == 0 || len as usize > name.len() {
+        return false;
+    }
+    let Some(end) = name[..len as usize].iter().position(|&n| n == 0) else {
+        return false;
+    };
+    let Ok(target) = String::from_utf16(&name[..end]) else {
+        return false;
+    };
+    let local = target.strip_prefix(r"\Device\HarddiskVolume")
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|n| n.is_ascii_digit()));
+    let root = [disk[0], 58, 92, 0];
+    // SAFETY: root is a NUL-terminated drive root, for example C:\.
+    local && unsafe { GetDriveTypeW(root.as_ptr()) } == 3 // DRIVE_FIXED
+}

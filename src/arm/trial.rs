@@ -24,8 +24,20 @@ pub(crate) enum Phase {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Report {
     pub max_error: f64,
+    fit: Fit,
 }
 pub(crate) struct Capture(Option<Trial>, super::Timing);
+impl Report {
+    pub fn errors_deg(&self) -> [f64; 3] {
+        self.fit.errors.map(f64::to_degrees)
+    }
+    pub fn has_case_axes(&self) -> bool {
+        self.fit.case.is_some()
+    }
+    pub fn save(self, wear: Option<super::profile::Wear>) -> Result<String, &'static str> {
+        super::profile::save(self.fit, wear)
+    }
+}
 #[derive(Default)]
 struct Trial {
     cadence: crate::watch::arm_api::Cadence,
@@ -151,10 +163,11 @@ impl Trial {
                     let fit =
                         Fit::train(self.turns[0].ok_or(BAD)?, self.turns[1].ok_or(BAD)?, turn)
                             .ok_or(VALIDATION)?;
-                    // Report only a fit check, not a calibrated physical unit,
-                    // a saved profile or a predicted orientation.
+                    // Private candidate only. The wizard cannot expose or save
+                    // this until the same owner has both Stops and a quiet tail.
                     return Ok(Some(Report {
                         max_error: fit.max_error_deg(),
+                        fit,
                     }));
                 }
                 self.turns[self.index] = Some(turn);

@@ -16,8 +16,10 @@ Motion samples stay in memory during the view. Pulse does not store them in
 History, write them to a file or send them to OSC or VRChat.
 
 Wrist calibration (local test builds only)
-Stop the single accelerometer viewer first. Open Watch > Accelerometer >
-Wrist calibration. Opening this panel does not start either sensor.
+Open Watch > Accelerometer > Wrist calibration. If this viewer is receiving
+motion, the button requests Stop for that stream. Pulse waits for a matching
+reply and a quiet period. Opening the panel does not start either sensor.
+If Stop is not verified, check the watch and reconnect before starting.
 Use a right-angle guide. Secure the watch just above your wrist. Use a
 comfortable supported position and keep the case fixed on your forearm.
 Never force a wrist movement. Stop if a turn is uncomfortable.
@@ -36,11 +38,24 @@ smoothly through 90 degrees in 2.8 seconds and hold still for 1.2 seconds.
 The complete sequence takes about 25 seconds after paired data arrive.
 Do not start a motion before its prompt. Use Stop or Esc to cancel.
 
-The third turn checks the fit from the first two. Pulse shows the largest
-fit error only after the watch confirms both stops. If Stop is not verified,
-check the watch and reconnect before starting another test. No samples,
-calibration or calibration profile are saved. This is not an elbow tracker.
-There is no pose output to VR, OSC or any other program.
+The third turn checks the fit from the first two. Pulse displays the errors
+only after the watch confirms both stops and the stream becomes quiet.
+A timing error shows a reason and relative timing ranges, not sensor values.
+A and G mean accelerometer and gyroscope. UTC and PC intervals are in ms.
+Device ticks are counters. Their units are not known. If Stop is not verified,
+check the watch and reconnect before starting another test.
+
+After a successful check, select Save profile to export the derived values
+locally. To include mounting information, choose both the wrist and the
+edge closest to the fingers. Otherwise leave both fields blank. No wrist
+or mounting direction is inferred. Save before closing or running another
+test. The file is %LOCALAPPDATA%\NyadesPulse\arm-calibration-v1.txt.
+Subsequent saves use a numbered suffix. Pulse never overwrites a profile.
+There is no automatic import. Files contain the fit, bias, coordinate
+bases, validation errors and optional mounting information. They contain
+no raw samples, device identifiers, absolute timestamps or session yaw.
+This is a calibration check, not an elbow tracker. It does not send a pose
+to VR, OSC or any other program.
 
 When you take off your watch
 If the watch reports that it is off your wrist, Pulse asks it to stop

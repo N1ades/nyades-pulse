@@ -167,6 +167,15 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     assert_eq!(ui.arm_status(), "Three turns checked");
     image(&mut ui, &mut cv, "passed")?;
     assert!(matches!(
+        click(&mut ui, &mut cv, 673., 339.),
+        UiAction::None
+    ));
+    assert!(matches!(
+        click(&mut ui, &mut cv, 695., 411.),
+        UiAction::None
+    ));
+    image(&mut ui, &mut cv, "mount")?;
+    assert!(matches!(
         click(&mut ui, &mut cv, 809., 548.),
         UiAction::CalibrateArm(91)
     ));

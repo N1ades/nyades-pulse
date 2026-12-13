@@ -66,8 +66,16 @@ Build with feature `arm-calibration` to add the manual wizard. It enables
 OSC route or network sender for motion is compiled into the application.
 The on-screen instructions and the Windows package guide describe the
 three right-angle tilts. The third axis validates the fit; it never
-participates in estimating the gain. Only the largest residual is shown
-after a fault-free trial with both Stop confirmations and a quiet tail.
+participates in estimating the gain. Show all three residuals after a
+fault-free trial with both Stop confirmations and a quiet tail. Retain
+the fit for the current connection in memory. Never publish a pose.
+
+If the single-sensor viewer is receiving data, the manual button may
+cancel only its own active lease. Capture the connection and stream on
+press. Require the same pair on release. Wait for the matching Stop
+and quiet tail before opening the wizard. Do not start the dual stream
+until the user selects Start calibration. Discard pending navigation if
+the app loses focus or the connection, page or stream changes.
 
 The capture uses one uninterrupted stream, 8.2 seconds per turn, with a
 128 KiB transient sample budget per turn. The panel renews its foreground
@@ -85,3 +93,26 @@ that only becomes apparent later. A uniformly decimated stream cannot be
 excluded solely by relative timing. The capture also checks clock drift,
 clipping, stable sample counts, distinct axes, rest and fresh full batches.
 The clock model, physical gain and usability remain unverified on hardware.
+
+## Timebase
+
+The device ticks must increase, but the firmware does not establish a
+conversion factor. Do not treat them as milliseconds. Calculate sample
+intervals from the mean of the two UTC deltas divided by the equal batch
+size. Actual sensor sample times within each batch are unknown. The
+local clock can be equal for separate batches from a single receive.
+Keep the pair tolerance (1 ms), age and elapsed-time checks (200 ms),
+sequence, quality and missing-batch protection. Report timing problems
+by source: B for batches, T for tick order, U for UTC and H for host.
+Only relative ranges and lengths are available to the calibration UI.
+
+## Local export
+
+Save profile is optional and available only for a valid result on the
+same connection. A new UTF-8 v1 document contains estimated count scales,
+bias, proper rotation bases and all three residuals. Screen-frame axes
+are marked unknown when not separately verified. Wrist and mounting
+edge are optional user inputs. Do not substitute any of these values for
+heading or session yaw. Check file size, schema, CRC32 and geometry on
+readback. CRC32 detects damage; it is not an authenticity guarantee.
+Do not start a device or restore a pose when reading an exported fit.

@@ -262,3 +262,72 @@ fn arm_handoff_never_claims_an_unowned_stream_and_requires_the_same_click() -> R
     assert!(!r.cancelled());
     Ok(())
 }
+
+fn complete_reader(f: &mut Surface, ok: bool) {
+    let feed = launch(f);
+    let t = Instant::now();
+    for i in 0..=246 {
+        let v = crate::arm::demo(t, i, 0);
+        let at = v[0].received;
+        feed.push(v);
+        f.ui.motion.wizard.tick(at, Some(77));
+    }
+    assert!(feed.cancelled());
+    f.settle();
+    assert!(f.ui.focus.hit(816., 626.).is_none());
+    feed.finish(ok);
+    f.settle();
+}
+#[test]
+fn arm_export_button_requires_verified_completion_same_session_and_complete_optional_mount()
+-> Result<(), String> {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        let mut f = enter(dpi)?;
+        assert!(f.ui.focus.hit(816., 626.).is_none());
+        complete_reader(&mut f, true);
+        assert_eq!(f.ui.arm_status(), "Three turns checked");
+        assert!(
+            f.ui.focus.hit(816., 626.).is_some(),
+            "explicit Save after two ACKs"
+        );
+        f.local(674., 339.);
+        f.settle();
+        assert!(
+            f.ui.focus.hit(816., 626.).is_none(),
+            "wrist with no edge cannot be saved"
+        );
+        f.local(629., 412.);
+        f.settle();
+        assert!(f.ui.focus.hit(816., 626.).is_some());
+        f.frame(816. + RAIL, 626., true, false);
+        f.snap.watch.link.connected_mut().unwrap().layout_session += 1;
+        f.frame(816. + RAIL, 626., false, true);
+        f.settle();
+        assert!(
+            f.ui.focus.hit(816., 626.).is_none(),
+            "discard the previous watch"
+        );
+    }
+    let mut f = enter(1.)?;
+    complete_reader(&mut f, false);
+    assert_eq!(f.ui.arm_status(), "Stop not verified");
+    assert!(f.ui.focus.hit(816., 626.).is_none());
+    Ok(())
+}
+
+#[test]
+fn arm_export_failed_write_is_visible_and_does_not_start_or_overwrite() {
+    let mut f = enter(1.).unwrap();
+    complete_reader(&mut f, true);
+    assert!(matches!(f.local(816., 626.), UiAction::None));
+    f.settle();
+    assert_eq!(
+        f.ui.arm_export_state(),
+        Some("Calibration export is unavailable in this run.")
+    );
+    assert_eq!(f.ui.arm_status(), "Three turns checked");
+    assert!(!f.ui.arm_ready_for(77));
+    f.nav(Page::History, 213.);
+    f.nav(Page::Motion, 438.);
+    assert_eq!(f.ui.arm_status(), "Three turns checked");
+}
