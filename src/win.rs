@@ -2286,7 +2286,6 @@ mod pairing_backend_tests {
 
 /// Accept a direct, fixed local disk only. Do not follow a mapped share or
 /// a SUBST alias while checking the profile path. No directory is opened here.
-#[cfg(feature = "arm-calibration")]
 pub(crate) fn is_local_profile_drive(letter: u8) -> bool {
     #[link(name = "kernel32")]
     unsafe extern "system" {

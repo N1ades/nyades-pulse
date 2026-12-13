@@ -5,6 +5,7 @@
 use crate::canvas::{blend_bgra_over, draw_text_onto_bgra};
 #[cfg(not(feature = "study"))]
 use crate::config;
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 use crate::proto::{GalleryWidget, WatchFaceLayout};
 use crate::win::{self, CropSpec};
 use std::fmt::Write as _;
@@ -593,14 +594,32 @@ const DRAFT_FILE: &str = "screen-draft.ini";
 
 #[cfg(not(feature = "study"))]
 pub fn load_draft() -> ScreenDesign {
-    config::data_dir().ok()
-        .and_then(|dir| fs::read_to_string(dir.join(DRAFT_FILE)).ok())
-        .and_then(|raw| parse_draft(&raw))
-        .unwrap_or_default()
+    let Ok(dir) = config::data_dir() else {
+        diagnose(Subsystem::Studio, Operation::Load, Outcome::Unavailable);
+        return ScreenDesign::default();
+    };
+    let (draft, outcome) = match fs::read_to_string(dir.join(DRAFT_FILE)) {
+        Ok(raw) => match parse_draft(&raw) {
+            Some(draft) => (Some(draft), Outcome::Ok),
+            None => (None, Outcome::Invalid),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, Outcome::Defaulted),
+        Err(_) => (None, Outcome::Failed),
+    };
+    diagnose(Subsystem::Studio, Operation::Load, outcome);
+    draft.unwrap_or_default()
 }
 
 #[cfg(not(feature = "study"))]
 pub fn save_draft(d: &ScreenDesign) -> Result<(), String> {
+    let written = write_draft(d);
+    diagnose(Subsystem::Studio, Operation::Save,
+        if written.is_ok() { Outcome::Ok } else { Outcome::Failed });
+    written
+}
+
+#[cfg(not(feature = "study"))]
+fn write_draft(d: &ScreenDesign) -> Result<(), String> {
     use std::io::Write;
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().map_err(|_| "Studio draft locked")?;
@@ -883,7 +902,9 @@ pub fn render_screen_bgra(
 /// Renders full-resolution `408×480` watch screen (loads media & sticker from disk cleanly).
 pub fn render_watch_photo_408x480(d: &ScreenDesign, w: u16, h: u16) -> Result<Vec<u8>, String> {
     let media = if d.bg_kind == BgKind::Image && !d.bg_path.is_empty() {
-        let (sw, sh, raw) = win::load_image_bgra_source(Path::new(&d.bg_path))?;
+        let (sw, sh, raw) = win::load_image_bgra_source(Path::new(&d.bg_path)).inspect_err(|_| {
+            diagnose(Subsystem::Studio, Operation::Render, Outcome::Failed);
+        })?;
         Some((sw, sh, raw))
     } else {
         None
@@ -893,13 +914,16 @@ pub fn render_watch_photo_408x480(d: &ScreenDesign, w: u16, h: u16) -> Result<Ve
     } else {
         win::load_image_bgra_source(Path::new(&d.sticker.path)).ok()
     };
-    Ok(render_screen_bgra(
+    let pixels = render_screen_bgra(
         d,
         media.as_ref().map(|(sw, sh, b)| (*sw, *sh, b.as_slice())),
         sticker.as_ref().map(|(sw, sh, b)| (*sw, *sh, b.as_slice())),
         u32::from(w),
         u32::from(h),
-    ))
+    );
+    diagnose(Subsystem::Studio, Operation::Render,
+        if d.sticker.visible() && sticker.is_none() { Outcome::Skipped } else { Outcome::Ok });
+    Ok(pixels)
 }
 
 /// Renders full-resolution `408×480` transparent RGBA PNG overlay for ffmpeg video compositing.
@@ -918,7 +942,10 @@ pub fn render_video_overlay_png(d: &ScreenDesign, w: u16, h: u16) -> Option<Vec<
         u32::from(w),
         u32::from(h),
     );
-    Some(encode_png_bgra(u32::from(w), u32::from(h), &ov))
+    let png = encode_png_bgra(u32::from(w), u32::from(h), &ov);
+    diagnose(Subsystem::Studio, Operation::Render,
+        if d.sticker.visible() && sticker.is_none() { Outcome::Skipped } else { Outcome::Ok });
+    Some(png)
 }
 
 // ---------------------------------------------------------------------------

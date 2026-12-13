@@ -309,6 +309,7 @@ impl Session {
             self.periodic.next_start = original_due;
         }
         if !confirmed {
+            if !owned { super::record(super::Sub::Interval, super::Op::Stop, super::Out::Unverified); }
             ctx.live_hr.discard(self.periodic.plan);
             ctx.notice("Interval paused. Release not verified. Reconnect before trying again.");
         }
@@ -400,6 +401,7 @@ impl Session {
         self.wrist_ticket = permit;
         self.passive_epoch = None;
         self.periodic.requested_at = u32::try_from(super::unix_secs()).ok();
+        super::record(super::Sub::Interval, super::Op::Start, super::Out::Started);
         let reply = self.request_ok(
             0x19,
             0x01,
@@ -409,6 +411,7 @@ impl Session {
             ctx,
         );
         self.periodic_start_reply(reply.as_ref().ok(), ctx);
+        super::diagnostics::exchange((super::Sub::Interval, super::Op::Start), &reply, false);
         if self.periodic.phase == PeriodicHr::Paused {
             self.wrist_ticket = None;
             ctx.live_hr.discard(wanted);

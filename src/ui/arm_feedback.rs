@@ -238,6 +238,10 @@ impl Wizard {
                 }
                 (Cue::Retry, why) => {
                     let (code, note) = match (why, data.gate) {
+                        (Some(Issue::Batch), _) => (
+                            "B02",
+                            "One sensor batch was shorter. Only this move needs repeating.",
+                        ),
                         (Some(Issue::Bias), Drift | Zero) => (
                             "R7",
                             "The readings at rest changed. Only this step needs repeating.",

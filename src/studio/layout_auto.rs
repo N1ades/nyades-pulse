@@ -1,5 +1,6 @@
 //! Studio native layout jobs only. No transport, gallery uploads or face activation here.
 //! The existing watch worker serializes RPCs. The UI owns the debounce and cancellation.
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 use crate::{
     proto::{self, GalleryWidget, Packet, Tlv, WatchFaceLayout},
     watch::{ConnectedWatch, TransferState},
@@ -22,6 +23,7 @@ const VERIFIED: &str = "Verified on watch";
 const SAME: &str = "Already matches watch";
 const IDLE: &str = "Auto sync ready";
 const CANCELED: &str = "Auto sync canceled";
+const REJECTED: &str = "Watch rejected layout";
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -800,7 +802,18 @@ impl AutoRequest {
     // The transport owner must additionally call validate(live_watch) before each RPC.
     // In particular a queued job cannot move to another connection.
     pub fn run(&self, mut rpc: impl FnMut(u8, &Tlv, bool) -> Result<Packet, String>) -> AutoReply {
-        let finish = |message| AutoReply { id: self.id, message };
+        let finish = |message| {
+            let outcome = match message {
+                VERIFIED => Outcome::Complete, // matched post-write readback, not just receipt
+                SAME => Outcome::Skipped,         // already matches
+                CANCELED => Outcome::Cancelled,
+                MANUAL => Outcome::Unavailable,
+                REJECTED => Outcome::Rejected,
+                _ => Outcome::Unverified,
+            };
+            diagnose(Subsystem::Studio, Operation::Sync, outcome);
+            AutoReply { id: self.id, message }
+        };
         if self
             .phase
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -810,6 +823,7 @@ impl AutoRequest {
         {
             return finish(CANCELED);
         }
+        diagnose(Subsystem::Studio, Operation::Sync, Outcome::Started);
         let start = Instant::now();
         let Some(old) = self.read(&mut rpc) else {
             return finish(MANUAL);
@@ -840,7 +854,7 @@ impl AutoRequest {
         if let Some(code) = packet.result_code()
             && !matches!(code, 0 | 100_000)
         {
-            return finish("Watch rejected layout");
+            return finish(REJECTED);
         }
         if checked(packet, cid).is_none() {
             return finish(UNVERIFIED);

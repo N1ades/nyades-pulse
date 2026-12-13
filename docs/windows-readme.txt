@@ -4,6 +4,16 @@ Extract the ZIP. If Pulse is running, choose Options > Quit Pulse.
 Launch Nyades Pulse.exe. To start without reconnecting, use --manual-connect.
 This build reuses the saved Windows pairing and Pulse settings on this PC.
 
+Local diagnostics (automatic, no upload)
+%LOCALAPPDATA%\NyadesPulse\pulse.log is UTF-8 JSON Lines. Each start or full
+file rotates the local log, retaining .1, .2 and .3 (1 MiB per file, 4 MiB
+total). Read the current file first. Events include UTC Unix milliseconds,
+version, operation, status, and relevant calibration quality checks.
+The log contains no XYZ samples, calibration coefficients, device addresses,
+account data, health readings, messages, file paths or OSC values. Operation
+categories and event times may still be sensitive. Logging is best effort;
+disk or queue failures never prevent Stop. No debugging flag is needed.
+
 Watch > Accelerometer
 Use Start while the watch is connected. Pulse reads the sensor list for this
 connection. It starts only one identified accelerometer. X, Y and Z are signed

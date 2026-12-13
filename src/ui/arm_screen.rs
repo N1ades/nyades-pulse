@@ -8,6 +8,8 @@ use crate::{
 };
 use Font::{Regular as R, Semibold as B};
 
+#[path = "arm_log.rs"]
+mod arm_log;
 #[path = "arm_feedback.rs"]
 mod feedback;
 use crate::arm::RestGate;
@@ -34,6 +36,7 @@ enum Stage {
 }
 #[derive(Default)]
 pub(crate) struct Wizard {
+    log: arm_log::Session,
     pub(super) open: bool,
     // Only the explicit viewer button may request a hand-off. These keys
     // are local session/stream generations, never a device address.
@@ -105,6 +108,7 @@ impl Wizard {
                         RestGate::Drift => "Possible sensor drift",
                         RestGate::Pause => "Paused partway",
                     },
+                    (Cue::Retry, Some(Issue::Batch)) => "Incomplete motion sample",
                     (Cue::Retry, Some(Issue::NoMotion)) => "No clear rotation",
                     (Cue::Retry, Some(Issue::Long)) => "Use a gentler arc",
                     (Cue::Retry, Some(Issue::Short)) => "Try a broader motion",
@@ -144,6 +148,7 @@ impl Wizard {
             .map_or((0, Cue::Prepare, 3000), Capture::cue)
     }
     fn end(&mut self, phase: Stage, problem: Option<&'static str>) {
+        self.log.end(phase);
         self.export = Default::default();
         self.pending = None;
         self.step_press = None;
@@ -171,9 +176,19 @@ impl Wizard {
         self.press = None;
         if self.pending.take().is_some() {
             self.stage = Stage::Cancelled;
+            self.log.end(Stage::Cancelled);
         }
         if let Some(r) = &self.reader {
             r.stop();
+            let why = match self.stop_source {
+                Some("The window changed or lost focus.") => "BLUR",
+                Some("The connection changed.") => "DISCONNECT",
+                Some("You selected Stop.") => "X1",
+                Some("You pressed Esc.") => "X2",
+                Some("You returned to the viewer.") => "X3",
+                _ => "X4",
+            };
+            self.log.closing(Instant::now(), why);
             self.pending_report = None;
             if self.stage != Stage::Closing {
                 self.problem = None;
@@ -195,6 +210,9 @@ impl Wizard {
                     .filter(|v| v.session == self.owner && v.phase == ArmPhase::Unverified);
                 self.note_stop("The connection changed.");
                 self.cancel();
+                if let Some(v) = terminal {
+                    self.log.boundary(now, v);
+                }
                 self.stop_detail = terminal.map(|v| v.stop_detail);
                 let why = self
                     .stop_detail
@@ -224,6 +242,7 @@ impl Wizard {
             );
             return;
         }
+        self.log.boundary(now, v);
         match v.phase {
             ArmPhase::Unavailable => {
                 if self.stage == Stage::Closing && self.problem.is_none() {
@@ -285,14 +304,29 @@ impl Wizard {
                 let rows = r.drain(now);
                 self.stage = Stage::Capturing;
                 self.tick_at = Some(now);
-                let result = if v.gaps != 0 || v.start_ack != [true, true] {
-                    Err("The paired stream had a gap. Start a new calibration.")
+                let stream_lost = v.gaps != 0 || v.start_ack != [true, true];
+                let result = if stream_lost {
+                    if v.gaps != 0 {
+                        Err("The paired stream had a gap. Start a new calibration.")
+                    } else {
+                        Err("The paired stream had no Start confirmation. No fit was kept.")
+                    }
                 } else {
                     trial.ingest(now, &rows)
                 };
                 self.timing = trial.timing();
+                if stream_lost {
+                    self.timing.changed = None;
+                }
                 match result {
-                    Ok(None) => return,
+                    Ok(None) => {
+                        self.log.split(now, self.timing.changed);
+                        let (step, cue, _) = self.cue();
+                        let guide = self.feedback(now);
+                        self.log
+                            .observe(now, step, cue, self.progress(), guide.code);
+                        return;
+                    }
                     Ok(Some(report)) => {
                         self.stop_source = Some("The three turns ended.");
                         self.pending_report = Some(report);
@@ -305,6 +339,14 @@ impl Wizard {
                 self.capture = None;
                 r.stop();
                 self.stage = Stage::Closing;
+                self.log.split(now, self.timing.changed);
+                if let Err(message) = result {
+                    self.log.abort(now, message, self.timing.step_ms);
+                    self.log.closing(now, "X5");
+                } else {
+                    self.log.accept(now, 3);
+                    self.log.closing(now, "X6");
+                }
             }
         }
     }
@@ -619,7 +661,9 @@ impl Wizard {
                 && reader.view(inp.now).session == self.owner
                 && let Some(c) = self.capture.as_mut()
             {
-                c.retry(step);
+                if c.retry(step) {
+                    self.log.reset(inp.now);
+                }
             }
         } else if self.stage == Failed && self.timing.batches != 0 {
             for (i, line) in self.timing.lines().iter().enumerate() {
@@ -685,6 +729,7 @@ impl Wizard {
                 self.problem = None;
                 self.stage = Connecting;
                 self.timing = Default::default();
+                self.log.begin(inp.now);
                 return UiAction::CalibrateArm(session);
             }
         } else {
@@ -958,7 +1003,18 @@ impl Export {
         ) && hit
             && let Ok(wear) = wear
         {
-            match report.save(wear) {
+            let saved = report.save(wear);
+            use crate::diagnostics::{Operation, Outcome, Subsystem, record};
+            record(
+                Subsystem::Calibration,
+                Operation::Save,
+                if saved.is_ok() {
+                    Outcome::Ok
+                } else {
+                    Outcome::Failed
+                },
+            );
+            match saved {
                 Ok(name) => {
                     self.saved = Some(name);
                     self.error = None;

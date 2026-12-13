@@ -710,3 +710,252 @@ fn feedback_live_tilt_comes_from_the_current_batch_and_never_acts_as_a_score() {
         assert_eq!(f.ui.arm_status(), "Three turns checked");
     }
 }
+
+#[test]
+fn wrist_logs_follow_real_buttons_without_exposing_samples_or_counterfeit_success() {
+    use crate::diagnostics::{EventKind as E, MetricKind as Unit, Quality as Q, Reason, testing};
+    for (fault, code, unit) in [
+        (1, "R7d", Unit::Percent),
+        (2, "R4p", Unit::RadiansPerSecond),
+        (8, "H1", Unit::Degrees),
+    ] {
+        let events = testing(|| {
+            let mut f = enter(1.).unwrap();
+            let feed = launch(&mut f);
+            let t = Instant::now();
+            for i in 0..60 {
+                let b = crate::arm::demo_plateau(t, i, fault);
+                let now = b[0].received;
+                feed.push(b);
+                f.ui.motion.wizard.tick(now, Some(77));
+            }
+            f.ui.window_blur();
+            assert!(feed.cancelled());
+            feed.missed_stop(false);
+            f.settle();
+            assert_eq!(f.ui.arm_status(), "Stop not verified");
+        });
+        let hit = events
+            .iter()
+            .find(|e| e.reason == Reason::from_code(code))
+            .unwrap_or_else(|| panic!("{code} {events:#?}"));
+        assert_eq!(hit.step, Some(1));
+        let m = hit.metric.unwrap();
+        assert_eq!(m.kind, unit);
+        assert!(m.value > m.threshold.unwrap());
+        assert!(hit.window.is_some_and(|w| w.pairs >= 50 && w.ms >= 500));
+        assert!(events.iter().any(|e| e.kind == E::Start));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == E::Stop && e.quality == Q::Unverified)
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.kind == E::Accept || e.quality == Q::Verified)
+        );
+    }
+}
+#[test]
+fn wrist_logs_actual_noisy_three_turns_wait_for_both_stop_replies() {
+    use crate::diagnostics::{EventKind as E, Phase, Quality as Q, testing};
+    for mode in [
+        crate::arm::DemoStress::Quantized,
+        crate::arm::DemoStress::Sway,
+        crate::arm::DemoStress::SlowSway,
+    ] {
+        let events = testing(|| {
+            let mut f = enter(1.25).unwrap();
+            let feed = launch(&mut f);
+            let t = Instant::now();
+            let mut i = 0;
+            'steps: for step in 0..3 {
+                for k in -18..66 {
+                    let b = crate::arm::demo_sweep(t, i, k, step, 16., mode);
+                    let now = b[0].received;
+                    i += 1;
+                    feed.push(b);
+                    f.ui.motion.wizard.tick(now, Some(77));
+                    if feed.cancelled() {
+                        break 'steps;
+                    }
+                }
+            }
+            assert!(feed.cancelled(), "{mode:?}: {}", f.ui.arm_status());
+            assert_eq!(f.ui.arm_status(), "Stopping both sensors");
+            feed.finish(true);
+            f.settle();
+            assert!(matches!(
+                f.ui.arm_status(),
+                "Three turns checked" | "Sensor fit only"
+            ));
+        });
+        let accepted: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == E::Accept)
+            .map(|e| e.step.unwrap())
+            .collect();
+        assert_eq!(accepted, [1, 2, 3]);
+        let stop = events
+            .iter()
+            .position(|e| e.kind == E::Stop && e.quality == Q::Verified)
+            .unwrap();
+        let complete = events
+            .iter()
+            .position(|e| e.phase == Phase::Complete)
+            .unwrap();
+        assert!(stop < complete);
+    }
+}
+#[test]
+fn wrist_logs_batch_recovery_at_the_paired_handoff() {
+    use crate::diagnostics::{EventKind as E, MetricKind, Quality as Q, Reason, testing};
+    {
+        let events = testing(|| {
+            let mut f = enter(1.).unwrap();
+            let feed = launch(&mut f);
+            let t = Instant::now();
+            for i in 0..35 {
+                let mut b = crate::arm::demo_tilt(t, i, 0, i as i64 - 22, 24, 90.);
+                if i == 34 {
+                    b.pop();
+                    for p in &mut b {
+                        p.batch_count = 9;
+                    }
+                }
+                let now = b[0].received;
+                feed.push(b);
+                f.ui.motion.wizard.tick(now, Some(77));
+            }
+            assert!(!feed.cancelled());
+            // A stale read immediately following the quarantined batch
+            // must not replay the previous B02 as another reset.
+            f.ui.motion
+                .wizard
+                .tick(t + std::time::Duration::from_millis(3601), Some(77));
+            assert!(feed.cancelled());
+            feed.finish(true);
+            f.settle();
+        });
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.reason == Reason::from_code("B02"))
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|e| e.reason == Reason::from_code("H01")));
+        let e = events
+            .iter()
+            .find(|e| e.reason == Reason::from_code("B02") && e.metric.is_some())
+            .unwrap();
+        assert_eq!(e.kind, E::Retry);
+        assert_eq!(e.quality, Q::Rejected);
+        assert_eq!(e.metric.unwrap().kind, MetricKind::Pairs);
+        assert_eq!(e.metric.unwrap().value, 9.);
+        assert_eq!(e.metric.unwrap().threshold, Some(10.));
+    }
+}
+
+#[test]
+fn wrist_logs_stop_timeout_and_disconnect_in_the_same_frame() {
+    use crate::diagnostics::{EventKind as E, Reason, testing};
+    let events = testing(|| {
+        let mut f = enter(1.).unwrap();
+        let feed = launch(&mut f);
+        f.ui.window_blur();
+        feed.missed_stop(false);
+        f.ui.motion.wizard.tick(Instant::now(), None);
+        assert_eq!(f.ui.arm_status(), "Stop not verified");
+    });
+    let stops: Vec<_> = events.iter().filter(|e| e.kind == E::Stop).collect();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].reason, Reason::from_code("S4"));
+}
+
+#[test]
+fn wrist_logs_watchdog_observed_elapsed_time_not_the_limit() {
+    use crate::diagnostics::{EventKind as E, MetricKind, testing};
+    let events = testing(|| {
+        let mut f = enter(1.).unwrap();
+        let feed = launch(&mut f);
+        let t = Instant::now();
+        for i in 0..610 {
+            let b = crate::arm::demo_sweep(t, i, -5, 0, 16., crate::arm::DemoStress::Quiet);
+            let now = b[0].received;
+            feed.push(b);
+            f.ui.motion.wizard.tick(now, Some(77));
+            if feed.cancelled() {
+                break;
+            }
+        }
+        assert!(feed.cancelled());
+        feed.finish(true);
+        f.settle();
+        assert_eq!(f.ui.arm_status(), "Calibration incomplete");
+    });
+    let event = events.iter().find(|e| e.kind == E::Timeout).unwrap();
+    let m = event.metric.unwrap();
+    assert_eq!(m.kind, MetricKind::Milliseconds);
+    assert_eq!(m.threshold, Some(60000.));
+    assert_eq!(m.value, 60088.);
+}
+
+#[test]
+#[ignore = "Isolated file proof for the production wrist diagnostic path"]
+fn arm_log_native_proof() {
+    use crate::diagnostics::{Reason, testing};
+    let mut runs: Vec<crate::diagnostics::Event> = Vec::new();
+    for short in [false, true] {
+        let events = testing(|| {
+            let mut f = enter(1.).unwrap();
+            let feed = launch(&mut f);
+            let t = Instant::now();
+            let bound = if short { 35 } else { 56 };
+            for i in 0..bound {
+                let mut b = if short {
+                    crate::arm::demo_tilt(t, i, 0, i as i64 - 22, 24, 90.)
+                } else {
+                    crate::arm::demo_plateau(t, i, 1)
+                };
+                if short {
+                    if i == 34 {
+                        b.pop();
+                    }
+                    let n = b.len() as u16;
+                    for p in &mut b {
+                        p.batch_count = n;
+                        let ms = 101 * i;
+                        p.tick = 3000 + ms * 1000;
+                        p.gyro_tick = 6000 + ms * 100;
+                        p.utc_ms = 1_800_000_000_000 + ms;
+                        p.gyro_utc_ms = p.utc_ms + u64::from(i == 34);
+                        p.received =
+                            t + std::time::Duration::from_millis(ms + if i == 34 { 8 } else { 0 });
+                    }
+                }
+                let now = b[0].received;
+                feed.push(b);
+                f.ui.motion.wizard.tick(now, Some(77));
+            }
+            assert!(!feed.cancelled());
+            f.ui.window_blur();
+            feed.finish(true);
+            f.settle();
+        });
+        let code = if short { "B02" } else { "R7d" };
+        assert!(events.iter().any(|e| e.reason == Reason::from_code(code)));
+        if let Some(e) = runs.last() {
+            assert_ne!(events[0].attempt, e.attempt);
+        }
+        runs.extend(events);
+    }
+    let file = crate::diagnostics::proof_file(&runs);
+    let lines = std::fs::read_to_string(file).unwrap();
+    assert!(lines.contains("\"reason\":\"R7d\""));
+    assert!(lines.contains("\"acc_utc_delta_ms\":101,\"gyro_utc_delta_ms\":102"));
+    assert!(lines.contains("\"acc_tick_delta\":101000,\"gyro_tick_delta\":10100"));
+    assert!(lines.contains("\"host_arrival_delta_ms\":109"));
+    assert!(!lines.contains("1800000000"));
+}

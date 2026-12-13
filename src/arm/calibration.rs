@@ -92,6 +92,13 @@ impl Rest {
     }
 
     pub fn from_counts(data: &[([i16; 3], [i16; 3])]) -> Option<Self> {
+        Self::measured(data, &mut 0., &mut 0.)
+    }
+    pub(super) fn measured(
+        data: &[([i16; 3], [i16; 3])],
+        magnitude: &mut f64,
+        drift: &mut f64,
+    ) -> Option<Self> {
         if data.len() < 50 {
             return None;
         }
@@ -105,7 +112,9 @@ impl Rest {
         unit(a)?;
         let mut peak_rate = 0_f64;
         for &(x, y) in data {
-            if norm(sub(signed(x)?, a)) > 0.06 * norm(a) {
+            let delta = norm(sub(signed(x)?, a));
+            *magnitude = magnitude.max(delta / norm(a));
+            if delta > 0.06 * norm(a) {
                 return None;
             }
             peak_rate = peak_rate.max(norm(sub(signed(y)?, b)));
@@ -116,7 +125,11 @@ impl Rest {
             let sum = slice
                 .iter()
                 .fold([0.; 3], |v, (p, _)| add(v, p.map(f64::from)));
-            dot(sum, a) < 1.5_f64.to_radians().cos() * norm(sum) * norm(a)
+            let denom = norm(sum) * norm(a);
+            if denom > 0. {
+                *drift = drift.max((dot(sum, a) / denom).clamp(-1., 1.).acos().to_degrees());
+            }
+            dot(sum, a) < 1.5_f64.to_radians().cos() * denom
         });
         Some(Self {
             a,

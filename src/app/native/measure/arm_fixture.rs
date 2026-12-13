@@ -395,6 +395,39 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     ui.sync(&snap.borrow());
     assert_eq!(ui.arm_status(), "Three turns checked");
     image(&mut ui, &mut cv, "natural-passed")?;
+    // A real Start click and production capture, not a preloaded status.
+    assert!(matches!(
+        click(&mut ui, &mut cv, 809., 548.),
+        UiAction::CalibrateArm(93)
+    ));
+    let (api, feed) = crate::watch::arm_api::fixture::start(93);
+    ui.attach_arm(93, Ok(api));
+    let t = Instant::now();
+    let mut i = 0u64;
+    'turns: for step in 0..3 {
+        for k in -18..66 {
+            let b = crate::arm::demo_sweep(t, i, k, step, 16., crate::arm::DemoStress::Sway);
+            i += 1;
+            let now = b[0].received;
+            feed.push(b);
+            ui.motion.wizard.tick(now, Some(93));
+            if step == 0 && k == 60 {
+                image(&mut ui, &mut cv, "noise-transition")?;
+            }
+            if feed.cancelled() {
+                break 'turns;
+            }
+        }
+    }
+    assert!(feed.cancelled());
+    assert_eq!(ui.arm_status(), "Stopping both sensors");
+    feed.finish(true);
+    ui.sync(&snap.borrow());
+    assert!(matches!(
+        ui.arm_status(),
+        "Three turns checked" | "Sensor fit only"
+    ));
+    image(&mut ui, &mut cv, "noise-complete")?;
 
     assert!(matches!(
         click(&mut ui, &mut cv, 809., 548.),

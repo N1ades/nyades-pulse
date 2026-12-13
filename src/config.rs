@@ -412,6 +412,7 @@ pub struct Settings {
     pub watch: WatchSettings,
 }
 
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 pub static AUDIT:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 #[cfg(feature="study")]
 pub fn data_dir()->Result<PathBuf,String>{Err("Dry run: no personal folders.".into())}
@@ -429,12 +430,23 @@ pub fn data_dir() -> Result<PathBuf, String> {
 impl Settings {
     pub fn load() -> Self {
         let Ok(dir) = data_dir() else {
+            diagnose(Subsystem::Settings, Operation::Load, Outcome::Unavailable);
             return Self::default();
         };
-        let Ok(raw) = fs::read_to_string(dir.join("settings.ini")) else {
-            return Self::default();
-        };
-        Self::parse(&raw)
+        match fs::read_to_string(dir.join("settings.ini")) {
+            Ok(raw) => {
+                let settings = Self::parse(&raw);
+                diagnose(Subsystem::Settings, Operation::Load, Outcome::Ok);
+                settings
+            }
+            Err(error) => {
+                diagnose(
+                    Subsystem::Settings, Operation::Load,
+                    if error.kind() == std::io::ErrorKind::NotFound { Outcome::Defaulted } else { Outcome::Failed },
+                );
+                Self::default()
+            }
+        }
     }
 
     #[cfg(feature="study")]
@@ -443,8 +455,13 @@ impl Settings {
     }
     #[cfg(not(feature="study"))]
     pub fn save(&self) -> Result<(), String> {
-        let _guard=WRITE_LOCK.lock().map_err(|_|"Settings locked.")?;
-        self.save_into(&data_dir()?)
+        let saved = (|| {
+            let _guard=WRITE_LOCK.lock().map_err(|_|"Settings locked.")?;
+            self.save_into(&data_dir()?)
+        })();
+        diagnose(Subsystem::Settings, Operation::Save,
+            if saved.is_ok() { Outcome::Ok } else { Outcome::Failed });
+        saved
     }
 
     fn save_into(&self,dir:&std::path::Path) -> Result<(), String> {

@@ -3,6 +3,8 @@
 //! Verify D3 setup before publishing a connected state. Never persist wire payloads.
 
 mod account;
+mod diagnostics;
+use diagnostics::{Op, Out, Sub, record};
 mod studio_sync;
 mod pulse_worker;
 use crate::history::{Batch, Metric, Source};
@@ -474,9 +476,15 @@ impl Session {
 
     #[allow(clippy::too_many_arguments)]
     fn request(&mut self, sid: u8, cid: u8, tlv: &Tlv, enc: bool, sliced: bool, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
-        ctx.check_attempt()?;
-        self.send(sid, cid, tlv, enc, sliced)?;
+        let event = diagnostics::read(sid, cid);
+        if let Some(event) = event { diagnostics::write(event, Out::Started); }
+        let sent = ctx.check_attempt().and_then(|_| self.send(sid, cid, tlv, enc, sliced));
+        if let Err(e) = sent {
+            if let Some(event) = event { diagnostics::write(event, diagnostics::failure(&e)); }
+            return Err(e);
+        }
         let reply = self.wait_for(sid, cid, Some(tlv), timeout, ctx);
+        if let Some(event) = event { diagnostics::exchange(event, &reply, true); }
         if self.wrist_ticket.is_some() && (sid, cid) != (0x19, 1) {
             self.settle_wrist(ctx);
         }
@@ -484,7 +492,11 @@ impl Session {
     }
 
     fn request_ok(&mut self, sid: u8, cid: u8, tlv: &Tlv, sliced: bool, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
-        let pkt = self.request(sid, cid, tlv, true, sliced, timeout, ctx)?;
+        let event = diagnostics::checked(sid, cid);
+        if let Some(event) = event { diagnostics::write(event, Out::Started); }
+        let reply = self.request(sid, cid, tlv, true, sliced, timeout, ctx);
+        if let Some(event) = event { diagnostics::exchange(event, &reply, false); }
+        let pkt = reply?;
         d3::check_d3_code(&pkt)?;
         Ok(pkt)
     }
@@ -1143,8 +1155,11 @@ impl Session {
         self.last_hr_beat = None;
         self.last_bpm_03 = None;
         self.publish_live_state(ctx);
+        let owner = if self.periodic.phase == PeriodicHr::Stopping { Sub::Interval } else { Sub::LiveHr };
+        record(owner, Op::Stop, Out::Started);
         let reply = self.request(0x19, 0x01, &cmd, true, false, Duration::from_secs(3), ctx);
         self.hr_stream.stop_result(reply.as_ref().ok());
+        diagnostics::exchange((owner, Op::Stop), &reply, false);
         if bpm && self.hr_stream.release == LiveHrRelease::Acknowledged {
             self.periodic_supported = true;
         }
@@ -1156,7 +1171,10 @@ impl Session {
 
     fn close_link(mut self) {
         if let Some(cmd) = self.hr_stream.begin_stop() {
-            let _ = self.send(0x19, 0x01, &cmd, true, false);
+            // On link close we only attempt a write, not a confirmed release.
+            let write = self.send(0x19, 0x01, &cmd, true, false);
+            let owner = if self.periodic.in_flight() { Sub::Interval } else { Sub::LiveHr };
+            record(owner, Op::Stop, diagnostics::result(&write, Out::Sent));
         }
         self.rfcomm.close_now();
     }
@@ -1216,9 +1234,11 @@ impl Session {
             self.wrist_ticket = Some(permit);
             self.passive_epoch = None;
             self.last_hr_attempt = Some(Instant::now());
+            record(Sub::LiveHr, Op::Start, Out::Started);
             self.request_ok(sid, cid, body, false, Duration::from_secs(4), ctx)
         }) else { return };
         self.hr_stream.start_result(want, result.as_ref().ok());
+        diagnostics::exchange((Sub::LiveHr, Op::Start), &result, false);
         if self.hr_stream.mode() == HrStreamMode::Off { self.wrist_ticket = None; }
         if result.is_ok() {
             self.last_hr_open = Some(Instant::now());
@@ -2119,22 +2139,34 @@ fn open_watch(
 ) -> Result<Session, String> {
     ctx.snap.link = LinkState::Connecting("Checking Windows Bluetooth for Watch D3.".into());
     ctx.push();
-    let (mac, name) = resolve_watch(store, gate)?;
-    win::ensure_os_paired(mac, explicit_pair, gate, || {
+    record(Sub::Bluetooth, Op::Resolve, Out::Started);
+    let watch = resolve_watch(store, gate);
+    record(Sub::Bluetooth, Op::Resolve, diagnostics::result(&watch, Out::Ok));
+    let (mac, name) = watch?;
+    record(Sub::Bluetooth, Op::CheckWindowsPairing, Out::Started);
+    let windows_bond = win::ensure_os_paired(mac, explicit_pair, gate, || {
         ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
         ctx.push();
-    })?;
+    });
+    record(Sub::Bluetooth, Op::CheckWindowsPairing, diagnostics::result(&windows_bond, Out::Ok));
+    windows_bond?;
     if !explicit_pair && store.get_token(&format_mac(mac)).is_none() {
         return Err(PAIR_REQUIRED.into());
     }
     gate.check()?;
     ctx.snap.link = LinkState::Connecting("Opening RFCOMM.".into());
     ctx.push();
-    let stream = RfcommStream::connect(mac, gate)?;
+    record(Sub::Bluetooth, Op::OpenChannel, Out::Started);
+    let stream = RfcommStream::connect(mac, gate);
+    record(Sub::Bluetooth, Op::OpenChannel, diagnostics::result(&stream, Out::Ok));
+    let stream = stream?;
     let mut sess = Session::new(stream, &store.device_id, mac, name);
     ctx.snap.link = LinkState::Connecting("Checking the saved Pulse connection.".into());
     ctx.push();
-    sess.handshake(store, explicit_pair, ctx)?;
+    record(Sub::Bluetooth, Op::Authenticate, Out::Started);
+    let verified = sess.handshake(store, explicit_pair, ctx);
+    record(Sub::Bluetooth, Op::Authenticate, diagnostics::result(&verified, Out::Ok));
+    verified?;
     gate.check()?;
     // ensure_os_paired already verified Classic address, model family and bond.
     // Re-use that evidence only after the encrypted handshake and account checks.
@@ -2185,6 +2217,7 @@ fn worker_loop(
     // can start the radio until an explicit Connect or Pair watch action.
     let mut auto = crate::Launch::current().is_ok_and(|mode|mode.auto);
     let mut next_try = Instant::now();
+    let mut connecting = Op::Connect;
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(cmd) = rx.try_recv() {
@@ -2265,7 +2298,9 @@ fn worker_loop(
                     candidate.tokens.retain(|(mac,_)|!mac.eq_ignore_ascii_case(&selected));
                     candidate.last_addr.clear();
                     candidate.last_name.clear();
-                    if save_session(&mut candidate).is_err(){
+                    let saved = save_session(&mut candidate);
+                    record(Sub::Bluetooth, Op::ForgetSession, diagnostics::result(&saved, Out::Ok));
+                    if saved.is_err(){
                         ctx.notice("Could not forget the Pulse session. The previous session was kept.");
                         continue;
                     }
@@ -2280,27 +2315,32 @@ fn worker_loop(
                     auto = false;
                     ctx.cancel_connect.store(false, Ordering::Release);
                     if let Some(s) = active.take() { s.close_link(); }
+                    record(Sub::Bluetooth, Op::Disconnect, Out::Complete);
                     ctx.snap.link = LinkState::Disconnected("Disconnected. Choose Connect watch to retry.".into());
                     ctx.push();
                 }
                 WatchCmd::Connect => {
                     auto = true;
-                    if let Some(s) = active.take() { s.close_link(); }
+                    connecting = if let Some(s) = active.take() { s.close_link(); Op::Reconnect } else { Op::Connect };
                     next_try = Instant::now();
                 }
                 WatchCmd::PairWatch => {
                     auto = true;
                     if let Some(s) = active.take() { s.rfcomm.close_now(); }
+                    record(Sub::Bluetooth, Op::Pair, Out::Started);
                     match connect_watch(&mut store, true, &mut ctx) {
                         Ok(mut s) => {
+                            record(Sub::Bluetooth, Op::Pair, Out::Complete);
                             s.maintain_bg_hr(&mut ctx);
                             active = Some(s);
                             ctx.notice("Watch D3 paired and connected!");
                         }
                         Err(_) if ctx.cancel_connect.load(Ordering::Acquire) || stop.load(Ordering::Acquire) => {
+                            record(Sub::Bluetooth, Op::Pair, Out::Cancelled);
                             auto = false; // Disconnect publishes the final state; cancellation is not a failure.
                         }
                         Err(e) => {
+                            record(Sub::Bluetooth, Op::Pair, diagnostics::failure(&e));
                             ctx.snap.link = LinkState::Disconnected(format!("Pair failed: {e}"));
                             ctx.push();
                             ctx.notice(format!("Pair failed: {e}"));
@@ -2334,20 +2374,31 @@ fn worker_loop(
                     }
                 }
                 WatchCmd::AutoLayout(ref req) if active.is_none()
-                    ||!ctx.snap.link.connected().is_some_and(|w|req.validate(w))=>continue,
+                    ||!ctx.snap.link.connected().is_some_and(|w|req.validate(w))=>{
+                    record(Sub::Studio, Op::AutoLayout, if active.is_none() { Out::Unavailable } else { Out::Rejected });
+                    continue;
+                },
                 other => {
+                    let event = diagnostics::command(&other);
                     if let Some(s) = active.as_mut() {
+                        if let Some((event, _)) = event { diagnostics::write(event, Out::Started); }
                         let res = dispatch_cmd(s, other, &mut ctx);
+                        if let Some((event, success)) = event {
+                            diagnostics::write(event, diagnostics::result(&res, success));
+                        }
                         ctx.notice(res.unwrap_or_else(|e| format!("Watch error: {e}")));
                         if s.reset_link {
                             if let Some(dead) = active.take() {
                                 dead.rfcomm.close_now();
                             }
+                            connecting = Op::Reconnect;
+                            record(Sub::Bluetooth, Op::Disconnect, Out::Disconnected);
                             ctx.snap.link = LinkState::Connecting("Reconnecting Watch D3 after channel reset…".into());
                             ctx.push();
                             next_try = Instant::now() + Duration::from_secs(2);
                         }
                     } else {
+                        if let Some((event, _)) = event { diagnostics::write(event, Out::Unavailable); }
                         ctx.notice("Connect Huawei Watch D3 first.");
                     }
                 }
@@ -2356,8 +2407,10 @@ fn worker_loop(
 
         if active.is_none() {
             if reconnect_due(auto,Instant::now(),next_try) {
+                record(Sub::Bluetooth, connecting, Out::Started);
                 match connect_watch(&mut store, false, &mut ctx) {
                     Ok(mut s) => {
+                        record(Sub::Bluetooth, connecting, Out::Complete);
                         s.maintain_bg_hr(&mut ctx);
                         active = Some(s);
                         ctx.notice(if ctx.live_hr.ticket().is_some() {
@@ -2367,10 +2420,13 @@ fn worker_loop(
                         });
                     }
                     Err(_) if ctx.cancel_connect.load(Ordering::Acquire) || stop.load(Ordering::Acquire) => {
+                        record(Sub::Bluetooth, connecting, Out::Cancelled);
                         auto = false; // Disconnect publishes the final state; cancellation is not a failure.
                     }
                     Err(e) => {
+                        record(Sub::Bluetooth, connecting, diagnostics::failure(&e));
                         auto = retry_transport(&e);
+                        if auto { connecting = Op::Reconnect; }
                         ctx.snap.link = LinkState::Disconnected(format!("Watch idle ({e})"));
                         ctx.push();
                         next_try = Instant::now() + Duration::from_secs(8);
@@ -2425,6 +2481,8 @@ fn worker_loop(
         };
 
         if let Some(e) = err {
+            record(Sub::Bluetooth, Op::Disconnect, Out::Disconnected);
+            connecting = Op::Reconnect;
             if let Some(s)=active.as_mut() { s.sensors_disconnected(); }
             active = None;
             ctx.snap.link = LinkState::Disconnected(format!("Reconnecting ({e})…"));
@@ -2433,7 +2491,11 @@ fn worker_loop(
         }
     }
 
-    if let Some(mut s) = active.take() { s.end_motion(&mut ctx); s.close_link(); }
+    if let Some(mut s) = active.take() {
+        s.end_motion(&mut ctx);
+        s.close_link();
+        record(Sub::Bluetooth, Op::Disconnect, Out::Complete);
+    }
 }
 
 #[allow(clippy::too_many_lines)]

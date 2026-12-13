@@ -112,6 +112,23 @@ impl Session {
         if let Some(w) = ctx.snap.link.connected_mut()
             && w.motion != view
         {
+            // Log only a transition, never the received coordinates.
+            if view.phase != w.motion.phase {
+                use crate::diagnostics::{Operation as Op, Outcome as Out, Subsystem, record};
+                let event = match view.phase {
+                    Phase::Catalogue => Some((Op::Query, Out::Started)),
+                    Phase::Starting => Some((Op::Start, Out::Started)),
+                    Phase::Live => Some((Op::Start, Out::Acknowledged)),
+                    Phase::Stopping => Some((Op::Stop, Out::Started)),
+                    Phase::Tail => Some((Op::Stop, Out::Acknowledged)),
+                    Phase::Unverified => Some((Op::Stop, Out::Unverified)),
+                    Phase::Stopped => Some((Op::Stop, Out::Complete)),
+                    _ => None,
+                };
+                if let Some((op, result)) = event {
+                    record(Subsystem::Accelerometer, op, result);
+                }
+            }
             w.motion = view;
             ctx.push();
         }

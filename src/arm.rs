@@ -1,4 +1,4 @@
-//! Session-local wrist calibration. File I/O is limited to explicit profile export.
+//! Session-local wrist calibration. Only the UI logs quality events or explicitly exports a fit.
 //! UTC times batches. The other monotonic counter has no proven scale.
 #![forbid(unsafe_code)]
 use crate::watch::arm_api::Pair;
@@ -41,6 +41,11 @@ impl Stamp {
         if self.count == 0 || self.count != last.count {
             return Err("B02: Batch size changed.");
         }
+        self.measured_interval(last, first)
+    }
+    // Same time, tick, host and monotonicity checks for a pair that will
+    // be quarantined, never integrated. Count policy belongs to the caller.
+    fn measured_interval(self, last: Self, first: Self) -> Result<f64, &'static str> {
         let Some(host_gap) = self.host.checked_duration_since(last.host) else {
             return Err("H03: Arrival order changed.");
         };
@@ -106,11 +111,46 @@ impl std::fmt::Display for Span {
         }
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BatchChange {
+    pub actual: u16,
+    pub expected: u16,
+    pub deltas: [Option<u64>; 5],
+    pub incomplete: bool,
+    pub recovered: bool,
+}
+impl BatchChange {
+    fn new(at: Stamp, last: Option<Stamp>, actual: u16, expected: u16, incomplete: bool) -> Self {
+        Self {
+            actual,
+            expected,
+            incomplete,
+            recovered: false,
+            // Compare independently; tick units are intentionally unknown.
+            // No reference or a backwards counter is null, not a fabricated zero.
+            deltas: last.map_or([None; 5], |last| {
+                [
+                    at.utc.checked_sub(last.utc),
+                    at.g_utc.checked_sub(last.g_utc),
+                    at.tick.checked_sub(last.tick),
+                    at.g_tick.checked_sub(last.g_tick),
+                    at.host
+                        .checked_duration_since(last.host)
+                        .and_then(|d| u64::try_from(d.as_millis()).ok()),
+                ]
+            }),
+        }
+    }
+}
+
 /// Summary of elapsed differences only. No sample values, absolute clocks,
-/// identifiers, storage, network output or cross-session retention.
+/// identifiers or network output. Only a bounded incident summary may be logged.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Timing {
+    pub step_ms: u64,
     pub batches: u32,
+    // Number received versus expected and relative clock spacing only.
+    pub changed: Option<BatchChange>,
     n: Span,
     utc: [Span; 2],
     ticks: [Span; 2],
@@ -165,4 +205,6 @@ mod trial;
 #[cfg(test)]
 pub(crate) use trial::tests::{make as demo, paced as demo_tilt, plateau as demo_plateau};
 
-pub(crate) use trial::{Capture, Issue, Phase, Progress, Report, RestGate};
+#[cfg(test)]
+pub(crate) use trial::tests::noise::{Stress as DemoStress, sweep as demo_sweep};
+pub(crate) use trial::{Capture, Criterion, Issue, Phase, Progress, Report, RestGate};

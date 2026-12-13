@@ -295,6 +295,25 @@ impl Channel for Driver<'_, '_, '_> {
         self.send_call(1, &tlv, end, kind == 1)
     }
     fn note(&mut self, phase: Stage, observation: Observation) {
+        // Use the existing structured reply classification, never the ID,
+        // app name, vibration pattern, payload, or diagnostic timing.
+        let op = match phase {
+            Stage::Start => super::Op::Start,
+            Stage::End => super::Op::Stop,
+            Stage::Idle => super::Op::Stop,
+            Stage::Dismiss => super::Op::Delete,
+        };
+        let outcome = match observation.result {
+            ResultKind::Matched => super::Out::Acknowledged,
+            ResultKind::Refused => super::Out::Rejected,
+            ResultKind::Timeout => super::Out::Timeout,
+            ResultKind::Canceled => super::Out::Cancelled,
+            ResultKind::LinkLost => super::Out::Disconnected,
+            ResultKind::Sent => super::Out::Sent,
+            ResultKind::NotSent => super::Out::Skipped,
+            _ => super::Out::Unverified,
+        };
+        super::record(super::Sub::CallPulse, op, outcome);
         if let Some(w) = self.ctx.snap.link.connected_mut() {
             w.call_trace.note(phase, observation);
         }

@@ -67,6 +67,11 @@ impl Report {
 #[derive(Default)]
 struct Trial {
     cadence: crate::watch::arm_api::Cadence,
+    // One whole 9-pair anomaly may interrupt an otherwise regular 10-pair
+    // run. We cannot infer where that pair went or interpolate a turn.
+    split_at: Option<usize>,
+    regular: u32,
+    periods: [Option<(u64, u64)>; 2],
     owner: (u64, u64),
     index: usize,
     start: Option<u64>,
@@ -89,6 +94,7 @@ struct Trial {
     // One fixed-size rest witness. No second motion buffer or wall-clock
     // timeout. A pause can only be extended on real, complete windows.
     still: Option<Witness>,
+    probe: Option<Witness>,
     raw: Vec<Sample>,
     turns: [Option<Turn>; 2],
 }
@@ -100,6 +106,7 @@ impl Default for Phase {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Issue {
+    Batch,
     Position,
     Still,
     TooFast,
@@ -134,8 +141,40 @@ struct Witness {
     gate: RestGate,
 }
 
+/// One comparison only: never the samples, pose, axis, bias or fitted profile.
+/// Windows use the shorter of the two measured sensor time spans.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Check {
+    pub ms: u32,
+    pub pairs: u32,
+    pub metric: Option<Criterion>,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Criterion {
+    Degrees(f64, f64),
+    Percent(f64, f64),
+    Counts(f64, f64),
+    Rate(f64, f64),
+}
+impl Check {
+    fn window(rows: &[Sample], n: usize) -> Self {
+        let (ms_a, ms_g) = rows
+            .chunks_exact(n)
+            .skip(1)
+            .fold((0u32, 0u32), |(a, b), g| {
+                (a + u32::from(g[0].a_ms), b + u32::from(g[0].g_ms))
+            });
+        Self {
+            ms: ms_a.min(ms_g),
+            pairs: rows.len() as u32,
+            metric: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Progress {
+    pub check: Check,
     pub angle: Option<f64>,
     // Unsigned gravity-vector change from the starting rest. This is
     // never a verified case heading or a calibration score.
@@ -216,6 +255,7 @@ impl Trial {
         mut rows: &[Pair],
         stats: &mut super::Timing,
     ) -> Result<Option<Report>, &'static str> {
+        stats.changed = None;
         if self.owner.0 == 0 || self.owner.1 == 0 {
             return Err(BAD);
         }
@@ -246,7 +286,18 @@ impl Trial {
                 return Err("H02: Paired data are stale or the PC clock went backwards.");
             }
             let n = usize::from(at.count);
-            let batch = rows.get(..n).ok_or("B03: Incomplete sensor batch.")?;
+            let Some(batch) = rows.get(..n) else {
+                if stats.changed.is_none() {
+                    stats.changed = Some(super::BatchChange::new(
+                        at,
+                        self.last,
+                        rows.len() as u16,
+                        at.count,
+                        true,
+                    ));
+                }
+                return Err("B03: Incomplete sensor batch.");
+            };
             for (i, p) in batch.iter().enumerate() {
                 self.seq = self.seq.checked_add(1).ok_or(BAD)?;
                 if (p.session, p.stream) != self.owner
@@ -261,8 +312,64 @@ impl Trial {
                 }
             }
             let first = *self.first.get_or_insert(at);
+            let mut discard = false;
             if let Some(last) = self.last {
-                at.interval(last, first)?;
+                if first.count == 10 && (last.count != 10 || at.count != 10) {
+                    const SIZE: &str = "B02: Batch size changed.";
+                    let returning =
+                        last.count == 9 && at.count == 10 && self.split_at == Some(self.index);
+                    if !returning {
+                        stats.changed =
+                            Some(super::BatchChange::new(at, Some(last), at.count, 10, false));
+                    }
+                    at.measured_interval(last, first)?;
+                    let deltas = [at.utc - last.utc, at.g_utc - last.g_utc];
+                    // UTC marks a whole batch; a 9-pair interval can be
+                    // attached to either edge. Check both measured periods
+                    // against the established envelope with endpoint rounding.
+                    let plausible = self.periods.iter().zip(deltas).all(|(limits, dt)| {
+                        limits.is_some_and(|(lo, hi)| {
+                            dt.saturating_add(2) * 10 >= lo * 9 && dt <= hi + 2
+                        })
+                    });
+                    if !plausible || result.is_some() {
+                        return Err(SIZE);
+                    }
+                    if !returning {
+                        if last.count != 10
+                            || at.count != 9
+                            || self.regular < 6
+                            || self.split_at == Some(self.index)
+                        {
+                            return Err(SIZE);
+                        }
+                        self.split_at = Some(self.index);
+                        self.regular = 0;
+                        discard = true;
+                    }
+                } else {
+                    if at.count != last.count {
+                        stats.changed = Some(super::BatchChange::new(
+                            at,
+                            Some(last),
+                            at.count,
+                            last.count,
+                            false,
+                        ));
+                    }
+                    at.interval(last, first)?;
+                    if at.count == 10 {
+                        for (slot, dt) in self
+                            .periods
+                            .iter_mut()
+                            .zip([at.utc - last.utc, at.g_utc - last.g_utc])
+                        {
+                            let (low, high) = slot.get_or_insert((dt, dt));
+                            *low = (*low).min(dt);
+                            *high = (*high).max(dt);
+                        }
+                    }
+                }
             }
             if !self.cadence.accept([at.utc, at.g_utc]) {
                 return Err(CLOCK);
@@ -272,10 +379,23 @@ impl Trial {
                 .utc
                 .checked_sub(*self.start.get_or_insert(at.utc))
                 .ok_or(CLOCK)?;
+            stats.step_ms = self.elapsed;
             if self.elapsed >= IDLE_MS {
                 return Err("No step completed for 60 s. Both sensors were asked to stop.");
             }
-            if result.is_none() {
+            if discard {
+                // Keep the original deadline, sequence, clock history, home
+                // and accepted turns. No sample from this run crosses the gap.
+                self.reject(Issue::Batch);
+                self.ui.check = Check::default();
+                self.ui.gate = RestGate::Window;
+                self.partial = None;
+                self.before = 0;
+                if let Some(note) = stats.changed.as_mut() {
+                    note.recovered = true
+                }
+            } else if result.is_none() {
+                self.regular = self.regular.saturating_add(1);
                 result = self.add_batch(batch, at)?;
             }
             self.last = Some(at);

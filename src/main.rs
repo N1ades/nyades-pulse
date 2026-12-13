@@ -12,6 +12,7 @@ mod canvas;
 mod config;
 mod contact;
 mod crypto;
+mod diagnostics;
 mod history;
 mod osc;
 mod proto;
@@ -68,8 +69,15 @@ impl Launch {
 
 #[cfg(not(feature="study"))]
 fn main() {
-    let res=Launch::current().and_then(|mode| app::run(mode.background));
+    use diagnostics::{Operation as Op, Outcome as Out, Subsystem as Sub, record};
+    let launch=Launch::current();
+    let failure=if launch.is_err(){Op::Launch}else{Op::Shutdown};
+    let res=launch.and_then(|mode| app::run(mode.background));
+    // A second instance that merely focuses the resident window must
+    // never start a second file sink or rotate the resident process's log.
     if let Err(msg) = res {
+        record(Sub::App, failure, Out::Failed);
+        let _ = diagnostics::flush(std::time::Duration::from_millis(150));
         app::log_error(&msg);
         std::process::exit(1);
     }

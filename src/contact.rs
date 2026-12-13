@@ -1,6 +1,7 @@
 //! Local-only VRChat contact ingestion. The sink owns the already-connected Watch D3 session.
 #[cfg(test)]
 use std::net::SocketAddr;
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::{
     Arc,
@@ -393,6 +394,8 @@ pub struct ContactInput {
     sock: Option<UdpSocket>,
     cfg: Option<ContactSettings>,
     last_bind_attempt: Option<Instant>,
+    journal_bind: Option<bool>,
+    journal_receive_failed: bool,
     ready: bool,
     discard_pending: bool,
     gate: Gate,
@@ -499,6 +502,9 @@ impl ContactInput {
         }
         let conflict=cfg.contact.port==cfg.osc.port && cfg.contact.active;
         if self.blocked!=conflict {
+            if conflict {
+                diagnose(Subsystem::Touch, Operation::Bind, Outcome::Rejected);
+            }
             self.gate.reset();
             self.observed=None;
             self.blocked=conflict;
@@ -558,6 +564,15 @@ impl ContactInput {
             self.sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, cfg.port))
                 .ok()
                 .filter(|s| s.set_nonblocking(true).is_ok());
+            let bound = self.sock.is_some();
+            let previous = self.journal_bind.replace(bound);
+            if previous != Some(bound) {
+                diagnose(Subsystem::Touch, Operation::Bind, match (bound, previous) {
+                    (true, Some(false)) => Outcome::Recovered,
+                    (true, _) => Outcome::Ok,
+                    (false, _) => Outcome::Unavailable,
+                });
+            }
         }
         let Some(sock) = &self.sock else {
             return ContactStatus::PortUnavailable;
@@ -566,13 +581,24 @@ impl ContactInput {
 
         for _ in 0..64 {
             let (n, peer) = match sock.recv_from(&mut buf) {
-                Ok(value) => value,
+                Ok(value) => {
+                    if std::mem::take(&mut self.journal_receive_failed) {
+                        diagnose(Subsystem::Touch, Operation::Receive, Outcome::Recovered);
+                    }
+                    value
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     self.discard_pending = false;
                     self.discard_watch = false;
                     break;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    if !self.journal_receive_failed {
+                        diagnose(Subsystem::Touch, Operation::Receive, Outcome::Failed);
+                        self.journal_receive_failed = true;
+                    }
+                    break;
+                }
             };
             if self.discard_pending || !peer.ip().is_loopback() || n > PACKET_MAX {
                 continue;

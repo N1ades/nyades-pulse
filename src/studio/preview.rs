@@ -1,6 +1,7 @@
 //! Native-size, timestamp-driven preview. The UI never waits on the file, FFmpeg or a channel.
 //! A bounded decoder queue is discarded on navigation, re-selection or crop change.
 use super::{BgKind, ScreenDesign};
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 use crate::win::{self, CropSpec};
 use std::sync::{
     Arc,
@@ -74,6 +75,7 @@ impl Player {
         let initial = self.poster.is_none();
         let task = key.clone();
         self.stream = Some(Stream { rx, stopped });
+        diagnose(Subsystem::Studio, Operation::Preview, Outcome::Started);
         if std::thread::Builder::new()
             .name("studio-decoder".into())
             .spawn(move || {
@@ -85,6 +87,7 @@ impl Player {
         {
             self.stream = None;
             self.failed = true;
+            diagnose(Subsystem::Studio, Operation::Preview, Outcome::Unavailable);
         }
     }
     fn show(&mut self, f: &Frame, pts: u64) {
@@ -174,6 +177,7 @@ impl Player {
                 }
                 Ok(Event::Frame(f)) => {
                     if self.started.is_none() {
+                        diagnose(Subsystem::Studio, Operation::Preview, Outcome::Ok);
                         self.started = Some(now);
                         elapsed = 0;
                     }
@@ -184,6 +188,7 @@ impl Player {
                     self.cached = Some((v, len));
                 }
                 Ok(Event::Failed) | Err(TryRecvError::Disconnected) => {
+                    diagnose(Subsystem::Studio, Operation::Preview, Outcome::Failed);
                     self.failed = true;
                     self.stream = None;
                     break;

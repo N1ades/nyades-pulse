@@ -238,3 +238,40 @@ interpolate, display a goal, or expose a retained rejected angle as live.
 Regression cases: 0.7/12/45 s at rest; a stable small offset and a larger
 one; episodic spikes and continuous motion; no data; freshness/cancel;
 DPI and hidden synthetic GPU through the viewer and Start buttons.
+
+## rc.24: settling, continuity and local diagnostics
+
+The raw-count motion trigger is not itself a calibrated endpoint test.
+A candidate with ambiguous count changes needs two disjoint stable
+windows. Freeze the proposed end and check the combined rest without
+dropping individual samples. Keep the 0.05 rad/s peak, 0.04 rad/s zero
+and 1% bias budget; preserve all path checks and the held-out third move.
+Compare all batch-mean directions in the window, not just its edges.
+The synthetic noise sweeps are not measurements of the wearer's noise floor.
+
+A single complete, aligned nine-pair batch after at least six ten-pair
+batches can invalidate just the current move. Quarantine it, keep the
+step deadline and accepted turns, and require a new starting rest.
+Do not infer a missing tenth sample or integrate across the cut. Reject
+incomplete batches, implausible gaps or repeated changes in the same step.
+
+Local-only JSONL diagnostics are enabled on ordinary production starts.
+See the Windows readme for location and limits. WristCalibration records
+an attempt ordinal local to this process, times relative to Start, step, reason, quality,
+and a scalar check with threshold and window when available. H1 is changing
+support direction, R4p excess peak rate, R7d the integrated bias budget,
+and R7z an excess zero shift. B02 reports an observed count vs. expected
+count, separate device UTC deltas (ms), tick deltas (unknown units) and
+PC arrival delta (ms). A retry restarts only the current move,
+whereas failed ends capture. B03 denotes incomplete input. Per-sensor
+StopAcc/StopGyro and the overall release are separate from step acceptance.
+Only a fully checked fit after both Stops can reach Complete. No automatic
+profile export, source samples, identity, pose angle, or health readings.
+The bounded 256-event queue reserves 32 slots against ordinary traffic.
+A slow disk or full queue may drop events without affecting the protocol.
+B05 and H06 indicate a stream waiting for its partner; B06 is mismatched
+pair counts. B09 means no new pair in time. B10 is an invalid frame.
+B11 is a reader queue gap, B12 a broken sequence or ownership check,
+B13 missing Start confirmation. T01/T02 identify repeated/backwards
+ticks and U03/U04 repeated/backwards UTC on the respective sensor.
+These errors are not recoverable nine-pair events.

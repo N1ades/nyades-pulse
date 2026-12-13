@@ -279,6 +279,7 @@ fn style_frameless_dwm(hwnd: H, th: theme::Theme) {
     }
 }
 
+use crate::diagnostics::{Operation as DiagOp, Outcome as DiagResult, Subsystem as DiagSub, record as diag};
 pub fn run(background: bool) -> Result<(), String> {
     unsafe { let _ = SetProcessDpiAwarenessContext(-4); } // PerMonitorV2 BEFORE any window!
 
@@ -297,6 +298,17 @@ pub fn run(background: bool) -> Result<(), String> {
         return Ok(());
     }
 
+    diag(DiagSub::App, DiagOp::Startup, DiagResult::Started);
+    #[cfg(not(any(test, feature="study")))]
+    {
+        let original = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Fixed category only. A panic or process abort need not
+            // leave time for the writer; never wait in this hook.
+            diag(DiagSub::App, DiagOp::Panic, DiagResult::Failed);
+            original(info);
+        }));
+    }
     let inst = unsafe { GetModuleHandleW(std::ptr::null()) };
     let wc = WndClassW {
         style: 0, proc: tray_proc, cls_extra: 0, wnd_extra: 0,
@@ -339,6 +351,7 @@ pub fn run(background: bool) -> Result<(), String> {
         open_or_focus_window(&rt);
     }
 
+    diag(DiagSub::App, DiagOp::Startup, DiagResult::Ok);
     let mut msg: Msg = unsafe { zeroed() };
     let loop_result = loop {
         let status = unsafe { GetMessageW(&raw mut msg, 0, 0, 0) };
@@ -359,10 +372,15 @@ pub fn run(background: bool) -> Result<(), String> {
     unsafe { let _ = KillTimer(hwnd, TRAY_RETRY_TIMER); }
     let _ = set_tray_icon(hwnd, icon, NIM_DELETE, "");
     unsafe { let _ = DestroyWindow(hwnd); }
+    diag(DiagSub::App, DiagOp::Shutdown, DiagResult::Started);
     rt.shutdown();
     // A tray quit may bypass the UI window. Only persist applied settings;
     // uncommitted editor drafts never reach Runtime.
     if let Err(e)=rt.settings().save() {log_error(&format!("Settings not saved on exit: {e}"));}
+    if loop_result.is_ok() {
+        diag(DiagSub::App, DiagOp::Shutdown, DiagResult::Complete);
+        let _ = crate::diagnostics::flush(std::time::Duration::from_millis(150));
+    }
     loop_result
 }
 
@@ -404,13 +422,18 @@ fn open_or_focus_window(rt: &Arc<Runtime>) {
     }
     let rt2 = rt.clone();
     if let Err(e) = thread::Builder::new().name("ui-window".into()).spawn(move || {
+        diag(DiagSub::Window, DiagOp::Open, DiagResult::Started);
         if let Err(e) = run_window(&rt2) {
+            diag(DiagSub::Window, DiagOp::Render, DiagResult::Failed);
             log_error(&e);
+        } else {
+            diag(DiagSub::Window, DiagOp::Shutdown, DiagResult::Complete);
         }
         WIN_HWND.store(0, Ordering::Relaxed);
         WIN_OPEN.store(false, Ordering::SeqCst);
     }) {
         WIN_OPEN.store(false, Ordering::SeqCst);
+        diag(DiagSub::Window, DiagOp::Open, DiagResult::Failed);
         log_error(&format!("Create UI thread: {e}"));
     }
 }
@@ -451,6 +474,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
     let mut surface=native::Surface::new(init_w,init_h,&area,false)?;
     let hwnd=surface.hwnd;
     WIN_HWND.store(hwnd,Ordering::Relaxed);
+    diag(DiagSub::Window, DiagOp::Open, DiagResult::Ok);
     let mut last_theme = ui.settings.theme;
     #[cfg(not(feature="study"))]
     let mut save_appearance = {

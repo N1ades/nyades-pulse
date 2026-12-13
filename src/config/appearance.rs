@@ -1,6 +1,7 @@
 //! Save only a committed preference group, never drafts in other panels.
 //! This code is not compiled into the simulation or screenshot harness.
 use super::{Settings, WRITE_LOCK, appearance_key, data_dir};
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 use crate::theme::Theme;
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -51,8 +52,10 @@ impl AppearanceSave {
         // release, not on every idle tick and not after a later edit.
         self.deadline = None;
         self.retry_on_release = held;
-        let _guard = WRITE_LOCK.lock().map_err(|_| "Settings locked.")?;
-        let written = write_theme(&data_dir()?, theme)?;
+        let written = record_save(Operation::SaveAppearance, || {
+            let _guard = WRITE_LOCK.lock().map_err(|_| "Settings locked.")?;
+            write_theme(&data_dir()?, theme)
+        })?;
         self.retry_on_release = false;
         self.last_saved = theme;
         Ok(written)
@@ -108,9 +111,21 @@ fn write_theme(dir: &Path, theme: Theme) -> Result<bool, String> {
     commit(dir, &path, &original, &next, "appearance")
 }
 
+fn record_save(op: Operation, save: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
+    let saved = save();
+    match saved {
+        Ok(true) => diagnose(Subsystem::Settings, op, Outcome::Ok),
+        Ok(false) => {}
+        Err(_) => diagnose(Subsystem::Settings, op, Outcome::Failed),
+    }
+    saved
+}
+
 pub(crate) fn save_pattern(pattern: crate::call::Pattern) -> Result<(),String>{
-    let _guard=WRITE_LOCK.lock().map_err(|_|"Settings locked.")?;
-    write_pattern(&data_dir()?,pattern).map(|_|())
+    record_save(Operation::SaveCallPattern, || {
+        let _guard=WRITE_LOCK.lock().map_err(|_|"Settings locked.")?;
+        write_pattern(&data_dir()?,pattern)
+    }).map(|_|())
 }
 
 fn write_pattern(dir:&Path, pattern:crate::call::Pattern)->Result<bool,String>{
@@ -155,8 +170,10 @@ fn call_pattern_save_only_changes_its_own_setting()->Result<(),String>{
 }
 
 pub(crate) fn save_live_hr(enabled: bool) -> Result<(), String> {
-    let _guard = WRITE_LOCK.lock().map_err(|_| "Settings locked.")?;
-    write_live_hr(&data_dir()?, enabled).map(|_| ())
+    record_save(Operation::SaveLiveHr, || {
+        let _guard = WRITE_LOCK.lock().map_err(|_| "Settings locked.")?;
+        write_live_hr(&data_dir()?, enabled)
+    }).map(|_| ())
 }
 
 fn write_live_hr(dir: &Path, enabled: bool) -> Result<bool, String> {

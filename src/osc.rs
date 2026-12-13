@@ -2,6 +2,7 @@
 //! calibration math, Chatbox formatter, and live channel telemetry.
 
 use crate::config::{MetricSource, OscFlags, OscParamType, OscSettings, RouteMode};
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket,SocketAddr, ToSocketAddrs};
@@ -94,6 +95,7 @@ pub struct OscDiscovery {
     pub avatar_id: String,
     pub avatar_params: HashSet<String>,
     last_poll: Instant,
+    journal_query: Option<bool>,
 }
 
 impl Default for OscDiscovery {
@@ -103,6 +105,7 @@ impl Default for OscDiscovery {
             osc_port: 9000,
             avatar_id: String::new(),
             avatar_params: HashSet::new(),
+            journal_query: None,
             last_poll: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now),
         }
     }
@@ -118,6 +121,7 @@ impl OscDiscovery {
     pub fn poll(&mut self, fallback_port: u16, use_query: bool) {
         self.osc_port = fallback_port;
         if !use_query {
+            self.journal_query = None;
             self.vrchat_running = false;
             self.avatar_params.clear();
             self.avatar_id.clear();
@@ -130,6 +134,9 @@ impl OscDiscovery {
         // Probe standard VRChat OSCQuery HTTP ports (9001 and nearby ephemeral ports)
         for port in [9001u16, 9002, 9003] {
             if let Some(body) = http_get_local(port, "/avatar/parameters") {
+                if let Some(outcome) = observe(&mut self.journal_query, true, Outcome::Ok, Outcome::Unavailable) {
+                    diagnose(Subsystem::Osc, Operation::Query, outcome);
+                }
                 self.vrchat_running = true;
                 self.avatar_params = parse_param_paths(&body);
                 if let Some(aid) = http_get_local(port, "/avatar/change").and_then(|s| extract_str(&s, "VALUE")) {
@@ -137,6 +144,9 @@ impl OscDiscovery {
                 }
                 return;
             }
+        }
+        if let Some(outcome) = observe(&mut self.journal_query, false, Outcome::Ok, Outcome::Unavailable) {
+            diagnose(Subsystem::Osc, Operation::Query, outcome);
         }
         self.vrchat_running = false;
         self.avatar_params.clear();
@@ -277,6 +287,9 @@ pub struct OscEngine {
     sock: UdpSocket,
     resolved:Option<(String,u16,Instant,Option<SocketAddr>)>,
     pub output_error:bool,
+    journal_send: Option<bool>,
+    journal_resolve: Option<bool>,
+    journal_valid_port: Option<bool>,
     last_sent: HashMap<String, OscVal>,
     last_chat: Instant,
     sent_count: u32,
@@ -288,8 +301,12 @@ pub struct OscEngine {
 
 impl OscEngine {
     pub fn new() -> Result<Self, String> {
-        let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
-        Self::with_socket(sock)
+        let bound = UdpSocket::bind("0.0.0.0:0")
+            .map_err(|e| e.to_string())
+            .and_then(Self::with_socket);
+        diagnose(Subsystem::Osc, Operation::Bind,
+            if bound.is_ok() { Outcome::Ok } else { Outcome::Unavailable });
+        bound
     }
 
     fn with_socket(sock: UdpSocket) -> Result<Self, String> {
@@ -298,6 +315,9 @@ impl OscEngine {
             sock,
             resolved:None,
             output_error:false,
+            journal_send: None,
+            journal_resolve: None,
+            journal_valid_port: None,
             last_sent: HashMap::new(),
             last_chat: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now),
             sent_count: 0,
@@ -312,6 +332,9 @@ impl OscEngine {
         if let Some((host,port,time,dest))=&self.resolved && *host==cfg.host && *port==cfg.port
             && time.elapsed()<Duration::from_secs(if dest.is_some(){60}else{5}){return;}
         let endpoint=(cfg.host.as_str(),cfg.port).to_socket_addrs().ok().and_then(|mut addrs|addrs.find(SocketAddr::is_ipv4));
+        if let Some(outcome) = observe(&mut self.journal_resolve, endpoint.is_some(), Outcome::Ok, Outcome::Unavailable) {
+            diagnose(Subsystem::Osc, Operation::Resolve, outcome);
+        }
         if self.resolved.as_ref().and_then(|v|v.3)!=endpoint{self.reset_cache();}
         self.resolved=Some((cfg.host.clone(),cfg.port,Instant::now(),endpoint));
     }
@@ -322,7 +345,14 @@ impl OscEngine {
 
     pub fn tick_settings(&mut self, settings: &crate::config::Settings, disc: &OscDiscovery, t: Telemetry) {
         let cfg = &settings.osc;
-        if cfg.port == 0 || cfg.port == settings.contact.port {
+        let valid_port = cfg.port != 0 && cfg.port != settings.contact.port;
+        // Don't emit a success at idle startup: only a conflict or recovery.
+        if let Some(outcome) = observe(&mut self.journal_valid_port, valid_port, Outcome::Ok, Outcome::Rejected)
+            && !matches!(outcome, Outcome::Ok)
+        {
+            diagnose(Subsystem::Osc, Operation::Configure, outcome);
+        }
+        if !valid_port {
             self.channels.clear();
             self.reset_cache();
             self.pkt_per_sec = 0.;
@@ -338,6 +368,7 @@ impl OscEngine {
         let auto_filter = cfg.mode == RouteMode::Auto && !disc.avatar_params.is_empty();
         self.channels.clear();
         let mut active_paths = HashSet::with_capacity(specs.len());
+        let mut transmitted = false;
         for (source, addr, val, enabled) in specs {
             let matched = !auto_filter || disc.avatar_params.contains(&addr);
             let routed = enabled && matched && !settings.contact.zones.iter().any(|z| z.address == addr);
@@ -364,6 +395,7 @@ impl OscEngine {
             if previous != Some(next) {
                 let pkt = encode_osc(&addr, next);
                 if self.sock.send_to(&pkt, dest).is_ok() {
+                    transmitted = true;
                     self.sent_count += 1;
                     if active {
                         self.last_sent.insert(addr.clone(), next);
@@ -394,8 +426,16 @@ impl OscEngine {
         {
             self.last_chat = Instant::now();
             if self.sock.send_to(&encode_chatbox(&msg), &dest).is_ok() {
+                transmitted = true;
                 self.sent_count += 1;
             } else{self.output_error=true;}
+        }
+
+        // The socket accepted at least one datagram. This is not a remote ACK.
+        if (self.output_error || transmitted)
+            && let Some(outcome) = observe(&mut self.journal_send, !self.output_error, Outcome::Sent, Outcome::Failed)
+        {
+            diagnose(Subsystem::Osc, Operation::Send, outcome);
         }
 
         let el = self.rate_start.elapsed().as_secs_f32();
@@ -405,6 +445,29 @@ impl OscEngine {
             self.rate_start = Instant::now();
         }
     }
+}
+
+fn observe(state: &mut Option<bool>, succeeded: bool, success: Outcome, failure: Outcome) -> Option<Outcome> {
+    let previous = state.replace(succeeded);
+    if previous == Some(succeeded) {
+        None
+    } else if succeeded {
+        Some(if previous == Some(false) { Outcome::Recovered } else { success })
+    } else {
+        Some(failure)
+    }
+}
+
+#[test]
+fn diagnostic_send_changes_state_without_relogging_each_datagram() {
+    let mut state = None;
+    let mut next = |sent| observe(&mut state, sent, Outcome::Sent, Outcome::Failed);
+    assert_eq!(next(true), Some(Outcome::Sent));
+    assert_eq!(next(true), None);
+    assert_eq!(next(false), Some(Outcome::Failed));
+    assert_eq!(next(false), None);
+    assert_eq!(next(true), Some(Outcome::Recovered));
+    assert_eq!(next(true), None);
 }
 
 #[allow(clippy::too_many_arguments)]

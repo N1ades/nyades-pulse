@@ -1,5 +1,6 @@
 //! Single owner, bounded admission. No SQLite work runs on the watch or UI thread.
 use super::{Batch, Query, READER, Reader, Status, db::Store};
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -31,6 +32,8 @@ impl Recorder {
         }
         let result =
             crate::config::data_dir().and_then(|dir| Self::open(dir.join("history.sqlite3")));
+        diagnose(Subsystem::History, Operation::Start,
+            if result.is_ok() { Outcome::Started } else { Outcome::Unavailable });
         let recorder = result.unwrap_or_else(|error| Self::disabled(Some(error)));
         if let Ok(mut service) = READER.lock() {
             *service = Some(recorder.reader());
@@ -72,13 +75,20 @@ impl Recorder {
         Reader {
             status: Arc::clone(&self.status),
             send: Arc::new(move |query| {
-                tx.as_ref()
-                    .ok_or("History is unavailable.")?
-                    .try_send(Action::Read(query))
-                    .map_err(|e| match e {
-                        mpsc::TrySendError::Full(_) => "History is busy. Try again.".to_owned(),
-                        mpsc::TrySendError::Disconnected(_) => "History is unavailable.".to_owned(),
-                    })
+                let Some(tx) = tx.as_ref() else {
+                    diagnose(Subsystem::History, Operation::Query, Outcome::Unavailable);
+                    return Err("History is unavailable.".to_owned());
+                };
+                tx.try_send(Action::Read(query)).map_err(|e| match e {
+                    mpsc::TrySendError::Full(_) => {
+                        diagnose(Subsystem::History, Operation::Query, Outcome::Busy);
+                        "History is busy. Try again.".to_owned()
+                    }
+                    mpsc::TrySendError::Disconnected(_) => {
+                        diagnose(Subsystem::History, Operation::Query, Outcome::Disconnected);
+                        "History is unavailable.".to_owned()
+                    }
+                })
             }),
         }
     }
@@ -98,6 +108,9 @@ impl Recorder {
         if status.pending.saturating_add(count) > MAX_PENDING_ROWS
             || tx.try_send(Action::Record(batch)).is_err()
         {
+            if status.dropped == 0 {
+                diagnose(Subsystem::History, Operation::Write, Outcome::Busy);
+            }
             status.dropped = status.dropped.saturating_add(count as u64);
             status.error.get_or_insert_with(|| {
                 "History queue is full. Some readings were not saved.".into()
@@ -142,13 +155,25 @@ struct Writer<'a> {
     rows: usize,
     retry: Option<Instant>,
     deadline: Option<Instant>,
+    journaled_write: Option<bool>,
+    journaled_query: Option<bool>,
 }
 
 impl Writer<'_> {
     fn flush(&mut self) -> Result<(), String> {
         if self.db.is_none() {
-            let db = Store::open(&self.path)?;
-            let first = db.first_new_id()?;
+            let opened = Store::open(&self.path)
+                .and_then(|db| db.first_new_id().map(|first| (db, first)));
+            let outcome = match (&opened, self.retry.is_some()) {
+                (Ok(_), true) => Some(Outcome::Recovered),
+                (Ok(_), false) => Some(Outcome::Ok),
+                (Err(_), false) => Some(Outcome::Unavailable),
+                (Err(_), true) => None,
+            };
+            if let Some(outcome) = outcome {
+                diagnose(Subsystem::History, Operation::Open, outcome);
+            }
+            let (db, first) = opened?;
             if let Ok(mut status) = self.status.lock() {
                 status.first_new_id.get_or_insert(first);
             }
@@ -158,7 +183,11 @@ impl Writer<'_> {
         let count = if self.pending.is_empty() {
             0
         } else {
-            db.write(&self.pending)?
+            let result = db.write(&self.pending);
+            if let Some(outcome) = observe(&mut self.journaled_write, result.is_ok()) {
+                diagnose(Subsystem::History, Operation::Write, outcome);
+            }
+            result?
         };
         if let Ok(mut status) = self.status.lock() {
             status.saved = status.saved.saturating_add(count);
@@ -196,7 +225,21 @@ impl Writer<'_> {
                 .and_then(|s| s.error.clone())
                 .unwrap_or_else(|| "History database is unavailable.".into())),
         };
+        if let Some(outcome) = observe(&mut self.journaled_query, result.is_ok()) {
+            diagnose(Subsystem::History, Operation::Query, outcome);
+        }
         let _ = q.reply.send(result);
+    }
+}
+
+// High-rate reads and inserts only log initial outcome, failure, or recovery.
+fn observe(previous: &mut Option<bool>, succeeded: bool) -> Option<Outcome> {
+    let earlier = previous.replace(succeeded);
+    match (earlier, succeeded) {
+        (Some(false), true) => Some(Outcome::Recovered),
+        (None, true) => Some(Outcome::Ok),
+        (Some(true) | None, false) => Some(Outcome::Failed),
+        _ => None,
     }
 }
 
@@ -209,6 +252,8 @@ fn consume(path: PathBuf, rx: mpsc::Receiver<Action>, status: &Mutex<Status>) {
         rows: 0,
         retry: None,
         deadline: None,
+        journaled_write: None,
+        journaled_query: None,
     };
     writer.attempt();
     loop {
@@ -249,6 +294,10 @@ fn consume(path: PathBuf, rx: mpsc::Receiver<Action>, status: &Mutex<Status>) {
     if !writer.pending.is_empty() {
         writer.attempt();
     }
+    diagnose(
+        Subsystem::History, Operation::Stop,
+        if writer.pending.is_empty() { Outcome::Ok } else { Outcome::Failed },
+    );
     if let Ok(mut s) = status.lock() {
         s.running = false;
         s.dropped = s.dropped.saturating_add(s.pending as u64);

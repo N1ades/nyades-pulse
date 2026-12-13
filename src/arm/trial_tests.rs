@@ -835,8 +835,12 @@ fn patient_six_second_boundary_cannot_cancel_held_out_check() {
     assert!(r.leg(2, 64, 72.).unwrap().has_case_axes());
 }
 
+#[path = "trial_batch_tests.rs"]
+mod batch;
 #[path = "trial_natural_tests.rs"]
 mod natural;
+#[path = "trial_noise_tests.rs"]
+pub(crate) mod noise;
 
 // Invented batches with exact 100 ms clocks. A full, quiet first pose,
 // a two-second turn and a switchable inertial tail. No sensor logs.
@@ -854,7 +858,7 @@ pub(crate) fn plateau(t: Instant, i: u64, fault: u8) -> Vec<Pair> {
         } else {
             match fault {
                 1 => p.gyro[2] += 3, // nonzero residual just inside the quiet band
-                2 if (i - 30) % 6 == 0 && j == 4 => p.gyro[2] += 2, // one noisy rate in every suffix
+                2 if (i - 30) % 6 == 0 && j == 4 => p.gyro[2] += 16, // undiluted peak exceeds 0.05 rad/s; +2 is covered separately
                 3 if j == 3 => p.acc[0] += 150,
                 4 | 5 => p.gyro[2] += 1,
                 6 => p.gyro[2] += 100,

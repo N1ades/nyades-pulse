@@ -3,6 +3,7 @@
 
 use crate::config::{OscFlags, Settings};
 use crate::contact::{ContactInput, ContactStatus};
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 use crate::osc::{OscDiscovery, OscEngine, Telemetry};
 use crate::watch::{self, WatchCmd, WatchControl, WatchEvent, WatchSnapshot};
 use std::collections::VecDeque;
@@ -306,7 +307,11 @@ impl Runtime {
     }
 
     pub fn try_layout(&self, req:crate::studio::layout_auto::AutoRequest)->bool {
-        self.watch_ctrl.try_layout(req)
+        let queued = self.watch_ctrl.try_layout(req);
+        if !queued {
+            diagnose(Subsystem::Studio, Operation::AutoLayout, Outcome::Rejected);
+        }
+        queued
     }
 
     /// Deliberate user action only. This feature has no startup, timer,
@@ -402,13 +407,18 @@ impl Runtime {
         Ok(())
     }
     pub fn test_touch(&self, zone:usize, session:u64)->Result<(), &'static str> {
-        if self.stopping.load(Ordering::Acquire) {return Err("Pulse is closing.");}
-        let cfg=self.settings.read().map_err(|_|"Settings unavailable.")?;
-        let watch=self.watch_snap.lock().map_err(|_|"Watch state unavailable.")?;
-        watch.0.link.check_contact_session(session)?;
-        let mut input=self.receiver.lock().map_err(|_|"Receiver unavailable.")?;
-        let event=input.manual_test(&cfg.contact,zone,Instant::now(),true)?;
-        self.watch_ctrl.try_touch(event,session)
+        let admitted = (|| {
+            if self.stopping.load(Ordering::Acquire) {return Err("Pulse is closing.");}
+            let cfg=self.settings.read().map_err(|_|"Settings unavailable.")?;
+            let watch=self.watch_snap.lock().map_err(|_|"Watch state unavailable.")?;
+            watch.0.link.check_contact_session(session)?;
+            let mut input=self.receiver.lock().map_err(|_|"Receiver unavailable.")?;
+            let event=input.manual_test(&cfg.contact,zone,Instant::now(),true)?;
+            self.watch_ctrl.try_touch(event,session)
+        })();
+        diagnose(Subsystem::Touch, Operation::Test,
+            if admitted.is_ok() { Outcome::Pending } else { Outcome::Rejected });
+        admitted
     }
 
     fn router_loop(&self) {
@@ -423,7 +433,12 @@ impl Runtime {
                 let ready=watch.0.link.contact_target().is_ok();
                 let mut error=None;
                 let status=input.route(&cfg,ready,now,|event|{
-                    if let Some(current)=link && let Err(reason)=self.watch_ctrl.try_touch(event,current.layout_session){ error=Some(reason); }
+                    if let Some(current) = link {
+                        let admitted = self.watch_ctrl.try_touch(event, current.layout_session);
+                        diagnose(Subsystem::Touch, Operation::Send,
+                            if admitted.is_ok() { Outcome::Pending } else { Outcome::Rejected });
+                        error = admitted.err();
+                    }
                 });
                 if let Ok(mut feedback)=self.feedback.lock() {
                     *feedback=Feedback {
