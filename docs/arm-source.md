@@ -275,3 +275,39 @@ B11 is a reader queue gap, B12 a broken sequence or ownership check,
 B13 missing Start confirmation. T01/T02 identify repeated/backwards
 ticks and U03/U04 repeated/backwards UTC on the respective sensor.
 These errors are not recoverable nine-pair events.
+
+## rc.25: isolate terminal settling from inertial support
+
+The ordinary capture path and the thresholds remain the default. Only a
+confirmed R7d at two disjoint, matching end rests may propose a cut. A
+short pose, a paused arc, a non-ten-pair run, or missing continuity gives
+no recovery. Use the single gyro-neutral suffix touching the endpoint;
+never search for an interval that produces a convenient score.
+
+Require at least 500 ms by both watch clocks and at least 50 pairs in
+the suffix, every individual force vector within 6% of the final support,
+and agreement of every overlapping full half-second vector mean in both
+direction and magnitude. The 1% ceiling applies to the smaller of active
+integrated speed and signed displacement. Charge half the endpoint-rate
+difference for the active duration, all off-axis difference for the
+original duration, twice the largest reverse integral about the end rest
+(for a mid-suffix spin and return), and the largest support residual.
+This bounds the modelled contributions, not arbitrary unobserved motion.
+Both rate limits, signed trajectory checks, two reference axes and the
+independent control still apply. The fit, profile and stream are unchanged.
+
+WristCalibration F3 logs the original scalar comparison with its actual
+integration time and pair count. The comparison includes prior failed
+holds; the existing H7d/R7d window records the endpoint evidence only.
+F4 records a recovered step with the reduced comparison, **not** profile
+completion. F5 no qualifying suffix; F6 uncertainty too high; F7 support
+mismatch; F8 possible rotation or excessive rate; F9 remaining geometry
+or stream failure. A failed segmentation still rejects the original R7d.
+No vectors or personal readings are recorded. The three accepted steps
+still require two verified Stops and the quiet tail before manual export.
+
+Synthetic regression model: 80 degrees in 1.523 s followed by 16.443 s
+of oscillating measured acceleration and a constant axis-aligned rate
+offset; F3 8.661309%, F4 0.880795%. Equivalent elapsed time with rotation
+about gravity is rejected. This is a counterexample to treating all
+elapsed time as motion, not a reconstruction of a wearer's gesture.

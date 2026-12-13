@@ -163,6 +163,54 @@ impl Session {
             self.last = Some((self.step, phase, reason));
         }
     }
+    // Two aggregate decisions for the same attempt and step. F4 marks
+    // an admitted turn only, not a profile or either sensor's Stop ACK.
+    pub(super) fn tail_check(
+        &mut self,
+        now: Instant,
+        audit: Option<crate::arm::TailAudit>,
+        valid: bool,
+    ) {
+        use crate::arm::TailResult::*;
+        let Some(a) = audit else {
+            return;
+        };
+        let decision = match a.outcome {
+            Recovered if valid => "F4",
+            NoPlateau => "F5",
+            Budget => "F6",
+            Gravity => "F7",
+            Spin => "F8",
+            Geometry | Recovered => "F9",
+        };
+        self.step = a.step;
+        for (code, check, quality) in [
+            ("F3", a.original, Quality::Waiting),
+            (
+                decision,
+                a.reduced,
+                if decision == "F4" {
+                    Quality::Accepted
+                } else {
+                    Quality::Rejected
+                },
+            ),
+        ] {
+            self.send(
+                now,
+                Kind::Reason,
+                Phase::Hold,
+                Reason::from_code(code),
+                quality,
+                check.metric.map(comparison),
+                (check.pairs > 0).then_some(Window {
+                    ms: check.ms,
+                    pairs: check.pairs,
+                    packet: None,
+                }),
+            );
+        }
+    }
     pub(super) fn split(&self, now: Instant, b: Option<BatchChange>) {
         let Some(b) = b else { return };
         self.send(
@@ -350,19 +398,7 @@ impl Session {
         let relevant = matches!(cue, Cue::Hold | Cue::Retry | Cue::Prepare)
             && matches!(p.issue, Some(Issue::Still | Issue::Bias));
         let metric = if relevant {
-            p.check.metric.map(|m| {
-                let (kind, value, limit) = match m {
-                    Criterion::Degrees(v, l) => (Unit::Degrees, v, l),
-                    Criterion::Percent(v, l) => (Unit::Percent, v, l),
-                    Criterion::Counts(v, l) => (Unit::Counts, v, l),
-                    Criterion::Rate(v, l) => (Unit::RadiansPerSecond, v, l),
-                };
-                Metric {
-                    kind,
-                    value,
-                    threshold: Some(limit),
-                }
-            })
+            p.check.metric.map(comparison)
         } else {
             None
         };
@@ -372,5 +408,19 @@ impl Session {
             pairs: p.check.pairs,
         });
         self.send(now, kind, phase, reason, quality, metric, window);
+    }
+}
+
+fn comparison(m: Criterion) -> Metric {
+    let (kind, value, limit) = match m {
+        Criterion::Degrees(v, l) => (Unit::Degrees, v, l),
+        Criterion::Percent(v, l) => (Unit::Percent, v, l),
+        Criterion::Counts(v, l) => (Unit::Counts, v, l),
+        Criterion::Rate(v, l) => (Unit::RadiansPerSecond, v, l),
+    };
+    Metric {
+        kind,
+        value,
+        threshold: Some(limit),
     }
 }

@@ -837,6 +837,8 @@ fn patient_six_second_boundary_cannot_cancel_held_out_check() {
 
 #[path = "trial_batch_tests.rs"]
 mod batch;
+#[path = "trial_drift_tests.rs"]
+pub(crate) mod drift;
 #[path = "trial_natural_tests.rs"]
 mod natural;
 #[path = "trial_noise_tests.rs"]

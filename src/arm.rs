@@ -151,6 +151,7 @@ pub(crate) struct Timing {
     pub batches: u32,
     // Number received versus expected and relative clock spacing only.
     pub changed: Option<BatchChange>,
+    pub fallback: Option<trial::TailAudit>,
     n: Span,
     utc: [Span; 2],
     ticks: [Span; 2],
@@ -204,7 +205,10 @@ impl Timing {
 mod trial;
 #[cfg(test)]
 pub(crate) use trial::tests::{make as demo, paced as demo_tilt, plateau as demo_plateau};
+pub(crate) use trial::{TailAudit, TailResult};
 
+#[cfg(test)]
+pub(crate) use trial::tests::drift::{Form as DemoTail, signal as demo_tail};
 #[cfg(test)]
 pub(crate) use trial::tests::noise::{Stress as DemoStress, sweep as demo_sweep};
 pub(crate) use trial::{Capture, Criterion, Issue, Phase, Progress, Report, RestGate};

@@ -2,6 +2,8 @@
 //! stamps and every in-motion pair go into the independent trajectory check.
 //! Never compare the user to a nominal right angle or train on the control.
 use super::*;
+#[path = "tail.rs"]
+mod tail;
 use crate::arm::calibration::NaturalError as ErrArc;
 
 fn separation(a: V, b: V) -> Option<f64> {
@@ -439,6 +441,7 @@ impl Trial {
             .map(|p| p.dt())
             .sum::<f64>();
         let drifting = 0.5 * rate * duration > 0.01 * support;
+        let mut rescue_end = None;
         self.ui.check = Check::window(&self.raw[end..], n);
         self.ui.check.metric = Some(Criterion::Percent(50. * rate * duration / support, 1.));
         if away_end || self.probe.is_some() || drifting {
@@ -466,16 +469,43 @@ impl Trial {
                     && same_rest(first.pose, current_post, size)
                     && first.gate == RestGate::Drift
                 {
-                    self.reject(Issue::Bias)
+                    // Default remains the original endpoint and drift check.
+                    // Consider a shorter *trailing* interval only at a
+                    // confirmed R7d, never during a provisional hold.
+                    let start = self.before * n;
+                    let original = Check {
+                        ms: (duration * 1000.).round() as u32,
+                        pairs: (end - start) as u32,
+                        metric: self.ui.check.metric,
+                    };
+                    let mut reduced = Check::default();
+                    let candidate = if self.partial.is_some() || count < 2 * size {
+                        Err(TailResult::NoPlateau)
+                    } else {
+                        tail::qualify(&self.raw[start..end], n, pre, post, deg, &mut reduced)
+                    };
+                    self.fallback = Some(TailAudit {
+                        step: (self.index + 1) as u8,
+                        original,
+                        reduced,
+                        outcome: candidate.err().unwrap_or(TailResult::Geometry),
+                    });
+                    match candidate {
+                        Ok(cut) => rescue_end = Some(start + cut),
+                        Err(_) => self.reject(Issue::Bias),
+                    }
                 }
-                return Ok(None);
+                if rescue_end.is_none() {
+                    return Ok(None);
+                }
             }
         }
+        let end = rescue_end.unwrap_or(end);
         self.still = None;
         self.probe = None;
         let turn = match self.evaluate(pre, post, end) {
             Ok(t) => t,
-            Err(Issue::Short) => {
+            Err(Issue::Short) if rescue_end.is_none() => {
                 // A short *resting* arc is an intermediate hold. Preserve
                 // its start and all motion; do not make a new radio request.
                 // A settled return can still re-arm at the original pose.

@@ -67,6 +67,7 @@ impl Report {
 #[derive(Default)]
 struct Trial {
     cadence: crate::watch::arm_api::Cadence,
+    fallback: Option<TailAudit>,
     // One whole 9-pair anomaly may interrupt an otherwise regular 10-pair
     // run. We cannot infer where that pair went or interpolate a turn.
     split_at: Option<usize>,
@@ -141,6 +142,23 @@ struct Witness {
     gate: RestGate,
 }
 
+// Scalar decision evidence only. A successful segment is not a verified profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TailResult {
+    Recovered,
+    NoPlateau,
+    Budget,
+    Gravity,
+    Spin,
+    Geometry,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct TailAudit {
+    pub step: u8,
+    pub original: Check,
+    pub reduced: Check,
+    pub outcome: TailResult,
+}
 /// One comparison only: never the samples, pose, axis, bias or fitted profile.
 /// Windows use the shorter of the two measured sensor time spans.
 #[derive(Clone, Copy, Debug, Default)]
@@ -256,6 +274,7 @@ impl Trial {
         stats: &mut super::Timing,
     ) -> Result<Option<Report>, &'static str> {
         stats.changed = None;
+        stats.fallback = None;
         if self.owner.0 == 0 || self.owner.1 == 0 {
             return Err(BAD);
         }
@@ -397,6 +416,16 @@ impl Trial {
             } else if result.is_none() {
                 self.regular = self.regular.saturating_add(1);
                 result = self.add_batch(batch, at)?;
+                if let Some(mut item) = self.fallback.take() {
+                    // A tentative geometry result cannot reach the journal as
+                    // recovered unless the ordinary capture advanced the step.
+                    if item.outcome == TailResult::Geometry
+                        && (self.index >= usize::from(item.step) || result.is_some())
+                    {
+                        item.outcome = TailResult::Recovered;
+                    }
+                    stats.fallback = Some(item);
+                }
             }
             self.last = Some(at);
             rows = &rows[n..];

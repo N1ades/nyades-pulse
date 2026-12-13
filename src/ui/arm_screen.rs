@@ -317,7 +317,10 @@ impl Wizard {
                 self.timing = trial.timing();
                 if stream_lost {
                     self.timing.changed = None;
+                    self.timing.fallback = None;
                 }
+                self.log
+                    .tail_check(now, self.timing.fallback, result.is_ok());
                 match result {
                     Ok(None) => {
                         self.log.split(now, self.timing.changed);

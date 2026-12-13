@@ -951,11 +951,235 @@ fn arm_log_native_proof() {
         }
         runs.extend(events);
     }
+    use crate::arm::DemoTail;
+    for mode in [DemoTail::StepBias, DemoTail::TrueYaw] {
+        runs.extend(testing(|| {
+            let mut f = enter(1.25).unwrap();
+            let feed = launch(&mut f);
+            drive_epoch_tail(&mut f, &feed, mode, None);
+            if mode == DemoTail::TrueYaw {
+                f.ui.window_blur();
+            }
+            assert!(feed.cancelled());
+            feed.finish(true);
+            f.settle();
+        }));
+    }
     let file = crate::diagnostics::proof_file(&runs);
     let lines = std::fs::read_to_string(file).unwrap();
+    for code in ["F3", "F4", "F8", "S3"] {
+        assert!(lines.contains(&format!("\"reason\":\"{code}\"")));
+    }
+
     assert!(lines.contains("\"reason\":\"R7d\""));
     assert!(lines.contains("\"acc_utc_delta_ms\":101,\"gyro_utc_delta_ms\":102"));
     assert!(lines.contains("\"acc_tick_delta\":101000,\"gyro_tick_delta\":10100"));
     assert!(lines.contains("\"host_arrival_delta_ms\":109"));
     assert!(!lines.contains("1800000000"));
+}
+
+fn drive_epoch_tail(
+    f: &mut Surface,
+    feed: &Feed,
+    mode: crate::arm::DemoTail,
+    continuity_fault: Option<i64>,
+) {
+    use crate::arm::DemoTail;
+    let t = Instant::now();
+    let mut i = 0u64;
+    'outer: for step in 0..3 {
+        let main = if step == 0 { 15 } else { 20 };
+        let tail = if step == 0 { 162 } else { 0 };
+        let mut advanced = false;
+        for k in -10..main + tail + 22 {
+            let mut rows = crate::arm::demo_tail(
+                t,
+                i,
+                k,
+                main,
+                tail,
+                step,
+                16.,
+                14.66667,
+                if step == 0 { mode } else { DemoTail::Static },
+            );
+            if i == 184
+                && let Some(delta) = continuity_fault
+            {
+                // Leave the first sequence valid so the fixture submission
+                // accepts the batch. The real capture checks each pair.
+                rows[1].sequence = (rows[1].sequence as i64 + delta) as u64;
+            }
+            i += 1;
+            let at = rows[0].received;
+            feed.push(rows);
+            f.ui.motion.wizard.tick(at, Some(77));
+            if feed.cancelled() {
+                if continuity_fault.is_some() {
+                    assert_eq!(i, 185, "bad pair must stop at the injected batch");
+                }
+                break 'outer;
+            }
+
+            // Do not feed the next turn until the real Wizard has accepted
+            // this one. Retry also says "Return to face up", but does not
+            // have the Prepare headline.
+            let expected = ["Return to face up", "Face the watch toward you"];
+            if step < 2
+                && f.ui.arm_status() == "Set the starting position"
+                && f.ui.arm_feedback(at).2 == expected[step]
+            {
+                advanced = true;
+                break;
+            }
+        }
+        if continuity_fault.is_some() || !matches!(mode, DemoTail::StepBias) {
+            break;
+        }
+        if step < 2 {
+            assert!(
+                advanced,
+                "turn {step} never advanced: {}",
+                f.ui.arm_status()
+            );
+        }
+    }
+}
+
+#[test]
+fn wrist_logs_step_bias_recovered_only_after_confirmed_stop() {
+    use crate::arm::DemoTail;
+    use crate::diagnostics::{EventKind as E, MetricKind, Phase, Quality as Q, Reason, testing};
+    for verified in [true, false] {
+        let events = testing(|| {
+            let mut f = enter(1.25).unwrap();
+            let feed = launch(&mut f);
+            drive_epoch_tail(&mut f, &feed, DemoTail::StepBias, None);
+            assert!(
+                feed.cancelled(),
+                "the third accepted turn must request both Stops"
+            );
+            assert_eq!(f.ui.arm_status(), "Stopping both sensors");
+            assert!(matches!(f.local(810., 625.), UiAction::None));
+            assert!(
+                f.ui.arm_export_state().is_none(),
+                "must not save before Stop"
+            );
+            if verified {
+                feed.finish(true);
+                f.settle();
+                assert!(matches!(
+                    f.ui.arm_status(),
+                    "Three turns checked" | "Sensor fit only"
+                ));
+            } else {
+                // Fixture receives the accelerometer Stop but not the gyro Stop.
+                feed.missed_stop(false);
+                f.settle();
+                assert_eq!(f.ui.arm_status(), "Stop not verified");
+                assert!(matches!(f.local(810., 625.), UiAction::None));
+                assert!(
+                    f.ui.arm_export_state().is_none(),
+                    "must not save on one ACK"
+                );
+            }
+        });
+        let original = events
+            .iter()
+            .find(|e| e.reason == Reason::from_code("F3"))
+            .unwrap_or_else(|| panic!("missing original residual: {events:#?}"));
+        let rescued = events
+            .iter()
+            .find(|e| e.reason == Reason::from_code("F4"))
+            .unwrap_or_else(|| panic!("missing fallback result: {events:#?}"));
+        assert_eq!(original.step, Some(1));
+        assert_eq!(rescued.step, Some(1));
+        let m = original.metric.expect("original positive drift comparison");
+        assert_eq!(m.kind, MetricKind::Percent);
+        assert!(m.value > 8.4 && m.value < 8.9, "{m:?}");
+        assert_eq!(m.threshold, Some(1.));
+        assert!(original.elapsed.as_secs_f64() >= 16., "{original:?}");
+        let m = rescued.metric.expect("recovered drift comparison");
+        assert_eq!(m.kind, MetricKind::Percent);
+        assert_eq!(m.threshold, Some(1.));
+        assert!((0. ..1.).contains(&m.value), "{m:?}");
+        let accepted: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == E::Accept)
+            .map(|e| e.step.unwrap())
+            .collect();
+        assert_eq!(accepted, [1, 2, 3]);
+        let stop = events.iter().position(|e| e.kind == E::Stop).unwrap();
+        assert_eq!(
+            events[stop].quality,
+            if verified { Q::Verified } else { Q::Unverified }
+        );
+        let complete = events.iter().position(|e| e.phase == Phase::Complete);
+        if verified {
+            assert!(complete.is_some_and(|p| p > stop));
+        } else {
+            assert!(complete.is_none(), "one ACK exposed a result: {events:#?}");
+        }
+    }
+}
+
+#[test]
+fn wrist_logs_true_yaw_does_not_use_epoch_bias_rescue() {
+    use crate::arm::DemoTail;
+    use crate::diagnostics::{EventKind as E, Reason, testing};
+    let events = testing(|| {
+        let mut f = enter(1.).unwrap();
+        let feed = launch(&mut f);
+        drive_epoch_tail(&mut f, &feed, DemoTail::TrueYaw, None);
+        assert!(
+            !feed.cancelled(),
+            "a local turn rejection is not a new radio action"
+        );
+        f.ui.window_blur();
+        assert!(feed.cancelled(), "blur must still request Stop");
+        feed.finish(true);
+        f.settle();
+        assert_eq!(f.ui.arm_status(), "Calibration cancelled");
+    });
+    for code in ["R7d", "F8", "BLUR"] {
+        assert!(
+            events.iter().any(|e| e.reason == Reason::from_code(code)),
+            "missing {code}: {events:#?}"
+        );
+    }
+    assert!(events.iter().any(|e| e.kind == E::Stop));
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.kind == E::Accept || e.reason == Reason::from_code("F4")),
+        "yaw leaked an accepted turn: {events:#?}"
+    );
+}
+
+#[test]
+fn wrist_logs_epoch_bias_rescue_cannot_hide_duplicate_or_gap() {
+    use crate::arm::DemoTail;
+    use crate::diagnostics::{EventKind as E, Phase, Reason, testing};
+    for delta in [-1, 1] {
+        let events = testing(|| {
+            let mut f = enter(1.).unwrap();
+            let feed = launch(&mut f);
+            drive_epoch_tail(&mut f, &feed, DemoTail::StepBias, Some(delta));
+            assert!(feed.cancelled(), "duplicate/gap did not request Stop");
+            assert_eq!(f.ui.arm_status(), "Stopping both sensors");
+            assert!(
+                f.ui.arm_stop_source()
+                    .is_some_and(|s| s.starts_with("The sample sequence changed"))
+            );
+            feed.finish(true);
+            f.settle();
+            assert_eq!(f.ui.arm_status(), "Calibration incomplete");
+            assert!(matches!(f.local(810., 625.), UiAction::None));
+            assert!(f.ui.arm_export_state().is_none());
+        });
+        assert!(events.iter().any(|e| e.kind == E::Stop));
+        assert!(!events.iter().any(|e| {
+            e.kind == E::Accept || e.phase == Phase::Complete || e.reason == Reason::from_code("F4")
+        }));
+    }
 }
