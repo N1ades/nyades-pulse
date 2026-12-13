@@ -34,6 +34,17 @@ fn start_hit(
     hit
 }
 
+/// Explain a completed or interrupted test, not a future timer.
+fn result_hint(status: &str) -> Option<&'static str> {
+    if status.ends_with("No further pulses.") {
+        Some("Pulse could not match every reply to a specific step.")
+    } else if status.contains("not verified") {
+        Some("Still ringing? Press Stop. If quiet, reconnect.")
+    } else {
+        None
+    }
+}
+
 fn stop_session(snap: &AppSnapshot, queued: bool) -> Option<u64> {
     // A transfer can block a new test, never a Stop for the current one.
     snap.watch
@@ -214,8 +225,11 @@ impl UiState {
 
         let detail = if let Some(error) = issue {
             error.to_owned()
-        } else if active && state.contains("not verified") && !self.call_queued {
-            "Check your watch. Still ringing? Press Stop. If quiet, reconnect.".into()
+        } else if !self.call_queued
+            && (active || (!failed && remaining == 0 && target.is_ok()))
+            && let Some(hint) = result_hint(state)
+        {
+            hint.into()
         } else if busy {
             "Stop cancels all remaining pulses. Settings are locked during a test.".into()
         } else if failed {
@@ -225,7 +239,7 @@ impl UiState {
         } else if cfg!(feature = "study") {
             "Simulation only. No watch commands are sent.".into()
         } else {
-            "The next pulse waits for Stop confirmation, even when the gap is 0.".into()
+            "A pulse can repeat only after the watch confirms Stop.".into()
         };
         cv.text_clip(
             Font::Regular,
@@ -372,6 +386,24 @@ mod tests {
         assert!(!start_hit(&mut press, Some(91), up, false));
         assert!(start_hit(&mut press, Some(91), up, true));
         assert!(!start_hit(&mut press, None, up, true));
+    }
+
+    #[test]
+    fn stopped_pattern_explains_why_and_never_promises_a_follow_up() -> Result<(), &'static str> {
+        let detail = result_hint("OK by order. No further pulses.").ok_or("reason")?;
+        assert!(detail.contains("could not match"));
+        assert!(!detail.contains("next pulse"));
+        for headline in [
+            "Stop not verified. Check your watch.",
+            "Start and Stop not verified.",
+        ] {
+            let retry = result_hint(headline).ok_or("retry hint")?;
+            assert!(retry.contains("Press Stop") && retry.contains("reconnect"));
+            assert!(!retry.contains("Check your watch"));
+        }
+        assert_eq!(result_hint("Stop pending"), None);
+        assert_eq!(result_hint("Stop acknowledged"), None);
+        Ok(())
     }
 
     #[test]
