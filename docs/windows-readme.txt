@@ -4,6 +4,19 @@ Extract the ZIP. If Pulse is running, choose Options > Quit Pulse.
 Launch Nyades Pulse.exe. To start without reconnecting, use --manual-connect.
 This build reuses the saved Windows pairing and Pulse settings on this PC.
 
+When you take off your watch
+If the watch reports that it is off your wrist, Pulse asks it to stop
+only a live or interval stream opened by Pulse on that connection.
+A charging report, no recent readings, or a battery level is not enough.
+The watch might not report every change. Pulse does not poll for wear.
+
+After the watch reports that it is back on your wrist, click Resume live HR.
+For an active interval, Pulse waits for its next scheduled time. It does not
+make up missed readings. You can still stop the interval while it is paused.
+If a request was not confirmed, reconnect before starting again. A new
+connection has no previous wear status. The watch can use the sensor for
+its own features. Pulse does not change those settings.
+
 Interval readings
 Connect your watch. On Pulse, turn Live HR off and open Interval.
 Choose a preset or type a positive whole number. Select Seconds or Minutes.

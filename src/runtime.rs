@@ -222,7 +222,9 @@ impl Runtime {
                         && let Ok(mut input)=self.receiver.lock(){
                         input.invalidate_watch();
                     }
-                    if previous.map(|w|&w.mac_str)!=next.map(|w|&w.mac_str){
+                    if previous.map(|w|&w.mac_str)!=next.map(|w|&w.mac_str)
+                        || next.is_some_and(|w| w.off_wrist || w.live_wrist_paused)
+                            && !previous.is_some_and(|w| w.off_wrist || w.live_wrist_paused) {
                         if let Ok(mut h)=self.hr.lock(){*h=HrTracker::default();}
                     }
                     g.0 = snap;

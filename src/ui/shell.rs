@@ -277,9 +277,13 @@ impl UiState {
         let (wpx, hpx) = cv.size();
         let scale = wpx as f32 / OUTER_W;
         let mut act = UiAction::None;
-        let live = page == Page::Pulse
+        // A state snapshot can precede the tracker reset by one frame.
+        // Never paint stale samples over the pause message or hit targets.
+        let show_live_plot = page == Page::Pulse
             && !self.interval.open && !self.archive_plot(snap)
             && self.settings.watch.live_hr
+            && !snap.watch.link.connected().is_some_and(|w| w.live_wrist_paused);
+        let live = show_live_plot
             && self.overlay == Overlay::None
             && snap.hr.live
             && snap.watch.link.connected().is_some()
@@ -391,9 +395,7 @@ impl UiState {
             0.,
             inp.my,
             inp.mx + RAIL,
-            if page == Page::Pulse
-                && !self.interval.open && !self.archive_plot(snap)
-                && self.settings.watch.live_hr
+            if show_live_plot
                 && snap.hr.live
                 && snap.watch.link.connected().is_some()
                 && snap.hr.history.len() > 1
@@ -414,7 +416,7 @@ impl UiState {
             cv.rg_down = inp.down && !cv.rg_blocked;
             cv.glass[22] = 0.;
         }
-        underlay(cv, p, snap, page == Page::Pulse && self.settings.watch.live_hr && !self.interval.open && !self.archive_plot(snap));
+        underlay(cv, p, snap, show_live_plot);
         // A matte selection is intentionally subordinate to the commit action.
         // The narrow accent pip below survives a fully transparent background.
         let row_ink=theme::blend(p.panel,p.fg,if theme::is_dark(p.bg){0.135}else{0.095});
@@ -540,8 +542,12 @@ impl UiState {
         let status = if snap.watch.link.connected().is_some() {
             if let Some(status)=self.interval.sidebar(snap){
                 status
+            } else if snap.watch.link.connected().is_some_and(|w| w.off_wrist) {
+                "Off wrist"
             } else if !self.settings.watch.live_hr {
                 "Live HR off"
+            } else if snap.watch.link.connected().is_some_and(|w| w.live_wrist_paused) {
+                "Live paused"
             } else if snap.hr.live {
                 "Connected"
             } else {

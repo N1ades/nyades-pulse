@@ -325,6 +325,9 @@ impl Channel for Driver<'_, '_, '_> {
                 // Do not block a Stop waiting for media, weather, app icon
                 // replies or unrelated commands. Live HR keeps its own gate.
                 (0x19, 3 | 5) => self.s.on_unsolicited(packet, self.ctx),
+                // Keep the user's call sequence and its Stop deadline intact.
+                // Latch removal only; release HR at the next free exchange.
+                (0x34, 1) => self.s.latch_wrist(&packet, self.ctx),
                 _ => {}
             }
         }

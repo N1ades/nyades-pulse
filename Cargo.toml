@@ -1,6 +1,6 @@
 [package]
 name = "nyades-pulse"
-version = "0.3.0-rc.14"
+version = "0.3.0-rc.15"
 edition = "2024"
 publish = false
 
@@ -28,6 +28,8 @@ strip = true
 opt-level = "z"
 
 [dependencies]
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
 rusqlite = { version = "=0.34.0", features = ["bundled"] }
 rust-glass = { version = "=0.4.0", optional = true }
 windows-core = { version = "0.62.2", default-features = false }

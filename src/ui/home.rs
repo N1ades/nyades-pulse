@@ -287,7 +287,7 @@ impl UiState {
         let enabled = self.settings.watch.live_hr;
         if self.expanded {
             if let Some(action)=self.interval_toolbar(cv,p,snap,inp,control){return action;}
-        } else if liquid::toggle(cv, p, control, "Live HR from watch", enabled, inp) {
+        } else if self.live_switch(cv,p,snap,inp,control) {
             self.settings.watch.live_hr = !enabled;
             self.pin_index = None;
             self.read_index = None;
@@ -295,7 +295,8 @@ impl UiState {
             return UiAction::None;
         }
         if self.archive_plot(snap) {return self.history_plot(cv,p,snap,inp);}
-        let live = enabled && snap.hr.live && snap.hr.bpm > 0;
+        let wrist_pause = enabled && snap.watch.link.connected().is_some_and(|w| w.live_wrist_paused);
+        let live = enabled && !wrist_pause && snap.hr.live && snap.hr.bpm > 0;
         if self.expanded && live && snap.watch.link.connected().is_some()
         {
             return self.overview(cv, p, snap, inp);
@@ -398,6 +399,20 @@ impl UiState {
         let Some(cw) = snap.watch.link.connected() else {
             return UiAction::None;
         };
+        if wrist_pause {
+            let (headline, body) = super::pulse_intervals::pause_copy(cw);
+            watch_mark(cv, p, mid, 264.);
+            center(cv, Font::Semibold, 31., 357., title, headline);
+            center(cv, Font::Regular, 16., 406., detail, body);
+            let area = Rect::new(mid - 135., 446., 270., 44.);
+            if cw.live_hr_needs_reconnect && matches!(cw.transfer, TransferState::Idle) {
+                if draw_btn(cv, p, area, "Reconnect", true, false, inp) {
+                    return UiAction::Watch(WatchCmd::Connect);
+                }
+                return UiAction::None;
+            }
+            return self.resume_button(cv,p,snap,inp,area);
+        }
         if !enabled {
             watch_mark(cv, p, mid, 264.);
             use crate::watch::LiveHrRelease;

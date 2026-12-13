@@ -214,8 +214,12 @@ fn live_hr_release_native_proof() -> Result<(), String> {
         ("ack", Acknowledged, false),
         ("unverified", Unverified, true),
         ("idle", Idle, false),
+        ("wrist-off", Acknowledged, false),
+        ("wrist-on", Acknowledged, false),
+        ("wrist-unknown", Idle, false),
+        ("wrist-interval", Acknowledged, false),
     ] {
-        let enabled = key == "live";
+        let enabled = key == "live" || matches!(key, "wrist-off" | "wrist-on" | "wrist-unknown");
         ui.settings.watch.live_hr = enabled;
         snap.hr = Default::default();
         if enabled {
@@ -224,7 +228,23 @@ fn live_hr_release_native_proof() -> Result<(), String> {
             snap.hr.history = vec![(72, 72), (73, 72)];
         }
         let mut current = w.clone();
-        current.bg_hr_active = enabled || release == Stopping;
+        current.bg_hr_active = key == "live" || release == Stopping;
+        if key.starts_with("wrist-") {
+            current.contact_device = crate::watch::contact_gate::ContactDevice::authenticated(true,&current.info);
+            current.live_wrist_paused = true;
+            current.wrist_epoch = 1;
+            current.off_wrist = matches!(key, "wrist-off" | "wrist-interval");
+            current.wear = match key {
+                "wrist-unknown" => crate::watch::WearState::Unknown,
+                "wrist-on" => crate::watch::WearState::OnWrist,
+                _ => crate::watch::WearState::OffWrist,
+            };
+            if key == "wrist-interval" {
+                current.periodic_supported = true;
+                current.periodic_hr = crate::watch::PeriodicHr::Sleeping;
+                current.periodic_secs = 60;
+            }
+        }
         current.live_hr_release = release;
         current.live_hr_needs_reconnect = outstanding;
         snap.watch.link = LinkState::Connected(Box::new(current));

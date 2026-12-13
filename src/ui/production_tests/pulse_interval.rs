@@ -198,3 +198,86 @@ fn pulse_interval_always_exposes_stop_including_busy_and_waiting() -> Result<(),
     }
     Ok(())
 }
+
+#[test]
+fn wrist_ui_interval_stays_stoppable_with_no_new_start_or_history_effects() -> Result<(), String> {
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut f = connected(scale)?;
+        let settings = f.ui.settings.clone();
+        let w = f.snap.watch.link.connected_mut().unwrap();
+        w.off_wrist = true;
+        w.live_wrist_paused = true;
+        f.settle();
+        assert!(f.ui.focus.hit(814., 499.).is_none());
+        assert!(matches!(f.local(814., 499.), UiAction::None));
+        f.snap.watch.link.connected_mut().unwrap().periodic_hr = crate::watch::PeriodicHr::Sleeping;
+        f.settle();
+        assert_eq!(
+            f.ui.interval.status(&f.snap).unwrap().0,
+            "Interval paused off wrist"
+        );
+        assert!(matches!(f.ui.on_key(Key::Escape, None), UiAction::None));
+        f.ui.go(Page::History);
+        f.settle();
+        f.ui.go(Page::Pulse);
+        f.settle();
+        assert!(matches!(
+            f.local(603., 95.),
+            UiAction::Watch(WatchCmd::StopPeriodic { session: 91 })
+        ));
+        assert_eq!(f.ui.settings, settings);
+    }
+    Ok(())
+}
+
+#[test]
+fn wrist_ui_live_old_reading_is_not_a_resume_and_stale_click_cannot_cross_removal()
+-> Result<(), String> {
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut f = Surface::new(scale, Settings::default())?;
+        let settings = f.ui.settings.clone();
+        let mut w = studio_sample();
+        w.layout_session = 91;
+        w.wrist_epoch = 1;
+        w.off_wrist = true;
+        w.live_wrist_paused = true;
+        w.live_hr_release = crate::watch::LiveHrRelease::Acknowledged;
+        f.snap.hr.live = true;
+        f.snap.hr.bpm = 80;
+        f.snap.watch.link = LinkState::Connected(Box::new(w));
+        f.settle();
+        assert!(matches!(f.local(485., 466.), UiAction::None));
+        assert!(f.ui.focus.hit(485., 466.).is_none());
+        f.snap.watch.link.connected_mut().unwrap().off_wrist = false;
+        f.settle();
+        assert!(f.ui.focus.hit(485., 466.).is_some());
+        assert!(matches!(
+            f.frame(485. + RAIL, 466., true, false),
+            UiAction::None
+        ));
+        f.snap.watch.link.connected_mut().unwrap().wrist_epoch = 2;
+        assert!(matches!(
+            f.frame(485. + RAIL, 466., false, true),
+            UiAction::None
+        ));
+        assert!(matches!(
+            f.local(485., 466.),
+            UiAction::Watch(WatchCmd::ResumeLive {
+                session: 91,
+                interruption: 2
+            })
+        ));
+        f.settle();
+        assert_eq!(f.ui.settings, settings);
+        let w = f.snap.watch.link.connected_mut().unwrap();
+        w.live_hr_release = crate::watch::LiveHrRelease::Unverified;
+        w.live_hr_needs_reconnect = true;
+        f.settle();
+        assert!(matches!(
+            f.local(485., 466.),
+            UiAction::Watch(WatchCmd::Connect)
+        ));
+        assert_eq!(f.ui.settings, settings);
+    }
+    Ok(())
+}

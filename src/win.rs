@@ -194,6 +194,9 @@ pub struct RfcommStream {
 }
 
 impl RfcommStream {
+    #[cfg(test)]
+    pub(crate) fn isolated_wrist_fixture() -> Self { Self { sock: INVALID_SOCKET } }
+
     pub fn connect(mac: u64, gate: ConnectGate<'_>) -> Result<Self, String> {
         gate.check()?;
         unsafe {

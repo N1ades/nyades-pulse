@@ -26,6 +26,7 @@ pub(super) struct Control {
 
 fn available(w: &ConnectedWatch) -> bool {
     w.periodic_supported
+        && !w.off_wrist
         && !w.bg_hr_active
         && !w.live_hr_needs_reconnect
         && matches!(
@@ -261,7 +262,8 @@ impl Session {
     }
 
     pub(super) fn receive_periodic(&mut self, packet: &Packet, ctx: &Ctx<'_>) {
-        if packet.is_encrypted()
+        if self.wrist_revoked(ctx)
+            || packet.is_encrypted()
             || d3::check_d3_code(packet).is_err()
             || self.hr_stream.mode() != HrStreamMode::SilentBpm
         {
@@ -292,6 +294,8 @@ impl Session {
             return;
         }
         self.periodic.phase = PeriodicHr::Stopping;
+        let removed = self.wrist_revoked(ctx);
+        let original_due = self.periodic.next_start;
         let owned = self.hr_stream.mode() == HrStreamMode::SilentBpm;
         if owned {
             self.close_hr_stream(ctx);
@@ -299,6 +303,11 @@ impl Session {
         let confirmed = owned && self.hr_stream.release == LiveHrRelease::Acknowledged;
         let wanted = self.wanted_periodic(ctx);
         self.periodic.released(Instant::now(), confirmed, wanted);
+        if removed && confirmed && self.periodic.phase == PeriodicHr::Sleeping {
+            // Stopping can take longer than a short interval. Do not lose
+            // the start-to-start grid while a user is off wrist.
+            self.periodic.next_start = original_due;
+        }
         if !confirmed {
             ctx.live_hr.discard(self.periodic.plan);
             ctx.notice("Interval paused. Release not verified. Reconnect before trying again.");
@@ -309,8 +318,42 @@ impl Session {
     /// Return true while this session owns the schedule. The automatic live
     /// path must never take ownership of an interval request or retry it.
     pub(super) fn service_periodic(&mut self, ctx: &mut Ctx<'_>, may_start: bool) -> bool {
+        if self.periodic.in_flight() && self.wrist_revoked(ctx) {
+            self.finish_periodic(ctx);
+            return true;
+        }
         let wanted = self.wanted_periodic(ctx);
+        let permit = ctx
+            .wrist
+            .permit(self.wrist_session, super::wrist::Purpose::Interval);
+        let now = Instant::now();
+        if let Some(plan) = wanted
+            && matches!(self.periodic.phase, PeriodicHr::Off | PeriodicHr::Sleeping)
+            && (self.periodic.plan == wanted || self.periodic.plan.is_none())
+        {
+            // A request queued just before removal has no previous target
+            // time. Give it its first ordinary slot instead of starting on ON.
+            let adjusted = match (self.periodic.next_start, permit) {
+                (Some(due), Some(_)) => Some(ctx.wrist.interval_due(
+                    self.wrist_session,
+                    due,
+                    plan.interval.as_secs(),
+                )),
+                (None, None) => Some(now.checked_add(plan.interval)),
+                _ => None,
+            };
+            if let Some(Some(due)) = adjusted {
+                self.periodic.next_start = Some(due);
+            } else if adjusted.is_some() {
+                ctx.live_hr.discard(wanted);
+                self.periodic = Schedule::default();
+                self.publish_live_state(ctx);
+                ctx.notice("This timer interval is too large. Enter a shorter one.");
+                return true;
+            }
+        }
         let ready = may_start
+            && permit.is_some()
             && ctx.snap.link.contact_target().is_ok()
             && self.hr_stream.mode() == HrStreamMode::Off
             && matches!(
@@ -318,7 +361,7 @@ impl Session {
                 LiveHrRelease::Idle | LiveHrRelease::Acknowledged
             );
         let old_phase = self.periodic.phase;
-        match self.periodic.decide(Instant::now(), wanted, ready) {
+        match self.periodic.decide(now, wanted, ready) {
             Action::Pass => {
                 if old_phase != self.periodic.phase {
                     self.publish_live_state(ctx);
@@ -354,6 +397,7 @@ impl Session {
             self.publish_live_state(ctx);
             return true;
         }
+        self.wrist_ticket = permit;
         self.passive_epoch = None;
         self.periodic.requested_at = u32::try_from(super::unix_secs()).ok();
         let reply = self.request_ok(
@@ -366,9 +410,12 @@ impl Session {
         );
         self.periodic_start_reply(reply.as_ref().ok(), ctx);
         if self.periodic.phase == PeriodicHr::Paused {
+            self.wrist_ticket = None;
             ctx.live_hr.discard(wanted);
             ctx.notice("Interval paused. Start not verified. Reconnect before trying again.");
-        } else if self.periodic.phase == PeriodicHr::Stopping || self.wanted_periodic(ctx) != wanted
+        } else if self.wrist_revoked(ctx)
+            || self.periodic.phase == PeriodicHr::Stopping
+            || self.wanted_periodic(ctx) != wanted
         {
             self.finish_periodic(ctx);
         }

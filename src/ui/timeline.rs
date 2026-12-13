@@ -329,7 +329,7 @@ impl UiState {
         use crate::watch::LiveHrRelease;
         let online = snap.watch.link.connected();
         let live =
-            self.settings.watch.live_hr && snap.hr.live && snap.hr.bpm > 0 && online.is_some();
+            self.settings.watch.live_hr && snap.hr.live && snap.hr.bpm > 0 && online.is_some_and(|w| !w.live_wrist_paused);
         let Some(&latest) = self.timeline.rows.last() else {
             return UiAction::None;
         };
@@ -491,6 +491,7 @@ impl UiState {
         } else {
             match online {
                 None => ("Offline", "These readings are saved on this PC."),
+                Some(w) if self.settings.watch.live_hr && w.live_wrist_paused => super::pulse_intervals::pause_copy(w),
                 Some(w) if !self.settings.watch.live_hr => match w.live_hr_release {
                     LiveHrRelease::Stopping => {
                         ("Stopping live HR", "Asking the watch to end the stream.")
@@ -531,7 +532,8 @@ impl UiState {
             false,
         );
         if let Some(w) = online {
-            let retry = !self.settings.watch.live_hr
+            let paused = self.settings.watch.live_hr && w.live_wrist_paused;
+            let retry = (!self.settings.watch.live_hr || paused)
                 && matches!(w.transfer, TransferState::Idle)
                 && (w.live_hr_release == LiveHrRelease::Unverified
                     || (w.live_hr_release == LiveHrRelease::Idle && w.live_hr_needs_reconnect));
@@ -540,13 +542,16 @@ impl UiState {
                     cv,
                     p,
                     Rect::new(661., 572., 266., 41.),
-                    "Reconnect without live HR",
+                    if paused { "Reconnect" } else { "Reconnect without live HR" },
                     true,
                     false,
                     inp,
                 )
             {
                 return UiAction::Watch(WatchCmd::Connect);
+            }
+            if paused && !retry {
+                return self.resume_button(cv,p,snap,inp,Rect::new(723.,572.,204.,41.));
             }
             if !retry
                 && draw_btn(

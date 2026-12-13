@@ -80,6 +80,11 @@ pub struct ConnectedWatch {
     pub cipher: &'static str,
     pub battery: Option<u8>,
     pub wear: WearState,
+    /// Explicit report on this connection, not a missing value or charging.
+    pub off_wrist: bool,
+    /// Selection preserved; do not silently reopen after a removal.
+    pub live_wrist_paused: bool,
+    pub wrist_epoch: u64,
     pub bg_hr_active: bool,
     pub live_hr_release: LiveHrRelease,
     pub periodic_hr: PeriodicHr,
@@ -202,6 +207,7 @@ pub struct WatchSnapshot {
 
 #[derive(Clone, Debug)]
 pub enum WatchCmd {
+    ResumeLive { session: u64, interruption: u64 },
     StartPeriodic { session: u64, interval_secs: u64 },
     StopPeriodic { session: u64 },
     Connect,

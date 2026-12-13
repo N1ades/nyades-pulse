@@ -31,6 +31,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod api;
 mod live;
 mod periodic;
+mod wrist;
+mod wrist_link;
+#[cfg(test)]
+mod wrist_integration;
 pub use api::*;
 pub(crate) use live::LiveHrGate;
 
@@ -210,6 +214,8 @@ fn unix_millis() -> u64 {
 // ---------------------------------------------------------------------------
 
 struct Ctx<'a> {
+    wrist: wrist::WristGate,
+    paused_ticket: Option<u64>,
     live_hr: &'a LiveHrGate,
     snap: WatchSnapshot,
     flags: WatchFlags,
@@ -258,6 +264,8 @@ enum HrStreamMode {
 }
 
 struct Session {
+    #[cfg(test)]
+    wrist_wire: Option<wrist_integration::Wire>,
     rfcomm: RfcommStream,
     parser: PacketParser,
     negotiating: bool,
@@ -278,6 +286,8 @@ struct Session {
     registered_pkgs: HashSet<String>,
     synced_icon_pkgs: HashSet<String>,
     hr_stream: live::Stream,
+    wrist_session: u64,
+    wrist_ticket: Option<wrist::Ticket>,
     passive_epoch: Option<u64>,
     periodic: periodic::Schedule,
     periodic_supported: bool,
@@ -300,6 +310,8 @@ impl Session {
     fn new(rfcomm: RfcommStream, dev_id: &str, mac: u64, name: String) -> Self {
         Self {
             rfcomm,
+            #[cfg(test)]
+            wrist_wire: None,
             parser: PacketParser::default(),
             negotiating:true,
             verified_info:ProductInfo::default(),
@@ -319,6 +331,8 @@ impl Session {
             registered_pkgs: HashSet::new(),
             synced_icon_pkgs: HashSet::new(),
             hr_stream: live::Stream::default(),
+            wrist_session: wrist_link::new_session(),
+            wrist_ticket: None,
             passive_epoch: None,
             periodic: periodic::Schedule::default(),
             periodic_supported: false,
@@ -344,6 +358,8 @@ impl Session {
 
     fn send_raw(&self, sid: u8, cid: u8, raw: &[u8], enc: bool, sliced: bool) -> Result<(), String> {
         if !d3::may_send(sid,cid,enc) {return Err("This operation is not supported by Pulse.".into());}
+        #[cfg(test)]
+        if let Some(io) = &self.wrist_wire {return io.write(sid, cid, raw, enc);}
         let body = if enc {
             let k = self.key.as_deref().ok_or("Session not encrypted")?;
             proto::encrypt_body(raw, k, self.link.uses_gcm())?
@@ -372,6 +388,8 @@ impl Session {
     }
 
     fn pump(&mut self) -> Result<Vec<Packet>, String> {
+        #[cfg(test)]
+        if let Some(io) = &mut self.wrist_wire {return io.read();}
         let pkts=self.wire_packets()?;
         let k=self.key.as_deref();
         let gcm=self.link.uses_gcm();
@@ -382,7 +400,11 @@ impl Session {
     fn request(&mut self, sid: u8, cid: u8, tlv: &Tlv, enc: bool, sliced: bool, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
         ctx.check_attempt()?;
         self.send(sid, cid, tlv, enc, sliced)?;
-        self.wait_for(sid, cid, Some(tlv), timeout, ctx)
+        let reply = self.wait_for(sid, cid, Some(tlv), timeout, ctx);
+        if self.wrist_ticket.is_some() && (sid, cid) != (0x19, 1) {
+            self.settle_wrist(ctx);
+        }
+        reply
     }
 
     fn request_ok(&mut self, sid: u8, cid: u8, tlv: &Tlv, sliced: bool, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
@@ -532,6 +554,7 @@ impl Session {
             }
             // 34/01 Huawei P2P (BatteryEventMgr + NotificationAppIcon)
             (0x34, 0x01) => {
+                self.latch_wrist(&pkt, ctx);
                 if let Some(tlv) = &pkt.tlv {
                     let cmd_id = tlv.get_u64(0x01).unwrap_or(0);
                     if cmd_id == 2 {
@@ -546,20 +569,21 @@ impl Session {
                     let src = tlv.get_str(0x03);
                     let dst = tlv.get_str(0x04);
                     if let Some(data) = tlv.get(0x07)
-                        && src.contains("BatteryEventMgr")
+                        && src == "com.huawei.BatteryEventMgr"
+                        && self.authenticated_d3_endpoint && !self.negotiating && !self.reset_link
+                        && ctx.wrist.current(self.wrist_session) && !pkt.is_encrypted() && d3::check_d3_code(&pkt).is_ok()
                         && let Some(w) = ctx.snap.link.connected_mut()
                     {
-                        if self.authenticated_d3_endpoint && !self.negotiating && !self.reset_link {
-                            (ctx.emit)(WatchEvent::Readings(Batch::power(&self.mac_str, data)));
-                        }
+                        (ctx.emit)(WatchEvent::Readings(Batch::power(&self.mac_str, data)));
                         if let Some(pv) = proto::json_i64(data, "powerValue")
                             && (0..=100).contains(&pv)
                         {
                             w.battery = Some(pv as u8);
                         }
-                        let chg = proto::json_str(data, "chargingStatus").is_some_and(|s| s.eq_ignore_ascii_case("ON"));
-                        let on_w = proto::json_str(data, "wearingStatus").is_some_and(|s| s.eq_ignore_ascii_case("ON"));
-                        w.wear = if chg { WearState::Charging } else if on_w { WearState::OnWrist } else { WearState::OffWrist };
+                        if let Some(chg) = proto::json_str(data, "chargingStatus") {
+                            if chg == "ON" { w.wear = WearState::Charging; }
+                            else if chg == "OFF" { w.wear = wrist_link::position(ctx.wrist.position()); }
+                        }
                         ctx.push();
                     } else if src.contains("NotificationAppIcon") || dst.contains("NotificationAppIcon") {
                         if cmd_id == 2
@@ -865,6 +889,7 @@ impl Session {
         if !w.info.name.is_empty() && !w.info.name.starts_with("com.") {w.name.clone_from(&w.info.name);}
         if ctx.flags.has(WatchFlags::WIN_NOTIFS){let _=self.enable_notifications(ctx);}
 
+        self.snapshot_wrist(&mut w, ctx);
         ctx.snap.link = LinkState::Connected(Box::new(w));
         self.refresh_health(ctx);
         self.refresh_alarms(ctx);
@@ -1031,6 +1056,7 @@ impl Session {
     fn close_hr_stream(&mut self, ctx: &mut Ctx<'_>) {
         let bpm = self.hr_stream.mode() == HrStreamMode::SilentBpm;
         let Some(cmd) = self.hr_stream.begin_stop() else { return };
+        self.wrist_ticket = None;
         self.hr_ticket = None;
         self.last_hr_beat = None;
         self.last_bpm_03 = None;
@@ -1057,13 +1083,20 @@ impl Session {
         let active = self.hr_stream.mode() != HrStreamMode::Off;
         let release = self.hr_stream.release;
         let reconnect = release == LiveHrRelease::Unverified
-            && (ctx.live_hr.ticket().is_none() || self.periodic.phase == PeriodicHr::Paused);
+            && (ctx.live_hr.ticket().is_none() || self.periodic.phase == PeriodicHr::Paused
+                || ctx.wrist.manual_live_resume());
+        let off_wrist = ctx.wrist.position() == Some(wrist::Position::Off);
+        let live_paused = ctx.wrist.manual_live_resume();
         if let Some(w) = ctx.snap.link.connected_mut()
             && (w.bg_hr_active != active || w.live_hr_needs_reconnect != reconnect
+                || w.off_wrist != off_wrist || w.live_wrist_paused != live_paused
                 || w.live_hr_release != release || w.periodic_hr != self.periodic.phase
                 || w.periodic_supported != self.periodic_supported || w.periodic_secs != self.periodic.seconds())
         {
             w.bg_hr_active = active;
+            w.off_wrist = off_wrist;
+            w.live_wrist_paused = live_paused;
+            w.wrist_epoch = ctx.wrist.interruption();
             w.live_hr_release = release;
             w.periodic_hr = self.periodic.phase;
             w.periodic_secs = self.periodic.seconds();
@@ -1076,7 +1109,8 @@ impl Session {
     fn maintain_bg_hr(&mut self, ctx: &mut Ctx<'_>) {
         if !self.authenticated_d3_endpoint || self.negotiating || self.reset_link { return; }
         if self.service_periodic(ctx, false) { return; }
-        let ticket = ctx.live_hr.ticket();
+        self.settle_wrist(ctx);
+        let ticket = self.live_request(ctx);
         if self.hr_ticket != ticket {
             self.hr_ticket = ticket;
             self.last_bpm_03 = None;
@@ -1095,19 +1129,22 @@ impl Session {
             live::Intent::Open(want) => want,
         };
         let gate = ctx.live_hr;
+        let Some(permit) = ctx.wrist.permit(self.wrist_session, wrist::Purpose::Live) else {return};
         let Some(result) = gate.open(ticket, want, |sid, cid, body| {
+            self.wrist_ticket = Some(permit);
             self.passive_epoch = None;
             self.last_hr_attempt = Some(Instant::now());
             self.request_ok(sid, cid, body, false, Duration::from_secs(4), ctx)
         }) else { return };
         self.hr_stream.start_result(want, result.as_ref().ok());
+        if self.hr_stream.mode() == HrStreamMode::Off { self.wrist_ticket = None; }
         if result.is_ok() {
             self.last_hr_open = Some(Instant::now());
         }
         self.hr_backoff = Duration::from_secs(15);
         // Off may arrive while the start is in flight. Its ACK belongs only
         // to this Session. Release it here before starting any other operation.
-        if gate.ticket().is_none() {
+        if gate.ticket().is_none() || self.wrist_revoked(ctx) {
             self.hr_ticket = None;
             self.last_bpm_03 = None;
             self.last_hr_beat = None;
@@ -2009,6 +2046,7 @@ fn open_watch(
     // Re-use that evidence only after the encrypted handshake and account checks.
     // A user-facing name is not a second transport authorization.
     sess.authenticated_d3_endpoint=true;
+    sess.bind_wrist(ctx);
     // A report on a fresh link that never requested a stream is not a
     // report from a link that started live HR and then turned it off.
     sess.passive_epoch = ctx.live_hr.off_generation();
@@ -2033,6 +2071,8 @@ fn worker_loop(
 ) {
     let mut store = load_session();
     let mut ctx = Ctx {
+        wrist: wrist::WristGate::default(),
+        paused_ticket: None,
         live_hr,
         snap: WatchSnapshot::default(),
         flags: initial_flags,
@@ -2053,6 +2093,13 @@ fn worker_loop(
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(cmd) = rx.try_recv() {
+            if let Some(s) = active.as_mut() { s.settle_wrist(&mut ctx); }
+            if let WatchCmd::ResumeLive { session, interruption } = cmd {
+                if let Some(s) = active.as_mut() {
+                    s.resume_live_from_ui(&mut ctx, session, interruption);
+                }
+                continue;
+            }
             // Do not leave an interval request open across blocking operations.
             if let Some(s) = active.as_mut() && s.periodic.in_flight() {
                 s.finish_periodic(&mut ctx);
@@ -2212,6 +2259,7 @@ fn worker_loop(
         }
 
         let err = if let Some(s) = active.as_mut() {
+            s.settle_wrist(&mut ctx);
             let manual_stop = s.call_timer.active().is_some();
             if !manual_stop || ctx.live_hr.ticket().is_none() {
                 s.maintain_bg_hr(&mut ctx);
@@ -2241,6 +2289,7 @@ fn worker_loop(
             match if manual_stop {s.pump_while_waiting_for_stop()} else {s.pump()} {
                 Ok(pkts) => {
                     for p in pkts { s.on_unsolicited(p, &mut ctx); }
+                    s.settle_wrist(&mut ctx);
                     if s.periodic.in_flight() { s.service_periodic(&mut ctx, false); }
                     None
                 }

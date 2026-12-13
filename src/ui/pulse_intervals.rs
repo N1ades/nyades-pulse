@@ -14,6 +14,7 @@ pub(super) struct Panel {
     minutes: bool,
     pub(super) press: Option<(u64, u64)>,
     pending: Option<(u64, u64)>,
+    resume_press: Option<(u64, u64)>,
 }
 impl Default for Panel {
     fn default() -> Self {
@@ -23,6 +24,7 @@ impl Default for Panel {
             minutes: true,
             press: None,
             pending: None,
+            resume_press: None,
         }
     }
 }
@@ -61,10 +63,14 @@ impl Panel {
         self.minutes = to_minutes;
     }
     pub(super) fn leave(&mut self) {
+        self.resume_press = None;
         self.open = false;
         self.press = None;
     }
     pub(super) fn sync(&mut self, snap: &AppSnapshot) {
+        if self.resume_press != resume_key(snap) {
+            self.resume_press = None;
+        }
         let session = snap.watch.link.connected().map(|w| w.layout_session);
         if self.press.is_some_and(|(key, _)| Some(key) != session) {
             self.press = None;
@@ -86,6 +92,9 @@ impl Panel {
         Some(match state(snap) {
             PeriodicHr::Paused => "Check stream",
             PeriodicHr::Stopping => "Stopping",
+            PeriodicHr::Sleeping if snap.watch.link.connected().is_some_and(|w| w.off_wrist) => {
+                "Off wrist"
+            }
             PeriodicHr::Off if self.pending.is_none() => return None,
             _ => "Interval HR",
         })
@@ -109,6 +118,10 @@ impl Panel {
             Stopping => (
                 "Stopping the stream",
                 "Waiting for the watch to confirm Stop. No overlapping requests.",
+            ),
+            Sleeping if snap.watch.link.connected().is_some_and(|w| w.off_wrist) => (
+                "Interval paused off wrist",
+                "Readings resume on schedule after your watch reports it is back on.",
             ),
             Sleeping => (
                 "Waiting for the next reading",
@@ -134,7 +147,100 @@ impl Panel {
         result
     }
 }
+fn resume_key(snap: &AppSnapshot) -> Option<(u64, u64)> {
+    let w = snap.watch.link.contact_target().ok()?;
+    (w.live_wrist_paused
+        && !w.off_wrist
+        && !w.bg_hr_active
+        && !w.live_hr_needs_reconnect
+        && w.periodic_hr == PeriodicHr::Off
+        && matches!(
+            w.live_hr_release,
+            LiveHrRelease::Idle | LiveHrRelease::Acknowledged
+        ))
+    .then_some((w.layout_session, w.wrist_epoch))
+}
+
+pub(super) fn pause_copy(w: &crate::watch::ConnectedWatch) -> (&'static str, &'static str) {
+    match w.live_hr_release {
+        LiveHrRelease::Unverified => (
+            "Stream status unknown",
+            "Stop not verified. Reconnect before resuming Live HR.",
+        ),
+        LiveHrRelease::Stopping => ("Pausing live HR", "Waiting for your watch to confirm Stop."),
+        _ if w.bg_hr_active => (
+            "Pausing live HR",
+            "Finishing the current operation before Stop.",
+        ),
+        LiveHrRelease::Acknowledged if w.off_wrist => (
+            "Watch off wrist",
+            "Stop acknowledged. Put your watch back on to resume Live HR.",
+        ),
+        _ if w.off_wrist => (
+            "Watch off wrist",
+            "Live HR is paused. Put your watch back on to resume.",
+        ),
+        _ if w.wear == crate::watch::WearState::OnWrist => (
+            "Live HR paused",
+            "Your watch is back on. Resume when you are ready.",
+        ),
+        _ => (
+            "Live HR paused",
+            "Wear status unknown. Check your watch before resuming.",
+        ),
+    }
+}
+
 impl UiState {
+    pub(super) fn resume_button(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        snap: &AppSnapshot,
+        inp: InputState,
+        rect: Rect,
+    ) -> UiAction {
+        let target = resume_key(snap);
+        if inp.pressed {
+            self.interval.resume_press = target.filter(|_| rect.contains(inp.mx, inp.my));
+        }
+        let pressed = self.interval.resume_press == target && target.is_some()
+            || (self.focus.by_keyboard && self.focus.focused(rect));
+        if inp.clicked || !inp.down {
+            self.interval.resume_press = None;
+        }
+        if let Some((session, interruption)) = target {
+            if draw_btn(cv, p, rect, "Resume live HR", true, false, inp) && pressed {
+                return UiAction::Watch(WatchCmd::ResumeLive {
+                    session,
+                    interruption,
+                });
+            }
+        } else if snap.watch.link.connected().is_some_and(|w| !w.off_wrist) {
+            liquid::muted_button(cv, p, rect, "Resume live HR");
+        }
+        UiAction::None
+    }
+
+    pub(super) fn live_switch(
+        &self,
+        cv: &mut Canvas,
+        p: Paint,
+        snap: &AppSnapshot,
+        inp: InputState,
+        control: Rect,
+    ) -> bool {
+        let enabled = self.settings.watch.live_hr;
+        if let Some(w) = snap.watch.link.connected()
+            && !enabled
+            && w.off_wrist
+        {
+            liquid::muted_button(cv, p, control, "Watch off wrist");
+            return false;
+        }
+        liquid::toggle(cv, p, control, "Live HR from watch", enabled, inp)
+    }
+
     #[cfg(test)]
     pub(crate) fn interval_fixture(&mut self) {
         self.interval.open = true;
@@ -187,14 +293,7 @@ impl UiState {
             } else {
                 liquid::muted_button(cv, p, SWITCH, "Reconnect");
             }
-        } else if liquid::toggle(
-            cv,
-            p,
-            control,
-            "Live HR from watch",
-            self.settings.watch.live_hr,
-            inp,
-        ) {
+        } else if self.live_switch(cv, p, snap, inp, control) {
             self.settings.watch.live_hr = !self.settings.watch.live_hr;
             self.pin_index = None;
             self.read_index = None;
@@ -246,6 +345,9 @@ impl UiState {
             return Err("Finish the call test first.");
         }
         let watch = snap.watch.link.contact_target()?;
+        if watch.off_wrist {
+            return Err("Put your watch back on before starting an interval.");
+        }
         if !watch.periodic_supported {
             return Err("This connection has not confirmed support for interval readings.");
         }
