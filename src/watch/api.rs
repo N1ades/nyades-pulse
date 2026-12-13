@@ -211,6 +211,8 @@ pub struct WatchSnapshot {
 #[derive(Clone, Debug)]
 pub enum WatchCmd {
     StartMotion(acc_api::Request),
+    #[cfg(all(feature="arm-source", not(feature="study")))]
+    StartArm(crate::watch::arm_api::Submission),
     ResumeLive { session: u64, interruption: u64 },
     StartPeriodic { session: u64, interval_secs: u64 },
     StopPeriodic { session: u64 },

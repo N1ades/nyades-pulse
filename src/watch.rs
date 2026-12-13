@@ -35,6 +35,10 @@ mod wrist;
 mod wrist_link;
 mod acc;
 mod acc_link;
+#[cfg(feature="arm-source")]
+pub(crate) mod arm_api;
+#[cfg(feature="arm-source")]
+mod arm_link;
 #[cfg(test)]
 mod wrist_integration;
 pub use api::*;
@@ -87,17 +91,26 @@ impl WatchControl {
         self.tx.send(WatchCmd::VrchatTouch(event,session)).map_err(|_|"Watch service unavailable. Restart Pulse.")
     }
 
-    pub fn send(&self, cmd: WatchCmd) {
-        if let WatchCmd::StartMotion(req)=cmd {
-            let Ok(mut gate)=self.motion.lock() else {req.finish();return};
-            if self.stop.load(Ordering::Acquire) || req.cancelled()
-                || gate.as_ref().is_some_and(|r|!r.done()) {
-                if gate.as_ref().is_none_or(|r|r.serial!=req.serial) { req.finish(); }
-                return;
-            }
-            *gate=Some(req.clone());
-            if self.tx.send(WatchCmd::StartMotion(req.clone())).is_err(){req.finish();}
+    // A single gate covers the standalone viewer and the paired reader.
+    // The worker still rechecks link ownership and current sensor support.
+    fn queue_sensor(&self,req:acc_api::Request,cmd:WatchCmd){
+        let Ok(mut gate)=self.motion.lock() else {req.finish();return};
+        if self.stop.load(Ordering::Acquire) || req.cancelled()
+            || gate.as_ref().is_some_and(|r|!r.done()) {
+            if gate.as_ref().is_none_or(|r|r.serial!=req.serial) { req.finish(); }
             return;
+        }
+        *gate=Some(req.clone());
+        if self.tx.send(cmd).is_err(){req.finish();}
+    }
+
+    pub fn send(&self, cmd: WatchCmd) {
+        if let WatchCmd::StartMotion(ref req)=cmd {
+            return self.queue_sensor(req.clone(),cmd);
+        }
+        #[cfg(feature="arm-source")]
+        if let WatchCmd::StartArm(ref s)=cmd {
+            return self.queue_sensor(s.lease.clone(),cmd);
         }
         // Cancellation is out of band: the sole RFCOMM owner may currently
         // be waiting for a pulse deadline. Never queue Stop behind a transfer.
@@ -284,6 +297,8 @@ enum HrStreamMode {
 
 struct Session {
     motion: acc::Motion,
+    #[cfg(feature="arm-source")]
+    arm: acc::arm::Engine,
     motion_capable: bool,
     #[cfg(test)]
     motion_wire: Option<acc_link::tests::Wire>,
@@ -336,6 +351,8 @@ impl Session {
             #[cfg(test)]
             motion_wire: None,
             motion: acc::Motion::default(),
+            #[cfg(feature="arm-source")]
+            arm: Default::default(),
             motion_capable: false,
             #[cfg(test)]
             wrist_wire: None,
@@ -386,7 +403,7 @@ impl Session {
     fn send_raw(&self, sid: u8, cid: u8, raw: &[u8], enc: bool, sliced: bool) -> Result<(), String> {
         if self.motion.transport_lost {return Err("Motion channel closed.".into());}
         if !d3::may_send(sid,cid,enc) {return Err("This operation is not supported by Pulse.".into());}
-        if sid==48 && (!sliced || !self.motion_allowed() || !self.motion.permits(raw)) {
+        if sid==48 && (!sliced || !self.motion_allowed() || !self.permit_sensor(raw)) {
             return Err("Not the current motion command.".into());
         }
         #[cfg(test)]
@@ -404,6 +421,8 @@ impl Session {
         } else {
             vec![proto::serialize_unsliced(sid, cid, &body)]
         };
+        #[cfg(feature="arm-source")]
+        if sid==48 && self.arm.active(){ return self.write_arm_frames(&frames); }
         for f in frames {
             self.rfcomm.write_all(&f)?;
         }
@@ -426,7 +445,14 @@ impl Session {
         if self.motion.transport_lost {return Err("Motion channel closed.".into());}
         #[cfg(test)]
         if let Some(io) = &mut self.wrist_wire {return io.read();}
-        let pkts=self.wire_packets()?;
+        let pkts=match self.wire_packets() {
+            Ok(packets)=>packets,
+            Err(e)=>{
+                #[cfg(feature="arm-source")]
+                self.arm_on_read_error();
+                return Err(e);
+            }
+        };
         let mut other=Vec::with_capacity(pkts.len());
         let now=Instant::now();
         for packet in pkts {
@@ -2141,12 +2167,18 @@ fn worker_loop(
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(cmd) = rx.try_recv() {
+            #[cfg(feature="arm-source")]
+            if let WatchCmd::StartArm(submission)=cmd {
+                if let Some(s)=active.as_mut() { s.begin_arm(submission,&mut ctx); }
+                else { submission.lease.finish(); }
+                continue;
+            }
             if let WatchCmd::StartMotion(req)=cmd {
                 if let Some(s)=active.as_mut() { s.begin_motion(req,&mut ctx); }
                 else {req.finish();}
                 continue;
             }
-            if let Some(s)=active.as_mut() && s.motion.view.active() {
+            if let Some(s)=active.as_mut() && s.sensor_active() {
                 if matches!(cmd, WatchCmd::Disconnect | WatchCmd::Connect | WatchCmd::ForgetSession
                     | WatchCmd::PairWatch | WatchCmd::RefreshAll | WatchCmd::CallPulse(_)
                     | WatchCmd::FindWatch(true) | WatchCmd::FetchLiveWeather(_)
@@ -2336,7 +2368,7 @@ fn worker_loop(
             if !manual_stop && !s.periodic.in_flight() {
                 s.push_media(&mut ctx, false);
                 s.poll_win_notifs(&mut ctx);
-                if !s.motion.view.active() && ctx.flags.has(WatchFlags::AUTO_WEATHER)
+                if !s.sensor_active() && ctx.flags.has(WatchFlags::AUTO_WEATHER)
                     && !ctx.weather_city.trim().is_empty()
                     && s.last_auto_weather.is_none_or(|t| t.elapsed() >= Duration::from_mins(30))
                 {
@@ -2366,7 +2398,7 @@ fn worker_loop(
         };
 
         if let Some(e) = err {
-            if let Some(s)=active.as_mut() { s.motion.link_lost(); }
+            if let Some(s)=active.as_mut() { s.sensors_disconnected(); }
             active = None;
             ctx.snap.link = LinkState::Disconnected(format!("Reconnecting ({e})…"));
             ctx.push();

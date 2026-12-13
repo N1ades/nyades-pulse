@@ -7,6 +7,25 @@ use super::{
 };
 
 impl Session {
+    pub(super) fn permit_sensor(&self, raw: &[u8]) -> bool {
+        #[cfg(feature = "arm-source")]
+        if self.arm.active() {
+            return self.arm.permits(raw);
+        }
+        self.motion.permits(raw)
+    }
+    pub(super) fn sensor_active(&self) -> bool {
+        #[cfg(feature = "arm-source")]
+        if self.arm.active() {
+            return true;
+        }
+        self.motion.view.active()
+    }
+    pub(super) fn sensors_disconnected(&mut self) {
+        #[cfg(feature = "arm-source")]
+        self.arm.disconnected();
+        self.motion.link_lost();
+    }
     pub(super) fn motion_allowed(&self) -> bool {
         self.authenticated_d3_endpoint
             && !self.negotiating
@@ -16,6 +35,11 @@ impl Session {
             && self.verified_info.is_d3_product()
     }
     pub(super) fn begin_motion(&mut self, req: Request, ctx: &mut Ctx<'_>) {
+        #[cfg(feature = "arm-source")]
+        if self.arm.active() || self.arm.blocked {
+            req.finish();
+            return;
+        }
         if !self.motion_allowed()
             || ctx.stop.load(Ordering::Acquire)
             || ctx.cancel_connect.load(Ordering::Acquire)
@@ -32,6 +56,10 @@ impl Session {
     pub(super) fn motion_packet(&mut self, p: Packet, now: Instant) {
         if !self.motion_allowed() {
             return;
+        }
+        #[cfg(feature = "arm-source")]
+        if self.arm.active() {
+            return self.arm_packet(p, now);
         }
         if !self.motion.view.active() {
             // Never take over an already running device or other client.
@@ -62,10 +90,25 @@ impl Session {
         }
     }
     fn publish_motion(&self, ctx: &mut Ctx<'_>) {
+        let view = self.motion.view;
+        #[cfg(feature = "arm-source")]
+        let view = if self.arm.active() || self.arm.blocked {
+            super::acc_api::View {
+                phase: Phase::Blocked,
+                note: if self.arm.blocked {
+                    "Check the watch and reconnect before starting another sensor stream."
+                } else {
+                    "Stop arm tracking before opening the accelerometer viewer."
+                },
+                ..Default::default()
+            }
+        } else {
+            view
+        };
         if let Some(w) = ctx.snap.link.connected_mut()
-            && w.motion != self.motion.view
+            && w.motion != view
         {
-            w.motion = self.motion.view;
+            w.motion = view;
             ctx.push();
         }
     }
@@ -73,6 +116,12 @@ impl Session {
         self.drive_motion_at(ctx, allow_open, Instant::now());
     }
     fn drive_motion_at(&mut self, ctx: &mut Ctx<'_>, allow_open: bool, now: Instant) {
+        #[cfg(feature = "arm-source")]
+        if self.arm.active() {
+            self.drive_arm(ctx, allow_open, now);
+            self.publish_motion(ctx);
+            return;
+        }
         if self.motion.view.active() {
             if !self.motion_allowed() {
                 self.motion.link_lost();
@@ -109,13 +158,15 @@ impl Session {
     /// Only for an exclusive operation or a closing link. During ordinary
     /// viewing the worker keeps its regular event loop and never waits here.
     pub(super) fn end_motion(&mut self, ctx: &mut Ctx<'_>) {
-        if !self.motion.view.active() {
+        if !self.sensor_active() {
             return;
         }
+        #[cfg(feature = "arm-source")]
+        self.arm.cancel();
         self.motion.cancel();
         self.drive_motion(ctx, false);
         let until = Instant::now() + Duration::from_millis(4200);
-        while self.motion.view.active() && Instant::now() < until {
+        while self.sensor_active() && Instant::now() < until {
             let Ok(frames) = self.pump() else {
                 break;
             };
@@ -126,8 +177,8 @@ impl Session {
             }
             self.drive_motion(ctx, false);
         }
-        if self.motion.view.active() {
-            self.motion.link_lost();
+        if self.sensor_active() {
+            self.sensors_disconnected();
             self.publish_motion(ctx);
         }
     }

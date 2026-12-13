@@ -1,0 +1,392 @@
+//! Private synthetic frames. No windows, radio, profile, DB or socket.
+use super::super::tests::descriptor;
+use super::*;
+fn list() -> List {
+    let mut list = List::default();
+    for (slot, kind) in [(7, 1), (32, 4), (43, 5), (71, 3), (90, 6), (91, 8)] {
+        list.ingest(&descriptor(slot, kind));
+    }
+    list
+}
+fn frame(slot: u8, stamp: u64, n: usize) -> Vec<u8> {
+    let mut p = vec![slot];
+    p.extend_from_slice(&(stamp + u64::from(slot) * 1000).to_be_bytes());
+    p.extend_from_slice(&stamp.to_be_bytes());
+    for i in 0..n as i16 {
+        let xyz = if slot == 71 {
+            [-122 + i, 0, 1000 - i]
+        } else {
+            [i16::MIN + i, 17, i16::MAX - i]
+        };
+        for axis in xyz {
+            p.extend_from_slice(&axis.to_le_bytes());
+        }
+    }
+    p
+}
+fn reader() -> (ArmRequest, Submission) {
+    let r = ArmRequest::new(901);
+    let s = r.submit();
+    assert!(s.lease.claim());
+    s.update(ArmPhase::Streaming, [true; 2], [false; 2], "");
+    (r, s)
+}
+#[test]
+fn arm_slots_require_unique_pairs_and_complete_current_catalogue() {
+    let l = list();
+    assert_eq!(slots(&l), Some([71, 32]));
+    for k in 0..8 {
+        let mut l = list();
+        match k {
+            0 => l.rows[0].kind = 3,
+            1 => l.rows[0].kind = 4,
+            2 => l.rows[1].utc = None,
+            3 => l.rows[3].freq = true,
+            4 => l.conflict = true,
+            5 => l.rows[1].id = 71,
+            6 => l.rows[1].res = f64::NAN,
+            _ => l.unknown = 1,
+        }
+        assert!(slots(&l).is_none());
+    }
+}
+#[test]
+fn arm_synthetic_18_acc_17_gyro_preserves_common_batch_timestamps_and_observed_skew() {
+    let mut j = Join::default();
+    let (r, s) = reader();
+    let now = Instant::now();
+    for i in 0..17u64 {
+        let t = now + Duration::from_millis(i * 102);
+        let utc = 1_800_000_000_000 + i * 102;
+        let delta = u64::from(i == 6);
+        let a = frame(71, utc, 10);
+        let b = frame(32, utc + delta, 10);
+        let (first, second) = if i % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        assert!(j.add(&s, [71, 32], first, t));
+        assert!(r.drain(t).is_empty());
+        let received = t + Duration::from_millis(2);
+        assert!(j.add(&s, [71, 32], second, received));
+        let out = r.drain(received);
+        assert_eq!(out.len(), 10);
+        for (k, v) in out.iter().enumerate() {
+            assert_eq!(v.sequence, 1 + i * 10 + k as u64);
+            assert_eq!((v.session, v.stream), (901, s.lease.serial));
+            assert_eq!((v.batch_index, v.batch_count), (k as u16, 10));
+            assert_eq!((v.utc_ms, v.gyro_utc_ms), (utc, utc + delta));
+            assert_eq!((v.tick, v.gyro_tick), (utc + 71000, utc + delta + 32000));
+            assert_eq!(v.received, received);
+            assert_eq!(v.acc, [-122 + k as i16, 0, 1000 - k as i16]);
+            assert_eq!(v.gyro, [i16::MIN + k as i16, 17, i16::MAX - k as i16]);
+        }
+        assert!(r.drain(received).is_empty());
+    }
+    let final_t = now + Duration::from_millis(17 * 102);
+    assert!(j.add(&s, [71, 32], &frame(71, 1_800_000_001_734, 10), final_t));
+    assert!(r.drain(final_t).is_empty());
+    assert_eq!(r.view(final_t).pairs, 170);
+}
+#[test]
+fn arm_stop_drop_and_freshness_clear_cache_before_next_worker_turn() {
+    for mode in 0..3 {
+        let mut j = Join::default();
+        let (r, s) = reader();
+        let t = Instant::now();
+        for slot in [71, 32] {
+            assert!(j.add(&s, [71, 32], &frame(slot, 1000, 10), t));
+        }
+        assert!(r.view(t).fresh);
+        match mode {
+            0 => {
+                r.stop();
+                assert!(!r.view(t).fresh);
+                assert!(r.drain(t).is_empty());
+            }
+            1 => drop(r),
+            _ => {
+                let late = t + MAX_AGE + Duration::from_millis(1);
+                assert!(r.drain(late).is_empty());
+                assert!(!r.view(late).fresh);
+                continue;
+            }
+        }
+        assert!(s.lease.cancelled());
+    }
+}
+#[test]
+fn arm_slow_consumer_never_gets_a_partial_or_old_batch() {
+    let mut j = Join::default();
+    let (r, s) = reader();
+    let t = Instant::now();
+    for k in 0..32 {
+        for slot in [71, 32] {
+            assert!(j.add(&s, [71, 32], &frame(slot, 10 + k * 10, 10), t));
+        }
+    }
+    let out = r.drain(t);
+    assert!(out.len() <= MAX_QUEUED && !out.is_empty() && out.len() % 10 == 0);
+    assert_eq!(out[0].batch_index, 0);
+    assert_eq!(out.last().unwrap().sequence, 320);
+    assert!(r.view(t).gaps > 0);
+}
+
+fn status(seq: u16, code: u16) -> Vec<u8> {
+    format!("\0\x02DMSDP/1.0 {code} Test\r\nCSeq: {seq}\r\n\r\n\0").into_bytes()
+}
+fn command(e: &mut Engine, at: Instant) -> Vec<u8> {
+    let bytes = e.step(at, true).expect("one sensor command").serialize();
+    assert!(!e.permits(&[1, 2, 3]));
+    assert!(e.permits(&bytes));
+    assert!(!e.permits(&bytes));
+    Tlv::parse(&bytes).unwrap().get(1).unwrap().to_vec()
+}
+fn discover() -> (Engine, ArmRequest, Instant) {
+    let mut e = Engine::default();
+    let r = ArmRequest::new(407);
+    let at = Instant::now();
+    assert!(e.begin(r.submit(), 20000, at));
+    assert_eq!(command(&mut e, at), super::super::SYNC);
+    e.sent(true, at);
+    for (slot, kind) in [(7, 1), (32, 4), (43, 5), (71, 3), (90, 6), (91, 8)] {
+        e.input(2, &descriptor(slot, kind), at);
+    }
+    assert!(e.step(at + Duration::from_millis(449), true).is_none());
+    let t = at + Duration::from_millis(450);
+    assert!(e.step(t, false).is_none());
+    (e, r, t)
+}
+fn expect_op(e: &mut Engine, at: Instant, op: usize, ok: bool) {
+    let slot = [71, 32, 32, 71][op];
+    assert_eq!(
+        command(e, at),
+        super::super::method(slot, op < 2, 20000 + op as u16)
+    );
+    e.sent(ok, at);
+}
+fn launched() -> (Engine, ArmRequest, Instant) {
+    let (mut e, r, t) = discover();
+    expect_op(&mut e, t, 0, true);
+    expect_op(&mut e, t, 1, true);
+    assert!(e.step(t, true).is_none());
+    (e, r, t)
+}
+fn live() -> (Engine, ArmRequest, Instant) {
+    let (mut e, r, t) = launched();
+    e.input(2, &status(20001, 200), t);
+    for slot in [71, 32] {
+        e.input(1, &frame(slot, 10, 10), t);
+    }
+    assert!(r.drain(t).is_empty());
+    e.input(2, &status(20000, 200), t);
+    assert_eq!(r.view(t).phase, ArmPhase::Waiting);
+    for slot in [71, 32] {
+        e.input(1, &frame(slot, 112, 10), t);
+    }
+    assert_eq!(r.view(t).phase, ArmPhase::Streaming);
+    assert_eq!(r.view(t).pairs, 10);
+    (e, r, t)
+}
+fn close(e: &mut Engine, t: Instant) {
+    expect_op(e, t, 2, true);
+    expect_op(e, t, 3, true);
+    assert!(e.step(t, true).is_none());
+}
+#[test]
+fn arm_publishes_only_after_both_start_results_and_forgets_all_before_both_stops() {
+    let (mut e, r, t) = live();
+    r.stop();
+    assert!(r.drain(t).is_empty());
+    close(&mut e, t);
+    e.input(2, &status(20001, 200), t); // late GYRO Start is never a Stop
+    e.input(2, &status(20003, 200), t);
+    assert_eq!(r.view(t).stop_ack, [true, false]);
+    assert!(e.step(t, true).is_none());
+    e.input(2, &status(20002, 200), t);
+    assert_eq!(r.view(t).phase, ArmPhase::Tail);
+    assert!(e.step(t + Duration::from_millis(449), true).is_none());
+    assert!(e.active());
+    assert!(e.step(t + Duration::from_millis(450), true).is_none());
+    assert_eq!(r.view(t).phase, ArmPhase::Stopped);
+    assert!(!e.active());
+}
+#[test]
+fn arm_late_missing_bad_or_crossed_start_ack_never_publishes_and_stops_both() {
+    for mode in 0..7 {
+        let (mut e, r, t) = launched();
+        e.input(2, &status(20000, 200), t);
+        let at = t + Duration::from_millis(if mode < 2 { 1051 } else { 1 });
+        match mode {
+            0 => {}
+            1 => e.input(2, &status(20001, 200), at),
+            2 => e.input(2, &status(20001, 503), at),
+            3 => e.input(2, &status(20000, 200), at),
+            4 => e.input(
+                2,
+                b"\0\x02DMSDP/1.0 200 OK\r\nDataSessionID: 71\r\nCSeq: 20001\r\n\r\n\0",
+                at,
+            ),
+            5 => e.input(
+                2,
+                b"\0\x02DMSDP/1.0 200 OK\r\nCSeq: 20001\r\nCSeq: 20000\r\n\r\n\0",
+                at,
+            ),
+            _ => e.input(2, &status(20002, 200), at),
+        }
+        for slot in [71, 32] {
+            e.input(1, &frame(slot, 10, 10), at);
+        }
+        assert!(r.drain(at).is_empty());
+        close(&mut e, at);
+        e.input(2, &status(20002, 200), at);
+        e.step(at + Duration::from_millis(3201), true);
+        assert_eq!(r.view(at).phase, ArmPhase::Unverified);
+        assert!(!e.active() && r.drain(at).is_empty());
+    }
+}
+#[test]
+fn arm_failed_second_enable_and_failed_first_stop_still_attempt_acc_stop_once() {
+    let (mut e, r, t) = discover();
+    expect_op(&mut e, t, 0, true);
+    expect_op(&mut e, t, 1, false);
+    expect_op(&mut e, t, 2, false);
+    expect_op(&mut e, t, 3, true);
+    e.input(2, &status(20003, 200), t);
+    e.step(t + Duration::from_secs(4), true);
+    assert_eq!(r.view(t).phase, ArmPhase::Unverified);
+    for _ in 0..3 {
+        assert!(e.step(t, true).is_none());
+    }
+}
+#[test]
+fn arm_cancel_between_enables_only_releases_the_single_touched_slot() {
+    let (mut e, r, t) = discover();
+    expect_op(&mut e, t, 0, true);
+    r.stop();
+    expect_op(&mut e, t, 3, true);
+    assert!(e.step(t, true).is_none());
+    assert!(r.drain(t).is_empty());
+}
+#[test]
+fn arm_no_output_after_disconnect_bad_frame_one_sided_stream_or_late_data() {
+    for mode in 0..7 {
+        let (mut e, r, t) = live();
+        let at = t + Duration::from_millis(1);
+        match mode {
+            0 => {
+                e.disconnected();
+                assert_eq!(r.view(at).phase, ArmPhase::Unverified);
+                assert!(r.drain(at).is_empty());
+                continue;
+            }
+            1 => e.input(1, &frame(71, 112, 10), at),
+            2 => {
+                e.input(1, &frame(71, 214, 10), at);
+                e.input(1, &frame(32, 218, 10), at);
+            }
+            3 => {
+                e.input(1, &frame(71, 214, 10), at);
+                e.input(1, &frame(32, 214, 9), at);
+            }
+            4 => e.input(1, &frame(33, 214, 10), at),
+            5 => e.input(1, &[126, 59, 59], at),
+            _ => {
+                e.input(1, &frame(71, 214, 10), at);
+            }
+        }
+        let closing = if mode == 6 {
+            t + Duration::from_millis(300)
+        } else {
+            at
+        };
+        close(&mut e, closing);
+        assert!(r.drain(closing).is_empty());
+        e.input(2, &status(20002, 200), closing);
+        e.input(1, &frame(32, 314, 10), closing);
+        e.input(2, &status(20003, 200), closing);
+        e.step(closing + Duration::from_secs(1), true);
+        assert_eq!(r.view(closing).phase, ArmPhase::Unverified);
+    }
+}
+#[test]
+fn arm_aggregate_accepts_one_unambiguous_delimiter_and_both_sensor_ids_only() {
+    let mut combined = vec![0x7e];
+    combined.extend(frame(32, 214, 10));
+    combined.extend([59, 59]);
+    combined.extend(frame(71, 214, 10));
+    assert!(records([71, 32], &combined).is_some());
+    let (mut e, r, t) = live();
+    e.input(1, &combined, t);
+    assert_eq!(r.drain(t).len(), 20);
+    let mut duplicate = combined.clone();
+    duplicate[1] = 71;
+    assert!(records([71, 32], &duplicate).is_none());
+    combined[23] = 59;
+    combined[24] = 59;
+    assert!(records([71, 32], &combined).is_none());
+}
+
+#[test]
+fn arm_sequence_limit_never_wraps_or_reuses_a_command_on_existing_link() {
+    let mut m = Motion::default();
+    m.supported();
+    m.next = 29_996;
+    assert_eq!(m.reserve_dual(), Some(29_996));
+    assert_eq!(m.reserve_dual(), None);
+    assert_eq!(m.next, 30_000);
+    m.next = 29_997;
+    assert_eq!(m.reserve_dual(), None);
+    assert_eq!(m.next, 29_997);
+}
+#[test]
+fn arm_synthetic_long_run_reversed_arrivals_are_bounded_and_continuous() {
+    let (r, s) = reader();
+    let mut j = Join::default();
+    let origin = Instant::now();
+    let mut count = 0;
+    for k in 0u64..10_000 {
+        let t = origin + Duration::from_millis(k * 102);
+        let a = frame(71, 1_800_000_000_000 + k * 102, 10);
+        let g = frame(32, 1_800_000_000_000 + k * 102 + k % 2, 10);
+        for p in if k % 2 == 0 { [&a, &g] } else { [&g, &a] } {
+            assert!(j.add(&s, [71, 32], p, t));
+        }
+        if k % 3 == 2 || k == 9999 {
+            let data = r.drain(t);
+            assert!(data.len() <= MAX_QUEUED);
+            assert_eq!(data.len() % 10, 0);
+            for row in data {
+                count += 1;
+                assert_eq!(row.sequence, count);
+                assert_eq!(u64::from(row.batch_index), (count - 1) % 10);
+                assert_eq!(row.batch_count, 10);
+                assert!(row.utc_ms.abs_diff(row.gyro_utc_ms) <= 1);
+            }
+        }
+        assert!(j.pending.iter().all(VecDeque::is_empty));
+    }
+    assert_eq!(count, 100_000);
+    assert_eq!(r.view(origin + Duration::from_millis(10_000 * 102)).gaps, 0);
+}
+
+#[test]
+fn arm_unwritten_enable_does_not_authorize_gyro_stop_and_partial_breaks_the_channel() {
+    let (mut e, r, t) = discover();
+    expect_op(&mut e, t, 0, true);
+    let _ = command(&mut e, t);
+    assert!(e.write_outcome(Ok(false)).is_err()); // no GYRO bytes accepted
+    assert!(!e.torn());
+    e.sent(false, t);
+    expect_op(&mut e, t, 3, true); // ACC only
+    assert!(e.step(t, true).is_none());
+    e.input(2, &status(20003, 200), t);
+    e.step(t + Duration::from_secs(1), true);
+    assert_eq!(r.view(t).phase, ArmPhase::Stopped);
+    assert_eq!(r.view(t).stop_ack, [true, false]);
+    let (mut e, r, t) = discover();
+    let _ = command(&mut e, t);
+    assert!(e.write_outcome(Err(())).is_err());
+    e.sent(false, t);
+    assert!(e.torn());
+    e.disconnected(); // the dispatcher may not start a new frame
+    assert!(e.step(t, true).is_none());
+    assert_eq!(r.view(t).phase, ArmPhase::Unverified);
+}

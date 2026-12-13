@@ -332,3 +332,7 @@ fn acc_link_hr_owner_off_wrist_still_closes_while_motion_and_notifications_are_p
         assert_eq!(out.iter().filter(|(sid, _, _)| *sid == 48).count(), 3);
     });
 }
+
+#[cfg(feature = "arm-source")]
+#[path = "arm_link_tests.rs"]
+mod dual;

@@ -195,7 +195,7 @@ struct Driver<'a, 'b, 'c> {
 /// Test against a fake monotonic clock. The same absolute deadline covers
 /// *all* RFCOMM fragments, short writes and WSAEWOULDBLOCK cycles. Return
 /// Err after a partial transmission: that stream must not parse a new frame.
-fn send_until(
+pub(super) fn send_until(
     frames: &[Vec<u8>],
     end: Instant,
     mut now: impl FnMut() -> Instant,

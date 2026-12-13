@@ -309,6 +309,21 @@ impl Runtime {
         self.watch_ctrl.try_layout(req)
     }
 
+    /// Deliberate user action only. This feature has no startup, timer,
+    /// preferences or network subscriber. Dropping the reader requests Stop.
+    #[cfg(all(feature="arm-source",not(feature="study")))]
+    pub(crate) fn start_arm(&self,session:u64)->Result<crate::watch::arm_api::ArmRequest,&'static str>{
+        if self.stopping.load(Ordering::Acquire) {return Err("Pulse is closing.");}
+        {
+            let g=self.watch_snap.lock().map_err(|_|"Watch state is unavailable.")?;
+            g.0.link.check_contact_session(session)?;
+            if !g.0.link.connected().is_some_and(|w|w.motion.can_start()) {
+                return Err("The sensors are unavailable or busy.");
+            }
+        }
+        self.watch_ctrl.start_arm(session)
+    }
+
     pub fn watch_cmd(&self, cmd: WatchCmd) {
         match cmd {
             WatchCmd::StartPeriodic { session, interval_secs } => {

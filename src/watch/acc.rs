@@ -876,3 +876,6 @@ impl Motion {
 #[cfg(test)]
 #[path = "acc_tests.rs"]
 pub(super) mod tests;
+#[cfg(feature="arm-source")]
+#[path="arm.rs"]
+pub(super) mod arm;

@@ -1,0 +1,59 @@
+# D3 paired motion source
+
+The optional `arm-source` feature supplies a foreground reader, not a tracker.
+It is off by default. It does not open a device on startup, register a
+driver, write samples to disk, send OSC, or open a network endpoint.
+
+## Ownership
+
+1. Request `Runtime::start_arm(session)` only after a manual action with
+   the current connected watch. Keep the returned `ArmRequest` on that
+   screen. The accelerometer viewer and the paired reader share one gate.
+2. Check `view(now)` and drain whole batches with `drain(now)`. Use only
+   the current session and stream. Treat anything other than a fresh
+   streaming state as no output. Reset integration on a sequence gap.
+3. Call `stop()` on cancellation, screen change, lost foreground, or exit.
+   Drop also requests cancellation. Pending output is revoked immediately.
+   A terminal unverified state requires a new connection and explicit action.
+   Never assume that disconnecting confirms a stop on the device.
+
+The existing authenticated worker checks the endpoint, model, and
+capability. It reads a complete current catalogue. Exactly one type 3
+and one type 4 entry must have distinct usable slots and timestamps.
+The four reserved CSeq values identify ACC Start, GYRO Start, GYRO Stop,
+and ACC Stop. They are never reused on the same connection. No output
+is available before two protected positive Start replies.
+
+Both attempted subscriptions get a separate release on the same link.
+If only the first Start left the process, only that sensor is released.
+A receive failure triggers best-effort cleanup and never implies success.
+A broken frame boundary or lost security context forbids further writes.
+Both positive Stop replies and a quiet tail are required for normal closure
+of a dual stream. There is no automatic restart or retry loop.
+
+## Data
+
+`Pair` contains signed raw XYZ counts for each sensor. It carries the two
+packet ticks, two UTC stamps, local arrival time of the later packet, a
+session, a stream identifier, and a one-based sequence for each pair.
+Within a batch, `batch_index` starts at zero; all rows share the packet
+timestamps. The first clock has only been checked for monotonicity.
+
+Pair only equal-size batches within 1 ms UTC. The matcher tolerates one
+initial unmatched batch, not a mid-stream gap. It rejects ambiguous
+frames or intervals. A combined 0x7e envelope has synthetic coverage
+only. Queue capacity is 64 pairs. Expire complete batches after 250 ms.
+A consumer can impose a stricter age. The measured packet delivery rate
+is not an individual sample timestamp or a pose update rate.
+
+## Isolated verification
+
+Use an isolated test profile, with no radio or account. The selected
+fixtures use synthetic sensor descriptors, packets and an in-memory wire.
+
+```text
+cargo test --locked --offline --profile study --features arm-source --bin nyades-pulse -- watch::acc::arm::tests:: watch::acc_link::tests::dual:: --test-threads=1
+```
+
+These tests do not establish physical units, orientation, elbow accuracy,
+driver interoperability, or performance during a long hardware session.
