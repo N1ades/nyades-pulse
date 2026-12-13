@@ -232,6 +232,14 @@ impl Link {
             }
             if let Some(l) = self.last {
                 let dt = s.seconds_per_sample(l, self.first?)?;
+                // This mock uses an explicitly labelled millisecond-tick
+                // controller. Keep its extra rejection test; no real D3
+                // calibration may depend on this synthetic contract.
+                if (s.tick - l.tick).abs_diff(s.utc - l.utc) > 2
+                    || (s.g_tick - l.g_tick).abs_diff(s.g_utc - l.g_utc) > 2
+                {
+                    return None;
+                }
                 for r in batch {
                     self.step(r, dt)?;
                 }

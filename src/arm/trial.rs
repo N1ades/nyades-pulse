@@ -7,7 +7,7 @@ const HOLD: u64 = 7_000;
 const LEG: u64 = 8_200;
 // Bound the transient data for one tilt. Never accumulate a session log.
 const MAX_ROWS: usize = (128 * 1024) / std::mem::size_of::<Pair>();
-const CLOCK: &str = "The batch clocks changed or stopped. Keep this page open and try again.";
+const CLOCK: &str = "U07: An irregular interval may indicate a missing pair.";
 const MOTION: &str =
     "The tilt did not match a right angle. Use a guide and hold still before and after the turn.";
 const VALIDATION: &str =
@@ -25,7 +25,7 @@ pub(crate) enum Phase {
 pub(crate) struct Report {
     pub max_error: f64,
 }
-pub(crate) struct Capture(Option<Trial>);
+pub(crate) struct Capture(Option<Trial>, super::Timing);
 #[derive(Default)]
 struct Trial {
     cadence: crate::watch::arm_api::Cadence,
@@ -42,10 +42,16 @@ struct Trial {
 }
 impl Capture {
     pub(crate) fn new(owner: (u64, u64)) -> Self {
-        Self(Some(Trial {
-            owner,
-            ..Default::default()
-        }))
+        Self(
+            Some(Trial {
+                owner,
+                ..Default::default()
+            }),
+            super::Timing::default(),
+        )
+    }
+    pub(crate) fn timing(&self) -> super::Timing {
+        self.1
     }
     pub(crate) fn cue(&self) -> (usize, Phase, u64) {
         let Some(t) = &self.0 else {
@@ -67,7 +73,11 @@ impl Capture {
         now: Instant,
         points: &[Pair],
     ) -> Result<Option<Report>, &'static str> {
-        let result = self.0.as_mut().ok_or(BAD)?.consume(now, points);
+        let result = self
+            .0
+            .as_mut()
+            .ok_or(BAD)?
+            .consume(now, points, &mut self.1);
         if !matches!(result, Ok(None)) {
             self.0 = None;
         }
@@ -75,25 +85,42 @@ impl Capture {
     }
 }
 impl Trial {
-    fn consume(&mut self, now: Instant, mut rows: &[Pair]) -> Result<Option<Report>, &'static str> {
+    fn consume(
+        &mut self,
+        now: Instant,
+        mut rows: &[Pair],
+        stats: &mut super::Timing,
+    ) -> Result<Option<Report>, &'static str> {
         if self.owner.0 == 0 || self.owner.1 == 0 {
             return Err(BAD);
         }
-        if rows.is_empty() && self.last.is_some_and(|s| !recent(now, s.host, 200)) {
-            return Err(CLOCK);
+        if rows.is_empty()
+            && let Some(s) = self.last
+            && !recent(now, s.host, 200)
+        {
+            stats.age(now, s.host);
+            return Err("H01: No new paired batch arrived for 200 ms.");
         }
         while let Some(p) = rows.first() {
             let at = Stamp::from(p);
-            if at.count == 0
-                || at.utc == 0
-                || at.g_utc == 0
-                || at.utc.abs_diff(at.g_utc) > 1
-                || !recent(now, at.host, 200)
-            {
-                return Err(CLOCK);
+            if (p.session, p.stream) != self.owner {
+                return Err(BAD);
+            }
+            stats.observe(now, at, self.last, self.first);
+            if at.count == 0 {
+                return Err("B01: Empty sensor batch.");
+            }
+            if at.utc == 0 || at.g_utc == 0 {
+                return Err("U01: One of the sensor timestamps is missing.");
+            }
+            if at.utc.abs_diff(at.g_utc) > 1 {
+                return Err("U02: Sensor timestamps differ by more than 1 ms.");
+            }
+            if !recent(now, at.host, 200) {
+                return Err("H02: Paired data are stale or the PC clock went backwards.");
             }
             let n = usize::from(at.count);
-            let batch = rows.get(..n).ok_or(BAD)?;
+            let batch = rows.get(..n).ok_or("B03: Incomplete sensor batch.")?;
             for (i, p) in batch.iter().enumerate() {
                 self.seq = self.seq.checked_add(1).ok_or(BAD)?;
                 if (p.session, p.stream) != self.owner
@@ -107,12 +134,12 @@ impl Trial {
                     return Err("A sensor clipped. Turn more slowly.");
                 }
             }
-            if !self.cadence.accept([at.utc, at.g_utc]) {
-                return Err(CLOCK);
-            }
             let first = *self.first.get_or_insert(at);
             if let Some(last) = self.last {
-                at.seconds_per_sample(last, first).ok_or(CLOCK)?;
+                at.interval(last, first)?;
+            }
+            if !self.cadence.accept([at.utc, at.g_utc]) {
+                return Err(CLOCK);
             }
             self.last = Some(at);
             let age = at.utc.checked_sub(first.utc).ok_or(CLOCK)?;

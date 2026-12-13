@@ -159,12 +159,139 @@ fn arm_cadence_rejects_joint_loss_with_reconstructed_sequential_numbers() {
                 Ok(None) => {}
                 Ok(Some(_)) => panic!("joint loss accepted at {gap}"),
                 Err(reason) => {
-                    assert_eq!(reason, CLOCK);
+                    assert!(
+                        reason == CLOCK || reason.starts_with("U05") || reason.starts_with("H04")
+                    );
                     rejected = true;
                     break;
                 }
             }
         }
         assert!(rejected);
+    }
+}
+
+#[test]
+fn arm_clock_accepts_monotonic_unknown_tick_units_with_measured_batch_dimensions() {
+    let t = Instant::now();
+    for (a, g) in [(1, 1), (1000, 1000), (10, 1000)] {
+        let mut c = Capture::new((7, 8));
+        for i in 0u64..=16 {
+            let mut v = make(t, i, 0);
+            let ms = (1015 * i) / 10;
+            let host = ms + (51 * i / 16);
+            for r in &mut v {
+                r.received = t + Duration::from_millis(host);
+                r.utc_ms = 1_800_000_000_000 + ms;
+                r.gyro_utc_ms = r.utc_ms + u64::from(i == 5);
+                r.tick = 500 + ms * a;
+                r.gyro_tick = 700 + ms * g;
+            }
+            assert!(
+                c.ingest(v[0].received, &v).is_ok(),
+                "tick ratio {a}:{g} batch {i}"
+            );
+        }
+    }
+}
+#[test]
+fn arm_clock_tick_scale_does_not_change_the_integral_or_holdout() {
+    let t = Instant::now();
+    for (a, g) in [(1000, 1000), (1000, 1), (10, 1000000)] {
+        let mut c = Capture::new((7, 8));
+        let mut report = None;
+        for i in 0..=246 {
+            let mut rows = make(t, i, 0);
+            for p in &mut rows {
+                p.tick *= a;
+                p.gyro_tick *= g;
+            }
+            report = c.ingest(rows[0].received, &rows).unwrap();
+        }
+        assert!(report.unwrap().max_error < 0.1);
+    }
+}
+
+#[test]
+fn arm_clock_reasons_are_specific_and_summary_is_only_differences() {
+    let t = Instant::now();
+    for (mode, reason) in [
+        "T01", "T02", "U03", "U04", "U02", "H01", "H02", "H04", "U05", "B03", "B02", "U07", "H05",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut c = Capture::new((7, 8));
+        c.ingest(t, &make(t, 0, 0)).unwrap();
+        let u = make(t, 1, 0);
+        c.ingest(u[0].received, &u).unwrap();
+        let mut x = make(t, 2, 0);
+        let mut now = x[0].received;
+        for p in &mut x {
+            match mode {
+                0 => p.tick = u[0].tick,
+                1 => p.gyro_tick = u[0].gyro_tick - 1,
+                2 => {
+                    p.utc_ms = u[0].utc_ms;
+                    p.gyro_utc_ms = u[0].gyro_utc_ms;
+                }
+                3 => {
+                    p.utc_ms = u[0].utc_ms + 1;
+                    p.gyro_utc_ms = u[0].gyro_utc_ms;
+                }
+                4 => p.gyro_utc_ms += 2,
+                5 => now = t + Duration::from_millis(330),
+                6 => now = t + Duration::from_millis(402),
+                7 => {
+                    p.received = t + Duration::from_millis(301);
+                    now = p.received;
+                }
+                8 => {
+                    p.utc_ms += 105;
+                    p.gyro_utc_ms += 105;
+                }
+                10 => p.batch_count = 9,
+                11 => {
+                    p.utc_ms += 64;
+                    p.gyro_utc_ms += 64;
+                }
+                12 => {
+                    p.utc_ms += 99;
+                    p.gyro_utc_ms += 99;
+                }
+                _ => {}
+            }
+        }
+        if mode == 5 {
+            x.clear();
+        }
+        if mode == 9 || mode == 10 {
+            x.pop();
+        }
+        if mode == 12 {
+            // At most a full 200ms UTC per interval; induce drift from
+            // receiving the two endpoints early, not by guessing tick units.
+            let mut c2 = Capture::new((7, 8));
+            c2.ingest(t, &make(t, 0, 0)).unwrap();
+            let mut b = make(t, 1, 0);
+            for p in &mut b {
+                p.received = t;
+            }
+            c2.ingest(t, &b).unwrap();
+            c = c2;
+            for p in &mut x {
+                p.received = t;
+            }
+            now = t;
+        }
+        let err = c.ingest(now, &x).unwrap_err();
+        assert!(err.starts_with(reason), "{mode} {err}");
+        let summary = c.timing().lines().join(" ");
+        assert!(
+            !summary.contains("1800000000")
+                && !summary.contains("session")
+                && !summary.contains("stream")
+        );
+        assert!(summary.contains("UTC A/G") && summary.contains("Tick A/G"));
     }
 }

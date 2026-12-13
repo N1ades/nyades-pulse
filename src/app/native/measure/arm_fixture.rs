@@ -49,13 +49,14 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     w.motion.phase = Phase::Ready;
     snap.watch.link = LinkState::Connected(Box::new(w));
     ui.sync(&snap);
+    let snap = std::cell::RefCell::new(snap);
     let render =
         |ui: &mut UiState, cv: &mut Canvas, x: f32, y: f32, pressed: bool, clicked: bool| {
             cv.begin(1220, 700, 1., ui.settings.theme.palette()[0]);
             cv.start_workspace(true);
             ui.render_and_update(
                 cv,
-                &snap,
+                &snap.borrow(),
                 InputState {
                     mx: x,
                     my: y,
@@ -105,10 +106,40 @@ fn arm_calibration_native_proof() -> Result<(), String> {
         render(ui, cv, x, y, false, true)
     };
     image(&mut ui, &mut cv, "entry")?;
+    let UiAction::Watch(crate::watch::WatchCmd::StartMotion(viewer)) =
+        click(&mut ui, &mut cv, 809., 160.)
+    else {
+        panic!("single viewer")
+    };
+    let display = |phase: Phase| {
+        let mut s = snap.borrow_mut();
+        let w = s.watch.link.connected_mut().unwrap();
+        w.motion = crate::watch::acc_api::View {
+            phase,
+            serial: viewer.serial,
+            axes: (phase == Phase::Live).then_some([13, 49, 1020]),
+            rate_tenths: (phase == Phase::Live).then_some(993),
+            count: 730,
+            note: "",
+        };
+    };
+    display(Phase::Live);
+    ui.sync(&snap.borrow());
+    image(&mut ui, &mut cv, "receiving")?;
     assert!(matches!(
         click(&mut ui, &mut cv, 810., 624.),
         UiAction::None
     ));
+    assert!(viewer.cancelled());
+    display(Phase::Stopping);
+    ui.sync(&snap.borrow());
+    image(&mut ui, &mut cv, "handoff")?;
+    display(Phase::Tail);
+    ui.sync(&snap.borrow());
+    assert_eq!(ui.arm_status(), "Viewer");
+    viewer.finish();
+    display(Phase::Stopped);
+    ui.sync(&snap.borrow());
     assert_eq!(ui.arm_status(), "Ready to calibrate");
     image(&mut ui, &mut cv, "ready")?;
     assert!(matches!(
@@ -132,9 +163,35 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     assert_eq!(ui.arm_status(), "Stopping both sensors");
     image(&mut ui, &mut cv, "stop")?;
     feed.finish(true);
-    ui.sync(&snap);
+    ui.sync(&snap.borrow());
     assert_eq!(ui.arm_status(), "Three turns checked");
     image(&mut ui, &mut cv, "passed")?;
+    assert!(matches!(
+        click(&mut ui, &mut cv, 809., 548.),
+        UiAction::CalibrateArm(91)
+    ));
+    let (api, feed) = crate::watch::arm_api::fixture::start(91);
+    ui.attach_arm(91, Ok(api));
+    let t = Instant::now();
+    for i in 0..=3 {
+        let mut rows = crate::arm::demo(t, i, 0);
+        for r in &mut rows {
+            r.tick *= 1000;
+            r.gyro_tick *= 1000;
+            if i == 3 {
+                r.received += Duration::from_millis(142);
+            }
+        }
+        let now = rows[0].received;
+        feed.push(rows);
+        ui.motion.wizard.tick(now, Some(91));
+    }
+    assert!(feed.cancelled());
+    feed.finish(true);
+    ui.sync(&snap.borrow());
+    assert_eq!(ui.arm_status(), "Calibration incomplete");
+    image(&mut ui, &mut cv, "timing")?;
+
     assert!(matches!(
         click(&mut ui, &mut cv, 809., 548.),
         UiAction::CalibrateArm(91)
@@ -142,7 +199,7 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     let (reader, feed) = crate::watch::arm_api::fixture::start(91);
     ui.attach_arm(91, Ok(reader));
     feed.finish(false);
-    ui.sync(&snap);
+    ui.sync(&snap.borrow());
     assert_eq!(ui.arm_status(), "Stop not verified");
     image(&mut ui, &mut cv, "unverified")?;
     Ok(())

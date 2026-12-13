@@ -27,6 +27,9 @@ impl Panel {
             Instant::now(),
             snap.watch.link.connected().map(|w| w.layout_session),
         );
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        self.wizard
+            .sync_viewer(snap, self.request.as_ref().is_none_or(Request::done));
         let Some(r) = &self.request else {
             return;
         };
@@ -88,6 +91,14 @@ impl Panel {
                 "Watch offline",
                 "Connect your Watch D3 to read motion.",
                 p.muted,
+            );
+        }
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        if self.wizard.switching() {
+            return (
+                "Stopping accelerometer",
+                "Calibration opens after Stop is confirmed. It will not start automatically.",
+                p.warn,
             );
         }
         if self.rejected && v.can_start() {
@@ -301,8 +312,13 @@ impl UiState {
             cv.text(R, 14., x, 554., p.muted, label);
         }
         cv.line(479., 521., 479., 578., 1., p.line);
-        let hint = if matches!(v.phase, Phase::Unverified | Phase::Blocked) || self.motion.lost {
-            "If Start is unavailable, reconnect before starting another stream."
+        let hint = if cfg!(all(feature = "arm-calibration", not(feature = "study")))
+            && v.phase == Phase::Live
+            && current
+        {
+            "Wrist calibration stops this viewer first. Start calibration is a separate step."
+        } else if matches!(v.phase, Phase::Unverified | Phase::Blocked) || self.motion.lost {
+            "Check the watch and reconnect before starting another sensor stream."
         } else {
             "Leaving this page or switching apps requests Stop. Motion is not saved or sent to VRChat."
         };
@@ -316,9 +332,14 @@ impl UiState {
                 hint,
                 false,
             );
-            self.motion
-                .wizard
-                .entry(cv, p, inp, self.motion.request.is_none() && !v.active());
+            self.motion.wizard.entry(
+                cv,
+                p,
+                inp,
+                self.focus.focused(super::arm_screen::OPEN),
+                snap,
+                self.motion.request.as_ref(),
+            );
         }
         #[cfg(not(all(feature = "arm-calibration", not(feature = "study"))))]
         cv.text(R, 14., 36., 617., p.muted, hint);

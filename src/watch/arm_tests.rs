@@ -472,3 +472,50 @@ fn arm_cadence_late_stop_dispatch_gets_its_full_ack_window() {
     e.step(stamp + Duration::from_millis(500), false);
     assert_eq!(r.view(stamp).phase, ArmPhase::Stopped);
 }
+
+#[test]
+fn arm_clock_wire_rejects_bad_pairs_by_specific_reason_while_host_times_may_coincide() {
+    let now = Instant::now();
+    for (mode, reason) in ["T01", "T02", "B06", "U02", "U08", "U09", "H06", "U07", "OK"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut j = Join::default();
+        let (_r, s) = reader();
+        let both = |a: &[u8], g: &[u8], j: &mut Join| j.merge(&s, [Some(a), Some(g)], now);
+        both(&frame(71, 1000, 10), &frame(32, 1001, 10), &mut j).unwrap();
+        both(&frame(71, 1101, 10), &frame(32, 1102, 10), &mut j).unwrap();
+        let mut a = frame(71, 1203, 10);
+        let mut g = frame(32, 1203, 10);
+        let mut delayed = false;
+        match mode {
+            0 => a[1..9].copy_from_slice(&72101u64.to_be_bytes()),
+            1 => g[1..9].copy_from_slice(&33101u64.to_be_bytes()),
+            2 => g = frame(32, 1203, 9),
+            3 => g = frame(32, 1205, 10),
+            4 => a[9..17].copy_from_slice(&1103u64.to_be_bytes()),
+            5 => g[9..17].copy_from_slice(&1104u64.to_be_bytes()),
+            6 => delayed = true,
+            7 => {
+                a = frame(71, 1304, 10);
+                g = frame(32, 1304, 10);
+            }
+            _ => {}
+        }
+        let r = if delayed {
+            j.merge(&s, [Some(&a), None], now).unwrap();
+            j.merge(
+                &s,
+                [None, Some(&g)],
+                now + MAX_AGE + Duration::from_millis(1),
+            )
+        } else {
+            both(&a, &g, &mut j)
+        };
+        if mode == 8 {
+            assert!(r.is_ok());
+        } else {
+            assert!(r.unwrap_err().starts_with(reason), "{mode}");
+        }
+    }
+}

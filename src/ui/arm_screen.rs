@@ -7,7 +7,7 @@ use crate::{
 };
 use Font::{Regular as R, Semibold as B};
 
-const OPEN: Rect = Rect::new(694., 606., 234., 38.);
+pub(super) const OPEN: Rect = Rect::new(694., 606., 234., 38.);
 const BACK: Rect = Rect::new(32., 606., 168., 38.);
 const START: Rect = Rect::new(706., 522., 194., 50.);
 
@@ -28,6 +28,10 @@ enum Stage {
 #[derive(Default)]
 pub(crate) struct Wizard {
     pub(super) open: bool,
+    // Only the explicit viewer button may request a hand-off. These keys
+    // are local session/stream generations, never a device address.
+    switching: Option<(u64, u64)>,
+    entry_press: Option<(u64, u64)>,
     press: Option<u64>,
     pending: Option<u64>,
     reader: Option<ArmRequest>,
@@ -35,6 +39,7 @@ pub(crate) struct Wizard {
     stage: Stage,
     problem: Option<&'static str>,
     pending_report: Option<Report>,
+    timing: crate::arm::Timing,
     owner: u64,
 }
 impl Wizard {
@@ -90,6 +95,8 @@ impl Wizard {
         self.problem = problem;
     }
     pub(super) fn cancel(&mut self) {
+        self.switching = None;
+        self.entry_press = None;
         self.press = None;
         if self.pending.take().is_some() {
             self.stage = Stage::Cancelled;
@@ -116,6 +123,7 @@ impl Wizard {
                 self.end(Stage::Ready, None);
             }
             self.owner = 0;
+            self.timing = Default::default();
             return;
         }
         let Some(r) = self.reader.as_ref() else {
@@ -197,6 +205,7 @@ impl Wizard {
                 } else {
                     trial.ingest(now, &rows)
                 };
+                self.timing = trial.timing();
                 match result {
                     Ok(None) => return,
                     Ok(Some(report)) => self.pending_report = Some(report),
@@ -250,17 +259,104 @@ impl Wizard {
             Stage::Cancelled => "No result was kept. Starting again requires a new action.".into(),
         }
     }
-    pub(super) fn entry(&mut self, cv: &mut Canvas, p: Paint, inp: InputState, idle: bool) {
-        if idle && !self.dirty() {
-            if draw_btn(cv, p, OPEN, "Wrist calibration", false, false, inp) {
-                self.open = true;
-                self.press = None;
-                if self.stage != Stage::Unverified {
-                    self.end(Stage::Ready, None);
-                }
+    pub(super) fn switching(&self) -> bool {
+        self.switching.is_some()
+    }
+    fn show(&mut self) {
+        self.timing = Default::default();
+        self.open = true;
+        self.press = None;
+        self.entry_press = None;
+        if self.stage != Stage::Unverified {
+            self.end(Stage::Ready, None);
+        }
+    }
+
+    pub(super) fn sync_viewer(&mut self, snap: &AppSnapshot, closed: bool) {
+        use crate::watch::acc_api::Phase;
+        let Some((session, serial)) = self.switching else {
+            return;
+        };
+        let Some(w) = snap
+            .watch
+            .link
+            .connected()
+            .filter(|w| w.layout_session == session && w.motion.serial == serial)
+        else {
+            self.switching = None;
+            return;
+        };
+        // Lease completion and final snapshot publication are separate.
+        // Live -> Stopping -> Tail -> Stopped is the only success path from
+        // a running viewer. Tail (ACK) alone does not pass its quiet window.
+        match w.motion.phase {
+            Phase::Live | Phase::Stopping | Phase::Tail => {}
+            Phase::Stopped if !closed => {}
+            Phase::Stopped => {
+                self.switching = None;
+                self.show();
             }
+            _ => self.switching = None,
+        }
+    }
+
+    pub(super) fn entry(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        inp: InputState,
+        keyboard: bool,
+        snap: &AppSnapshot,
+        viewer: Option<&crate::watch::acc_api::Request>,
+    ) {
+        use crate::watch::acc_api::Phase;
+        let watch = snap.watch.link.connected();
+        let launch = if self.dirty() || self.switching() {
+            None
+        } else if let Some(req) = viewer {
+            watch
+                .filter(|w| {
+                    w.layout_session == req.session
+                        && w.motion.serial == req.serial
+                        && w.motion.phase == Phase::Live
+                        && w.motion.axes.is_some()
+                        && !req.cancelled()
+                })
+                .map(|_| (req.session, req.serial))
         } else {
-            liquid::muted_button(cv, p, OPEN, "Wrist calibration");
+            watch
+                .is_none_or(|w| !w.motion.active())
+                .then_some((watch.map_or(0, |w| w.layout_session), 0))
+        };
+        if inp.pressed {
+            self.entry_press = launch.filter(|_| OPEN.contains(inp.mx, inp.my));
+        } else if self.entry_press != launch {
+            self.entry_press = None;
+        }
+        let hit = keyboard || self.entry_press == launch;
+        if !inp.down || inp.clicked {
+            self.entry_press = None;
+        }
+        let Some(token) = launch else {
+            liquid::muted_button(
+                cv,
+                p,
+                OPEN,
+                if self.switching() {
+                    "Stopping accelerometer"
+                } else {
+                    "Wrist calibration"
+                },
+            );
+            return;
+        };
+        if draw_btn(cv, p, OPEN, "Wrist calibration", false, false, inp) && hit {
+            if let Some(req) = viewer {
+                self.switching = Some(token);
+                req.cancel();
+            } else {
+                self.show();
+            }
         }
     }
     fn draw(
@@ -361,7 +457,18 @@ impl Wizard {
         }
         cv.surface(Rect::new(32., 485., 896., 110.), p.panel, p.line);
         cv.dot(62., 519., 4., state_color);
-        cv.text(B, 20., 78., 504., p.fg, self.headline());
+        cv.text(
+            B,
+            20.,
+            78.,
+            504.,
+            p.fg,
+            if self.stage == Ready && ready.is_err() {
+                "Calibration unavailable"
+            } else {
+                self.headline()
+            },
+        );
         if running {
             let total = match cue {
                 Cue::Prepare => 3000.,
@@ -400,16 +507,30 @@ impl Wizard {
         if draw_btn(cv, p, BACK, "Back to viewer", false, false, inp) {
             self.cancel();
             self.open = false;
+            self.timing = Default::default();
             return UiAction::None;
         }
-        cv.text(
-            R,
-            14.,
-            228.,
-            617.,
-            p.muted,
-            "No VR output or recording. Leaving this page or switching apps requests Stop.",
-        );
+        if self.stage == Failed && self.timing.batches != 0 {
+            for (i, line) in self.timing.lines().iter().enumerate() {
+                cv.text_clip(
+                    R,
+                    13.,
+                    Rect::new(215., 601. + 23. * i as f32, 715., 23.),
+                    p.muted,
+                    line,
+                    false,
+                );
+            }
+        } else {
+            cv.text(
+                R,
+                14.,
+                228.,
+                617.,
+                p.muted,
+                "No VR output or recording. Leaving this page or switching apps requests Stop.",
+            );
+        }
         let target = ready.ok();
         if inp.pressed {
             self.press = target.filter(|_| START.contains(inp.mx, inp.my));
@@ -434,6 +555,7 @@ impl Wizard {
                 self.pending_report = None;
                 self.problem = None;
                 self.stage = Connecting;
+                self.timing = Default::default();
                 return UiAction::CalibrateArm(session);
             }
         } else {

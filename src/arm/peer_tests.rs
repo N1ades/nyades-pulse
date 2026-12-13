@@ -565,6 +565,11 @@ fn synthetic_noise_and_batch_spacing_are_not_absolute_clock_claims() {
     for x in &mut lo {
         x.gyro_tick *= 1000
     }
+    // Independent, strictly increasing counters need not be milliseconds.
+    assert!(Turn::from_batches(&lo, 6, 6, 90.).is_some());
+    for x in lo.iter_mut().skip(10).take(10) {
+        x.gyro_tick = 1;
+    }
     assert!(Turn::from_batches(&lo, 6, 6, 90.).is_none());
 }
 

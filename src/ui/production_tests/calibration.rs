@@ -155,3 +155,110 @@ fn arm_cadence_closing_does_not_override_worker_fault_or_user_abort() {
         );
     }
 }
+
+fn receiving(f: &mut Surface) -> Request {
+    let r = take_start(f);
+    let watch = f.snap.watch.link.connected_mut().unwrap();
+    watch.bg_hr_active = true;
+    watch.motion = View {
+        phase: Phase::Live,
+        serial: r.serial,
+        axes: Some([10, 20, 1004]),
+        rate_tenths: Some(993),
+        count: 400,
+        note: "",
+    };
+    f.settle();
+    r
+}
+#[test]
+fn arm_handoff_993_stops_a_single_owned_viewer_then_waits_for_matching_tail() -> Result<(), String>
+{
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut f = setup(scale)?;
+        let r = receiving(&mut f);
+        assert!(matches!(f.local(808., 624.), UiAction::None));
+        assert!(
+            r.cancelled(),
+            "click on Wrist calibration at 99.3 sps must close our viewer"
+        );
+        r.finish();
+        f.settle(); // stale published Live after worker lease completion
+        assert_eq!(f.ui.arm_status(), "Viewer");
+        for phase in [Phase::Stopping, Phase::Tail] {
+            f.snap.watch.link.connected_mut().unwrap().motion.phase = phase;
+            assert!(matches!(f.local(808., 624.), UiAction::None));
+            assert_eq!(f.ui.arm_status(), "Viewer");
+        }
+        f.snap.watch.link.connected_mut().unwrap().motion.phase = Phase::Stopped;
+        f.settle();
+        f.settle();
+        assert_eq!(f.ui.arm_status(), "Ready to calibrate");
+        assert!(!f.ui.arm_ready_for(77));
+        let feed = launch(&mut f);
+        f.ui.window_blur();
+        assert!(feed.cancelled());
+    }
+    Ok(())
+}
+
+#[test]
+fn arm_handoff_cancel_stale_or_failed_stop_never_opens_or_enables_a_second_stream()
+-> Result<(), String> {
+    for mode in 0..10 {
+        let mut f = setup(1.)?;
+        let r = receiving(&mut f);
+        f.local(808., 624.);
+        assert!(r.cancelled());
+        let mut final_phase = Phase::Stopped;
+        match mode {
+            0 => f.ui.window_blur(),
+            1 => {
+                f.ui.on_key(Key::Escape, None);
+            }
+            2 => {
+                f.nav(Page::Pulse, 105.);
+                f.nav(Page::Motion, 438.);
+            }
+            3 => f.snap.watch.link.connected_mut().unwrap().layout_session += 1,
+            4 => f.snap.watch.link.connected_mut().unwrap().motion.serial += 1,
+            5 => final_phase = Phase::Blocked,
+            6 => final_phase = Phase::Unverified,
+            7 => final_phase = Phase::Ready,
+            8 => {
+                f.snap.watch.link = LinkState::default();
+                f.settle();
+                assert_eq!(f.ui.arm_status(), "Viewer");
+                continue;
+            }
+            _ => f.ui.cancel_motion(),
+        }
+        r.finish();
+        f.snap.watch.link.connected_mut().unwrap().motion.phase = final_phase;
+        f.settle();
+        assert_eq!(f.ui.arm_status(), "Viewer", "case {mode}");
+        assert!(!f.ui.arm_ready_for(77));
+        if matches!(final_phase, Phase::Unverified | Phase::Blocked) {
+            f.local(808., 624.);
+            assert!(matches!(f.local(800., 550.), UiAction::None));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn arm_handoff_never_claims_an_unowned_stream_and_requires_the_same_click() -> Result<(), String> {
+    let mut f = setup(1.)?;
+    let r = receiving(&mut f);
+    f.frame(808. + RAIL, 624., true, false);
+    f.snap.watch.link.connected_mut().unwrap().motion.serial += 1;
+    f.frame(808. + RAIL, 624., false, true);
+    f.local(808., 624.);
+    assert!(!r.cancelled());
+    assert_eq!(f.ui.arm_status(), "Viewer");
+    f.snap.watch.link.connected_mut().unwrap().motion.serial = r.serial;
+    f.frame(805. + RAIL, 624., true, false);
+    f.frame(688. + RAIL, 624., false, true);
+    assert!(!r.cancelled());
+    Ok(())
+}

@@ -112,24 +112,39 @@ impl Join {
         let Some(records) = records(ids, bytes) else {
             return false;
         };
-        self.merge(s, records, at)
+        self.merge(s, records, at).is_ok()
     }
-    fn merge(&mut self, s: &Submission, records: [Option<&[u8]>; 2], at: Instant) -> bool {
+    fn merge(
+        &mut self,
+        s: &Submission,
+        records: [Option<&[u8]>; 2],
+        at: Instant,
+    ) -> Result<(), &'static str> {
         for (i, p) in records.into_iter().enumerate() {
             let Some(frame) = p else {
                 continue;
             };
             let Some(batch) = Batch::new(frame, at) else {
-                return false;
+                return Err("B04: Could not read one sensor batch.");
             };
             // Checking the raw tick independently avoids trusting an adjusted
             // UTC clock. Disjoint 1 ms neighborhoods make pairing unique.
-            if self.pending[i].len() >= 3
-                || self.last[i].is_some_and(|(tick, stamp)| {
-                    batch.tick <= tick || batch.stamp.saturating_sub(stamp) <= 2
-                })
-            {
-                return false;
+            if self.pending[i].len() >= 3 {
+                return Err("B05: One sensor ran ahead of the other.");
+            }
+            if let Some((tick, stamp)) = self.last[i] {
+                if batch.tick <= tick {
+                    return Err([
+                        "T01: Accelerometer tick repeated or moved backwards.",
+                        "T02: Gyroscope tick repeated or moved backwards.",
+                    ][i]);
+                }
+                if batch.stamp.saturating_sub(stamp) <= 2 {
+                    return Err([
+                        "U08: Accelerometer UTC windows overlapped.",
+                        "U09: Gyroscope UTC windows overlapped.",
+                    ][i]);
+                }
             }
             self.last[i] = Some((batch.tick, batch.stamp));
             self.pending[i].push_back(batch);
@@ -138,28 +153,31 @@ impl Join {
             q.front()
                 .is_some_and(|p| at.saturating_duration_since(p.at) > MAX_AGE)
         }) {
-            return false;
+            return Err("H06: One batch waited too long for its partner.");
         }
         while let (Some(a), Some(g)) = (self.pending[0].front(), self.pending[1].front()) {
             if a.stamp.abs_diff(g.stamp) > 1 {
                 // One leading batch is possible when the two ENABLEs take
                 // effect at different instants. Never bridge a mid-run gap.
                 if self.sequence != 0 || self.gap_before_first {
-                    return false;
+                    return Err("U02: Sensor timestamps differ by more than 1 ms.");
                 }
                 self.gap_before_first = true;
                 let earlier = usize::from(g.stamp < a.stamp);
                 self.pending[earlier].pop_front();
                 continue;
             }
-            if a.axes.len() != g.axes.len() || !self.cadence.accept([a.stamp, g.stamp]) {
-                return false;
+            if a.axes.len() != g.axes.len() {
+                return Err("B06: The two sensors sent different batch sizes.");
+            }
+            if !self.cadence.accept([a.stamp, g.stamp]) {
+                return Err("U07: An irregular interval may indicate a missing pair.");
             }
             let received = a.at.max(g.at);
             let mut data = Vec::with_capacity(a.axes.len());
             for (k, (acc, gyro)) in a.axes.iter().zip(&g.axes).enumerate() {
                 let Some(seq) = self.sequence.checked_add(1) else {
-                    return false;
+                    return Err("B07: The sensor sequence has ended.");
                 };
                 self.sequence = seq;
                 data.push(Pair {
@@ -178,13 +196,13 @@ impl Join {
                 });
             }
             if !s.push(&data) {
-                return false;
+                return Err("B08: The paired reader no longer accepts samples.");
             }
             self.last_pair = Some(received);
             self.pending[0].pop_front();
             self.pending[1].pop_front();
         }
-        true
+        Ok(())
     }
 }
 
@@ -600,14 +618,20 @@ impl Engine {
                 for (i, p) in parts.iter().enumerate() {
                     if let Some(stamp) = p.and_then(|bytes| be64(bytes, 9)) {
                         if stamp <= self.high_water[i] {
-                            self.close(now, "Old sensor data was discarded.");
+                            self.close(
+                                now,
+                                [
+                                    "U03: Accelerometer UTC repeated or moved backwards.",
+                                    "U04: Gyroscope UTC repeated or moved backwards.",
+                                ][i],
+                            );
                             return;
                         }
                         self.high_water[i] = stamp;
                     }
                 }
-                if !self.join.merge(s, parts, now) {
-                    self.close(now, "Sensor timestamps or batches did not match.");
+                if let Err(why) = self.join.merge(s, parts, now) {
+                    self.close(now, why);
                 } else if self.join.last_pair.is_some() {
                     self.deadline = None;
                     self.publish(ArmPhase::Streaming);
