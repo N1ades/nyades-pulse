@@ -314,17 +314,28 @@ fn pulse_call_native_proof() -> Result<(), String> {
         ("open",false,""),
         ("idle",false,""),
         ("on",true,"Start acknowledged"),
-        ("failed",true,"Stop unconfirmed - use Stop"),
+        ("failed",true,"Start and Stop not verified."),
+        ("details",true,"Stop not verified. Check your watch."),
+        ("alerts",true,"Stop not verified. Check your watch."),
+        ("ordered",false,"OK by order. No further pulses."),
         ("ack",false,"Stop acknowledged"),
     ] {
-        if key!="open"{ui.overlay=crate::ui::Overlay::CallTest;}
+        ui.page=if key=="alerts"{Page::Alerts}else{Page::Contacts};
+        ui.overlay=if key=="open"||key=="alerts"{crate::ui::Overlay::None}else{crate::ui::Overlay::CallTest};
         let mut current = w.clone();
         current.call_id = active.then_some(101);
         current.call_status = status;
+        use crate::call::session_trace::{Observation,ResultKind::*,Trace};
+        let obs=|result,ms|Some(Observation{result,ms});
+        current.call_trace=match key{
+            "failed"=>Trace{start:obs(Timeout,800),end:obs(UnlinkedOk,20),idle:obs(OtherStage,47),dismiss:obs(Sent,1)},
+            "details"|"alerts"=>Trace{start:obs(Matched,92),end:obs(Refused,28),idle:obs(Timeout,525),dismiss:obs(Sent,1)},
+            "ack"=>Trace{start:obs(Matched,27),end:obs(Matched,30),idle:obs(Matched,19),dismiss:obs(Sent,1)},
+            "ordered"=>Trace{start:obs(Ordered,27),end:obs(Ordered,30),idle:obs(Ordered,19),dismiss:obs(Sent,1)},
+            _=>Trace::default()
+        };
         snap.watch.link = LinkState::Connected(Box::new(current));
-        ui.settings.call.repeats=3;
-        ui.settings.call.gap_ms=0;
-        ui.settings.call.on_ms=600;
+        ui.settings.call=crate::call::Pattern::default();
         for _ in 0..2 {
             ui.sync(&snap);
             cv.begin(1220, 700, 1., ui.settings.theme.palette()[0]);

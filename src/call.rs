@@ -2,6 +2,7 @@
 //! in-flight operations, a pending repeat, or anything that arms startup.
 #[path = "watch/call_timer.rs"]
 pub(crate) mod timer;
+pub(crate) mod session_trace;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Pattern {

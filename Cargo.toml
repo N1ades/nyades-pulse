@@ -1,6 +1,6 @@
 [package]
 name = "nyades-pulse"
-version = "0.3.0-rc.12"
+version = "0.3.0-rc.13"
 edition = "2024"
 publish = false
 

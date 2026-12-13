@@ -60,9 +60,13 @@ Open Touch alerts > Test call vibration. Set the on time, gap and pulse count,
 then press Start test. This sends watch-only call alerts. It does not dial
 a phone or change ordinary touch alerts. Timing refers to commands, not to
 the vibration motor. Watch settings and response time can change what you feel.
-Press Stop to cancel. A missed reply cancels the rest of the pattern. If a
-stop is unconfirmed, use Stop again while still connected. Closing the panel
-cancels active work; a lost connection cannot guarantee a final stop.
+Press Stop to cancel. Pulse repeats only after matching replies for the
+current notification and each step. An OK by order alone does not permit
+another pulse. A reply is not confirmation from the vibration motor.
+If Stop is not verified, check your watch. If it is still ringing, press
+Stop. If it is quiet, reconnect before starting another test. In Notifications,
+select Details next to Stop to check the latest steps and times. These
+details stay in memory. A lost connection cannot guarantee a final stop.
 
 VRChat output
 VRCOSC, Nyades, Classic, Digits and Chatbox are fixed entries with independent

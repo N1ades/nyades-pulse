@@ -90,6 +90,7 @@ pub struct ConnectedWatch {
     pub finding: bool,
     pub call_id: Option<u32>,
     pub call_status: &'static str,
+    pub(crate) call_trace: crate::call::session_trace::Trace,
     pub totals: FitnessTotals,
     pub totals_valid: bool,
     pub spo2: Option<u8>,

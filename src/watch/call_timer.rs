@@ -445,6 +445,12 @@ impl CallTimer {
         }
     }
 
+    /// An ordered compatibility reply is still not explicit proof that
+    /// another pulse is authorized. It can never arm the next ID.
+    pub(crate) fn suppress_tail(&mut self) {
+        if let Some(run)=self.run.as_mut(){run.remaining=0;}
+    }
+
     pub fn status(&self) -> &'static str {
         match self.run.map(|r| r.phase) {
             None => self.notice.unwrap_or("Ready"),
@@ -456,7 +462,7 @@ impl CallTimer {
             Some(Phase::StopDue { .. }) => "Stop unconfirmed - retry pending",
             Some(Phase::Stopping { .. }) => "Stop pending",
             Some(Phase::Gap { .. }) => "Stop acknowledged - between pulses",
-            Some(Phase::Manual { .. }) => self.notice.unwrap_or("Stop unconfirmed - use Stop"),
+            Some(Phase::Manual { .. }) => self.notice.unwrap_or("Stop not verified. Check your watch."),
         }
     }
 }

@@ -8,12 +8,19 @@ const STOP: Rect = Rect::new(496., 491., 118., 40.);
 const START: Rect = Rect::new(626., 491., 140., 40.);
 
 pub(super) fn cancel_hit(inp: InputState) -> bool {
-    !BODY.contains(inp.mx, inp.my) || CLOSE.contains(inp.mx, inp.my) || STOP.contains(inp.mx, inp.my)
+    !BODY.contains(inp.mx, inp.my)
+        || CLOSE.contains(inp.mx, inp.my)
+        || STOP.contains(inp.mx, inp.my)
 }
 
 /// A press while disconnected, during cooldown, or on another session
 /// must not become a valid Start just because the release is on the button.
-fn start_hit(press: &mut Option<u64>, target: Option<u64>, inp: InputState, keyboard: bool) -> bool {
+fn start_hit(
+    press: &mut Option<u64>,
+    target: Option<u64>,
+    inp: InputState,
+    keyboard: bool,
+) -> bool {
     let over = START.contains(inp.mx, inp.my);
     if inp.pressed {
         *press = target.filter(|_| over);
@@ -57,7 +64,13 @@ impl UiState {
     fn call_fields(&mut self, cv: &mut Canvas, p: Paint, inp: InputState, locked: bool) {
         let c = &self.settings.call;
         let fields = [
-            (244., EditField::CallOn, c.on_ms, "On time (ms)", "Greater than 0"),
+            (
+                244.,
+                EditField::CallOn,
+                c.on_ms,
+                "On time (ms)",
+                "Greater than 0",
+            ),
             (
                 422.,
                 EditField::CallGap,
@@ -78,7 +91,14 @@ impl UiState {
             let area = Rect::new(x, 272., 166., 36.);
             if locked {
                 cv.rounded(area, 9., p.raised, 255);
-                cv.text(Font::Regular, 14., x + 10., 282., p.muted, &value.to_string());
+                cv.text(
+                    Font::Regular,
+                    14.,
+                    x + 10.,
+                    282.,
+                    p.muted,
+                    &value.to_string(),
+                );
             } else {
                 self.input(cv, p, field, area, &value.to_string(), "", inp);
             }
@@ -163,8 +183,17 @@ impl UiState {
             .ok()
             .filter(|_| !busy && !failed && remaining == 0 && issue.is_none())
             .map(|w| w.layout_session);
-        let active = snap.watch.link.connected().is_some_and(|w| w.call_id.is_some());
+        let active = snap
+            .watch
+            .link
+            .connected()
+            .is_some_and(|w| w.call_id.is_some());
         let status = snap.watch.link.connected().map_or("", |w| w.call_status);
+        let trace = snap
+            .watch
+            .link
+            .connected()
+            .map_or_else(Default::default, |w| w.call_trace);
         let state = if self.call_queued && !active {
             "Start queued"
         } else if !status.is_empty() {
@@ -185,8 +214,8 @@ impl UiState {
 
         let detail = if let Some(error) = issue {
             error.to_owned()
-        } else if active && state.contains("unconfirmed") && !self.call_queued {
-            "Use Stop to retry. Closing this panel will not retry a failed stop.".into()
+        } else if active && state.contains("not verified") && !self.call_queued {
+            "Check your watch. Still ringing? Press Stop. If quiet, reconnect.".into()
         } else if busy {
             "Stop cancels all remaining pulses. Settings are locked during a test.".into()
         } else if failed {
@@ -206,7 +235,39 @@ impl UiState {
             &detail,
             false,
         );
-        if let Notice::Err(error) = &self.notice {
+        if trace.any() && issue.is_none() && (!self.call_queued || active) && (!failed || active) {
+            // Diagnostics are categories and elapsed ms only. The dismiss
+            // operation has no positive reply requirement and is never "OK".
+            use crate::call::session_trace::ResultKind;
+            for (i, (stage, obs)) in [
+                ("Start", trace.start),
+                ("End", trace.end),
+                ("Idle", trace.idle),
+                ("Dismiss", trace.dismiss),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if let Some(obs) = obs {
+                    let x = 244. + (i % 2) as f32 * 261.;
+                    let y = 410. + (i / 2) as f32 * 23.;
+                    let color = match obs.result {
+                        ResultKind::Matched | ResultKind::Sent => p.fg,
+                        ResultKind::Ordered => p.muted,
+                        _ => p.warn,
+                    };
+                    let description = format!("{stage}: {} · {} ms", obs.result.label(), obs.ms);
+                    cv.text_clip(
+                        Font::Regular,
+                        13.,
+                        Rect::new(x, y, 260., 22.),
+                        color,
+                        &description,
+                        false,
+                    );
+                }
+            }
+        } else if let Notice::Err(error) = &self.notice {
             // Keep the worker's original notice and make room for a second
             // line of error text without moving or hiding the Stop button.
             let n = cv.fitting_bytes(Font::Regular, 13., error, 510., false);
@@ -234,7 +295,8 @@ impl UiState {
             let c = &self.settings.call;
             let pulses = u64::from(c.repeats);
             // 16-bit pulse index and two u32 times fit comfortably in u64.
-            let planned = pulses * u64::from(c.on_ms) + pulses.saturating_sub(1) * u64::from(c.gap_ms);
+            let planned =
+                pulses * u64::from(c.on_ms) + pulses.saturating_sub(1) * u64::from(c.gap_ms);
             let summary = format!("Planned time: {planned} ms, plus any delay awaiting replies.");
             cv.text_clip(Font::Regular, 13., line(410.), p.muted, &summary, false);
         }
@@ -256,7 +318,12 @@ impl UiState {
             liquid::muted_button(cv, p, STOP, "Stop");
         }
 
-        let pressed = start_hit(&mut self.call_press, can_start, inp, self.focus.focused(START));
+        let pressed = start_hit(
+            &mut self.call_press,
+            can_start,
+            inp,
+            self.focus.focused(START),
+        );
         if let Some(session) = can_start {
             if draw_btn(cv, p, START, "Start test", true, false, inp)
                 && pressed

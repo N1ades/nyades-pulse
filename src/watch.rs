@@ -2264,7 +2264,7 @@ fn worker_loop(
 #[allow(clippy::too_many_lines)]
 fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<String, String> {
     if s.call_timer.active().is_some() && !pulse_worker::allowed_during_stop(&cmd) {
-        return Err("Call stop unconfirmed. Use Stop before sending another command.".into())
+        return Err("Stop not verified. Check your watch. If quiet, reconnect.".into())
     }
     match cmd {
         WatchCmd::RefreshAll => {

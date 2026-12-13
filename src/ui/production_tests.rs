@@ -1306,6 +1306,33 @@ fn live_hr_release_ui_tracks_only_the_current_session() -> Result<(), String> {
 }
 
 #[test]
+fn pulse_call_stop_details_do_not_restart_a_failed_pattern() -> Result<(), String> {
+    use crate::call::session_trace::{Observation,ResultKind,Stage};
+    for s in [1., 1.25, 1.5, 2.] {
+        let mut f=Surface::new(s,Settings::default())?;
+        let mut w=studio_sample();
+        w.layout_session=91;
+        w.call_id=Some(102);
+        w.call_status="Stop not verified. Check your watch.";
+        w.call_trace.note(Stage::End,Observation{result:ResultKind::OtherStage,ms:30});
+        f.snap.watch.link=LinkState::Connected(Box::new(w));
+        f.ui.page=Page::Alerts;
+        f.settle();
+        assert!(matches!(f.local(401.,632.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::CallTest);
+        f.settle();
+        assert!(matches!(f.local(696.,511.),UiAction::None));
+        assert!(!f.ui.call_queued);
+        assert!(matches!(f.local(555.,511.),UiAction::StopCall(91)));
+        assert!(matches!(f.local(722.,180.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::None);
+        f.settle();
+        assert!(matches!(f.local(180.,632.),UiAction::StopCall(91)));
+    }
+    Ok(())
+}
+
+#[test]
 fn pulse_call_starts_only_after_an_intentional_release() -> Result<(), String> {
     for s in [1., 1.25, 1.5, 2.] {
         let mut f=Surface::new(s,Settings::default())?;

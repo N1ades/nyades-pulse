@@ -1045,11 +1045,18 @@ impl UiState {
             }
         }
         cv.text_clip(Font::Regular, 12.0, Rect::new(c2.x + 18.0, c2.y + 284.0, c2.w - 36.0, 22.0), p.muted, "Choose an icon above. SMS shows a full banner.", false);
-        let calling = cw.is_some_and(|c| c.call_id.is_some());
+        let calling=cw.is_some_and(|c|c.call_id.is_some());
+        // Keep emergency Stop a single action; the detail sheet never
+        // sends a second Stop or any new test just by opening.
+        let width=if calling{c2.w-158.}else{c2.w-36.};
+        if calling && draw_btn(cv,p,Rect::new(c2.x+c2.w-130.,c2.y+312.,112.,36.),"Details",false,false,inp){
+            self.open_call_sheet();
+            return UiAction::None;
+        }
         if draw_btn(
             cv,
             p,
-            Rect::new(c2.x + 18.0, c2.y + 312.0, c2.w - 36.0, 36.0),
+            Rect::new(c2.x + 18.0, c2.y + 312.0, width, 36.0),
             if calling { "Stop call vibration" } else { "Test call vibration" },
             calling,
             calling,

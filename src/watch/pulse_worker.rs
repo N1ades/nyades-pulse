@@ -97,43 +97,81 @@ impl WatchControl {
     }
 }
 
-/// Existing call notifications and ordinary notifications share SID/CID.
-/// 7F alone is attributable only to a single outstanding ordered exchange.
-/// After a timeout, a late bare result cannot verify a different stage.
-fn outcome(pkt: &Packet, key: CallKey, kind: u8, uncertain: bool) -> Outcome {
+use crate::call::session_trace::{Observation, ResultKind, Stage};
+
+// Incoming 02/01 is not the outgoing notification TLV. In a D3 reply the
+// two-byte 02 is the short notification ID, 03 is a single-byte call state,
+// and 7F is the result. Tag 04, when present, identifies the sender package.
+// The opaque 05 is not a reliable time or generation. No 1A echo is required.
+fn classify(pkt: &Packet, key: CallKey, kind: u8, uncertain: bool) -> ResultKind {
+    use ResultKind::*;
     if (pkt.sid, pkt.cid) != (2, 1) || pkt.is_encrypted() {
-        return Outcome::Unknown;
+        return Malformed;
     }
     let Some(t) = &pkt.tlv else {
-        return Outcome::Unknown;
+        return Malformed;
     };
-    for (tag, value) in [
-        (1, u64::from(key.id & 0xffff)),
-        (2, u64::from(kind)),
-        (0x1a, u64::from(key.id)),
-    ] {
-        let n = t.items.iter().filter(|(k, _)| *k == tag).count();
-        if n > 1 || (n == 1 && t.get_u64(tag) != Some(value)) {
-            return Outcome::Unknown;
+    if [1, 2, 3, 4, 0x1a, 0x7f]
+        .into_iter()
+        .any(|tag| t.items.iter().filter(|(k, _)| *k == tag).count() > 1)
+    {
+        return Multiple;
+    }
+    let short = (key.id as u16).to_be_bytes();
+    if let Some(id) = t.get(2) {
+        if id.len() != 2 {
+            return Malformed;
+        }
+        if id != short {
+            return OtherId;
         }
     }
-    if uncertain && (t.get(0x1a).is_none() || t.get(2).is_none()) {
-        return Outcome::Unknown;
+    if t.get(1).is_some_and(|id| id != short)
+        || t.get(0x1a).is_some_and(|id| id != key.id.to_be_bytes())
+    {
+        return OtherId;
     }
-    let Some(result) = pkt.result_code() else {
-        return Outcome::Unknown;
+    if let Some(step) = t.get(3) {
+        if step.len() != 1 {
+            return Malformed;
+        }
+        if step != [kind] {
+            return OtherStage;
+        }
+    }
+    if t.get(4).is_some_and(|app| app != b"com.android.incallui") {
+        return WrongApp;
+    }
+    let Some(code) = t.get(0x7f) else {
+        return MissingResult;
     };
-    if t.items.iter().filter(|(k, _)| *k == 0x7f).count() != 1 {
-        return Outcome::Unknown;
+    if code.len() != 4 {
+        return Malformed;
     }
-    if result != 0 && result != u64::from(proto::RESULT_OK) {
-        return Outcome::Rejected;
+    let ok = d3::check_d3_code(pkt).is_ok();
+    if t.get(2).is_some() && t.get(3).is_some() {
+        return if ok { Matched } else { Refused };
     }
-    if d3::check_d3_code(pkt).is_ok() {
-        Outcome::Accepted
-    } else {
-        Outcome::Unknown
+    // A clean ordered exchange may report only 7F, or 7F + the short ID.
+    // These are not enough to continue a pattern. Once a response is late,
+    // a bare OK cannot distinguish Start from either End or Idle.
+    if uncertain || t.items.iter().any(|(tag, _)| !matches!(*tag, 2 | 0x7f)) {
+        return if ok { UnlinkedOk } else { UnlinkedRefusal };
     }
+    if ok { Ordered } else { Refused }
+}
+
+#[cfg(test)]
+fn outcome(pkt: &Packet, key: CallKey, kind: u8, uncertain: bool) -> Outcome {
+    match classify(pkt, key, kind, uncertain) {
+        ResultKind::Matched | ResultKind::Ordered => Outcome::Accepted,
+        ResultKind::Refused => Outcome::Rejected,
+        _ => Outcome::Unknown,
+    }
+}
+enum Incoming {
+    Single(Packet),
+    Multiple,
 }
 
 trait Channel {
@@ -142,8 +180,9 @@ trait Channel {
     fn cancelled(&self) -> bool;
     fn publish(&mut self, status: &'static str, key: Option<CallKey>);
     fn write(&mut self, key: CallKey, kind: u8, end: Instant) -> bool;
-    fn dismiss(&mut self, key: CallKey, end: Instant);
-    fn receive(&mut self, wait: Duration) -> Result<Option<Packet>, ()>;
+    fn dismiss(&mut self, key: CallKey, end: Instant) -> bool;
+    fn receive(&mut self, wait: Duration) -> Result<Option<Incoming>, ()>;
+    fn note(&mut self, phase: Stage, observation: Observation);
 }
 struct Driver<'a, 'b, 'c> {
     s: &'a mut Session,
@@ -255,12 +294,16 @@ impl Channel for Driver<'_, '_, '_> {
         let tlv = proto::build_call_state(key.id, kind, unix_secs(), unix_millis());
         self.send_call(1, &tlv, end, kind == 1)
     }
-    fn dismiss(&mut self, key: CallKey, end: Instant) {
-        if self.generation() == key.session {
-            self.send_call(6, &proto::build_delete_notification(key.id), end, false);
+    fn note(&mut self, phase: Stage, observation: Observation) {
+        if let Some(w) = self.ctx.snap.link.connected_mut() {
+            w.call_trace.note(phase, observation);
         }
     }
-    fn receive(&mut self, wait: Duration) -> Result<Option<Packet>, ()> {
+    fn dismiss(&mut self, key: CallKey, end: Instant) -> bool {
+        self.generation() == key.session
+            && self.send_call(6, &proto::build_delete_notification(key.id), end, false)
+    }
+    fn receive(&mut self, wait: Duration) -> Result<Option<Incoming>, ()> {
         let mut raw = [0u8; 4096];
         let Ok(n) = self.s.rfcomm.read_call(&mut raw, wait) else {
             self.broken = true;
@@ -276,15 +319,8 @@ impl Channel for Driver<'_, '_, '_> {
         let mut reply = None;
         for packet in frames {
             match (packet.sid, packet.cid) {
-                (2, 1) if reply.is_none() => reply = Some(packet),
-                (2, 1) => {
-                    // A second reply in one read makes ordering ambiguous.
-                    reply = Some(Packet {
-                        sid: 2,
-                        cid: 1,
-                        tlv: None,
-                    });
-                }
+                (2, 1) if reply.is_none() => reply = Some(Incoming::Single(packet)),
+                (2, 1) => reply = Some(Incoming::Multiple),
                 (2, 2 | 3 | 5) => self.cancel.store(true, Ordering::Release),
                 // Do not block a Stop waiting for media, weather, app icon
                 // replies or unrelated commands. Live HR keeps its own gate.
@@ -319,45 +355,109 @@ impl Session {
             .collect())
     }
 }
+/// One absolute deadline for the write and all reply candidates. A nonmatch
+/// may not count as success, but it is not the same thing as receiving nothing.
 fn exchange(
     io: &mut impl Channel,
     key: CallKey,
     kind: u8,
     end: Instant,
     ambiguous: &mut bool,
+    ordered: &mut bool,
 ) -> Option<Outcome> {
+    use ResultKind::*;
+    let started = io.now();
+    let phase = match kind {
+        1 => Stage::Start,
+        12 => Stage::End,
+        _ => Stage::Idle,
+    };
     let start = kind == 1;
-    if io.generation() != key.session || (start && io.cancelled()) || io.now() >= end {
+    let record = |io: &mut dyn Channel, r: ResultKind, t: Instant| {
+        io.note(
+            phase,
+            Observation::new(r, t.saturating_duration_since(started)),
+        );
+    };
+    if io.generation() != key.session || (start && io.cancelled()) || started >= end {
+        let reason = if io.generation() != key.session {
+            LinkLost
+        } else if start && io.cancelled() {
+            Canceled
+        } else {
+            NotSent
+        };
+        record(io, reason, started);
         return None;
     }
     if !io.write(key, kind, end) {
-        // Nothing left the socket. Partial frames retire the transport;
-        // EWOULDBLOCK before the first byte must not induce a phantom Stop.
+        let now = io.now();
+        let reason = if io.generation() != key.session {
+            LinkLost
+        } else if start && io.cancelled() {
+            Canceled
+        } else {
+            NotSent
+        };
+        record(io, reason, now);
         return None;
     }
+    let mut observation = None;
     loop {
-        let left = end.saturating_duration_since(io.now());
-        if left.is_zero() || io.generation() != key.session || (start && io.cancelled()) {
+        let now = io.now();
+        let left = end.saturating_duration_since(now);
+        if io.generation() != key.session {
+            observation = Some((LinkLost, now));
             break;
         }
-        match io.receive(left.min(MAX_POLL)) {
-            Ok(Some(pkt)) => {
-                let reply = outcome(&pkt, key, kind, *ambiguous);
-                if reply != Outcome::Unknown && io.generation() == key.session && io.now() <= end {
-                    return Some(reply);
-                }
-                *ambiguous = true;
-                // Keep looking for a specifically correlated reply in the
-                // remaining Stop budget, never wait out the entire On time.
-                if start {
-                    break;
-                }
+        if start && io.cancelled() {
+            observation.get_or_insert((Canceled, now));
+            break;
+        }
+        if left.is_zero() {
+            break;
+        }
+        let candidate = match io.receive(left.min(MAX_POLL)) {
+            Ok(Some(Incoming::Single(pkt))) => classify(&pkt, key, kind, *ambiguous),
+            Ok(Some(Incoming::Multiple)) => Multiple,
+            Ok(None) => continue,
+            Err(()) => {
+                observation = Some((LinkLost, io.now()));
+                break;
             }
-            Ok(None) => {}
-            Err(()) => break,
+        };
+        let observed = io.now();
+        if io.generation() != key.session {
+            observation = Some((LinkLost, observed));
+            break;
+        }
+        if observed > end {
+            observation = Some((Late, observed));
+            break;
+        }
+        match candidate {
+            Matched | Ordered | Refused => {
+                // Even if a specific reply follows a spurious one, no later
+                // Start may be authorized by a confused exchange.
+                *ordered |= candidate == Ordered || observation.is_some();
+                record(io, candidate, observed);
+                return Some(if candidate == Refused {
+                    Outcome::Rejected
+                } else {
+                    Outcome::Accepted
+                });
+            }
+            _ => {
+                *ambiguous = true;
+                observation.get_or_insert((candidate, observed));
+                // Keep the remaining deadline for an exact match; never
+                // extend On in order to wait for the watch.
+            }
         }
     }
     *ambiguous = true;
+    let (result, at) = observation.unwrap_or((Timeout, io.now()));
+    record(io, result, at);
     Some(Outcome::Unknown)
 }
 
@@ -374,6 +474,7 @@ fn drive(
     let mut cancelled = false;
     let mut started = false;
     let mut start_problem = None;
+    let mut ordered = false;
     'run: loop {
         if io.generation() != session {
             timer.disconnect();
@@ -411,6 +512,7 @@ fn drive(
                         1,
                         until.min(io.now() + Duration::from_millis(900)),
                         ambiguous,
+                        &mut ordered,
                     ) else {
                         if io.generation() != session {
                             timer.disconnect();
@@ -432,16 +534,34 @@ fn drive(
                         12,
                         until.min(io.now() + Duration::from_millis(350)),
                         ambiguous,
+                        &mut ordered,
                     );
                     // Even an ambiguous start or failed off-hook must be
                     // followed by the same-ID idle message, never another start.
-                    let idle = exchange(io, key, 13, until, ambiguous);
-                    if io.generation() == session && io.now() < until {
-                        io.dismiss(key, until);
-                    }
+                    // Leave the final cleanup a polling slice even if Idle never
+                    // responds. Never extend the timer's common hard deadline.
+                    let idle_end = until.checked_sub(MAX_POLL * 2).unwrap_or(until);
+                    let idle = exchange(io, key, 13, idle_end, ambiguous, &mut ordered);
+                    let since = io.now();
+                    let sent = io.generation() == session
+                        && since < until
+                        && (off.is_some() || idle.is_some())
+                        && io.dismiss(key, until);
+                    io.note(
+                        Stage::Dismiss,
+                        Observation::new(
+                            if sent {
+                                ResultKind::Sent
+                            } else {
+                                ResultKind::NotSent
+                            },
+                            io.now().saturating_duration_since(since),
+                        ),
+                    );
                     started = false;
                     if off == Some(Outcome::Accepted)
                         && idle == Some(Outcome::Accepted)
+                        && sent
                         && io.now() < until
                     {
                         Outcome::Accepted
@@ -453,6 +573,9 @@ fn drive(
             if io.generation() != session {
                 timer.disconnect();
                 return Err(LOST);
+            }
+            if ordered {
+                timer.suppress_tail();
             }
             timer.ack(effect, reply, io.now());
             // A cancellation concurrent with the second Stop is not a
@@ -497,10 +620,9 @@ fn drive(
         (Some(Outcome::Unknown), State::Idle, "Stop acknowledged") => {
             "Start unconfirmed. Stop acknowledged."
         }
-        (Some(Outcome::Rejected), State::Failure, _) => {
-            "Start rejected. Stop unconfirmed - use Stop."
-        }
-        (Some(Outcome::Unknown), State::Failure, _) => "Start and Stop unconfirmed - use Stop.",
+        (Some(Outcome::Rejected), State::Failure, _) => "Start rejected. Stop not verified.",
+        (Some(Outcome::Unknown), State::Failure, _) => "Start and Stop not verified.",
+        (None, State::Idle, "Stop acknowledged") if ordered => "OK by order. No further pulses.",
         _ => timer.status(),
     };
     io.publish(final_status, timer.active());
@@ -608,6 +730,9 @@ mod tests {
         Stale,
         Wrong,
         Bare,
+        Id,
+        Historical,
+        PriorPhase,
     }
     struct Fake {
         t: Instant,
@@ -617,21 +742,20 @@ mod tests {
         disconnect_at: Option<Duration>,
         answers: VecDeque<Answer>,
         incoming: Option<Packet>,
+        delay_first: bool,
         blocked: bool,
         backpressure: bool,
         read_fail: bool,
         writes: Vec<(u32, u8, u64)>,
         states: Vec<(&'static str, Option<u32>)>,
+        trace: crate::call::session_trace::Trace,
     }
     const KEY: CallKey = CallKey {
         session: 33,
         id: 65_535,
     };
     fn ack(key: CallKey, kind: u8) -> Tlv {
-        Tlv::new()
-            .u8(2, kind)
-            .u32(0x1a, key.id)
-            .u32(0x7f, proto::RESULT_OK)
+        historical(key, kind)
     }
     fn packet(t: Tlv) -> Packet {
         Packet {
@@ -651,11 +775,13 @@ mod tests {
                 disconnect_at: None,
                 answers: VecDeque::new(),
                 incoming: None,
+                delay_first: false,
                 blocked: false,
                 backpressure: false,
                 read_fail: false,
                 writes: vec![],
                 states: vec![],
+                trace: Default::default(),
             }
         }
         fn elapsed(&self) -> Duration {
@@ -704,6 +830,11 @@ mod tests {
                 return false;
             }
             self.incoming = match self.answers.pop_front().unwrap_or(Answer::Ack) {
+                Answer::Historical => Some(packet(historical(key, kind))),
+                Answer::PriorPhase => {
+                    Some(packet(historical(key, if kind == 12 { 1 } else { 12 })))
+                }
+                Answer::Id => Some(legacy_reply(key)),
                 Answer::Ack => Some(packet(ack(key, kind))),
                 Answer::Reject => Some(packet(Tlv::new().u32(0x7f, 1))),
                 Answer::Silence => None,
@@ -720,32 +851,296 @@ mod tests {
             };
             true
         }
-        fn dismiss(&mut self, key: CallKey, end: Instant) {
+        fn note(&mut self, phase: Stage, observation: Observation) {
+            self.trace.note(phase, observation);
+        }
+        fn dismiss(&mut self, key: CallKey, end: Instant) -> bool {
             assert!(self.t < end);
             assert_eq!(key.session, self.generation());
             self.writes
                 .push((key.id, 6, self.elapsed().as_millis() as u64));
+            true
         }
-        fn receive(&mut self, wait: Duration) -> Result<Option<Packet>, ()> {
+        fn receive(&mut self, wait: Duration) -> Result<Option<Incoming>, ()> {
             if self.read_fail {
                 self.generation = 0;
                 return Err(());
             }
             assert!(wait <= MAX_POLL);
-            self.t += if self.incoming.is_some() {
+            self.t += if std::mem::take(&mut self.delay_first) {
+                Duration::from_millis(801)
+            } else if self.incoming.is_some() {
                 wait.min(Duration::from_millis(2))
             } else {
                 wait
             };
             assert!(self.elapsed() < Duration::from_secs(8), "worker spin");
-            Ok(self.incoming.take())
+            Ok(self.incoming.take().map(Incoming::Single))
         }
     }
+    // Real notification replies use the low 16 bits of the notification
+    // ID in tag 02. They are NOT echoes of the outgoing one-byte stage.
+    fn historical(key: CallKey, kind: u8) -> Tlv {
+        // Only protocol metadata and synthetic values. Tag 05 is opaque.
+        Tlv::new()
+            .u32(0x7f, proto::RESULT_OK)
+            .u16(2, key.id as u16)
+            .u8(3, kind)
+            .str(4, "com.android.incallui")
+            .u64(5, 0x1122_3344_5566_7788)
+    }
+    #[test]
+    fn d3_reply_evidence_id_plus_kind_one_real_shape() {
+        let mut io = Fake::new();
+        io.answers = vec![Answer::Historical; 8].into();
+        let mut timer = CallTimer::default();
+        let start = timer.arm(KEY, io.t, 800, 650, 1, 0).unwrap();
+        let mut ambiguous = false;
+        assert_eq!(
+            drive(&mut io, &mut timer, start, &mut ambiguous),
+            Ok("Stop acknowledged")
+        );
+        assert!(!ambiguous);
+        assert!(timer.active().is_none());
+        assert_eq!(
+            io.writes,
+            vec![
+                (KEY.id, 1, 0),
+                (KEY.id, 12, 800),
+                (KEY.id, 13, 802),
+                (KEY.id, 6, 804)
+            ]
+        );
+        for stage in [1, 12, 13] {
+            assert_eq!(
+                outcome(&packet(historical(KEY, stage)), KEY, stage, true),
+                Outcome::Accepted
+            );
+            assert_eq!(
+                outcome(
+                    &packet(historical(KEY, stage)),
+                    KEY,
+                    if stage == 1 { 12 } else { 1 },
+                    false
+                ),
+                Outcome::Unknown
+            );
+            assert_eq!(
+                outcome(
+                    &packet(historical(KEY, stage)),
+                    CallKey { id: 123, ..KEY },
+                    stage,
+                    false
+                ),
+                Outcome::Unknown
+            );
+        }
+    }
+    fn legacy_reply(key: CallKey) -> Packet {
+        packet(Tlv::new().u16(2, key.id as u16).u32(0x7f, proto::RESULT_OK))
+    }
+    #[test]
+    fn d3_reply_evidence_800_650_1_id_is_not_outgoing_kind() {
+        for id in [1, 12, 13, 257, 0xffff, 0x10000, 0x1ffff] {
+            let key = CallKey { id, ..KEY };
+            let mut io = Fake::new();
+            io.answers = vec![Answer::Id; 3].into();
+            let mut timer = CallTimer::default();
+            let start = timer.arm(key, io.t, 800, 650, 1, 0).unwrap();
+            let mut ambiguous = false;
+            assert_eq!(
+                drive(&mut io, &mut timer, start, &mut ambiguous),
+                Ok("OK by order. No further pulses.")
+            );
+            assert!(!ambiguous);
+            assert_eq!(timer.state(), State::Idle);
+            assert_eq!(
+                io.writes,
+                vec![(id, 1, 0), (id, 12, 800), (id, 13, 802), (id, 6, 804)]
+            );
+        }
+    }
+    #[test]
+    fn d3_reply_evidence_late_same_id_no_resume_but_dismiss_attempted() {
+        for answer in [Answer::Id, Answer::Bare, Answer::Silence] {
+            let mut io = Fake::new();
+            io.answers = vec![
+                Answer::Silence,
+                answer,
+                answer,
+                answer,
+                answer,
+                answer,
+                answer,
+            ]
+            .into();
+            let mut timer = CallTimer::default();
+            let start = timer.arm(KEY, io.t, 800, 650, 3, 0).unwrap();
+            let mut ambiguous = false;
+            assert!(drive(&mut io, &mut timer, start, &mut ambiguous).is_err());
+            assert!(ambiguous);
+            assert_eq!(timer.state(), State::Failure);
+            assert_eq!((io.count(1), io.count(12), io.count(13)), (1, 2, 2));
+            assert_eq!(io.count(6), 2, "each emergency cleanup must reach dismiss");
+            let retry = timer.stop_key(KEY, io.t).unwrap();
+            assert!(drive(&mut io, &mut timer, retry, &mut ambiguous).is_err());
+            assert_eq!(
+                (io.count(1), io.count(12), io.count(13), io.count(6)),
+                (1, 3, 3, 3)
+            );
+            assert!(timer.stop_key(KEY, io.t).is_none());
+            assert!(timer.next_due().is_none());
+        }
+    }
+    #[test]
+    fn d3_legacy_or_unlinked_ok_is_not_permission_to_repeat() {
+        for weak in [Answer::Bare, Answer::Id] {
+            for at in 0..3 {
+                let mut io = Fake::new();
+                io.answers = [Answer::Historical; 3].into();
+                io.answers[at] = weak;
+                let (timer, result, _) = io.play(4, 0);
+                assert_eq!(result, Ok("OK by order. No further pulses."));
+                assert_eq!(
+                    (timer.state(), io.count(1), io.count(6)),
+                    (State::Idle, 1, 1)
+                );
+                let snap = io.trace;
+                assert_eq!(
+                    [snap.start, snap.end, snap.idle][at].unwrap().result,
+                    ResultKind::Ordered
+                );
+            }
+        }
+        let mut io = Fake::new();
+        io.answers = [
+            Answer::Silence,
+            Answer::Bare,
+            Answer::Id,
+            Answer::Bare,
+            Answer::Id,
+        ]
+        .into();
+        let (mut timer, result, mut ambiguous) = io.play(2, 0);
+        assert!(result.is_err() && ambiguous);
+        assert_eq!(io.trace.start.unwrap().result, ResultKind::Timeout);
+        assert_eq!(io.trace.end.unwrap().result, ResultKind::UnlinkedOk);
+        assert_eq!(io.trace.idle.unwrap().result, ResultKind::UnlinkedOk);
+        // Only a deliberate Retry and the correlated pair can resolve this
+        // old test. The next pulse must never be rescheduled.
+        let retry = timer.stop_key(KEY, io.t).unwrap();
+        assert_eq!(
+            drive(&mut io, &mut timer, retry, &mut ambiguous),
+            Ok("Stop acknowledged")
+        );
+        assert_eq!(
+            (timer.state(), io.count(1), io.count(6)),
+            (State::Idle, 1, 3)
+        );
+        assert!(
+            timer
+                .poll(KEY.session, io.t + Duration::from_secs(3))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn d3_late_800_ms_ack_cannot_authorize_another_start() {
+        let mut io = Fake::new();
+        io.delay_first = true;
+        let mut timer = CallTimer::default();
+        let first = timer.arm(KEY, io.t, 800, 650, 2, 0).unwrap();
+        let mut ambiguous = false;
+        assert_eq!(
+            drive(&mut io, &mut timer, first, &mut ambiguous),
+            Ok("Start unconfirmed. Stop acknowledged.")
+        );
+        let s = io.trace.start.unwrap();
+        assert_eq!((s.result, s.ms), (ResultKind::Late, 801));
+        assert!(ambiguous);
+        assert_eq!(io.trace.end.unwrap().result, ResultKind::Matched);
+        assert_eq!(io.trace.idle.unwrap().result, ResultKind::Matched);
+        assert_eq!(
+            io.writes,
+            [
+                (KEY.id, 1, 0),
+                (KEY.id, 12, 801),
+                (KEY.id, 13, 803),
+                (KEY.id, 6, 805)
+            ]
+        );
+        assert_eq!(timer.state(), State::Idle);
+    }
+
+    #[test]
+    fn d3_stale_start_at_end_and_stale_end_at_idle_are_not_stop() {
+        let mut io = Fake::new();
+        io.answers = [
+            Answer::Silence,
+            Answer::PriorPhase,
+            Answer::PriorPhase,
+            Answer::PriorPhase,
+            Answer::PriorPhase,
+        ]
+        .into();
+        let (timer, out, ambiguous) = io.play(3, 0);
+        assert_eq!(out, Err("Start and Stop not verified."));
+        assert!(ambiguous);
+        assert_eq!(
+            (timer.state(), io.count(1), io.count(6)),
+            (State::Failure, 1, 2)
+        );
+        for record in [io.trace.end, io.trace.idle] {
+            let r = record.unwrap();
+            assert_eq!((r.result, r.ms), (ResultKind::OtherStage, 2));
+        }
+        assert!(timer.next_due().is_none());
+        let shown = format!("{:?}", io.trace);
+        for private in [
+            KEY.id.to_string().as_str(),
+            "com.android.incallui",
+            "11223344",
+        ] {
+            assert!(!shown.contains(private));
+        }
+    }
+
+    #[test]
+    fn d3_exact_result_width_and_phase_prevent_false_matches() {
+        use ResultKind::*;
+        let id = KEY.id as u16;
+        let ok = proto::RESULT_OK;
+        for (t, expected) in [
+            (historical(KEY, 13).u8(3, 13), Multiple),
+            (historical(KEY, 13).u16(2, id), Multiple),
+            (
+                Tlv::new().u32(127, ok).u8(2, 13).u32(0x1a, KEY.id),
+                Malformed,
+            ),
+            (Tlv::new().u8(127, 0).u16(2, id).u8(3, 13), Malformed),
+            (
+                Tlv::new()
+                    .u32(127, ok)
+                    .u16(2, id)
+                    .u8(3, 13)
+                    .str(4, "different.app"),
+                WrongApp,
+            ),
+            (Tlv::new().u32(127, 1).u16(2, id).u8(3, 13), Refused),
+            (Tlv::new().u32(127, 1), UnlinkedRefusal),
+            (Tlv::new().u16(2, id).u8(3, 13), MissingResult),
+            (Tlv::new().u32(127, ok).u16(2, id).u8(3, 12), OtherStage),
+            (Tlv::new().u32(127, ok).u16(2, id - 1).u8(3, 13), OtherId),
+        ] {
+            assert_eq!(classify(&packet(t), KEY, 13, true), expected);
+        }
+    }
+
     #[test]
     fn pulse_worker_paced_sequence_is_serial_and_reserves_one_id_per_pair() {
         for gap in [0, 50, 1000] {
             let mut mock = Fake::new();
-            mock.answers = vec![Answer::Bare; 12].into();
+            mock.answers = vec![Answer::Historical; 12].into();
             let (timer, out, amb) = mock.play(4, gap);
             assert_eq!(out, Ok("Stop acknowledged"));
             assert_eq!(timer.state(), State::Idle);
@@ -1027,7 +1422,7 @@ mod tests {
             accepted.clone().u32(127, 0),
             accepted.clone().u8(124, 1),
             accepted.clone().u8(2, 1),
-            accepted.u32(0x1a, KEY.id),
+            accepted.u32(0x1a, KEY.id.wrapping_add(1)),
         ] {
             assert_eq!(outcome(&packet(bad), KEY, 1, false), Outcome::Unknown);
         }
