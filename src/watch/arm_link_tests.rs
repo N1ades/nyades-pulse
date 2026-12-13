@@ -178,9 +178,11 @@ fn arm_prod_drop_in_flight_serves_unrelated_hr_and_notification_acks() {
     });
 }
 
-#[test]
-fn arm_prod_manual_gate_cancels_pending_and_rejects_all_overlap_without_radio() {
-    use crate::watch::{WatchCmd, WatchControl};
+fn isolated_control() -> (
+    crate::watch::WatchControl,
+    std::sync::mpsc::Receiver<crate::watch::WatchCmd>,
+) {
+    use crate::watch::WatchControl;
     let (tx, rx) = std::sync::mpsc::channel();
     let control = WatchControl {
         motion: Default::default(),
@@ -191,6 +193,27 @@ fn arm_prod_manual_gate_cancels_pending_and_rejects_all_overlap_without_radio() 
         pair_pending: Arc::default(),
         pulse: Default::default(),
     };
+    (control, rx)
+}
+#[test]
+fn arm_cadence_disconnect_revokes_owner_before_radio_loop_runs() {
+    use crate::watch::WatchCmd;
+    let (control, rx) = isolated_control();
+    let reader = control.start_arm(91).unwrap();
+    let WatchCmd::StartArm(q) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(q.lease.claim());
+    control.send(WatchCmd::Disconnect);
+    assert!(control.cancel_connect.load(Ordering::Acquire));
+    assert!(q.lease.cancelled());
+    assert!(matches!(rx.try_recv(), Ok(WatchCmd::Disconnect)));
+    assert!(reader.drain(Instant::now()).is_empty());
+}
+#[test]
+fn arm_prod_manual_gate_cancels_pending_and_rejects_all_overlap_without_radio() {
+    use crate::watch::WatchCmd;
+    let (control, rx) = isolated_control();
     assert!(control.start_arm(0).is_err());
     assert!(rx.try_recv().is_err());
     let first = control.start_arm(91).unwrap();
@@ -322,5 +345,91 @@ fn arm_prod_off_wrist_still_closes_only_its_hr_stream_during_paired_reads() {
             .collect::<Vec<_>>();
         assert_eq!(hr, [1, 2]);
         assert_eq!(sent.iter().filter(|(sid, _, _)| *sid == 48).count(), 5);
+    });
+}
+
+#[cfg(feature = "arm-calibration")]
+#[test]
+fn arm_prod_protected_pair_to_three_tilts_to_correlated_cleanup() {
+    // All values are invented. The timing follows the measured UTC mean
+    // and maximum inter-sensor skew, not any captured physical motion.
+    scenario(false, |s, ctx| {
+        let r = open(s, ctx);
+        let t = Instant::now() + Duration::from_millis(500);
+        s.motion_packet(result(20000, 200), t);
+        s.motion_packet(result(20001, 200), t);
+        let v = r.view(t);
+        assert_eq!(v.start_ack, [true; 2]);
+        let mut trial = crate::arm::Capture::new((v.session, v.stream));
+        let mut finished = None;
+        for i in 0..=243 {
+            let fake = crate::arm::demo(t, i, 0);
+            let ms = i * 1015 / 10;
+            let at = t + Duration::from_millis(ms + (i * 17) % 30);
+            r.mark_foreground(at);
+            for slot in if i % 2 == 0 { [32, 71] } else { [71, 32] } {
+                let mut bytes = vec![slot];
+                let stamp = 1_800_000_000_000 + ms + u64::from(slot == 32 && i % 17 == 0);
+                bytes.extend_from_slice(&(ms + u64::from(slot) * 1000).to_be_bytes());
+                bytes.extend_from_slice(&stamp.to_be_bytes());
+                for row in &fake {
+                    for axis in if slot == 71 { row.acc } else { row.gyro } {
+                        bytes.extend_from_slice(&axis.to_le_bytes());
+                    }
+                }
+                s.motion_packet(packet(1, bytes), at);
+            }
+            s.drive_motion_at(ctx, true, at);
+            let rows = r.drain(at);
+            assert_eq!(rows.len(), 10);
+            finished = trial.ingest(at, &rows).unwrap();
+            assert_eq!(finished.is_some(), i == 243);
+        }
+        let done = t + Duration::from_millis(24_700);
+        assert!(finished.unwrap().max_error < 0.25);
+        assert_eq!(r.view(done).pairs, 2440);
+        r.stop();
+        s.drive_motion_at(ctx, false, done);
+        assert_stops(s);
+        s.motion_packet(result(20003, 200), done);
+        s.motion_packet(result(20002, 200), done);
+        s.drive_motion_at(ctx, false, done + Duration::from_millis(500));
+        assert_eq!(r.view(done).stop_ack, [true; 2]);
+        assert_eq!(r.view(done).phase, ArmPhase::Stopped);
+        assert!(r.drain(done).is_empty());
+    });
+}
+
+#[test]
+fn arm_cadence_cancel_is_serviced_before_unrelated_queued_icon_reply() {
+    scenario(false, |s, ctx| {
+        let r = open(s, ctx);
+        two_acks_and_data(s);
+        s.p2p_icon_inbox.push_back(vec![17, 18]);
+        r.stop();
+        assert_eq!(
+            s.wait_p2p_icon_reply(Duration::from_secs(1), ctx),
+            Some(vec![17, 18])
+        );
+        assert_stops(s);
+    });
+}
+
+#[test]
+fn arm_cadence_complete_catalogue_without_gyro_does_not_disable_acc() {
+    scenario(false, |s, ctx| {
+        let r = ArmRequest::new(91);
+        s.begin_arm(r.submit(), ctx);
+        let mut responses = list();
+        responses[1] = packet(2, descriptor(32, 7));
+        enqueue(s, responses);
+        s.pump().unwrap();
+        s.drive_motion_at(ctx, true, Instant::now() + Duration::from_secs(1));
+        assert_eq!(r.view(Instant::now()).phase, ArmPhase::Unavailable);
+        assert!(command(s, 1).is_none());
+        let next = Request::new(91);
+        s.begin_motion(next.clone(), ctx);
+        assert!(!next.done());
+        assert_eq!(command(s, 1).unwrap().get(1).unwrap().len(), 16);
     });
 }

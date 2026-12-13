@@ -702,6 +702,12 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
             ui.call_queued=false;
             ui.set_info("Simulation only. Nothing sent to a watch.");
         },
+        #[cfg(all(feature="arm-calibration",not(feature="study")))]
+        UiAction::CalibrateArm(session) => {
+            if ui.arm_ready_for(session) {
+                ui.attach_arm(session,rt.start_arm(session));
+            }
+        },
         UiAction::TestTouch(zone, session) => match rt.test_touch(zone, session) {
             Ok(()) => ui.set_info(if cfg!(feature="study"){"Simulated alert only. Nothing sent to a watch."}else{"Test requested. Waiting for the Watch D3 reply."}),
             Err(reason) => ui.set_err(reason),

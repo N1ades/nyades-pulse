@@ -1,0 +1,246 @@
+//! Short controlled tilts estimate a single gyro gain and a proper basis rotation.
+//! No fallback to a vendor scale. Counts remain raw until the fit and holdout pass.
+
+pub type V = [f64; 3];
+#[cfg(test)]
+pub type Q = [f64; 4]; // active right-handed rotation [w,x,y,z]
+#[cfg(test)]
+pub(crate) const UP: V = [0., 1., 0.];
+pub(crate) fn dot(a: V, b: V) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+pub(crate) fn cross(a: V, b: V) -> V {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+pub(crate) fn add(a: V, b: V) -> V {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+pub(crate) fn mul(a: V, k: f64) -> V {
+    a.map(|x| x * k)
+}
+pub(crate) fn sub(a: V, b: V) -> V {
+    add(a, mul(b, -1.))
+}
+pub(crate) fn norm(a: V) -> f64 {
+    dot(a, a).sqrt()
+}
+pub(crate) fn unit(a: V) -> Option<V> {
+    let n = norm(a);
+    (n.is_finite() && n > 1e-8).then(|| mul(a, n.recip()))
+}
+fn basis(a: V, b: V) -> Option<[V; 3]> {
+    let x = unit(a)?;
+    let perpendicular = cross(x, unit(b)?);
+    if norm(perpendicular) < 0.6 {
+        return None;
+    }
+    let z = unit(perpendicular)?;
+    Some([x, cross(z, x), z])
+}
+pub(crate) fn signed(a: [i16; 3]) -> Option<V> {
+    a.iter()
+        .all(|n| !matches!(*n, i16::MIN | i16::MAX))
+        .then(|| a.map(f64::from))
+}
+#[cfg(test)]
+pub(crate) fn normalized(q: Q) -> Option<Q> {
+    let m = q.iter().map(|x| x * x).sum::<f64>().sqrt();
+    (m.is_finite() && m > 1e-8).then(|| q.map(|x| x / m))
+}
+#[cfg(test)]
+pub(crate) fn compose(q: Q, p: Q) -> Option<Q> {
+    let [w, x, y, z] = q;
+    let [d, i, j, k] = p;
+    normalized([
+        w * d - x * i - y * j - z * k,
+        w * i + x * d + y * k - z * j,
+        w * j - x * k + y * d + z * i,
+        w * k + x * j - y * i + z * d,
+    ])
+}
+#[cfg(test)]
+pub(crate) fn rotate(q: Q, p: V) -> V {
+    let a = [q[1], q[2], q[3]];
+    let u = cross(a, p);
+    add(p, mul(add(mul(u, q[0]), cross(a, u)), 2.))
+}
+#[cfg(test)]
+pub(crate) fn axis_angle(v: V, r: f64) -> Option<Q> {
+    let [x, y, z] = mul(unit(v)?, (r / 2.).sin());
+    normalized([(r / 2.).cos(), x, y, z])
+}
+
+/// One operator-declared stationary interval. The caller must enforce the
+/// duration and the timebase. This check can reject motion, not prove rest.
+#[derive(Clone, Copy)]
+pub struct Rest {
+    a: V,
+    b: V,
+    peak_rate: f64,
+}
+impl Rest {
+    pub fn from_counts(data: &[([i16; 3], [i16; 3])]) -> Option<Self> {
+        if data.len() < 50 {
+            return None;
+        }
+        let (mut a, mut b) = ([0.; 3], [0.; 3]);
+        for &(x, y) in data {
+            a = add(a, signed(x)?);
+            b = add(b, signed(y)?)
+        }
+        a = mul(a, 1. / data.len() as f64);
+        b = mul(b, 1. / data.len() as f64);
+        unit(a)?;
+        let mut peak_rate = 0_f64;
+        for &(x, y) in data {
+            if norm(sub(signed(x)?, a)) > 0.06 * norm(a) {
+                return None;
+            }
+            peak_rate = peak_rate.max(norm(sub(signed(y)?, b)));
+        }
+        Some(Self { a, b, peak_rate })
+    }
+}
+
+/// Requires one known, directed, single-axis tilt about a horizontal axis.
+/// The endpoint gravity vectors are independent checks of the stated angle.
+/// They cannot detect an additional twist around gravity.
+#[derive(Clone, Copy)]
+pub struct Turn {
+    a: Rest,
+    b: Rest,
+    raw: V,
+    physical: V,
+    angle: f64,
+}
+impl Turn {
+    pub fn from_counts(
+        a: Rest,
+        b: Rest,
+        known_degrees: f64,
+        readings: &[([i16; 3], f64)],
+    ) -> Option<Self> {
+        if !(30.0..=135.0).contains(&known_degrees) || readings.len() < 12 {
+            return None;
+        }
+        let angle = known_degrees.to_radians();
+        let (u, v) = (unit(a.a)?, unit(b.a)?);
+        let physical = unit(cross(v, u))?;
+        if (dot(u, v).clamp(-1., 1.).acos() - angle).abs() > 3_f64.to_radians() {
+            return None;
+        }
+        let bias = mul(add(a.b, b.b), 0.5);
+        let mut raw = [0.; 3];
+        let mut path = 0.;
+        let mut total = 0.;
+        for &(v, dt) in readings {
+            if !(dt > 0. && dt <= 0.05) {
+                return None;
+            }
+            let inc = mul(sub(signed(v)?, bias), dt);
+            raw = add(raw, inc);
+            path += norm(inc);
+            total += dt;
+        }
+        if !(0.3..=6.).contains(&total) || norm(raw) < 0.96 * path {
+            return None;
+        }
+        unit(raw)?;
+        Some(Self {
+            a,
+            b,
+            raw,
+            physical,
+            angle,
+        })
+    }
+}
+
+/// A common scale and a proper rotation from gyro coordinates to the
+/// accelerometer basis. The third independent rotation is never part of fitting.
+#[derive(Clone, Copy)]
+pub struct Fit {
+    #[cfg(test)]
+    pub(crate) one_g: f64,
+    pub(crate) gain: f64,
+    #[cfg(test)]
+    zero: V,
+    gyro: [V; 3],
+    acc: [V; 3],
+    residual: f64,
+}
+impl Fit {
+    pub fn train(a: Turn, b: Turn, holdout: Turn) -> Option<Self> {
+        let gyro = basis(a.raw, b.raw)?;
+        let acc = basis(a.physical, b.physical)?;
+        if dot(holdout.physical, acc[2]).abs() < 0.5 {
+            return None;
+        }
+        let gain = (a.angle * norm(a.raw) + b.angle * norm(b.raw))
+            / (dot(a.raw, a.raw) + dot(b.raw, b.raw));
+        if !gain.is_finite() || gain <= 0. {
+            return None;
+        }
+        let rest = [a.a, a.b, b.a, b.b];
+        let one_g = rest.iter().map(|x| norm(x.a)).sum::<f64>() / 4.;
+        let zero = mul(rest.iter().fold([0.; 3], |x, y| add(x, y.b)), 0.25);
+        let mut out = Self {
+            #[cfg(test)]
+            one_g,
+            gain,
+            gyro,
+            acc,
+            #[cfg(test)]
+            zero,
+            residual: 0.,
+        };
+        for turn in [a, b, holdout] {
+            for block in [turn.a, turn.b] {
+                if (norm(block.a) / one_g - 1.).abs() > 0.05
+                    || block.peak_rate * gain > 0.05
+                    || norm(sub(block.b, zero)) * gain > 0.02
+                {
+                    return None;
+                }
+            }
+            let err = norm(sub(out.map(turn.raw), mul(turn.physical, turn.angle)));
+            if err > 3_f64.to_radians() || err > 0.05 * turn.angle {
+                return None;
+            }
+            out.residual = out.residual.max(err);
+        }
+        Some(out)
+    }
+    fn map(&self, v: V) -> V {
+        let mut out = [0.; 3];
+        for k in 0..3 {
+            out = add(out, mul(self.acc[k], dot(v, self.gyro[k]) * self.gain))
+        }
+        out
+    }
+    #[cfg(test)]
+    pub fn gyro_scale(&self) -> f64 {
+        self.gain
+    }
+    #[cfg(test)]
+    pub fn counts_per_g(&self) -> f64 {
+        self.one_g
+    }
+    pub fn max_error_deg(&self) -> f64 {
+        self.residual.to_degrees()
+    }
+    #[cfg(test)]
+    pub fn rate(&self, v: [i16; 3]) -> Option<V> {
+        Some(self.map(sub(signed(v)?, self.zero)))
+    }
+    #[cfg(test)]
+    pub fn accel(&self, v: [i16; 3]) -> Option<V> {
+        Some(mul(signed(v)?, self.one_g.recip()))
+    }
+}
+#[path = "guided.rs"]
+mod guided;

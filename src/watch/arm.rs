@@ -103,6 +103,7 @@ struct Join {
     last: [Option<(u64, u64)>; 2],
     sequence: u64,
     gap_before_first: bool,
+    cadence: crate::watch::arm_api::Cadence,
     last_pair: Option<Instant>,
 }
 impl Join {
@@ -151,7 +152,7 @@ impl Join {
                 self.pending[earlier].pop_front();
                 continue;
             }
-            if a.axes.len() != g.axes.len() {
+            if a.axes.len() != g.axes.len() || !self.cadence.accept([a.stamp, g.stamp]) {
                 return false;
             }
             let received = a.at.max(g.at);
@@ -230,6 +231,7 @@ pub(in crate::watch) struct Engine {
     ack: [Option<u16>; 4],
     note: &'static str,
     bad_stop: bool,
+    clean_stop: bool,
     join: Join,
     // On a single link, slots can be assigned again. A new CSeq cannot
     // disambiguate a delayed report because data frames have no CSeq.
@@ -298,10 +300,12 @@ impl Engine {
                 [self.ack[0] == Some(200), self.ack[1] == Some(200)],
                 [self.ack[3] == Some(200), self.ack[2] == Some(200)],
                 self.note,
+                self.clean_stop,
             );
         }
     }
     fn finish(&mut self, phase: ArmPhase, note: &'static str) {
+        self.clean_stop = phase == ArmPhase::Stopped && self.note.is_empty();
         self.note = note;
         self.blocked |= phase == ArmPhase::Unverified;
         self.list = List::default();
@@ -353,7 +357,9 @@ impl Engine {
             );
             return;
         }
-        self.deadline = Some(now + STOP_BUDGET);
+        // A queued cancellation is not a write. Start the ACK budget after
+        // all owned DISABLEs have actually had their one send opportunity.
+        self.deadline = None;
         self.join = Join::default();
         self.publish(ArmPhase::Stopping);
     }
@@ -372,6 +378,10 @@ impl Engine {
     fn check(&mut self, now: Instant) {
         if !self.active() {
             return;
+        }
+        #[cfg(feature = "arm-calibration")]
+        if let Some(s) = &self.job {
+            s.expire_foreground(now);
         }
         if self.cancelled() {
             self.close(now, "");
@@ -425,7 +435,9 @@ impl Engine {
             && allow_open
         {
             let Some(ids) = slots(&self.list) else {
-                self.invalid(now, "No unique ACC and GYRO pair in this catalogue.");
+                // This complete, quiet catalogue can still be valid for
+                // single-sensor diagnostics. No ENABLE was attempted.
+                self.close(now, "No unique ACC and GYRO pair in this catalogue.");
                 return None;
             };
             self.ids = ids;
@@ -494,6 +506,9 @@ impl Engine {
         }
         if !ok {
             self.invalid(now, "The sensor command could not be confirmed.");
+        }
+        if self.phase == ArmPhase::Stopping && self.stops_sent() && self.deadline.is_none() {
+            self.deadline = Some(now + STOP_BUDGET);
         }
     }
     fn header(&self, raw: &[u8]) -> Option<(usize, u16)> {

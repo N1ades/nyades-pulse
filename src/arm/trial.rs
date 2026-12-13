@@ -1,0 +1,155 @@
+//! Foreground-only capture. Fit two known right-angle tilts and use a
+//! third independent turn for validation. No mounting or endpoint output.
+use super::{Fit, Instant, Pair, Stamp, Turn, calibration::signed, recent};
+const READY: u64 = 3_000;
+const BEGIN: u64 = 4_200;
+const HOLD: u64 = 7_000;
+const LEG: u64 = 8_200;
+// Bound the transient data for one tilt. Never accumulate a session log.
+const MAX_ROWS: usize = (128 * 1024) / std::mem::size_of::<Pair>();
+const CLOCK: &str = "The batch clocks changed or stopped. Keep this page open and try again.";
+const MOTION: &str =
+    "The tilt did not match a right angle. Use a guide and hold still before and after the turn.";
+const VALIDATION: &str =
+    "The three turns did not agree. Use three different axes without moving the strap.";
+const BAD: &str = "The sample sequence changed. Start a new calibration.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Prepare,
+    Still,
+    Turn,
+    Hold,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Report {
+    pub max_error: f64,
+}
+pub(crate) struct Capture(Option<Trial>);
+#[derive(Default)]
+struct Trial {
+    cadence: crate::watch::arm_api::Cadence,
+    owner: (u64, u64),
+    index: usize,
+    elapsed: u64,
+    seq: u64,
+    first: Option<Stamp>,
+    last: Option<Stamp>,
+    before: usize,
+    after: usize,
+    raw: Vec<Pair>,
+    turns: [Option<Turn>; 2],
+}
+impl Capture {
+    pub(crate) fn new(owner: (u64, u64)) -> Self {
+        Self(Some(Trial {
+            owner,
+            ..Default::default()
+        }))
+    }
+    pub(crate) fn cue(&self) -> (usize, Phase, u64) {
+        let Some(t) = &self.0 else {
+            return (2, Phase::Hold, 0);
+        };
+        let (stage, until) = if t.elapsed < READY {
+            (Phase::Prepare, READY)
+        } else if t.elapsed < BEGIN {
+            (Phase::Still, BEGIN)
+        } else if t.elapsed < HOLD {
+            (Phase::Turn, HOLD)
+        } else {
+            (Phase::Hold, LEG)
+        };
+        (t.index, stage, until.saturating_sub(t.elapsed))
+    }
+    pub(crate) fn ingest(
+        &mut self,
+        now: Instant,
+        points: &[Pair],
+    ) -> Result<Option<Report>, &'static str> {
+        let result = self.0.as_mut().ok_or(BAD)?.consume(now, points);
+        if !matches!(result, Ok(None)) {
+            self.0 = None;
+        }
+        result
+    }
+}
+impl Trial {
+    fn consume(&mut self, now: Instant, mut rows: &[Pair]) -> Result<Option<Report>, &'static str> {
+        if self.owner.0 == 0 || self.owner.1 == 0 {
+            return Err(BAD);
+        }
+        if rows.is_empty() && self.last.is_some_and(|s| !recent(now, s.host, 200)) {
+            return Err(CLOCK);
+        }
+        while let Some(p) = rows.first() {
+            let at = Stamp::from(p);
+            if at.count == 0
+                || at.utc == 0
+                || at.g_utc == 0
+                || at.utc.abs_diff(at.g_utc) > 1
+                || !recent(now, at.host, 200)
+            {
+                return Err(CLOCK);
+            }
+            let n = usize::from(at.count);
+            let batch = rows.get(..n).ok_or(BAD)?;
+            for (i, p) in batch.iter().enumerate() {
+                self.seq = self.seq.checked_add(1).ok_or(BAD)?;
+                if (p.session, p.stream) != self.owner
+                    || p.sequence != self.seq
+                    || usize::from(p.batch_index) != i
+                    || Stamp::from(p) != at
+                {
+                    return Err(BAD);
+                }
+                if signed(p.acc).is_none() || signed(p.gyro).is_none() {
+                    return Err("A sensor clipped. Turn more slowly.");
+                }
+            }
+            if !self.cadence.accept([at.utc, at.g_utc]) {
+                return Err(CLOCK);
+            }
+            let first = *self.first.get_or_insert(at);
+            if let Some(last) = self.last {
+                at.seconds_per_sample(last, first).ok_or(CLOCK)?;
+            }
+            self.last = Some(at);
+            let age = at.utc.checked_sub(first.utc).ok_or(CLOCK)?;
+            self.elapsed = age.checked_sub(self.index as u64 * LEG).ok_or(CLOCK)?;
+            if self.elapsed >= LEG {
+                let turn =
+                    Turn::from_batches(&self.raw, self.before, self.after, 90.).ok_or(MOTION)?;
+                if self.index == 2 {
+                    let fit =
+                        Fit::train(self.turns[0].ok_or(BAD)?, self.turns[1].ok_or(BAD)?, turn)
+                            .ok_or(VALIDATION)?;
+                    // Report only a fit check, not a calibrated physical unit,
+                    // a saved profile or a predicted orientation.
+                    return Ok(Some(Report {
+                        max_error: fit.max_error_deg(),
+                    }));
+                }
+                self.turns[self.index] = Some(turn);
+                self.index += 1;
+                self.elapsed -= LEG;
+                self.raw = Vec::new();
+                self.before = 0;
+                self.after = 0;
+            }
+            if self.elapsed >= READY {
+                if self.raw.len() + batch.len() > MAX_ROWS {
+                    return Err("Too many samples for this capture.");
+                }
+                self.before += usize::from(self.elapsed < BEGIN);
+                self.after += usize::from(self.elapsed >= HOLD);
+                self.raw.extend_from_slice(batch);
+            }
+            rows = &rows[n..];
+        }
+        Ok(None)
+    }
+}
+#[cfg(test)]
+#[path = "trial_tests.rs"]
+pub(crate) mod tests;

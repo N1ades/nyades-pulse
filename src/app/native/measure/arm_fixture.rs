@@ -1,0 +1,149 @@
+//! Synthetic hidden rendering. Never creates a Runtime.
+use super::*;
+use crate::{
+    studio,
+    watch::{ConnectedWatch, LinkState},
+};
+
+#[cfg(feature = "arm-calibration")]
+#[test]
+#[ignore = "Hidden synthetic calibration target, no watch or Runtime"]
+fn arm_calibration_native_proof() -> Result<(), String> {
+    use crate::watch::acc_api::Phase;
+    let out = std::path::Path::new("target/arm-fixtures/proof");
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    config::AUDIT.store(true, Ordering::Relaxed);
+    let _ = unsafe { SetProcessDpiAwarenessContext(-4) };
+    let mut win = Surface::new(1220, 700, &WorkArea::default(), true)?;
+    assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
+    let mut cv = Canvas::new()?;
+    let mut ui = UiState::new(Settings::default(), false);
+    ui.page = Page::Motion;
+    let mut snap = AppSnapshot {
+        watch: crate::watch::WatchSnapshot {
+            link: LinkState::default(),
+            account_linked: false,
+            account_hint: String::new(),
+        },
+        hr: Default::default(),
+        vrchat_running: false,
+        legacy_error: false,
+        feedback: Default::default(),
+        pkt_per_sec: 0.,
+        channels: vec![],
+        notice_seq: 0,
+        notice: String::new(),
+    };
+    let raw = crate::proto::Tlv::new()
+        .str(0x0A, "Riva-B10")
+        .str(0x07, "7.0.0.109(SP28C00M01)");
+    let mut w = ConnectedWatch {
+        layout_session: 91,
+        info: crate::proto::ProductInfo::parse(&raw),
+        name: "HUAWEI WATCH D3".into(),
+        ..Default::default()
+    };
+    assert_eq!(w.info.model, "Riva-B10");
+    w.contact_device = crate::watch::contact_gate::ContactDevice::authenticated(true, &w.info);
+
+    w.motion.phase = Phase::Ready;
+    snap.watch.link = LinkState::Connected(Box::new(w));
+    ui.sync(&snap);
+    let render =
+        |ui: &mut UiState, cv: &mut Canvas, x: f32, y: f32, pressed: bool, clicked: bool| {
+            cv.begin(1220, 700, 1., ui.settings.theme.palette()[0]);
+            cv.start_workspace(true);
+            ui.render_and_update(
+                cv,
+                &snap,
+                InputState {
+                    mx: x,
+                    my: y,
+                    pressed,
+                    down: pressed,
+                    clicked,
+                    wheel: 0.,
+                    now: Instant::now(),
+                },
+            )
+        };
+    let mut image = |ui: &mut UiState, cv: &mut Canvas, key: &str| -> Result<(), String> {
+        for _ in 0..2 {
+            assert!(matches!(
+                render(ui, cv, -90., -30., false, false),
+                UiAction::None
+            ));
+        }
+        let frame = win
+            .scene
+            .as_mut()
+            .ok_or("GPU unavailable")?
+            .frame(&cv.content, &cv, &cv.glass, true)
+            .map_err(|e| e.to_string())?;
+        let mut pixels = Vec::with_capacity(frame.len() * 4);
+        for px in frame {
+            let [b, g, r, a] = px.to_le_bytes();
+            let bg = |tone: u32| ((u32::from(255 - a) * tone + 127) / 255) as u8;
+            pixels.extend_from_slice(&[
+                b.saturating_add(bg(43)),
+                g.saturating_add(bg(32)),
+                r.saturating_add(bg(24)),
+                255,
+            ]);
+        }
+        std::fs::write(
+            out.join(format!("wrist-{key}.png")),
+            studio::encode_png_bgra(1220, 700, &pixels),
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
+
+        Ok(())
+    };
+    let click = |ui: &mut UiState, cv: &mut Canvas, x: f32, y: f32| {
+        assert!(matches!(render(ui, cv, x, y, true, false), UiAction::None));
+        render(ui, cv, x, y, false, true)
+    };
+    image(&mut ui, &mut cv, "entry")?;
+    assert!(matches!(
+        click(&mut ui, &mut cv, 810., 624.),
+        UiAction::None
+    ));
+    assert_eq!(ui.arm_status(), "Ready to calibrate");
+    image(&mut ui, &mut cv, "ready")?;
+    assert!(matches!(
+        click(&mut ui, &mut cv, 809., 548.),
+        UiAction::CalibrateArm(91)
+    ));
+    let (reader, feed) = crate::watch::arm_api::fixture::start(91);
+    ui.attach_arm(91, Ok(reader));
+    let t = Instant::now();
+    for i in 0..=246 {
+        let v = crate::arm::demo(t, i, 0);
+        let now = v[0].received;
+        feed.push(v);
+        ui.motion.wizard.tick(now, Some(91));
+        if i == 135 {
+            assert_eq!(ui.arm_status(), "Turn 90 degrees now");
+            image(&mut ui, &mut cv, "turn")?;
+        }
+    }
+    assert!(feed.cancelled());
+    assert_eq!(ui.arm_status(), "Stopping both sensors");
+    image(&mut ui, &mut cv, "stop")?;
+    feed.finish(true);
+    ui.sync(&snap);
+    assert_eq!(ui.arm_status(), "Three turns checked");
+    image(&mut ui, &mut cv, "passed")?;
+    assert!(matches!(
+        click(&mut ui, &mut cv, 809., 548.),
+        UiAction::CalibrateArm(91)
+    ));
+    let (reader, feed) = crate::watch::arm_api::fixture::start(91);
+    ui.attach_arm(91, Ok(reader));
+    feed.finish(false);
+    ui.sync(&snap);
+    assert_eq!(ui.arm_status(), "Stop not verified");
+    image(&mut ui, &mut cv, "unverified")?;
+    Ok(())
+}

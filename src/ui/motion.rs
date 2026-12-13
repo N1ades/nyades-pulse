@@ -8,6 +8,8 @@ const BUTTON: Rect = Rect::new(720., 139., 178., 42.);
 
 #[derive(Default)]
 pub(crate) struct Panel {
+    #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+    pub(crate) wizard: super::arm_screen::Wizard,
     request: Option<Request>,
     press: Option<u64>,
     lost: bool,
@@ -20,6 +22,11 @@ impl Drop for Panel {
 }
 impl Panel {
     pub(super) fn sync(&mut self, snap: &AppSnapshot) {
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        self.wizard.tick(
+            Instant::now(),
+            snap.watch.link.connected().map(|w| w.layout_session),
+        );
         let Some(r) = &self.request else {
             return;
         };
@@ -34,12 +41,18 @@ impl Panel {
         }
     }
     pub(super) fn cancel(&mut self) {
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        self.wizard.cancel();
         if let Some(req) = &self.request {
             req.cancel();
         }
         self.press = None;
     }
     pub(crate) fn dirty(&self) -> bool {
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        if self.wizard.dirty() {
+            return true;
+        }
         self.request.as_ref().is_some_and(Request::done)
     }
     fn hit(&mut self, target: Option<u64>, inp: InputState, keyboard: bool) -> bool {
@@ -148,6 +161,10 @@ impl UiState {
         snap: &AppSnapshot,
         inp: InputState,
     ) -> UiAction {
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        if self.motion.wizard.open {
+            return self.page_calibration(cv, p, snap, inp);
+        }
         let w = snap.watch.link.connected();
         let v = w.map_or(View::default(), |w| w.motion);
         let target = snap.watch.link.contact_target();
@@ -289,6 +306,21 @@ impl UiState {
         } else {
             "Leaving this page or switching apps requests Stop. Motion is not saved or sent to VRChat."
         };
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        {
+            cv.text_clip(
+                R,
+                14.,
+                Rect::new(32., 608., 652., 32.),
+                p.muted,
+                hint,
+                false,
+            );
+            self.motion
+                .wizard
+                .entry(cv, p, inp, self.motion.request.is_none() && !v.active());
+        }
+        #[cfg(not(all(feature = "arm-calibration", not(feature = "study"))))]
         cv.text(R, 14., 36., 617., p.muted, hint);
         action
     }

@@ -104,3 +104,7 @@ fn disabled_while_busy_without_capability_or_unverified_stop() -> Result<(), Str
     assert!(matches!(f.local(809., 160.), UiAction::None));
     Ok(())
 }
+
+#[cfg(feature="arm-calibration")]
+#[path="calibration.rs"]
+mod calibration;

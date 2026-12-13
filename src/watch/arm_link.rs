@@ -6,12 +6,42 @@ use super::{
     arm_api::{ArmRequest, Submission},
     d3,
 };
+fn send_one(
+    frames: &[Vec<u8>],
+    end: Instant,
+    now: impl FnMut() -> Instant,
+    mut cancelled: impl FnMut() -> bool,
+    mut put: impl FnMut(&[u8]) -> Result<usize, ()>,
+    wait: impl FnMut(std::time::Duration) -> Result<(), ()>,
+) -> Result<bool, ()> {
+    // Before the first byte a cancellation revokes the entire command.
+    // Once a fragment is accepted, finish this single message within the
+    // same deadline. Then the next worker check can release every attempted
+    // subscription without trying to write across a torn frame boundary.
+    let started = std::cell::Cell::new(false);
+    super::pulse_worker::send_until(
+        frames,
+        end,
+        now,
+        || !started.get() && cancelled(),
+        |b| {
+            let n = put(b)?;
+            if n > 0 {
+                started.set(true);
+            }
+            Ok(n)
+        },
+        wait,
+    )
+}
 impl WatchControl {
     pub(crate) fn start_arm(&self, session: u64) -> Result<ArmRequest, &'static str> {
         if session == 0 {
             return Err("No active watch session.");
         }
         let request = ArmRequest::new(session);
+        #[cfg(feature = "arm-calibration")]
+        request.mark_foreground(Instant::now());
         let submission = request.submit();
         self.send(WatchCmd::StartArm(submission.clone()));
         if submission.lease.done() {
@@ -104,7 +134,7 @@ impl Session {
     pub(super) fn write_arm_frames(&self, frames: &[Vec<u8>]) -> Result<(), String> {
         // Bound each control write; two cleanup attempts + the existing
         // quiet/ACK budget fit inside Runtime's foreground shutdown wait.
-        let result = super::pulse_worker::send_until(
+        let result = send_one(
             frames,
             Instant::now() + std::time::Duration::from_millis(300),
             Instant::now,
@@ -129,6 +159,48 @@ impl Session {
                 self.motion.transport_lost = true;
                 self.reset_link = true;
                 break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, time::Duration};
+    #[test]
+    fn arm_cadence_queued_cancel_is_not_a_failure_after_an_accepted_fragment() {
+        let frames = vec![vec![1, 2], vec![3, 4, 5]];
+        let t = Instant::now();
+        for case in 0..4 {
+            let cancelled = Cell::new(case == 0);
+            let accepted = Cell::new(0);
+            let clock = Cell::new(t);
+            let r = send_one(
+                &frames,
+                t + Duration::from_millis(300),
+                || clock.get(),
+                || cancelled.get(),
+                |b| {
+                    if accepted.get() > 0 && case == 2 {
+                        return Err(());
+                    }
+                    if accepted.get() > 0 && case == 3 {
+                        return Ok(0);
+                    }
+                    accepted.set(accepted.get() + b.len().min(1));
+                    cancelled.set(true);
+                    Ok(1)
+                },
+                |duration| {
+                    clock.set(clock.get() + duration);
+                    Ok(())
+                },
+            );
+            match case {
+                0 => assert_eq!((r, accepted.get()), (Ok(false), 0)),
+                1 => assert_eq!((r, accepted.get()), (Ok(true), 5)),
+                _ => assert_eq!((r, accepted.get()), (Err(()), 1)),
             }
         }
     }

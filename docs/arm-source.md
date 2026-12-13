@@ -57,3 +57,31 @@ cargo test --locked --offline --profile study --features arm-source --bin nyades
 
 These tests do not establish physical units, orientation, elbow accuracy,
 driver interoperability, or performance during a long hardware session.
+
+
+## Foreground calibration build
+
+Build with feature `arm-calibration` to add the manual wizard. It enables
+`arm-source`. The offline peer encoder is a test-only module. No driver,
+OSC route or network sender for motion is compiled into the application.
+The on-screen instructions and the Windows package guide describe the
+three right-angle tilts. The third axis validates the fit; it never
+participates in estimating the gain. Only the largest residual is shown
+after a fault-free trial with both Stop confirmations and a quiet tail.
+
+The capture uses one uninterrupted stream, 8.2 seconds per turn, with a
+128 KiB transient sample budget per turn. The panel renews its foreground
+lease as it paints. Failure to renew within 750 ms cancels the capture.
+Normal cancellation lets an already started control frame finish within
+its original write deadline. No following ENABLE is then permitted.
+Optional WinRT media queries and notification icon transfers are deferred
+during this short trial. Notification text and normal HR routing continue.
+
+The local sequence cannot reveal a missing simultaneous pair of packets.
+The producer and the consumer therefore monitor the two batch clocks.
+A gap at least 1.5 times the shortest observed interval is ambiguous
+between one and two periods. Reject it, including a long first interval
+that only becomes apparent later. A uniformly decimated stream cannot be
+excluded solely by relative timing. The capture also checks clock drift,
+clipping, stable sample counts, distinct axes, rest and fresh full batches.
+The clock model, physical gain and usability remain unverified on hardware.

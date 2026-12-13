@@ -8,6 +8,35 @@ use std::time::{Duration, Instant};
 pub(crate) const MAX_AGE: Duration = Duration::from_millis(250);
 pub(crate) const MAX_QUEUED: usize = 64;
 
+/// A local sequence is not a radio packet counter. Check the duration of
+/// *both* batch streams independently. The midpoint between one and two
+/// observed periods is ambiguous: stop instead of integrating across it.
+/// No frequency or timestamp phase is assumed. The first interval can
+/// itself be the long one, so retain both extremes.
+#[derive(Default)]
+pub(crate) struct Cadence {
+    last: Option<[u64; 2]>,
+    bounds: [Option<(u64, u64)>; 2],
+}
+impl Cadence {
+    pub(crate) fn accept(&mut self, utc: [u64; 2]) -> bool {
+        let Some(old) = self.last.replace(utc) else {
+            return true;
+        };
+        for i in 0..2 {
+            let Some(dt) = utc[i].checked_sub(old[i]) else {
+                return false;
+            };
+            let (low, high) = self.bounds[i].get_or_insert((dt, dt));
+            *low = (*low).min(dt);
+            *high = (*high).max(dt);
+            if 2 * u128::from(*high) >= 3 * u128::from(*low) {
+                return false;
+            }
+        }
+        true
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Pair {
     pub session: u64,
@@ -47,6 +76,8 @@ pub struct ArmView {
     pub fresh: bool,
     pub start_ack: [bool; 2],
     pub stop_ack: [bool; 2],
+    /// A valid release after a stream fault is not a valid calibration.
+    pub clean_stop: bool,
     pub note: &'static str,
 }
 #[derive(Default)]
@@ -54,6 +85,8 @@ struct Shared {
     view: ArmView,
     queue: VecDeque<Pair>,
     last: Option<Instant>,
+    #[cfg(feature = "arm-calibration")]
+    foreground_until: Option<Instant>,
 }
 #[derive(Clone)]
 pub struct Submission {
@@ -120,6 +153,18 @@ impl ArmRequest {
         let n = data.queue.iter().take_while(|r| r.received <= now).count();
         data.queue.drain(..n).collect()
     }
+    #[cfg(feature = "arm-calibration")]
+    pub(crate) fn mark_foreground(&self, now: Instant) {
+        let mut data = self.0.shared();
+        if self.0.lease.cancelled() || data.foreground_until.is_some_and(|until| now >= until) {
+            self.0.lease.cancel();
+            data.clear();
+            return;
+        }
+        // The foreground reads at most 80 ms apart under normal load.
+        // Expiry is terminal even if a delayed frame eventually arrives.
+        data.foreground_until = Some(now + Duration::from_millis(750));
+    }
     pub fn stop(&self) {
         let mut data = self.0.shared();
         self.0.lease.cancel();
@@ -154,6 +199,14 @@ impl Shared {
     }
 }
 impl Submission {
+    #[cfg(feature = "arm-calibration")]
+    pub(in crate::watch) fn expire_foreground(&self, now: Instant) {
+        let mut d = self.shared();
+        if d.foreground_until.is_some_and(|deadline| now >= deadline) {
+            self.lease.cancel();
+            d.clear();
+        }
+    }
     fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
         self.state.lock().unwrap_or_else(|poison| {
             self.lease.cancel();
@@ -168,11 +221,13 @@ impl Submission {
         starts: [bool; 2],
         stops: [bool; 2],
         note: &'static str,
+        clean: bool,
     ) {
         let mut data = self.shared();
         data.view.phase = phase;
         data.view.start_ack = starts;
         data.view.stop_ack = stops;
+        data.view.clean_stop = clean && phase == ArmPhase::Stopped;
         data.view.note = note;
         if phase != ArmPhase::Streaming {
             data.clear();
@@ -204,5 +259,54 @@ impl Submission {
         data.last = Some(first.received);
         data.view.pairs = batch.last().map_or(0, |p| p.sequence);
         true
+    }
+}
+
+#[cfg(all(test, feature = "arm-calibration"))]
+pub(crate) mod fixture {
+    use super::*;
+    pub(crate) struct Feed(Submission);
+    pub(crate) fn start(session: u64) -> (ArmRequest, Feed) {
+        let req = ArmRequest::new(session);
+        let s = req.submit();
+        assert!(s.lease.claim());
+        s.update(ArmPhase::Waiting, [true; 2], [false; 2], "", false);
+        (req, Feed(s))
+    }
+    impl Feed {
+        pub(crate) fn cancelled(&self) -> bool {
+            self.0.lease.cancelled()
+        }
+        pub(crate) fn finish(&self, approved: bool) {
+            self.0.update(
+                if approved {
+                    ArmPhase::Stopped
+                } else {
+                    ArmPhase::Unverified
+                },
+                [true; 2],
+                [approved; 2],
+                "",
+                approved,
+            );
+            self.0.lease.finish();
+        }
+        pub(crate) fn fault(&self) {
+            self.0.update(
+                ArmPhase::Stopped,
+                [true; 2],
+                [true; 2],
+                "Sensor timestamps did not match.",
+                false,
+            );
+            self.0.lease.finish();
+        }
+        pub(crate) fn push(&self, mut rows: Vec<Pair>) {
+            for p in &mut rows {
+                p.session = self.0.lease.session;
+                p.stream = self.0.lease.serial;
+            }
+            assert!(self.0.push(&rows));
+        }
     }
 }

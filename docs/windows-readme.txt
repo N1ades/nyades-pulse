@@ -15,6 +15,33 @@ reconnect. Reopening the page or reconnecting never restarts the stream.
 Motion samples stay in memory during the view. Pulse does not store them in
 History, write them to a file or send them to OSC or VRChat.
 
+Wrist calibration (local test builds only)
+Stop the single accelerometer viewer first. Open Watch > Accelerometer >
+Wrist calibration. Opening this panel does not start either sensor.
+Use a right-angle guide. Secure the watch just above your wrist. Use a
+comfortable supported position and keep the case fixed on your forearm.
+Never force a wrist movement. Stop if a turn is uncomfortable.
+12 means the top edge of the watch face. 3 means the right edge.
+Select Start calibration once. Keep Pulse in front. The accelerometer
+and gyroscope must both acknowledge Start. Follow three timed prompts:
+
+1. Face up. Raise the 12 edge until the display is vertical, 12 at top.
+2. Return to face up. Raise the 3 edge until the display is vertical,
+   3 at top. This is a different axis, not the reverse of the first turn.
+3. Start with the display vertical, 12 at top. Keep the display facing
+   you. Rotate the case in its own plane until 3 is at the top.
+
+For each turn: prepare for 3 seconds, hold still for 1.2 seconds, turn
+smoothly through 90 degrees in 2.8 seconds and hold still for 1.2 seconds.
+The complete sequence takes about 25 seconds after paired data arrive.
+Do not start a motion before its prompt. Use Stop or Esc to cancel.
+
+The third turn checks the fit from the first two. Pulse shows the largest
+fit error only after the watch confirms both stops. If Stop is not verified,
+check the watch and reconnect before starting another test. No samples,
+calibration or calibration profile are saved. This is not an elbow tracker.
+There is no pose output to VR, OSC or any other program.
+
 When you take off your watch
 If the watch reports that it is off your wrist, Pulse asks it to stop
 only a live or interval stream opened by Pulse on that connection.

@@ -28,7 +28,7 @@ fn reader() -> (ArmRequest, Submission) {
     let r = ArmRequest::new(901);
     let s = r.submit();
     assert!(s.lease.claim());
-    s.update(ArmPhase::Streaming, [true; 2], [false; 2], "");
+    s.update(ArmPhase::Streaming, [true; 2], [false; 2], "", false);
     (r, s)
 }
 #[test]
@@ -389,4 +389,86 @@ fn arm_unwritten_enable_does_not_authorize_gyro_stop_and_partial_breaks_the_chan
     e.disconnected(); // the dispatcher may not start a new frame
     assert!(e.step(t, true).is_none());
     assert_eq!(r.view(t).phase, ArmPhase::Unverified);
+}
+
+#[cfg(feature = "arm-calibration")]
+#[test]
+fn arm_calibration_never_keeps_running_after_viewer_stops_pumping_even_with_fresh_data() {
+    let (mut e, r, t) = live();
+    r.mark_foreground(t);
+    for i in 1u64..=11 {
+        let now = t + Duration::from_millis(i * 100);
+        for id in [71, 32] {
+            e.input(1, &frame(id, 112 + 100 * i, 10), now);
+        }
+        if i == 4 {
+            r.mark_foreground(now);
+        }
+        if i == 9 {
+            assert!(r.view(now).fresh);
+        }
+    }
+    let at = t + Duration::from_millis(1200);
+    r.mark_foreground(at); // a stale UI ping must not extend an expired lease
+    close(&mut e, at);
+    assert!(r.drain(at).is_empty());
+}
+
+#[cfg(feature = "arm-calibration")]
+#[test]
+fn arm_calibration_worker_closes_without_any_more_foreground_pings() {
+    let (mut e, r, t) = live();
+    r.mark_foreground(t);
+    for i in 1u64..=8 {
+        for id in [71, 32] {
+            e.input(
+                1,
+                &frame(id, 112 + 100 * i, 10),
+                t + Duration::from_millis(i * 100),
+            );
+        }
+    }
+    assert!(r.drain(t + Duration::from_millis(800)).is_empty());
+    close(&mut e, t + Duration::from_millis(800));
+}
+
+#[test]
+fn arm_cadence_detects_both_slots_lost_before_or_after_lock() {
+    for gap in [1u64, 8, 14] {
+        let mut j = Join::default();
+        let (r, s) = reader();
+        let t = Instant::now();
+        let mut rejected = false;
+        for i in 0..17 {
+            if i == gap {
+                continue;
+            }
+            let at = t + Duration::from_millis(i * 100);
+            let mut ok = true;
+            for k in [32, 71] {
+                ok &= j.add(&s, [71, 32], &frame(k, 5000 + i * 100, 10), at);
+            }
+            if !ok {
+                rejected = true;
+                break;
+            }
+            r.drain(at);
+        }
+        assert!(rejected);
+    }
+}
+#[test]
+fn arm_cadence_late_stop_dispatch_gets_its_full_ack_window() {
+    let (mut e, r, t) = live();
+    r.stop();
+    e.input(1, &frame(71, 214, 10), t);
+    // Simulate cancellation noticed before a blocked operation yields the link.
+    let at = t + Duration::from_secs(5);
+    close(&mut e, at);
+    assert_eq!(r.view(at).phase, ArmPhase::Stopping);
+    let stamp = at + Duration::from_millis(3100);
+    e.input(2, &status(20002, 200), stamp);
+    e.input(2, &status(20003, 200), stamp);
+    e.step(stamp + Duration::from_millis(500), false);
+    assert_eq!(r.view(stamp).phase, ArmPhase::Stopped);
 }

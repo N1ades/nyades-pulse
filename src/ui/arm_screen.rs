@@ -1,0 +1,529 @@
+//! Manual, focused calibration only. This code only consumes local motion
+//! pairs. A positive fit never constructs a pose, tracker, or network writer.
+use super::*;
+use crate::{
+    arm::{Capture, Phase as Cue, Report},
+    watch::arm_api::{ArmPhase, ArmRequest},
+};
+use Font::{Regular as R, Semibold as B};
+
+const OPEN: Rect = Rect::new(694., 606., 234., 38.);
+const BACK: Rect = Rect::new(32., 606., 168., 38.);
+const START: Rect = Rect::new(706., 522., 194., 50.);
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Stage {
+    #[default]
+    Ready,
+    Connecting,
+    Starting,
+    Waiting,
+    Capturing,
+    Closing,
+    Complete,
+    Failed,
+    Cancelled,
+    Unverified,
+}
+#[derive(Default)]
+pub(crate) struct Wizard {
+    pub(super) open: bool,
+    press: Option<u64>,
+    pending: Option<u64>,
+    reader: Option<ArmRequest>,
+    capture: Option<Capture>,
+    stage: Stage,
+    problem: Option<&'static str>,
+    pending_report: Option<Report>,
+    owner: u64,
+}
+impl Wizard {
+    pub(super) fn dirty(&self) -> bool {
+        self.reader.is_some() || self.pending.is_some()
+    }
+    fn target(&self, snap: &AppSnapshot) -> Result<u64, &'static str> {
+        if self.dirty() {
+            return Err("Closing the previous session.");
+        }
+        let w = snap.watch.link.contact_target()?;
+        if self.stage == Stage::Unverified && self.owner == w.layout_session {
+            return Err("Check the watch and reconnect before starting another sensor stream.");
+        }
+        if !w.motion.can_start() {
+            return Err("The sensors are busy or not verified. Check the connection.");
+        }
+        Ok(w.layout_session)
+    }
+    fn headline(&self) -> &'static str {
+        match self.stage {
+            Stage::Ready => "Ready to calibrate",
+            Stage::Connecting => "Checking motion sensors",
+            Stage::Starting => "Starting both sensors",
+            Stage::Waiting => "Waiting for paired samples",
+            Stage::Capturing => match self.cue().1 {
+                Cue::Prepare => "Set the starting position",
+                Cue::Still => "Hold still",
+                Cue::Turn => "Turn 90 degrees now",
+                Cue::Hold => "Hold the new position",
+            },
+            Stage::Closing => "Stopping both sensors",
+            Stage::Complete => "Three turns checked",
+            Stage::Failed => "Calibration incomplete",
+            Stage::Cancelled => "Calibration cancelled",
+            Stage::Unverified => "Stop not verified",
+        }
+    }
+    fn cue(&self) -> (usize, Cue, u64) {
+        self.capture
+            .as_ref()
+            .map_or((0, Cue::Prepare, 3000), Capture::cue)
+    }
+    fn end(&mut self, phase: Stage, problem: Option<&'static str>) {
+        self.pending = None;
+        self.reader = None;
+        self.capture = None;
+        self.press = None;
+        if phase != Stage::Complete {
+            self.pending_report = None;
+        }
+        self.stage = phase;
+        self.problem = problem;
+    }
+    pub(super) fn cancel(&mut self) {
+        self.press = None;
+        if self.pending.take().is_some() {
+            self.stage = Stage::Cancelled;
+        }
+        if let Some(r) = &self.reader {
+            r.stop();
+            self.pending_report = None;
+            if self.stage != Stage::Closing {
+                self.problem = None;
+            }
+            self.stage = Stage::Closing;
+        }
+        self.capture = None;
+    }
+    pub(crate) fn tick(&mut self, now: Instant, session: Option<u64>) {
+        if self.owner != 0 && Some(self.owner) != session {
+            if self.dirty() {
+                self.cancel();
+                self.end(
+                    Stage::Unverified,
+                    Some("Connection changed. Check the watch before starting again."),
+                );
+            } else if self.stage == Stage::Complete {
+                self.end(Stage::Ready, None);
+            }
+            self.owner = 0;
+            return;
+        }
+        let Some(r) = self.reader.as_ref() else {
+            return;
+        };
+        r.mark_foreground(now);
+        let v = r.view(now);
+        if v.session != self.owner {
+            self.end(
+                Stage::Unverified,
+                Some("The sensor session changed. Check the watch."),
+            );
+            return;
+        }
+        match v.phase {
+            ArmPhase::Unavailable => {
+                if self.stage == Stage::Closing && self.problem.is_none() {
+                    self.end(Stage::Cancelled, None);
+                } else {
+                    self.end(Stage::Failed, Some(v.note));
+                }
+            }
+            ArmPhase::Unverified => {
+                self.end(
+                    Stage::Unverified,
+                    Some("Check the watch and reconnect before starting another sensor stream."),
+                );
+            }
+            ArmPhase::Stopped => {
+                if self.pending_report.is_some()
+                    && v.clean_stop
+                    && self.problem.is_none()
+                    && v.stop_ack == [true, true]
+                    && v.start_ack == [true, true]
+                {
+                    self.end(Stage::Complete, None);
+                } else if let Some(e) = self.problem {
+                    self.end(Stage::Failed, Some(e));
+                } else if self.pending_report.is_some() {
+                    self.end(
+                        Stage::Failed,
+                        Some(if v.note.is_empty() {
+                            "The stream changed before Stop."
+                        } else {
+                            v.note
+                        }),
+                    );
+                } else if self.stage == Stage::Closing {
+                    self.end(Stage::Cancelled, None);
+                } else {
+                    self.end(Stage::Failed, Some(v.note));
+                }
+            }
+            ArmPhase::Stopping | ArmPhase::Tail => {
+                if self.stage != Stage::Closing {
+                    self.problem = Some(
+                        if v.note.is_empty() || v.note == "Closing the current sensor request." {
+                            "The sensor session ended before all three turns were checked."
+                        } else {
+                            v.note
+                        },
+                    );
+                }
+                self.capture = None;
+                self.stage = Stage::Closing;
+            }
+            ArmPhase::Queued | ArmPhase::Catalogue => self.stage = Stage::Connecting,
+            ArmPhase::Starting => self.stage = Stage::Starting,
+            ArmPhase::Waiting => self.stage = Stage::Waiting,
+            ArmPhase::Streaming => {
+                let Some(trial) = self.capture.as_mut() else {
+                    r.stop();
+                    return;
+                };
+                let rows = r.drain(now);
+                self.stage = Stage::Capturing;
+                let result = if v.gaps != 0 || v.start_ack != [true, true] {
+                    Err("The paired stream had a gap. Start a new calibration.")
+                } else {
+                    trial.ingest(now, &rows)
+                };
+                match result {
+                    Ok(None) => return,
+                    Ok(Some(report)) => self.pending_report = Some(report),
+                    Err(message) => self.problem = Some(message),
+                }
+                self.capture = None;
+                r.stop();
+                self.stage = Stage::Closing;
+            }
+        }
+    }
+    fn instruction(&self, ready: Result<u64, &'static str>) -> String {
+        match self.stage {
+            Stage::Ready => ready
+                .err()
+                .unwrap_or("Use a right-angle guide. Three timed turns take about 25 seconds.")
+                .into(),
+            Stage::Connecting => "Reading this watch's sensor list. Keep the app in focus.".into(),
+            Stage::Starting => {
+                "Waiting for the accelerometer and gyroscope to confirm Start.".into()
+            }
+            Stage::Waiting => {
+                "Keep the screen facing up. The timer starts with the first matched batch.".into()
+            }
+            Stage::Capturing => {
+                let (i, c, _) = self.cue();
+                match c {
+                    Cue::Prepare | Cue::Still if i == 2 => {
+                        "Watch vertical, 12 at the top. Keep the display facing you."
+                    }
+                    Cue::Prepare | Cue::Still => {
+                        "Lay your forearm flat, watch screen facing the ceiling."
+                    }
+                    Cue::Turn if i == 0 => "Raise the 12 edge. Stop when the display is vertical.",
+                    Cue::Turn if i == 1 => "Raise the 3 edge. Stop when the display is vertical.",
+                    Cue::Turn => "Keep the display vertical. Rotate it until 3 is at the top.",
+                    Cue::Hold if i == 0 => "Keep 12 at the top. Do not start the next turn yet.",
+                    Cue::Hold => "Keep 3 at the top. Stay still until the timer ends.",
+                }
+                .into()
+            }
+            Stage::Closing => "Checking both Stop replies before showing a result.".into(),
+            Stage::Complete => format!(
+                "Largest fit error: {:.2}°. Both stops confirmed. No tracking output.",
+                self.pending_report.map_or(0., |r| r.max_error)
+            ),
+            Stage::Failed | Stage::Unverified => self
+                .problem
+                .unwrap_or("The sensors stopped. No result was kept.")
+                .into(),
+            Stage::Cancelled => "No result was kept. Starting again requires a new action.".into(),
+        }
+    }
+    pub(super) fn entry(&mut self, cv: &mut Canvas, p: Paint, inp: InputState, idle: bool) {
+        if idle && !self.dirty() {
+            if draw_btn(cv, p, OPEN, "Wrist calibration", false, false, inp) {
+                self.open = true;
+                self.press = None;
+                if self.stage != Stage::Unverified {
+                    self.end(Stage::Ready, None);
+                }
+            }
+        } else {
+            liquid::muted_button(cv, p, OPEN, "Wrist calibration");
+        }
+    }
+    fn draw(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        snap: &AppSnapshot,
+        inp: InputState,
+        keyboard: bool,
+    ) -> UiAction {
+        use Stage::*;
+        let ready = self.target(snap);
+        let state_color = match self.stage {
+            Complete => p.ok,
+            Failed | Unverified => p.warn,
+            _ => p.accent,
+        };
+        cv.surface(Rect::new(32., 113., 896., 96.), p.panel, p.line);
+        cv.text(B, 21., 58., 129., p.fg, "Wrist calibration");
+        cv.text(R,14.,58.,166.,p.muted,"Fasten the watch just above your wrist. Move your forearm, not your wrist. Never force a turn.");
+        draw_status_pill(
+            cv,
+            p,
+            Rect::new(703., 130., 196., 26.),
+            p.accent,
+            "Local check only",
+        );
+
+        let (step, cue, ms) = self.cue();
+        let running = self.stage == Capturing;
+        for (i, (heading, source, dest)) in [
+            ("Raise the 12 edge", "Face up", "12 at top"),
+            ("Raise the 3 edge", "Face up", "3 at top"),
+            ("Rotate the face", "12 at top", "3 at top"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = 32. + i as f32 * 304.;
+            let tile = Rect::new(x, 224., 288., 244.);
+            let active = running && i == step;
+            let done = self.stage == Complete || running && i < step;
+            let color = if done {
+                p.ok
+            } else if active {
+                p.accent
+            } else {
+                p.muted
+            };
+            cv.surface(tile, p.panel, p.line);
+            if active {
+                cv.ring(tile, 18., 2., p.accent);
+            }
+            cv.dot(x + 32., 256., 14., theme::blend(p.panel, color, 0.22));
+            cv.text_clip(
+                B,
+                14.,
+                Rect::new(x + 15., 240., 34., 32.),
+                color,
+                &(i + 1).to_string(),
+                true,
+            );
+            cv.text(B, 17., x + 58., 244., p.fg, heading);
+            let take_start = active && matches!(cue, Cue::Prepare | Cue::Still);
+            let take_end = active && !take_start;
+            miniature(cv, p, x + 72., 334., if i == 2 { 1 } else { 0 }, take_start);
+            miniature(cv, p, x + 216., 334., if i == 0 { 1 } else { 2 }, take_end);
+            cv.line(x + 129., 334., x + 159., 334., 2., color);
+            for a in [-1., 1.] {
+                cv.line(x + 151., 334. + a * 7., x + 159., 334., 2., color);
+            }
+            for (dx, text, highlight) in [(0., source, take_start), (144., dest, take_end)] {
+                cv.text_clip(
+                    B,
+                    14.,
+                    Rect::new(x + dx + 4., 382., 136., 30.),
+                    if highlight { p.accent } else { p.fg },
+                    text,
+                    true,
+                );
+            }
+            cv.line(x + 20., 417., x + 268., 417., 1., p.line);
+            let note = if done {
+                "Checked"
+            } else if i == 2 {
+                "Keep the face vertical"
+            } else {
+                "Finish with the face vertical"
+            };
+            cv.text_clip(
+                R,
+                13.,
+                Rect::new(x + 6., 423., 276., 32.),
+                color,
+                note,
+                true,
+            );
+        }
+        cv.surface(Rect::new(32., 485., 896., 110.), p.panel, p.line);
+        cv.dot(62., 519., 4., state_color);
+        cv.text(B, 20., 78., 504., p.fg, self.headline());
+        if running {
+            let total = match cue {
+                Cue::Prepare => 3000.,
+                Cue::Still | Cue::Hold => 1200.,
+                Cue::Turn => 2800.,
+            };
+            cv.text_clip(
+                B,
+                18.,
+                Rect::new(566., 501., 110., 36.),
+                p.accent,
+                &format!("{:.1} s", ms as f32 / 1000.),
+                true,
+            );
+            cv.rounded(Rect::new(59., 574., 609., 4.), 2., p.edge, 110);
+            cv.rounded(
+                Rect::new(
+                    59.,
+                    574.,
+                    609. * (1. - (ms as f32 / total).clamp(0., 1.)),
+                    4.,
+                ),
+                2.,
+                p.accent,
+                255,
+            );
+        }
+        cv.text_clip(
+            R,
+            14.,
+            Rect::new(53., 537., 637., 32.),
+            p.muted,
+            &self.instruction(ready),
+            false,
+        );
+        if draw_btn(cv, p, BACK, "Back to viewer", false, false, inp) {
+            self.cancel();
+            self.open = false;
+            return UiAction::None;
+        }
+        cv.text(
+            R,
+            14.,
+            228.,
+            617.,
+            p.muted,
+            "No VR output or recording. Leaving this page or switching apps requests Stop.",
+        );
+        let target = ready.ok();
+        if inp.pressed {
+            self.press = target.filter(|_| START.contains(inp.mx, inp.my));
+        } else if self.press != target {
+            self.press = None;
+        }
+        let hit = target.is_some() && (keyboard || self.press == target);
+        if !inp.down || inp.clicked {
+            self.press = None;
+        }
+        if self.stage == Closing {
+            liquid::muted_button(cv, p, START, "Stopping");
+        } else if self.dirty() {
+            if draw_btn(cv, p, START, "Stop", false, true, inp) {
+                self.cancel();
+            }
+        } else if let Some(session) = target {
+            if draw_btn(cv, p, START, "Start calibration", true, false, inp) && hit {
+                self.press = None;
+                self.pending = Some(session);
+                self.owner = session;
+                self.pending_report = None;
+                self.problem = None;
+                self.stage = Connecting;
+                return UiAction::CalibrateArm(session);
+            }
+        } else {
+            liquid::muted_button(cv, p, START, "Start calibration");
+        }
+        UiAction::None
+    }
+}
+// 0: a watch lying flat, with the screen pointing up. 1/2: upright,
+// the relevant edge of the case labelled at the top.
+fn miniature(cv: &mut Canvas, p: Paint, x: f32, y: f32, pose: u8, emphasis: bool) {
+    let ink = if emphasis { p.accent } else { p.muted };
+    let dark = theme::blend(p.panel, p.fg, 0.065);
+    if pose == 0 {
+        cv.rounded(Rect::new(x - 43., y + 6., 86., 9.), 4., ink, 155);
+        cv.rounded(Rect::new(x - 29., y - 4., 58., 21.), 6., dark, 255);
+        cv.ring(Rect::new(x - 29., y - 4., 58., 21.), 6., 1.6, ink);
+        cv.line(x - 25., y - 4., x + 25., y - 4., 3., p.accent);
+        cv.line(x, y - 12., x, y - 33., 1.6, p.accent);
+        for d in [-5., 5.] {
+            cv.line(x, y - 33., x + d, y - 28., 1.6, p.accent);
+        }
+        return;
+    }
+    let (w, h) = if pose == 1 { (50., 62.) } else { (62., 50.) };
+    let strap = if pose == 1 {
+        Rect::new(x - 15., y - 42., 30., 84.)
+    } else {
+        Rect::new(x - 42., y - 15., 84., 30.)
+    };
+    cv.rounded(strap, 5., ink, 116);
+    let face = Rect::new(x - w * 0.5, y - h * 0.5, w, h);
+    cv.rounded(face, 10., dark, 255);
+    cv.ring(face, 10., 1.8, ink);
+    cv.text_clip(
+        B,
+        14.,
+        Rect::new(x - 19., y - h * 0.5, 38., 23.),
+        p.accent,
+        if pose == 1 { "12" } else { "3" },
+        true,
+    );
+    cv.dot(x, y + 5., 2.8, p.fg);
+    cv.line(x, y + 5., x, y - 4., 1.6, p.fg);
+    cv.line(x, y + 5., x + 7., y + 10., 1.6, p.fg);
+}
+impl UiState {
+    pub(crate) fn arm_ready_for(&self, session: u64) -> bool {
+        let w = &self.motion.wizard;
+        self.page == Page::Motion
+            && self.overlay == Overlay::None
+            && w.open
+            && w.pending == Some(session)
+    }
+    pub(crate) fn attach_arm(&mut self, session: u64, result: Result<ArmRequest, &'static str>) {
+        if !self.arm_ready_for(session) {
+            return;
+        }
+        let w = &mut self.motion.wizard;
+        w.pending = None;
+        match result {
+            Err(message) => w.end(Stage::Failed, Some(message)),
+            Ok(r) => {
+                let view = r.view(Instant::now());
+                if view.session != session {
+                    w.end(Stage::Failed, Some("The watch changed."));
+                    return;
+                }
+                w.capture = Some(Capture::new((view.session, view.stream)));
+                w.reader = Some(r);
+                w.stage = Stage::Connecting;
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn arm_status(&self) -> &'static str {
+        if self.motion.wizard.open {
+            self.motion.wizard.headline()
+        } else {
+            "Viewer"
+        }
+    }
+    pub(super) fn page_calibration(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        snap: &AppSnapshot,
+        inp: InputState,
+    ) -> UiAction {
+        let keyboard = self.focus.focused(START);
+        self.motion.wizard.draw(cv, p, snap, inp, keyboard)
+    }
+}

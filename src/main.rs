@@ -19,6 +19,8 @@ mod proto;
 mod runtime;
 mod studio;
 mod theme;
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+mod arm;
 mod ui;
 mod wear_layout;
 #[cfg_attr(feature="study",path="watch/api.rs")]mod watch;

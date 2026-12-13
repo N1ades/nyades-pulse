@@ -118,6 +118,8 @@ impl WatchControl {
         if matches!(cmd, WatchCmd::Disconnect) {
             // The queue is serviced by the very worker that may be waiting on
             // Windows or a D3 reply. Signal cancellation before enqueueing.
+            #[cfg(feature="arm-source")]
+            if let Ok(gate)=self.motion.lock() && let Some(req)=gate.as_ref(){ req.cancel(); }
             self.cancel_connect.store(true, Ordering::Release);
         }
         if matches!(cmd, WatchCmd::CancelTransfer) {
@@ -1227,6 +1229,10 @@ impl Session {
     }
 
     fn push_media(&mut self, ctx: &mut Ctx<'_>, force: bool) {
+        // The Windows metadata query may synchronously join a WinRT task.
+        // Leave the control ACKs active but do not enter it during capture.
+        #[cfg(feature="arm-source")]
+        if self.arm.active(){ return; }
         if !ctx.flags.has(WatchFlags::MEDIA_BRIDGE) || (!force && self.last_media.elapsed() < Duration::from_secs(3)) {
             return;
         }
@@ -1305,6 +1311,8 @@ impl Session {
             if ctx.stop.load(Ordering::Relaxed) {
                 return None;
             }
+            #[cfg(feature="arm-source")]
+            if self.arm.active(){ self.drive_motion(ctx,false); }
             if let Some(msg) = self.p2p_icon_inbox.pop_front() {
                 return Some(msg);
             }
@@ -1337,6 +1345,10 @@ impl Session {
     }
 
     fn ensure_app_icon(&mut self, toast: &win::WinToast, ctx: &mut Ctx<'_>) {
+        // Keep ordinary notification bodies and their ACKs flowing, but
+        // defer optional icon extraction and P2P upload until a later toast.
+        #[cfg(feature="arm-source")]
+        if self.arm.active(){ return; }
         if !toast.allow_native_icon || self.synced_icon_pkgs.contains(&toast.pkg) {
             return;
         }
@@ -1684,6 +1696,8 @@ impl Session {
         let end = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < end {
             if let Ok(pkts) = self.pump() {
+                #[cfg(feature="arm-source")]
+                if self.arm.active(){ self.drive_motion(ctx,false); }
                 for p in pkts {
                     self.on_unsolicited(p, ctx);
                 }
@@ -2177,6 +2191,12 @@ fn worker_loop(
                 if let Some(s)=active.as_mut() { s.begin_motion(req,&mut ctx); }
                 else {req.finish();}
                 continue;
+            }
+            // The full gallery transaction uses its own strict envelope
+            // reader. Finish the current sensor job before it takes the link.
+            #[cfg(feature="arm-source")]
+            if matches!(cmd, WatchCmd::AutoLayout(_)) && let Some(s)=active.as_mut() && s.arm.active(){
+                s.end_motion(&mut ctx);
             }
             if let Some(s)=active.as_mut() && s.sensor_active() {
                 if matches!(cmd, WatchCmd::Disconnect | WatchCmd::Connect | WatchCmd::ForgetSession

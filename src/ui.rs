@@ -15,6 +15,8 @@ mod history_view;
 mod timeline;
 mod pulse_intervals;
 mod motion;
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+mod arm_screen;
 mod call_test;
 mod studio_sync;
 #[cfg(all(test, feature = "study"))]
@@ -109,6 +111,8 @@ pub enum FaceTab {
 #[derive(Clone, Debug)]
 pub enum UiAction {
     None,
+    #[cfg(all(feature="arm-calibration",not(feature="study")))]
+    CalibrateArm(u64),
     DragWindow,
     Minimize,
     Hide,
