@@ -7,7 +7,7 @@ use crate::arm::calibration::NaturalError as ErrArc;
 fn separation(a: V, b: V) -> Option<f64> {
     Some(dot(unit(a)?, unit(b)?).clamp(-1., 1.).acos().to_degrees())
 }
-fn average(rows: &[Pair]) -> Option<V> {
+fn average(rows: &[Sample]) -> Option<V> {
     let n = rows.len();
     let a = rows
         .iter()
@@ -16,17 +16,19 @@ fn average(rows: &[Pair]) -> Option<V> {
 }
 // Smallest WHOLE suffix spanning at least 500 ms and 50 samples. The
 // extra direction check rejects a slow creep within the original 6% ball.
-fn suffix(rows: &[Pair]) -> Option<(usize, Option<Rest>)> {
-    let n = usize::from(rows.first()?.batch_count);
+fn suffix(rows: &[Sample]) -> Option<(usize, Option<Rest>)> {
+    let n = usize::from(rows.first()?.count);
     if n == 0 {
         return None;
     }
-    let at = rows.last()?;
+    // Work backwards: a row's delta belongs to the interval *before*
+    // this batch. Both clocks must span the full plateau independently.
+    let (mut a_ms, mut g_ms) = (0u32, 0u32);
     let offset = rows.chunks_exact(n).enumerate().rev().find_map(|(i, b)| {
-        (rows.len() - i * n >= 50
-            && at.utc_ms.checked_sub(b[0].utc_ms)? >= 500
-            && at.gyro_utc_ms.checked_sub(b[0].gyro_utc_ms)? >= 500)
-            .then_some(i * n)
+        let eligible = rows.len() - i * n >= 50 && a_ms >= 500 && g_ms >= 500;
+        a_ms += u32::from(b[0].a_ms);
+        g_ms += u32::from(b[0].g_ms);
+        eligible.then_some(i * n)
     })?;
     let tail = &rows[offset..];
     let still = (|| {
@@ -40,7 +42,7 @@ fn suffix(rows: &[Pair]) -> Option<(usize, Option<Rest>)> {
     })();
     Some((offset, still))
 }
-fn away(batch: &[Pair], base: Rest) -> bool {
+fn away(batch: &[Sample], base: Rest) -> bool {
     // Trigger detection only. The floor is one count on each signed axis;
     // these counts never substitute for a calibrated motion threshold.
     let noise = base.peak_rate * 2. + 3_f64.sqrt();
@@ -54,8 +56,8 @@ impl Trial {
         self.before = 0;
         self.turn = None;
         self.home = None;
+        self.partial = None;
         self.phase = Phase::Prepare;
-        self.at_motion = 0;
         self.ui = Progress {
             done: self.ui.done,
             ..Default::default()
@@ -115,29 +117,18 @@ impl Trial {
         }
         self.before = self.raw.len() / n;
         self.phase = Phase::Still;
+        self.partial = None;
         self.turn = Some(pose);
         self.ui.issue = None;
         self.ui.angle = Some(0.);
     }
 
     fn evaluate(&self, pre: Rest, post: Rest, end: usize) -> Result<Turn, Issue> {
-        let n = usize::from(self.raw[0].batch_count);
-        let first = Stamp::from(&self.raw[0]);
-        let mut previous = Stamp::from(&self.raw[self.before * n - 1]);
-        let mut motion = Vec::with_capacity(end - self.before * n);
-        for b in self.raw[self.before * n..end].chunks_exact(n) {
-            let now = Stamp::from(&b[0]);
-            let dt = now
-                .seconds_per_sample(previous, first)
-                .ok_or(Issue::Unsteady)?;
-            motion.extend(b.iter().map(|p| (p.acc, p.gyro, dt)));
-            previous = now;
-        }
-        Turn::natural(pre, post, &motion).map_err(|why| match why {
+        let n = usize::from(self.raw[0].count);
+        Turn::natural(pre, post, &self.raw[self.before * n..end]).map_err(|why| match why {
             ErrArc::Short => Issue::Short,
             ErrArc::Long => Issue::Long,
             ErrArc::TooFast => Issue::TooFast,
-            ErrArc::TooSlow => Issue::TooSlow,
             ErrArc::Unsteady => Issue::Unsteady,
             ErrArc::Axis => Issue::Axis,
             ErrArc::Bend => Issue::Bend,
@@ -153,17 +144,31 @@ impl Trial {
     ) -> Result<Option<Report>, &'static str> {
         let n = batch.len();
         if self.raw.len() + n > MAX_ROWS {
-            self.reject(Issue::TooSlow);
-            return Ok(None);
+            return Err("Sample capacity reached. Both sensors were asked to stop.");
         }
         if self.raw.capacity() == 0 {
             self.raw = Vec::with_capacity(MAX_ROWS);
         }
-        self.raw.extend_from_slice(batch);
+        let prior = self.last.unwrap_or(at);
+        let a_ms = u8::try_from(at.utc - prior.utc).map_err(|_| CLOCK)?;
+        let g_ms = u8::try_from(at.g_utc - prior.g_utc).map_err(|_| CLOCK)?;
+        let appended = self.raw.len();
+        // The channel carries <= MAX_QUEUED per batch (64 at present).
+        let count = u8::try_from(at.count).map_err(|_| BAD)?;
+
+        self.raw.extend(batch.iter().map(|p| Sample {
+            acc: p.acc,
+            gyro: p.gyro,
+            a_ms,
+            g_ms,
+            count,
+            paused: false,
+        }));
         let Some(base) = self.turn else {
             self.align(n);
             return Ok(None);
         };
+        let batch = &self.raw[appended..];
         let latest = average(batch).and_then(|v| separation(base.a, v));
         self.ui.angle = latest;
         if self.phase == Phase::Still {
@@ -173,21 +178,21 @@ impl Trial {
                 if !away(batch, base)
                     && let Some((i, Some(pose))) = suffix(&self.raw)
                     && self.matches_start(pose.a)
-                    && separation(base.a, pose.a).is_some_and(|d| d <= MOVE)
+                    // Freeze the first actual rest, not the most recent
+                    // almost-flat part of a gradual acceleration. A short
+                    // ring may discard *only* direction- and rate-neutral
+                    // windows relative to the original ready reference.
+                    && separation(base.a,pose.a).is_some_and(|d|
+                        d.to_radians() <= 3_f64.sqrt().atan2(norm(base.a)))
+                    && norm(sub(pose.b,base.b)) <=
+                        (base.peak_rate+pose.peak_rate+3_f64.sqrt())/((self.raw.len()-i) as f64).sqrt()
                     && self.raw[i..].chunks_exact(n).all(|b| !away(b, base))
                 {
                     self.raw.drain(..i);
                     self.before = self.raw.len() / n;
-                } else if at.utc - self.raw[self.before * n].utc_ms > 500 && !away(batch, base) {
-                    // A slow, eased lift can spend more than one plateau
-                    // near the starting pose. Never forget that onset while
-                    // the gyro is still moving. Re-arm only on quiet data.
-                    self.clear_motion();
                 }
                 return Ok(None);
             }
-            self.phase = Phase::Turn;
-            self.at_motion = self.raw[self.before * n].utc_ms;
         }
 
         // The user gets a rest cue immediately when the turn slows, never
@@ -198,10 +203,6 @@ impl Trial {
             Phase::Turn
         };
         self.ui.issue = None;
-        if at.utc - self.at_motion > 7_000 {
-            self.reject(Issue::Unsteady);
-            return Ok(None);
-        }
         let Some((end, post)) = suffix(&self.raw) else {
             return Ok(None);
         };
@@ -214,30 +215,14 @@ impl Trial {
             }
             return Ok(None);
         };
-        let Some((_, Some(pre))) = suffix(&self.raw[..self.before * n]) else {
-            self.reject(Issue::Bias);
-            return Ok(None);
-        };
+        // Ready already passed the complete plateau checks. Its
+        // physical zero must not follow the first few degrees of travel.
+        let pre = base;
         let Some(deg) = separation(pre.a, post.a) else {
             self.reject(Issue::Unsteady);
             return Ok(None);
         };
         self.ui.angle = Some(deg);
-        let prev = Stamp::from(&self.raw[self.before * n - 1]);
-        let last = Stamp::from(&self.raw[end - 1]);
-        let elapsed = (last.utc - prev.utc) + (last.g_utc - prev.g_utc);
-        if elapsed > 12_000 {
-            self.reject(Issue::TooSlow);
-            return Ok(None);
-        }
-        // A correction of the resting arm, not an angle measurement.
-        // Consume a new rest and never integrate its return.
-        if deg <= 12. {
-            if !away(batch, base) {
-                self.clear_motion();
-            }
-            return Ok(None);
-        }
         // In-flight samples can flatten out briefly. A brake within the
         // endpoint window is not a stationary endpoint. Delay judgement
         // until this actual rest is supported by both sensors.
@@ -249,24 +234,97 @@ impl Trial {
             self.ui.issue = Some(Issue::Still);
             return Ok(None);
         }
+        // A genuine return home is a new starting rest, never a
+        // continuation through a reversal. The watchdog is unchanged.
+        if deg <= MOVE {
+            self.turn = None;
+            self.phase = Phase::Prepare;
+            self.align(n);
+            return Ok(None);
+        }
         let rate = norm(sub(post.b, pre.b));
-        let support = (self.before * n..end)
-            .map(|k| signed(self.raw[k].gyro).map_or(0., |v| norm(sub(v, pre.b))))
-            .sum::<f64>()
-            / (end - self.before * n) as f64;
+        let support = self.raw[self.before * n..end]
+            .iter()
+            .map(|p| signed(p.gyro).map_or(0., |v| norm(sub(v, pre.b)) * p.dt()))
+            .sum::<f64>();
         if support < 1e-8 {
             self.reject(Issue::NoMotion);
             return Ok(None);
         }
-        let time = elapsed as f64 * 0.0005;
-        let predicted_gain = deg.to_radians() / (time * support);
+        let predicted_gain = deg.to_radians() / support;
         if post.peak_rate * predicted_gain > 0.05 || rate * predicted_gain > 0.04 {
+            self.phase = Phase::Hold;
+            self.ui.issue = Some(Issue::Still);
+            return Ok(None);
+        }
+        // A very slow braking tail can stay under the single-sample
+        // threshold yet bias a long integral. Test the shift that using
+        // the end rest would introduce into the mean-zero integral.
+        // Set aside 1/5 of the existing 5% rate-consistency budget.
+        // Wait for a real rest instead of accepting or restarting.
+        let duration = self.raw[self.before * n..end]
+            .iter()
+            .map(|p| p.dt())
+            .sum::<f64>();
+        if 0.5 * rate * duration > 0.01 * support {
             self.phase = Phase::Hold;
             self.ui.issue = Some(Issue::Still);
             return Ok(None);
         }
         let turn = match self.evaluate(pre, post, end) {
             Ok(t) => t,
+            Err(Issue::Short) => {
+                // A short *resting* arc is an intermediate hold. Preserve
+                // its start and all motion; do not make a new radio request.
+                // A settled return can still re-arm at the original pose.
+                let axis = unit(cross(post.a, pre.a));
+                let wrong_axis = deg > 12.
+                    && match (self.index, self.turns[0], self.turns[1], axis) {
+                        (1, Some(a), _, Some(v)) => {
+                            dot(a.physical, v).abs() > 12_f64.to_radians().sin()
+                        }
+                        (2, Some(a), Some(b), Some(v)) => {
+                            // Even a partial held-out arc must have the
+                            // signed direction predicted by the first
+                            // two references. It never trains them.
+                            let bias = mul(add(pre.b, post.b), 0.5);
+                            let delta = self.raw[self.before * n..end]
+                                .iter()
+                                .try_fold([0.; 3], |sum, p| {
+                                    Some(add(sum, mul(sub(signed(p.gyro)?, bias), p.dt())))
+                                });
+                            !Fit::third_axis(a, b, v)
+                                || delta.is_none_or(|d| !Fit::predicts_axis(a, b, d, v))
+                        }
+                        _ => false,
+                    };
+                let Some(axis) = axis else {
+                    self.reject(Issue::Axis);
+                    return Ok(None);
+                };
+                if wrong_axis {
+                    self.reject(Issue::Axis);
+                } else if self.partial.is_some_and(|(peak, reference)| {
+                    deg + MOVE < peak
+                        || (peak > 12.
+                            && deg > 12.
+                            && separation(reference, axis).is_none_or(|d| d > 12.))
+                }) {
+                    self.reject(Issue::Bend);
+                } else {
+                    let (peak, reference) = self.partial.unwrap_or((deg, axis));
+                    self.partial =
+                        Some((peak.max(deg), if peak <= 12. { axis } else { reference }));
+                    // The entire suffix passed both original rest tests.
+                    // Keep the samples, not just a synthetic zero in their place.
+                    for row in &mut self.raw[end..] {
+                        row.paused = true;
+                    }
+                    self.phase = Phase::Hold;
+                    self.ui.issue = Some(Issue::Short);
+                }
+                return Ok(None);
+            }
             Err(reason) => {
                 self.reject(reason);
                 return Ok(None);
@@ -320,13 +378,5 @@ impl Trial {
         self.index += 1;
         self.clear_step();
         Ok(None)
-    }
-    fn clear_motion(&mut self) {
-        let (start, elapsed, home) = (self.start, self.elapsed, self.home);
-        self.clear_step();
-        self.home = home;
-        self.start = start;
-        self.elapsed = elapsed;
-        self.ui.issue = Some(Issue::Still);
     }
 }

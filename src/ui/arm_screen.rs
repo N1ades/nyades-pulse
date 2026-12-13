@@ -85,12 +85,12 @@ impl Wizard {
                     (Cue::Turn, Some(Issue::Axis)) => "Check the direction",
                     (Cue::Turn, Some(Issue::NoMotion)) => "No clear turn yet",
                     (Cue::Turn, _) => "Turn in one smooth arc",
+                    (Cue::Hold, Some(Issue::Short)) => "Paused partway",
                     (Cue::Hold, _) => "Pause while it settles",
                     (Cue::Retry, Some(Issue::NoMotion)) => "No clear rotation",
                     (Cue::Retry, Some(Issue::Long)) => "Use a gentler arc",
                     (Cue::Retry, Some(Issue::Short)) => "Try a broader motion",
                     (Cue::Retry, Some(Issue::TooFast)) => "Turn was too fast",
-                    (Cue::Retry, Some(Issue::TooSlow)) => "Turn took too long",
                     (Cue::Retry, Some(Issue::Bend)) => "Direction changed",
                     (Cue::Retry, Some(Issue::Axis)) => "Check the rotation axis",
                     (Cue::Retry, Some(Issue::Tilt)) => "Try a steadier turn",
@@ -145,6 +145,9 @@ impl Wizard {
             (Cue::Turn, _) => {
                 "Pause anywhere comfortable. No need to hit a mark or turn back.".into()
             }
+            (Cue::Hold, Some(Issue::Short)) => {
+                "Pause if you need to. Follow the arrow when you're ready.".into()
+            }
             (Cue::Hold, _) => "Rest your arm here while Pulse checks the movement.".into(),
             (Cue::Retry, Some(Issue::Short)) => {
                 format!("Return to {start} and pause. Try a wider sweep if comfortable.")
@@ -154,9 +157,6 @@ impl Wizard {
             }
             (Cue::Retry, Some(Issue::TooFast)) => {
                 format!("Return to {start} and pause. Use a slow, smooth movement.")
-            }
-            (Cue::Retry, Some(Issue::TooSlow)) => {
-                format!("Return to {start} and pause. Move once without stopping halfway.")
             }
             (Cue::Retry, Some(Issue::Bias | Issue::NoMotion)) => {
                 format!("Return to {start} and rest your forearm. Wait for Ready.")
@@ -617,6 +617,7 @@ impl Wizard {
                             Cue::Prepare => "Hold the starting pose",
                             Cue::Still => "Steady · move when ready",
                             Cue::Turn => "One smooth arc",
+                            Cue::Hold if progress.issue == Some(Issue::Short) => "Pause recorded",
                             Cue::Hold => "Checking the pause",
                             Cue::Retry => "Return and pause to try again",
                         }
@@ -657,6 +658,7 @@ impl Wizard {
                 Cue::Retry => "Return to start",
                 Cue::Still => "Start steady",
                 Cue::Turn => "In motion",
+                Cue::Hold if progress.issue == Some(Issue::Short) => "Paused",
                 Cue::Hold => "Checking rest",
                 Cue::Prepare => "Settle",
             };
@@ -1290,7 +1292,15 @@ impl UiState {
     ) -> UiAction {
         let keyboard = self.focus.focused(START);
         let key_retry = self.focus.focused(RETRY);
-        self.motion.wizard.draw(
+        // A foreground island only for this reader. The compositor scales
+        // all of the glass plane by the user's background opacity, so draw
+        // cards *and* captions together in the ink plane. Restore the exact
+        // split/alpha before focus, overlays or another page can be drawn.
+        #[cfg(feature = "rust-glass-ui")]
+        let previous_split = std::mem::replace(&mut cv.split, false);
+        let previous_alpha = std::mem::replace(&mut cv.glass[4], 1.);
+        cv.rounded(Rect::new(16., 101., 928., 558.), 24., p.bg, 255);
+        let action = self.motion.wizard.draw(
             cv,
             p,
             snap,
@@ -1298,6 +1308,12 @@ impl UiState {
             keyboard,
             self.focus.focused(SAVE),
             key_retry,
-        )
+        );
+        cv.glass[4] = previous_alpha;
+        #[cfg(feature = "rust-glass-ui")]
+        {
+            cv.split = previous_split;
+        }
+        action
     }
 }

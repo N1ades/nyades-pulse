@@ -383,12 +383,26 @@ pub(super) enum NaturalError {
     Short,
     Long,
     TooFast,
-    TooSlow,
     Unsteady,
     Axis,
     Bend,
     Bias,
     Control,
+}
+
+/// Consume validated observations without copying an entire motion into
+/// a second, expanded vector. Test fixtures also supply direct timed rows.
+pub(super) trait Reading {
+    fn at_rest(&self) -> bool {
+        false
+    }
+    fn reading(&self) -> ([i16; 3], [i16; 3], f64);
+}
+#[cfg(test)]
+impl Reading for ([i16; 3], [i16; 3], f64) {
+    fn reading(&self) -> ([i16; 3], [i16; 3], f64) {
+        *self
+    }
 }
 
 // Keep three integrated checkpoints, not raw telemetry. The fit checks
@@ -407,7 +421,7 @@ impl Turn {
     pub(super) fn natural(
         a: Rest,
         b: Rest,
-        readings: &[([i16; 3], [i16; 3], f64)],
+        readings: &[impl Reading],
     ) -> Result<Self, NaturalError> {
         use NaturalError::*;
         let u = unit(a.a).ok_or(Unsteady)?;
@@ -431,7 +445,14 @@ impl Turn {
         let bias = mul(add(a.b, b.b), 0.5);
         let mut raw = [0.; 3];
         let (mut length, mut energy, mut duration) = (0., 0., 0.);
-        for &(acc, gyro, dt) in readings {
+        // The absolute length of many samples of zero-mean stationary
+        // noise grows with waiting time. Sum the signed vector instead,
+        // over short bins *only* for overlaps of verified dual-clock
+        // plateaux. Never discard signed rate, energy or any acceleration.
+        let (mut quiet, mut quiet_time) = ([0.; 3], 0.);
+
+        for row in readings {
+            let (acc, gyro, dt) = row.reading();
             if !(dt > 0. && dt <= 0.05) {
                 return Err(Unsteady);
             }
@@ -441,13 +462,21 @@ impl Turn {
             }
             let w = sub(signed(gyro).ok_or(Unsteady)?, bias);
             raw = add(raw, mul(w, dt));
-            length += norm(w) * dt;
+            if !row.at_rest() || quiet_time >= 0.050 {
+                length += norm(quiet);
+                quiet = [0.; 3];
+                quiet_time = 0.;
+            }
+            if row.at_rest() {
+                quiet = add(quiet, mul(w, dt));
+                quiet_time += dt;
+            } else {
+                length += norm(w) * dt;
+            }
             energy += dot(w, w) * dt;
             duration += dt;
         }
-        if duration > 6. + 1e-9 {
-            return Err(TooSlow);
-        }
+        length += norm(quiet);
         if readings.len() < 12 || duration + 1e-9 < 0.3 {
             return Err(TooFast);
         }
@@ -479,14 +508,30 @@ impl Turn {
         let mut previous = Witness::default();
         let mut max_angle = 0_f64;
         let (mut lever, mut transverse) = (0., 0.);
+        let mut pause_origin = None;
         for chunk in readings.chunks(width) {
             let (mut acc_sum, mut prefix_sum) = ([0.; 3], [0.; 3]);
             let mut duration = 0.;
-            for &(acc, gyro, dt) in chunk {
+            for row in chunk {
+                if !row.at_rest() {
+                    pause_origin = None;
+                }
+                let origin = if row.at_rest() {
+                    Some(*pause_origin.get_or_insert(integrated))
+                } else {
+                    None
+                };
+
+                let (acc, gyro, dt) = row.reading();
                 integrated = add(
                     integrated,
                     mul(sub(signed(gyro).ok_or(Unsteady)?, bias), dt),
                 );
+                // A quiet flag cannot conceal coherent rate drift,
+                // yaw or a gradual change of direction during a hold.
+                if origin.is_some_and(|start| norm(sub(integrated, start)) * local > limit) {
+                    return Err(Bias);
+                }
                 acc_sum = add(acc_sum, mul(signed(acc).ok_or(Unsteady)?, dt));
                 prefix_sum = add(prefix_sum, mul(integrated, dt));
                 duration += dt;
@@ -524,7 +569,7 @@ impl Turn {
             }
             previous = now;
             let position = observed / angle;
-            if (0.15..=0.85).contains(&position) {
+            if (0.15..=0.85).contains(&position) && !chunk.iter().all(Reading::at_rest) {
                 // In the plane of a small circle, departure from the great
                 // circle is proportional to height above the endpoint chord.
                 // RMS prevents opposite departures from cancelling each other.

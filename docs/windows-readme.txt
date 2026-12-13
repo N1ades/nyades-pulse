@@ -36,8 +36,11 @@ It means Pulse detected a pause, not that it can read the dial.
 3. Keep the screen upright, facing you, with 12 at the top. Rotate the
    face toward the 3 side going up, in its own plane. Pause.
 
-Pulse looks for a useful sweep between two rests. If it cannot check a
-movement, return to its starting pose and pause. The same step becomes
+Pulse looks for a useful sweep between two rests. If you see Paused
+partway, stay there as needed, then continue in the same direction.
+A usable, settled endpoint completes the step. There is no separate
+deadline on the sweep. If the guide asks you to retry because the path
+changed, return to the start and pause. The same step becomes
 ready automatically, keeping the previous good steps in this stream.
 Reset step discards only the current attempt. It does not restart the
 sensors. Use Stop or Esc to cancel. After 60 seconds with no completed

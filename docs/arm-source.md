@@ -165,9 +165,10 @@ not an independent identification of the physical edge.
   evidence, rotation reversals, translational shocks and inconsistent
   rates. The coverage domain is 55..110 degrees, with only a count
   quantization allowance (<=0.1 degree). This is not a requested target.
-  The original 0.3..6 s integration window is complemented by a
-  concentration test on the individual increments. It avoids treating
-  a brief impulse plus quiet samples as a long rotation.
+  A concentration test on the individual increments avoids treating
+  a brief impulse plus quiet samples as a long rotation. In rc.21 the
+  remaining six-second integration ceiling could still prematurely
+  reject a valid sweep. It was removed in rc.22.
 - Check direction, support and gyroscope increments in short windows.
   Use only the first two independent motions to estimate the common
   rate scale, rotation, gravity norm and bias. Validate vector errors
@@ -184,3 +185,27 @@ not an independent identification of the physical edge.
   prove hardware calibration: some combinations of gravity and
   acceleration are indistinguishable, and inertial data alone cannot
   establish a fixed global heading, strap alignment or an elbow pose.
+
+## Rest-based continuation in rc.22
+
+- A short settled arc is a pause, not the end of an attempt. A later
+  movement on the same axis remains relative to the original ready pose.
+  A useful stationary endpoint is evaluated immediately. Returning to
+  the start re-arms only after a new rest. The 60 s per-step watchdog
+  still closes both channels with no automatic extension during a pause.
+- The initial gyro zero stays anchored to the first qualified rest.
+  Detect a shallow onset before the user has left the starting posture.
+  Do not admit a braking tail when it could bias the integrated angle.
+  Test the bias displacement, not time since movement began.
+- Within verified intermediate rests, take the norm of the signed sum
+  over short bins for the path-length test. Preserve signed rate, energy,
+  gravity samples and the actual timebase. Reject coherent gyro drift.
+  Waiting is not evidence that a curve was planar or flowed smoothly.
+- Both arrival and sensor-clock checks happen before the current step is
+  packed. Retain the six signed counts, two exact clock deltas and batch
+  width in 16 bytes; static budget 128 KiB (8192 pairs) for the step.
+  Evaluate in place without a second full motion vector. If the stream
+  exceeds the budget, stop and report that fact, never trim the gesture.
+- Only the calibration controls and their local backdrop use a foreground
+  plate to keep text readable on bright and dark windows. Glass opacity
+  on other pages and the user's saved appearance stay unchanged.

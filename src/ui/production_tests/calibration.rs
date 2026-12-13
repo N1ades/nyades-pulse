@@ -542,7 +542,7 @@ fn natural_guide_auto_recovers_a_bad_step_on_all_dpi_and_never_restarts_the_radi
             feed.push(b);
             f.ui.motion.wizard.tick(now, Some(77));
         }
-        assert_eq!(f.ui.arm_status(), "Try a broader motion");
+        assert_eq!(f.ui.arm_status(), "Paused partway");
         assert!(!feed.cancelled());
         for i in 60..120 {
             let b = crate::arm::demo_tilt(

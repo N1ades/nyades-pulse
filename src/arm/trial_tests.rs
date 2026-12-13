@@ -562,8 +562,9 @@ fn arm_event_guide_same_axis_reverse_or_short_gyro_never_accepted() {
     }
 }
 #[test]
-fn arm_event_guide_spike_early_end_unsteady_and_fast_or_slow_motion_are_not_a_report() {
-    for (span, issue) in [(2, Issue::TooFast), (64, Issue::TooSlow)] {
+fn arm_event_guide_spike_early_end_unsteady_and_fast_motion_are_not_a_report() {
+    {
+        let (span, issue) = (2, Issue::TooFast);
         let mut r = Run::new();
         r.leg(0, span, 90.);
         assert_eq!(r.c.progress().issue, Some(issue), "span {span}");
@@ -589,6 +590,13 @@ fn arm_event_guide_spike_early_end_unsteady_and_fast_or_slow_motion_are_not_a_re
         assert!(r.c.ingest(rows[0].received, &rows).unwrap().is_none());
     }
     assert_eq!(r.c.cue().0, 0);
+    // Still moving, no clean endpoint. A fabricated "too slow" is
+    // neither proof of a fault nor a reason to clear the beginning.
+    assert_ne!(r.c.cue().1, Phase::Retry);
+    for k in 88..98 {
+        assert!(r.batch(0, k, 10, 90.).is_none());
+    }
+    assert_eq!(r.c.cue().0, 0, "later rest did not erase the bad turn");
     assert_eq!(r.c.cue().1, Phase::Retry);
 }
 #[test]
@@ -820,16 +828,11 @@ fn arm_event_guide_partial_control_requires_signed_gyro_and_still_end() {
 }
 
 #[test]
-fn natural_guide_outside_integration_never_prompts_to_continue() {
+fn patient_six_second_boundary_cannot_cancel_held_out_check() {
     let mut r = Run::new();
     r.leg(0, 10, 90.);
     r.leg(1, 10, 90.);
-    assert!(r.leg(2, 64, 72.).is_none());
-    let p = r.c.progress();
-    assert_eq!(p.issue, Some(Issue::TooSlow));
-    assert!(matches!(r.c.cue(), (2, Phase::Retry, _)));
-    assert!(r.c.retry(2));
-    assert!(r.leg(2, 10, 90.).unwrap().has_case_axes());
+    assert!(r.leg(2, 64, 72.).unwrap().has_case_axes());
 }
 
 #[path = "trial_natural_tests.rs"]

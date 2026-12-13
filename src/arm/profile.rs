@@ -40,9 +40,12 @@ fn checked(f: Fit) -> bool {
     // A signed, unclipped XYZ norm cannot exceed sqrt(3) * 32767.
     // Protect the parser against non-finite arithmetic and impossible fits.
     let max_xyz = 3_f64.sqrt() * 32767.;
-    // Accepted turns span 30..135 degrees and at most six seconds.
+    // Include old 30..135-degree exports. The largest possible
+    // integrated delta is bounded by the step watchdog on the two
+    // clocks, not by an obsolete deadline for the operator's turn.
     // The integrated vector must have a norm above the unit() tolerance.
-    let min_gain = 30_f64.to_radians() / (2. * max_xyz * 6.);
+    let max_turn = (super::trial::IDLE_MS as f64 + 1.) * 0.001;
+    let min_gain = 30_f64.to_radians() / (2. * max_xyz * max_turn);
     let max_gain = 135_f64.to_radians() / 1e-8;
     (1e-8..=max_xyz).contains(&f.one_g)
         && (min_gain..=max_gain).contains(&f.gain)

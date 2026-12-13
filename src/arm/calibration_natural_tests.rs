@@ -94,11 +94,17 @@ fn natural_rejects_repeated_wrong_or_reversed_control_and_scale_leakage() {
 }
 #[test]
 fn natural_bounded_coverage_clipping_and_clock_checks() {
+    for n in [615, 2500, 5120] {
+        let (a, b, rows) = sweep(Z, X, 75., n);
+        assert!(
+            Turn::natural(a, b, &rows).is_ok(),
+            "valid long sweep: {n} samples"
+        );
+    }
     for (deg, n, err) in [
         (44., 120, NaturalError::Short),
         (115., 120, NaturalError::Long),
         (75., 22, NaturalError::TooFast),
-        (75., 615, NaturalError::TooSlow),
     ] {
         let (a, b, d) = sweep(Z, X, deg, n);
         assert_eq!(Turn::natural(a, b, &d).err(), Some(err));

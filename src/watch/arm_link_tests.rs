@@ -530,7 +530,7 @@ fn arm_stop_protected_session_and_ui_25s_focus_loss_or_normal_completion() {
                 .unwrap();
         Packet::new(sid, 1, &b)
     };
-    for mode in 0..4 {
+    for mode in 0..6 {
         scenario(false, |s, ctx| {
             let reader = open(s, ctx);
             let ticket = reader.submit();
@@ -543,13 +543,27 @@ fn arm_stop_protected_session_and_ui_25s_focus_loss_or_normal_completion() {
             );
             assert_eq!(extra.len(), 1);
             assert_eq!(extra[0].result_code(), Some(100000));
-            let cancel = mode == 1;
-            let last = if cancel { 239 } else { 243 };
+            let cancel = mode == 1 || mode == 5;
+            let last = match mode {
+                1 => 239,
+                5 => 98,
+                _ => 243,
+            };
             for i in 0..=last {
                 let ms = i * 1015 / 10;
                 let at = start + Duration::from_millis(ms + (i * 17) % 30);
                 let mut events = Vec::new();
-                let batch = if mode == 0 {
+                let batch = if mode >= 4 {
+                    // Same protected, fragmented wire. Pause at halfway for
+                    // eight seconds, then continue or blur before resuming.
+                    match i {
+                        0..=29 => crate::arm::demo_tilt(start, i, 0, i as i64 - 10, 40, 93.04),
+                        30..=109 => crate::arm::demo_tilt(start, i, 0, 40, 40, 46.52),
+                        110..=135 => crate::arm::demo_tilt(start, i, 0, i as i64 - 90, 40, 93.04),
+                        136..=218 => crate::arm::demo_tilt(start, i, 1, i as i64 - 144, 69, 72.),
+                        _ => crate::arm::demo_tilt(start, i, 2, i as i64 - 228, 10, 81.),
+                    }
+                } else if mode == 0 {
                     let step = (i / 82).min(2);
                     let k = i as i64 - [50, 132, 228][step as usize];
                     crate::arm::demo_tilt(start, i, step, k, 10, [93.04, 72., 81.][step as usize])
@@ -580,6 +594,10 @@ fn arm_stop_protected_session_and_ui_25s_focus_loss_or_normal_completion() {
                 );
                 s.drive_motion_at(ctx, true, at);
                 ui.motion.wizard.tick(at, Some(91));
+                if mode >= 4 && (40..=109).contains(&i) {
+                    assert_eq!(ui.arm_status(), "Paused partway");
+                    assert!(!ticket.lease.cancelled());
+                }
                 if i < last || cancel {
                     assert!(!ticket.lease.cancelled(), "{i}: {}", ui.arm_status());
                 }
@@ -592,7 +610,7 @@ fn arm_stop_protected_session_and_ui_25s_focus_loss_or_normal_completion() {
                     Some("The window changed or lost focus.")
                 );
             }
-            assert!(ticket.lease.cancelled());
+            assert!(ticket.lease.cancelled(), "mode {mode}: {}", ui.arm_status());
             assert_eq!(ui.arm_status(), "Stopping both sensors");
             let out = start + Duration::from_millis(last * 1015 / 10 + 50);
             s.drive_motion_at(ctx, false, out);
@@ -627,12 +645,12 @@ fn arm_stop_protected_session_and_ui_25s_focus_loss_or_normal_completion() {
             assert_eq!(
                 ui.arm_status(),
                 match mode {
-                    0 => "Three turns checked",
-                    1 => "Calibration cancelled",
+                    0 | 4 => "Three turns checked",
+                    1 | 5 => "Calibration cancelled",
                     _ => "Stop not verified",
                 }
             );
-            assert_eq!(s.arm.blocked, mode >= 2);
+            assert_eq!(s.arm.blocked, matches!(mode, 2 | 3));
             if mode == 2 {
                 assert_eq!(
                     ui.arm_stop_cause(),

@@ -5,11 +5,36 @@ use super::{Fit, Instant, Pair, Stamp, Turn, calibration::signed, recent};
 // Arm only on a real stable suffix. No time spent waiting counts as a turn.
 // If the user leaves this screen in the foreground without completing a
 // step or deliberately retrying, release the stream instead of running forever.
-const IDLE_MS: u64 = 60_000;
+pub(super) const IDLE_MS: u64 = 60_000;
 // Position sensitivity for triggering capture, not a goal for the wearer.
 const MOVE: f64 = 3.0;
 // Bound the transient data for one tilt. Never accumulate a session log.
-const MAX_ROWS: usize = (128 * 1024) / std::mem::size_of::<Pair>();
+// We validate identity, both clocks, continuity, freshness and batch
+// indices before packing. Only XYZ and the exact batch intervals enter
+// the fit. 8192 * 16 bytes covers the *entire* step watchdog at ~98 Hz.
+#[derive(Clone, Copy)]
+struct Sample {
+    acc: [i16; 3],
+    gyro: [i16; 3],
+    a_ms: u8,
+    g_ms: u8,
+    count: u8,
+    paused: bool,
+}
+impl Sample {
+    fn dt(self) -> f64 {
+        (f64::from(self.a_ms) + f64::from(self.g_ms)) * 0.0005 / f64::from(self.count)
+    }
+}
+impl super::calibration::Reading for Sample {
+    fn at_rest(&self) -> bool {
+        self.paused
+    }
+    fn reading(&self) -> ([i16; 3], [i16; 3], f64) {
+        (self.acc, self.gyro, self.dt())
+    }
+}
+const MAX_ROWS: usize = (128 * 1024) / std::mem::size_of::<Sample>();
 const CLOCK: &str = "U07: An irregular interval may indicate a missing pair.";
 const BAD: &str = "The sample sequence changed. Start a new calibration.";
 
@@ -52,15 +77,16 @@ struct Trial {
     home: Option<V>,
     phase: Phase,
     ui: Progress,
-    // UTC boundaries, never translated into an individual sample timestamp.
-    at_motion: u64,
 
     seq: u64,
     first: Option<Stamp>,
     last: Option<Stamp>,
     before: usize,
 
-    raw: Vec<Pair>,
+    // Maximal settled partial arc and its plane; never walk the
+    // reference through a succession of small reversals.
+    partial: Option<(f64, V)>,
+    raw: Vec<Sample>,
     turns: [Option<Turn>; 2],
 }
 
@@ -74,7 +100,6 @@ pub(crate) enum Issue {
     Position,
     Still,
     TooFast,
-    TooSlow,
     Short,
     Long,
     Bend,
@@ -200,7 +225,6 @@ impl Trial {
             if !self.cadence.accept([at.utc, at.g_utc]) {
                 return Err(CLOCK);
             }
-            self.last = Some(at);
 
             self.elapsed = at
                 .utc
@@ -212,6 +236,7 @@ impl Trial {
             if result.is_none() {
                 result = self.add_batch(batch, at)?;
             }
+            self.last = Some(at);
             rows = &rows[n..];
         }
         Ok(result)

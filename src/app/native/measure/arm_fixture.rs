@@ -83,13 +83,65 @@ fn arm_calibration_native_proof() -> Result<(), String> {
             .frame(&cv.content, &cv, &cv.glass, true)
             .map_err(|e| e.to_string())?;
         let mut pixels = Vec::with_capacity(frame.len() * 4);
+        let white = key.starts_with("white-");
+        if white || key.starts_with("black-") {
+            let at = |x: usize, y: usize| frame[1220 * y + x];
+            let theme = ui.settings.theme;
+            let alpha = |x, y| (at(x, y) >> 24) as u8;
+            // Keep the window glass outside the wizard. Inside it, render each
+            // card and each gap in ink so the host behind it cannot wash text out.
+            for (x, y) in [(285, 214), (285, 155), (285, 583), (1100, 274), (463, 620)] {
+                assert_eq!(alpha(x, y), 255, "{key} plate at {x},{y}");
+            }
+            assert!(
+                alpha(245, 230)
+                    .abs_diff((f32::from(theme.background_opacity) * 2.55).round() as u8)
+                    <= 2,
+                "{key}: outside the wizard alpha={}",
+                alpha(245, 230)
+            );
+            assert_eq!(cv.glass[4], f32::from(theme.background_opacity) / 100.);
+            let card = at(285, 155) & 0xffffff;
+            let status = at(285, 505) & 0xffffff;
+            for (x0, y0, x1, y1, bg) in [
+                (295, 165, 880, 190, card),
+                (320, 540, 805, 566, status),
+                (300, 128, 600, 159, card),
+            ] {
+                let mut max = 0_f32;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        max = max.max(crate::theme::ratio(at(x, y) & 0xffffff, bg));
+                    }
+                }
+                assert!(max >= 4.5, "{key} glyph at {x0},{y0}: {max}");
+            }
+        }
         for px in frame {
             let [b, g, r, a] = px.to_le_bytes();
             let bg = |tone: u32| ((u32::from(255 - a) * tone + 127) / 255) as u8;
             pixels.extend_from_slice(&[
-                b.saturating_add(bg(43)),
-                g.saturating_add(bg(32)),
-                r.saturating_add(bg(24)),
+                b.saturating_add(bg(if white {
+                    255
+                } else if key.starts_with("black-") {
+                    0
+                } else {
+                    43
+                })),
+                g.saturating_add(bg(if white {
+                    255
+                } else if key.starts_with("black-") {
+                    0
+                } else {
+                    32
+                })),
+                r.saturating_add(bg(if white {
+                    255
+                } else if key.starts_with("black-") {
+                    0
+                } else {
+                    24
+                })),
                 255,
             ]);
         }
@@ -143,6 +195,28 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     ui.sync(&snap.borrow());
     assert_eq!(ui.arm_status(), "Ready to calibrate");
     image(&mut ui, &mut cv, "ready")?;
+    let contrast =
+        |ui: &mut UiState,
+         cv: &mut Canvas,
+         label: &str,
+         image: &mut dyn FnMut(&mut UiState, &mut Canvas, &str) -> Result<(), String>|
+         -> Result<(), String> {
+            let saved = ui.settings.theme;
+            for preset in [0, 1, 6] {
+                for glass in [0, 20, 100] {
+                    ui.settings.theme.index = preset;
+                    ui.settings.theme.background_opacity = glass;
+                    ui.settings.theme.background_blur = 0;
+                    let before = ui.settings.theme;
+                    let host = if preset == 1 { "black" } else { "white" };
+                    image(ui, cv, &format!("{host}-{label}-{preset}-{glass}"))?;
+                    assert_eq!(ui.settings.theme, before);
+                }
+            }
+            ui.settings.theme = saved;
+            Ok(())
+        };
+    contrast(&mut ui, &mut cv, "ready", &mut image)?;
     assert!(matches!(
         click(&mut ui, &mut cv, 809., 548.),
         UiAction::CalibrateArm(91)
@@ -229,6 +303,7 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     ui.sync(&snap.borrow());
     assert_eq!(ui.arm_status(), "Stop not verified");
     image(&mut ui, &mut cv, "unverified")?;
+    contrast(&mut ui, &mut cv, "unverified", &mut image)?;
     snap.borrow_mut()
         .watch
         .link
@@ -289,8 +364,9 @@ fn arm_calibration_native_proof() -> Result<(), String> {
         match i {
             29 => image(&mut ui, &mut cv, "natural-93")?,
             59 => {
-                assert_eq!(ui.arm_status(), "Try a broader motion");
+                assert_eq!(ui.arm_status(), "Paused partway");
                 image(&mut ui, &mut cv, "natural-short")?;
+                contrast(&mut ui, &mut cv, "paused", &mut image)?;
             }
             68 => {
                 assert_eq!(ui.arm_status(), "Ready to turn");
