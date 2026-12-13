@@ -1,17 +1,15 @@
 //! Foreground-only capture. Fit two known right-angle tilts and use a
 //! third independent turn for validation. No mounting or endpoint output.
+use super::calibration::{Rest, V, add, cross, dot, mul, norm, sub, unit};
 use super::{Fit, Instant, Pair, Stamp, Turn, calibration::signed, recent};
-const READY: u64 = 3_000;
-const BEGIN: u64 = 4_200;
-const HOLD: u64 = 7_000;
-const LEG: u64 = 8_200;
+// Arm only on a real stable suffix. No time spent waiting counts as a turn.
+// If the user leaves this screen in the foreground without completing a
+// step or deliberately retrying, release the stream instead of running forever.
+const IDLE_MS: u64 = 60_000;
+const LIMIT: f64 = 3.0;
 // Bound the transient data for one tilt. Never accumulate a session log.
 const MAX_ROWS: usize = (128 * 1024) / std::mem::size_of::<Pair>();
 const CLOCK: &str = "U07: An irregular interval may indicate a missing pair.";
-const MOTION: &str =
-    "The tilt did not match a right angle. Use a guide and hold still before and after the turn.";
-const VALIDATION: &str =
-    "The three turns did not agree. Use three different axes without moving the strap.";
 const BAD: &str = "The sample sequence changed. Start a new calibration.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +18,7 @@ pub(crate) enum Phase {
     Still,
     Turn,
     Hold,
+    Retry,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Report {
@@ -43,14 +42,50 @@ struct Trial {
     cadence: crate::watch::arm_api::Cadence,
     owner: (u64, u64),
     index: usize,
+    start: Option<u64>,
     elapsed: u64,
+    turn: Option<Rest>,
+    phase: Phase,
+    ui: Progress,
+    // UTC boundaries, never translated into an individual sample timestamp.
+    at_motion: u64,
+
     seq: u64,
     first: Option<Stamp>,
     last: Option<Stamp>,
     before: usize,
-    after: usize,
+
     raw: Vec<Pair>,
     turns: [Option<Turn>; 2],
+}
+
+impl Default for Phase {
+    fn default() -> Self {
+        Self::Prepare
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Issue {
+    Position,
+    Still,
+    TooFast,
+    TooSlow,
+    Short,
+    Over,
+    Bend,
+    Axis,
+    Tilt,
+    Control,
+    Unsteady,
+    Bias,
+    NoMotion,
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Progress {
+    pub angle: Option<f64>,
+    pub issue: Option<Issue>,
+    pub on_axis: bool,
+    pub done: [Option<f64>; 2],
 }
 impl Capture {
     pub(crate) fn new(owner: (u64, u64)) -> Self {
@@ -69,16 +104,22 @@ impl Capture {
         let Some(t) = &self.0 else {
             return (2, Phase::Hold, 0);
         };
-        let (stage, until) = if t.elapsed < READY {
-            (Phase::Prepare, READY)
-        } else if t.elapsed < BEGIN {
-            (Phase::Still, BEGIN)
-        } else if t.elapsed < HOLD {
-            (Phase::Turn, HOLD)
-        } else {
-            (Phase::Hold, LEG)
+
+        (t.index, t.phase, IDLE_MS.saturating_sub(t.elapsed))
+    }
+    pub(crate) fn progress(&self) -> Progress {
+        self.0.as_ref().map_or_else(Default::default, |c| c.ui)
+    }
+    /// Explicit local action only; neither a radio request nor a new owner.
+    pub(crate) fn retry(&mut self, step: usize) -> bool {
+        let Some(t) = self.0.as_mut() else {
+            return false;
         };
-        (t.index, stage, until.saturating_sub(t.elapsed))
+        if t.index != step || t.last.is_none() {
+            return false;
+        }
+        t.clear_step();
+        true
     }
     pub(crate) fn ingest(
         &mut self,
@@ -113,6 +154,7 @@ impl Trial {
             stats.age(now, s.host);
             return Err("H01: No new paired batch arrived for 200 ms.");
         }
+        let mut result = None;
         while let Some(p) = rows.first() {
             let at = Stamp::from(p);
             if (p.session, p.stream) != self.owner {
@@ -154,42 +196,25 @@ impl Trial {
                 return Err(CLOCK);
             }
             self.last = Some(at);
-            let age = at.utc.checked_sub(first.utc).ok_or(CLOCK)?;
-            self.elapsed = age.checked_sub(self.index as u64 * LEG).ok_or(CLOCK)?;
-            if self.elapsed >= LEG {
-                let turn =
-                    Turn::from_batches(&self.raw, self.before, self.after, 90.).ok_or(MOTION)?;
-                if self.index == 2 {
-                    let fit =
-                        Fit::train(self.turns[0].ok_or(BAD)?, self.turns[1].ok_or(BAD)?, turn)
-                            .ok_or(VALIDATION)?;
-                    // Private candidate only. The wizard cannot expose or save
-                    // this until the same owner has both Stops and a quiet tail.
-                    return Ok(Some(Report {
-                        max_error: fit.max_error_deg(),
-                        fit,
-                    }));
-                }
-                self.turns[self.index] = Some(turn);
-                self.index += 1;
-                self.elapsed -= LEG;
-                self.raw = Vec::new();
-                self.before = 0;
-                self.after = 0;
+
+            self.elapsed = at
+                .utc
+                .checked_sub(*self.start.get_or_insert(at.utc))
+                .ok_or(CLOCK)?;
+            if self.elapsed >= IDLE_MS {
+                return Err("No step completed for 60 s. Both sensors were asked to stop.");
             }
-            if self.elapsed >= READY {
-                if self.raw.len() + batch.len() > MAX_ROWS {
-                    return Err("Too many samples for this capture.");
-                }
-                self.before += usize::from(self.elapsed < BEGIN);
-                self.after += usize::from(self.elapsed >= HOLD);
-                self.raw.extend_from_slice(batch);
+            if result.is_none() {
+                result = self.add_batch(batch, at)?;
             }
             rows = &rows[n..];
         }
-        Ok(None)
+        Ok(result)
     }
 }
+
+#[path = "guide.rs"]
+mod guide;
 #[cfg(test)]
 #[path = "trial_tests.rs"]
 pub(crate) mod tests;

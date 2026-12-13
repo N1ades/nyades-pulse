@@ -77,13 +77,13 @@ and quiet tail before opening the wizard. Do not start the dual stream
 until the user selects Start calibration. Discard pending navigation if
 the app loses focus or the connection, page or stream changes.
 
-The capture uses one uninterrupted stream, 8.2 seconds per turn, with a
+The capture uses one uninterrupted stream, with a
 128 KiB transient sample budget per turn. The panel renews its foreground
 lease as it paints. Failure to renew within 750 ms cancels the capture.
 Normal cancellation lets an already started control frame finish within
 its original write deadline. No following ENABLE is then permitted.
 Optional WinRT media queries and notification icon transfers are deferred
-during this short trial. Notification text and normal HR routing continue.
+during the trial. Notification text and normal HR routing continue.
 
 The local sequence cannot reveal a missing simultaneous pair of packets.
 The producer and the consumer therefore monitor the two batch clocks.
@@ -142,3 +142,45 @@ Do not start a device or restore a pose when reading an exported fit.
   check. Neither the stale heading nor the false-success edge explains
   that failure. Long, encrypted wizard runs and interrupted turns were
   tested with generated samples and a virtual clock, not a physical fit.
+
+## Event-guided calibration in rc.20
+
+The previous wizard attempted to fit at 8.2 s, even when the user had
+not moved or had already finished. Several different errors produced the
+same text. The 82-batch timing summary alone cannot recover the movement,
+an angle, an incorrect edge or an unstable endpoint.
+
+- Keep only one bounded reference window while waiting. Require 50 or more
+  samples and a span of at least 500 ms on **both** clocks for each rest.
+  Rest still rejects more than 6% acceleration variation. The two outer
+  batch means must agree to half the 3-degree reference tolerance.
+- Follow actual movement, keeping its onset. During the turn each instant
+  estimate is approximate, based on a batch mean. The stable endpoint
+  estimate is acos(dot(unit(start), unit(end))). It is NOT the known
+  calibration angle. The reference stays 90 degrees with a 3 degree
+  tolerance, and the previous 0.3 to 6 s integration window still applies.
+  An additional short-impulse check ignores leading/trailing travel below
+  3/90 of the net rotation, at the resolution of whole packets; this does
+  not modify the samples or window used for the integrated turn.
+- Require the original 0.96 gyro net/path ratio with actual batch timing.
+  Check intermediate batch means against one plane, allowing for the two
+  6-degree edge uncertainties. A reversal larger than two endpoint
+  tolerances or conflicting evidence invalidates that attempt. Linear
+  acceleration can cause rejection; do not infer a body pose from it.
+- Recheck the two training turns before requesting the control. The third
+  is never used to fit scale, zero or basis. Only this control can receive
+  an explicit same-direction continuation cue: require an independent
+  signed gyro direction, a matching plane, rest and sufficient headroom.
+  A confirmed overshoot never accepts a correction backwards. Failed
+  attempts require a local Retry of the current step. This keeps only
+  the previously accepted reference turns and never starts another stream.
+- Unlike the old lab option to export a result with an unknown case, this
+  wizard requires the three labelled directions to agree before exporting.
+  They remain operator labels, not proof of the watch face or strap pose.
+  An internally consistent set of mislabelled edges cannot be distinguished
+  without an independent external reference.
+- Request both Stops after 60 s without a completed step or explicit retry,
+  on focus loss or cancellation, on a broken timeline, or on completion.
+  No result or Save until two positive replies and a quiet, clean tail.
+  No automatic save. No real device, physical motion, driver or network
+  output was used in the rc.20 wizard tests.

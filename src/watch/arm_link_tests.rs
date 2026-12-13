@@ -365,7 +365,7 @@ fn arm_prod_protected_pair_to_three_tilts_to_correlated_cleanup() {
         let mut trial = crate::arm::Capture::new((v.session, v.stream));
         let mut finished = None;
         for i in 0..=243 {
-            let fake = crate::arm::demo(t, i, 0);
+            let fake = crate::arm::demo(t, if i >= 164 { i + 3 } else { i }, 0);
             let ms = i * 1015 / 10;
             let at = t + Duration::from_millis(ms + (i * 17) % 30);
             r.mark_foreground(at);
@@ -549,7 +549,7 @@ fn arm_stop_protected_session_and_ui_25s_focus_loss_or_normal_completion() {
                 let ms = i * 1015 / 10;
                 let at = start + Duration::from_millis(ms + (i * 17) % 30);
                 let mut events = Vec::new();
-                let batch = crate::arm::demo(start, i, 0);
+                let batch = crate::arm::demo(start, if i >= 164 { i + 3 } else { i }, 0);
                 for slot in if i % 2 == 0 { [71, 32] } else { [32, 71] } {
                     let mut b = vec![slot];
                     let stamp = 1_800_000_000_000 + ms + u64::from(slot == 32 && i % 17 == 0);

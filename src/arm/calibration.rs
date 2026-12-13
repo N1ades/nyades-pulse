@@ -78,9 +78,9 @@ pub(crate) fn axis_angle(v: V, r: f64) -> Option<Q> {
 /// duration and the timebase. This check can reject motion, not prove rest.
 #[derive(Clone, Copy)]
 pub struct Rest {
-    a: V,
-    b: V,
-    peak_rate: f64,
+    pub(super) a: V,
+    pub(super) b: V,
+    pub(super) peak_rate: f64,
 }
 impl Rest {
     pub fn from_counts(data: &[([i16; 3], [i16; 3])]) -> Option<Self> {
@@ -111,13 +111,18 @@ impl Rest {
 /// They cannot detect an additional twist around gravity.
 #[derive(Clone, Copy)]
 pub struct Turn {
-    a: Rest,
-    b: Rest,
-    raw: V,
-    physical: V,
+    pub(super) a: Rest,
+    pub(super) b: Rest,
+    pub(super) raw: V,
+    pub(super) physical: V,
     angle: f64,
 }
 impl Turn {
+    #[cfg(test)]
+    pub(super) fn reference_degrees(self) -> f64 {
+        self.angle.to_degrees()
+    }
+
     pub fn from_counts(
         a: Rest,
         b: Rest,
@@ -225,9 +230,24 @@ impl CaseAxes {
 }
 impl Fit {
     pub fn train(a: Turn, b: Turn, holdout: Turn) -> Option<Self> {
+        Self::fit(a, b, Some(holdout))
+    }
+    /// Run exactly the same two-reference checks before asking for the control.
+    /// No report, scale or partial transform can escape from this predicate.
+    pub(super) fn consistent_references(a: Turn, b: Turn) -> bool {
+        Self::fit(a, b, None).is_some()
+    }
+    /// The control never trains the basis. Check direction only using
+    /// the two references, even when the third tilt has not reached 90°.
+    pub(super) fn predicts_axis(a: Turn, b: Turn, integral: V, axis: V) -> bool {
+        Self::fit(a, b, None)
+            .and_then(|f| unit(f.map(integral)))
+            .is_some_and(|mapped| dot(mapped, axis) >= 6_f64.to_radians().cos())
+    }
+    fn fit(a: Turn, b: Turn, holdout: Option<Turn>) -> Option<Self> {
         let gyro = basis(a.raw, b.raw)?;
         let acc = basis(a.physical, b.physical)?;
-        if dot(holdout.physical, acc[2]).abs() < 0.5 {
+        if holdout.is_some_and(|t| dot(t.physical, acc[2]).abs() < 0.5) {
             return None;
         }
         let gain = (a.angle * norm(a.raw) + b.angle * norm(b.raw))
@@ -245,10 +265,10 @@ impl Fit {
             acc,
             zero,
             errors: [0.; 3],
-            case: CaseAxes::estimate(a, b, holdout),
+            case: holdout.and_then(|t| CaseAxes::estimate(a, b, t)),
         };
         let transform = out;
-        for (error, turn) in out.errors.iter_mut().zip([a, b, holdout]) {
+        for (error, turn) in out.errors.iter_mut().zip([a, b].into_iter().chain(holdout)) {
             for block in [turn.a, turn.b] {
                 if (norm(block.a) / one_g - 1.).abs() > 0.05
                     || block.peak_rate * gain > 0.05

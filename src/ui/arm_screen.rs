@@ -3,7 +3,7 @@
 use super::*;
 use crate::arm::profile::{Side, TowardHand, Wear};
 use crate::{
-    arm::{Capture, Phase as Cue, Report},
+    arm::{Capture, Issue, Phase as Cue, Progress, Report},
     watch::arm_api::{ArmPhase, ArmRequest, StopDetail},
 };
 use Font::{Regular as R, Semibold as B};
@@ -12,6 +12,7 @@ pub(super) const OPEN: Rect = Rect::new(694., 606., 234., 38.);
 const BACK: Rect = Rect::new(32., 606., 168., 38.);
 const SAVE: Rect = Rect::new(706., 606., 194., 38.);
 const START: Rect = Rect::new(706., 522., 194., 50.);
+const RETRY: Rect = Rect::new(716., 606., 184., 38.);
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Stage {
@@ -35,6 +36,7 @@ pub(crate) struct Wizard {
     switching: Option<(u64, u64)>,
     entry_press: Option<(u64, u64)>,
     press: Option<u64>,
+    step_press: Option<(u64, usize)>,
     pending: Option<u64>,
     reader: Option<ArmRequest>,
     capture: Option<Capture>,
@@ -71,17 +73,114 @@ impl Wizard {
             Stage::Connecting => "Checking motion sensors",
             Stage::Starting => "Starting both sensors",
             Stage::Waiting => "Waiting for paired samples",
-            Stage::Capturing => match self.cue().1 {
-                Cue::Prepare => "Set the starting position",
-                Cue::Still => "Hold still",
-                Cue::Turn => "Turn 90 degrees now",
-                Cue::Hold => "Hold the new position",
-            },
+
+            Stage::Capturing => {
+                let (_, phase, _) = self.cue();
+                let info = self.progress();
+                match (phase, info.issue) {
+                    (Cue::Prepare, Some(Issue::Still)) => "Steady the starting pose",
+                    (Cue::Prepare, Some(Issue::Position)) => "Match the starting pose",
+                    (Cue::Prepare, _) => "Set the starting position",
+                    (Cue::Still, _) => "Ready to turn",
+                    (Cue::Turn, Some(Issue::Short)) => "Not far enough yet",
+                    (Cue::Turn, Some(Issue::Axis)) => "Check the direction",
+                    (Cue::Turn, Some(Issue::NoMotion)) => "No clear turn yet",
+                    (Cue::Turn, _) => "Turn in one smooth arc",
+                    (Cue::Hold, _) => "Hold this position",
+                    (Cue::Retry, Some(Issue::NoMotion)) => "No clear rotation",
+                    (Cue::Retry, Some(Issue::Over)) => "Past the target",
+                    (Cue::Retry, Some(Issue::Short)) => "Stopped short",
+                    (Cue::Retry, Some(Issue::TooFast)) => "Turn was too fast",
+                    (Cue::Retry, Some(Issue::TooSlow)) => "Turn took too long",
+                    (Cue::Retry, Some(Issue::Bend)) => "Direction changed",
+                    (Cue::Retry, Some(Issue::Axis)) => "Check the rotation axis",
+                    (Cue::Retry, Some(Issue::Tilt)) => "Reference turns disagree",
+                    (Cue::Retry, Some(Issue::Control)) => "Check turn did not match",
+                    (Cue::Retry, Some(Issue::Bias)) => "Unsteady start",
+                    (Cue::Retry, _) => "Unsteady finish",
+                }
+            }
             Stage::Closing => "Stopping both sensors",
             Stage::Complete => "Three turns checked",
             Stage::Failed => "Calibration incomplete",
             Stage::Cancelled => "Calibration cancelled",
             Stage::Unverified => "Stop not verified",
+        }
+    }
+
+    fn progress(&self) -> Progress {
+        self.capture
+            .as_ref()
+            .map_or_else(Default::default, Capture::progress)
+    }
+    fn guide_line(&self) -> String {
+        let (step, stage, _) = self.cue();
+        let info = self.progress();
+        let next = if step == 0 { "12" } else { "3" };
+        let start = if step == 2 { "12 on top" } else { "face up" };
+        let angle = info.angle.unwrap_or_default();
+        match (stage, info.issue) {
+            (Cue::Prepare, _) if step == 2 => {
+                "Hold the display upright, 12 at the top. Wait for Ready.".into()
+            }
+            (Cue::Prepare, _) if step == 1 => {
+                "Return to face up. Hold still and wait for Ready.".into()
+            }
+            (Cue::Prepare, _) => {
+                "Rest your forearm with the screen facing up. Wait for Ready.".into()
+            }
+            (Cue::Turn, Some(Issue::Short)) if info.on_axis && step == 2 => format!(
+                "About {:.1}° to go. Continue the same way, then hold still.",
+                90. - angle
+            ),
+            (Cue::Turn, Some(Issue::Short)) => format!(
+                "About {:.1}° short. Check the {next} edge is rising. Do not reverse.",
+                90. - angle
+            ),
+            (Cue::Retry, Some(Issue::NoMotion)) => {
+                format!("No clear turn. Return to {start} and retry this step.")
+            }
+            (Cue::Turn, Some(Issue::Axis)) => {
+                format!("Check the {next} edge. If the turn changed direction, retry this step.")
+            }
+            (Cue::Turn, Some(Issue::NoMotion)) => "Hold the start pose and retry this step.".into(),
+            (Cue::Turn | Cue::Still, _) if step == 2 => {
+                "Keep the display upright. Rotate it until 3 is at the top.".into()
+            }
+            (Cue::Turn | Cue::Still, _) if step == 1 => {
+                "Lift the 3 side with your whole arm. Stop with 3 at the top.".into()
+            }
+            (Cue::Turn | Cue::Still, _) => {
+                "Lift the 12 side. Stop with the display upright and 12 at the top.".into()
+            }
+            (Cue::Hold, Some(Issue::Still)) => {
+                "Keep your arm still. Checking the angle against the start.".into()
+            }
+            (Cue::Hold, _) => format!("Hold {next} at the top while the angle settles."),
+            (Cue::Retry, Some(Issue::Over)) => format!(
+                "About {:.1}° over. Return to {start} and retry this step.",
+                angle - 90.
+            ),
+            (Cue::Retry, Some(Issue::Short)) => format!(
+                "About {:.1}° short. Return to {start} and retry this step.",
+                90. - angle
+            ),
+            (Cue::Retry, Some(Issue::TooFast | Issue::TooSlow)) => {
+                format!("Return to {start}. Retry in one smooth 1–2 second turn.")
+            }
+            (Cue::Retry, Some(Issue::Bias)) => {
+                format!("Return to {start}. Rest your arm before rotating.")
+            }
+            (Cue::Retry, Some(Issue::Axis | Issue::Control)) if step == 2 => {
+                "Start with 12 up, finish with 3 up. Keep the display upright.".into()
+            }
+            (Cue::Retry, Some(Issue::Axis | Issue::Tilt)) => {
+                "Return to face up. Raise the 3 side, not 12. Do not twist.".into()
+            }
+            (Cue::Retry, Some(Issue::Bend)) => {
+                format!("Return to {start} and retry in one direction, without reversing.")
+            }
+            (Cue::Retry, _) => format!("Return to {start} and retry. Hold still at both ends."),
         }
     }
     fn cue(&self) -> (usize, Cue, u64) {
@@ -92,6 +191,7 @@ impl Wizard {
     fn end(&mut self, phase: Stage, problem: Option<&'static str>) {
         self.export = Default::default();
         self.pending = None;
+        self.step_press = None;
         self.reader = None;
         self.capture = None;
         self.press = None;
@@ -111,6 +211,7 @@ impl Wizard {
         self.export.armed = false;
         self.switching = None;
         self.entry_press = None;
+        self.step_press = None;
         self.press = None;
         if self.pending.take().is_some() {
             self.stage = Stage::Cancelled;
@@ -254,32 +355,14 @@ impl Wizard {
         match self.stage {
             Stage::Ready => ready
                 .err()
-                .unwrap_or("Use a right-angle guide. Three timed turns take about 25 seconds.")
+                .unwrap_or("Start face up. Wait for Ready before each turn. Aim for 90° ±3°.")
                 .into(),
             Stage::Connecting => "Reading this watch's sensor list. Keep the app in focus.".into(),
             Stage::Starting => {
                 "Waiting for the accelerometer and gyroscope to confirm Start.".into()
             }
-            Stage::Waiting => {
-                "Keep the screen facing up. The timer starts with the first matched batch.".into()
-            }
-            Stage::Capturing => {
-                let (i, c, _) = self.cue();
-                match c {
-                    Cue::Prepare | Cue::Still if i == 2 => {
-                        "Watch vertical, 12 at the top. Keep the display facing you."
-                    }
-                    Cue::Prepare | Cue::Still => {
-                        "Lay your forearm flat, watch screen facing the ceiling."
-                    }
-                    Cue::Turn if i == 0 => "Raise the 12 edge. Stop when the display is vertical.",
-                    Cue::Turn if i == 1 => "Raise the 3 edge. Stop when the display is vertical.",
-                    Cue::Turn => "Keep the display vertical. Rotate it until 3 is at the top.",
-                    Cue::Hold if i == 0 => "Keep 12 at the top. Do not start the next turn yet.",
-                    Cue::Hold => "Keep 3 at the top. Stay still until the timer ends.",
-                }
-                .into()
-            }
+            Stage::Waiting => "Keep the watch face up and wait for Ready.".into(),
+            Stage::Capturing => self.guide_line(),
             Stage::Closing => "Checking both Stop replies before showing a result.".into(),
             Stage::Complete => format!(
                 "Largest fit error: {:.2}°. Both stops confirmed. No tracking output.",
@@ -421,10 +504,13 @@ impl Wizard {
         inp: InputState,
         keyboard: bool,
         key_save: bool,
+        key_retry: bool,
     ) -> UiAction {
         use Stage::*;
         let ready = self.target(snap);
         let state_color = match self.stage {
+            Capturing if self.cue().1 == Cue::Retry => p.warn,
+            Capturing if self.cue().1 == Cue::Still => p.ok,
             Complete => p.ok,
             Failed | Unverified => p.warn,
             _ => p.accent,
@@ -439,7 +525,7 @@ impl Wizard {
                 "Check the watch. Go to Connection and reconnect before any new test. No result was saved."
             }
             _ => {
-                "Fasten the watch just above your wrist. Move your forearm, not your wrist. Never force a turn."
+                "Keep your wrist straight. Move your whole forearm. Use a right-angle guide. Never force a turn."
             }
         };
         cv.text(R, 14., 58., 166., p.muted, caption);
@@ -452,6 +538,7 @@ impl Wizard {
         );
 
         let (step, cue, ms) = self.cue();
+        let progress = self.progress();
         let running = self.stage == Capturing;
         let verified = self.pending_report.filter(|_| {
             self.stage == Complete
@@ -480,7 +567,9 @@ impl Wizard {
                 let tile = Rect::new(x, 224., 288., 244.);
                 let active = running && i == step;
                 let done = self.stage == Complete || running && i < step;
-                let color = if done {
+                let color = if active && matches!(cue, Cue::Retry | Cue::Still) {
+                    state_color
+                } else if done {
                     p.ok
                 } else if active {
                     p.accent
@@ -489,7 +578,7 @@ impl Wizard {
                 };
                 cv.surface(tile, p.panel, p.line);
                 if active {
-                    cv.ring(tile, 18., 2., p.accent);
+                    cv.ring(tile, 18., 2., color);
                 }
                 cv.dot(x + 32., 256., 14., theme::blend(p.panel, color, 0.22));
                 cv.text_clip(
@@ -501,7 +590,7 @@ impl Wizard {
                     true,
                 );
                 cv.text(B, 17., x + 58., 244., p.fg, heading);
-                let take_start = active && matches!(cue, Cue::Prepare | Cue::Still);
+                let take_start = active && matches!(cue, Cue::Prepare | Cue::Retry);
                 let take_end = active && !take_start;
                 miniature(cv, p, x + 72., 334., if i == 2 { 1 } else { 0 }, take_start);
                 miniature(cv, p, x + 216., 334., if i == 0 { 1 } else { 2 }, take_end);
@@ -520,19 +609,33 @@ impl Wizard {
                     );
                 }
                 cv.line(x + 20., 417., x + 268., 417., 1., p.line);
-                let note = if done {
-                    "Checked"
-                } else if i == 2 {
-                    "Keep the face vertical"
-                } else {
-                    "Finish with the face vertical"
-                };
+
+                let note =
+                    if done {
+                        progress.done.get(i).copied().flatten().map_or_else(
+                            || "Recorded".to_string(),
+                            |d| format!("Recorded   {d:.1}°"),
+                        )
+                    } else if active {
+                        match cue {
+                            Cue::Prepare => "Hold the starting pose",
+                            Cue::Still => "Stable • check the diagram",
+                            Cue::Turn => "One smooth arc",
+                            Cue::Hold => "Hold still • checking",
+                            Cue::Retry => "Retry this step only",
+                        }
+                        .into()
+                    } else if i == 2 {
+                        "Independent check".into()
+                    } else {
+                        "Finish with the display upright".into()
+                    };
                 cv.text_clip(
                     R,
                     13.,
                     Rect::new(x + 6., 423., 276., 32.),
                     color,
-                    note,
+                    &note,
                     true,
                 );
             }
@@ -551,32 +654,41 @@ impl Wizard {
                 self.headline()
             },
         );
+
         if running {
-            let total = match cue {
-                Cue::Prepare => 3000.,
-                Cue::Still | Cue::Hold => 1200.,
-                Cue::Turn => 2800.,
-            };
+            let display = progress.angle.map_or_else(
+                || "Target 90° ±3°".into(),
+                |d| format!("≈{d:.1}°  /  90° ±3°"),
+            );
             cv.text_clip(
                 B,
-                18.,
-                Rect::new(566., 501., 110., 36.),
-                p.accent,
-                &format!("{:.1} s", ms as f32 / 1000.),
+                17.,
+                Rect::new(447., 500., 235., 37.),
+                state_color,
+                &display,
                 true,
             );
-            cv.rounded(Rect::new(59., 574., 609., 4.), 2., p.edge, 110);
+            let rail = Rect::new(59., 574., 609., 5.);
+            cv.rounded(rail, 2., p.edge, 120);
+            // 0..105 degrees. The highlighted band is the endpoint tolerance,
+            // not a time countdown. Never draw the tolerance as an accepted fit.
+            let mark = |d: f32| 59. + 609. * (d / 105.).clamp(0., 1.);
             cv.rounded(
-                Rect::new(
-                    59.,
-                    574.,
-                    609. * (1. - (ms as f32 / total).clamp(0., 1.)),
-                    4.,
-                ),
-                2.,
-                p.accent,
-                255,
+                Rect::new(mark(87.), 570., mark(93.) - mark(87.), 13.),
+                5.,
+                p.ok,
+                115,
             );
+            for d in [87., 93.] {
+                cv.line(mark(d), 570., mark(d), 583., 2., p.ok);
+            }
+            if let Some(angle) = progress.angle {
+                let end = mark(angle as f32);
+                if end > 60. {
+                    cv.rounded(Rect::new(59., 574., end - 59., 5.), 2., state_color, 240);
+                }
+                cv.dot(end, 576.5, 5., p.fg);
+            }
         }
         cv.text_clip(
             R,
@@ -609,6 +721,42 @@ impl Wizard {
                 context,
                 false,
             );
+        } else if running {
+            let label = if ms <= 10_000 {
+                format!(
+                    "No step recorded. Stopping in {} s unless you retry.",
+                    ms.div_ceil(1000)
+                )
+            } else {
+                "Stay in Pulse. Stops after 60 s without a step or retry.".to_string()
+            };
+            cv.text_clip(
+                R,
+                14.,
+                Rect::new(213., 606., 496., 38.),
+                if ms <= 10_000 { p.warn } else { p.muted },
+                &label,
+                false,
+            );
+            let token = Some((self.owner, step));
+            if inp.pressed {
+                self.step_press = token.filter(|_| RETRY.contains(inp.mx, inp.my));
+            } else if self.step_press != token {
+                self.step_press = None;
+            }
+            let was_down = self.step_press == token;
+            if !inp.down || inp.clicked {
+                self.step_press = None;
+            }
+            let label = format!("Retry step {}", step + 1);
+            if draw_btn(cv, p, RETRY, &label, cue == Cue::Retry, false, inp)
+                && (key_retry || was_down)
+                && let Some(reader) = &self.reader
+                && reader.view(inp.now).session == self.owner
+                && let Some(c) = self.capture.as_mut()
+            {
+                c.retry(step);
+            }
         } else if self.stage == Failed && self.timing.batches != 0 {
             for (i, line) in self.timing.lines().iter().enumerate() {
                 cv.text_clip(
@@ -782,7 +930,7 @@ impl Export {
     }
     fn draw(&mut self, cv: &mut Canvas, p: Paint, inp: InputState, keyboard: bool, report: Report) {
         cv.surface(Rect::new(32., 224., 378., 244.), p.panel, p.line);
-        cv.text(B, 18., 56., 244., p.fg, "Turn errors");
+        cv.text(B, 18., 56., 244., p.fg, "Fit errors");
         for (i, label) in [
             "1   Raise the 12 edge",
             "2   Raise the 3 edge",
@@ -1038,8 +1186,15 @@ impl UiState {
         inp: InputState,
     ) -> UiAction {
         let keyboard = self.focus.focused(START);
-        self.motion
-            .wizard
-            .draw(cv, p, snap, inp, keyboard, self.focus.focused(SAVE))
+        let key_retry = self.focus.focused(RETRY);
+        self.motion.wizard.draw(
+            cv,
+            p,
+            snap,
+            inp,
+            keyboard,
+            self.focus.focused(SAVE),
+            key_retry,
+        )
     }
 }

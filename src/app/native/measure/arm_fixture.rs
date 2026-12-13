@@ -155,8 +155,24 @@ fn arm_calibration_native_proof() -> Result<(), String> {
         let now = v[0].received;
         feed.push(v);
         ui.motion.wizard.tick(now, Some(91));
+        if i == 1 {
+            image(&mut ui, &mut cv, "set-up")?;
+        }
+        if i == 20 {
+            assert_eq!(ui.arm_status(), "Ready to turn");
+            image(&mut ui, &mut cv, "guide-ready")?;
+        }
+        if i == 61 {
+            image(&mut ui, &mut cv, "settling")?;
+        }
+        if i == 77 {
+            image(&mut ui, &mut cv, "return")?;
+        }
+        if i == 180 {
+            image(&mut ui, &mut cv, "control-ready")?;
+        }
         if i == 135 {
-            assert_eq!(ui.arm_status(), "Turn 90 degrees now");
+            assert_eq!(ui.arm_status(), "Turn in one smooth arc");
             image(&mut ui, &mut cv, "turn")?;
         }
     }
@@ -244,5 +260,55 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     ui.sync(&snap.borrow());
     assert_eq!(ui.arm_status(), "Stop not verified");
     image(&mut ui, &mut cv, "unexpected-data")?;
+    {
+        let mut s = snap.borrow_mut();
+        let w = s.watch.link.connected_mut().unwrap();
+        w.layout_session = 93;
+        w.motion_link = 53;
+    }
+    ui.sync(&snap.borrow());
+    assert_eq!(ui.arm_status(), "Ready to calibrate");
+    assert!(matches!(
+        click(&mut ui, &mut cv, 809., 548.),
+        UiAction::CalibrateArm(93)
+    ));
+    let (api, feed) = crate::watch::arm_api::fixture::start(93);
+    ui.attach_arm(93, Ok(api));
+    let t = Instant::now();
+    for i in 0..92 {
+        let v = match i {
+            0..=29 => crate::arm::demo_tilt(t, i, 0, i as i64 - 10, 10, 90.),
+            30..=59 => crate::arm::demo_tilt(t, i, 1, i as i64 - 40, 10, 72.),
+            _ => crate::arm::demo_tilt(t, i, 1, i as i64 - 72, 10, 96.),
+        };
+        let now = v[0].received;
+        feed.push(v);
+        ui.motion.wizard.tick(now, Some(93));
+        if i == 59 {
+            assert_eq!(ui.arm_status(), "Not far enough yet");
+            image(&mut ui, &mut cv, "under")?;
+            assert!(matches!(
+                click(&mut ui, &mut cv, 809., 625.),
+                UiAction::None
+            ));
+            assert_eq!(ui.arm_status(), "Set the starting position");
+        }
+    }
+    assert_eq!(ui.arm_status(), "Past the target");
+    image(&mut ui, &mut cv, "over")?;
+    assert!(!feed.cancelled());
+    assert!(matches!(
+        click(&mut ui, &mut cv, 809., 625.),
+        UiAction::None
+    ));
+    assert_eq!(ui.arm_status(), "Set the starting position");
+    image(&mut ui, &mut cv, "retry")?;
+    ui.window_blur();
+    assert!(feed.cancelled());
+    feed.finish(true);
+    ui.sync(&snap.borrow());
+    assert_eq!(ui.arm_status(), "Calibration cancelled");
+    assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
+
     Ok(())
 }

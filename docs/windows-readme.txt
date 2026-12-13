@@ -25,18 +25,27 @@ comfortable supported position and keep the case fixed on your forearm.
 Never force a wrist movement. Stop if a turn is uncomfortable.
 12 means the top edge of the watch face. 3 means the right edge.
 Select Start calibration once. Keep Pulse in front. The accelerometer
-and gyroscope must both acknowledge Start. Follow three timed prompts:
+and gyroscope must both acknowledge Start. Hold the start position until
+Ready to turn appears. Check the picture: Ready means the watch was
+steady, not that Pulse can see the printed face. There is no countdown.
 
 1. Face up. Raise the 12 edge until the display is vertical, 12 at top.
-2. Return to face up. Raise the 3 edge until the display is vertical,
-   3 at top. This is a different axis, not the reverse of the first turn.
+2. Return to face up and wait for Ready. Raise the 3 edge until the
+   display is vertical, 3 at top. Use a different axis, not the reverse
+   of the first turn. Lift the side of your arm by the indicated edge.
 3. Start with the display vertical, 12 at top. Keep the display facing
    you. Rotate the case in its own plane until 3 is at the top.
 
-For each turn: prepare for 3 seconds, hold still for 1.2 seconds, turn
-smoothly through 90 degrees in 2.8 seconds and hold still for 1.2 seconds.
-The complete sequence takes about 25 seconds after paired data arrive.
-Do not start a motion before its prompt. Use Stop or Esc to cancel.
+Make a single smooth quarter turn, preferably in 1 to 2 seconds. Stay
+still at both ends. The angle estimate uses the change in the support
+direction, not the gyroscope scale. Motion can affect the estimate.
+Target 90 degrees, tolerance 3 degrees. If short, check the edge
+direction. If you go too far or turn on the wrong axis, do not rock back
+to the target. Return to the illustrated starting pose and choose Retry
+step. Earlier turns stay in memory during the same uninterrupted stream.
+A retry does not start another stream. Use Stop or Esc to cancel.
+For safety Pulse also requests Stop after 60 seconds with no completed
+step or explicit retry. The wrist should never need to bend.
 
 The third turn checks the fit from the first two. Pulse displays the errors
 only after the watch confirms both stops and the stream becomes quiet.

@@ -462,3 +462,101 @@ fn arm_stop_boundary_refresh_is_not_a_reconnect() {
     assert!(matches!(f.local(810., 550.), UiAction::None));
     assert!(!f.ui.arm_ready_for(78));
 }
+
+#[test]
+fn arm_event_guide_real_surface_holds_ready_instead_of_counting_down() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        let mut f = enter(dpi).unwrap();
+        let feed = launch(&mut f);
+        let t = Instant::now() - std::time::Duration::from_millis(1400);
+        for i in 0..15 {
+            let b = crate::arm::demo(t, i, 0);
+            let at = b[0].received;
+            feed.push(b);
+            f.ui.motion.wizard.tick(at, Some(77));
+        }
+        assert_eq!(f.ui.arm_status(), "Ready to turn");
+        f.local(811., 625.);
+        assert_eq!(f.ui.arm_status(), "Set the starting position");
+        assert!(!feed.cancelled());
+        f.ui.window_blur();
+        assert!(feed.cancelled());
+    }
+}
+
+#[test]
+fn arm_event_guide_watchdog_asks_for_stop_even_when_stationary_or_awaiting_retry() {
+    for mode in 0..3 {
+        let mut f = enter(1.).unwrap();
+        let feed = launch(&mut f);
+        let t = Instant::now();
+        for i in 0..=600 {
+            let b =
+                crate::arm::demo_tilt(t, i, 0, if mode == 0 { -1 } else { i as i64 - 10 }, 10, 99.);
+            let now = b[0].received;
+            feed.push(b);
+            f.ui.motion.wizard.tick(now, Some(77));
+            if i < 600 {
+                assert!(!feed.cancelled());
+            }
+        }
+        assert!(feed.cancelled());
+        assert_eq!(f.ui.arm_status(), "Stopping both sensors");
+        assert!(f.ui.arm_stop_source().unwrap().contains("60 s"));
+        feed.finish(mode != 2);
+        f.settle();
+        assert_eq!(
+            f.ui.arm_status(),
+            if mode == 2 {
+                "Stop not verified"
+            } else {
+                "Calibration incomplete"
+            }
+        );
+        assert!(f.ui.focus.hit(810., 623.).is_none());
+    }
+}
+#[test]
+fn arm_event_guide_under_over_replay_surface_does_not_restart_the_radio() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        let mut f = enter(dpi).unwrap();
+        let feed = launch(&mut f);
+        let t = Instant::now() - std::time::Duration::from_millis(5900);
+        for i in 0..60 {
+            let step = i / 30;
+            let b = crate::arm::demo_tilt(
+                t,
+                i,
+                step,
+                (i % 30) as i64 - 10,
+                10,
+                if step == 0 { 90. } else { 96. },
+            );
+            let now = b[0].received;
+            feed.push(b);
+            f.ui.motion.wizard.tick(now, Some(77));
+        }
+        assert_eq!(f.ui.arm_status(), "Past the target");
+        assert!(matches!(f.local(810., 625.), UiAction::None));
+        assert_eq!(f.ui.arm_status(), "Set the starting position");
+        assert!(!feed.cancelled());
+        for i in 60..120 {
+            let b = crate::arm::demo_tilt(t, i, i / 30 - 1, (i % 30) as i64 - 10, 10, 90.);
+            let now = b[0].received;
+            feed.push(b);
+            f.ui.motion.wizard.tick(now, Some(77));
+            if feed.cancelled() {
+                assert_eq!(i, 115);
+                break;
+            }
+        }
+        assert!(feed.cancelled());
+        assert_eq!(f.ui.arm_status(), "Stopping both sensors");
+        f.settle();
+        assert!(f.ui.focus.hit(815., 625.).is_none());
+        feed.finish(true);
+        f.settle();
+        assert_eq!(f.ui.arm_status(), "Three turns checked");
+        assert!(f.ui.focus.hit(815., 625.).is_some());
+    }
+}

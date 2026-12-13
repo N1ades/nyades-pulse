@@ -2,10 +2,111 @@
 //! foreground calibration, not motion capture from a watch.
 use super::*;
 use std::time::Duration;
+
+/// Mixed early and late action. Stable waits are real inputs, not evidence
+/// of a zero-degree turn, and must not be added to the motion integral.
+pub(crate) fn paced(
+    origin: Instant,
+    i: u64,
+    step: u64,
+    relative: i64,
+    batches: u64,
+    degrees: f64,
+) -> Vec<Pair> {
+    let mut samples = make(origin, i, 0);
+    let a = make(origin, step * 82, 0)[0].acc;
+    let b = make(origin, if step == 2 { 246 } else { step * 82 + 70 }, 0)[0].acc;
+    let gyro = make(origin, if step == 2 { 231 } else { step * 82 + 50 }, 0)[0].gyro;
+    let base = [4, -3, 7];
+    for (j, p) in samples.iter_mut().enumerate() {
+        let theta = ((relative * 10 + j as i64 + 1) as f64 / (10 * batches) as f64).clamp(0., 1.)
+            * degrees.to_radians();
+        p.acc = std::array::from_fn(|k| {
+            (f64::from(a[k]) * theta.cos() + f64::from(b[k]) * theta.sin()).round() as i16
+        });
+        p.gyro = if (0..batches as i64).contains(&relative) {
+            std::array::from_fn(|k| {
+                base[k]
+                    + (f64::from(gyro[k] - base[k]) * 10. / batches as f64 * degrees / 90.).round()
+                        as i16
+            })
+        } else {
+            base
+        };
+    }
+    samples
+}
+#[test]
+fn arm_event_guide_replays_first_82_batches_without_a_made_up_tilt() {
+    let t = Instant::now();
+    let mut c = Capture::new((7, 8));
+    for i in 0..82 {
+        let mut b = paced(t, i, 0, -1, 10, 90.);
+        let ms = i * 1015 / 10;
+        for p in &mut b {
+            // Same extrema and lengths as the failing screenshot.
+            // These are invented intervals and invented *stationary* vectors.
+            let delta = u64::from(i % 10 == 1);
+            p.utc_ms = 1_800_000_000_000 + ms - delta;
+            p.gyro_utc_ms = 1_800_000_000_000 + ms;
+            p.tick = 3000 + ms - delta;
+            p.gyro_tick = 5000 + ms;
+            let jitter = match i % 10 {
+                1 => 42,
+                2 => 45,
+                3 => 2,
+                _ => 0,
+            };
+            p.received = t + Duration::from_millis(ms + jitter);
+        }
+        let now = b[0].received + Duration::from_millis(78);
+        let got = c.ingest(now, &b);
+        assert!(matches!(got, Ok(None)), "batch {i}: {:?}", got);
+    }
+    assert_eq!(c.cue().0, 0);
+    assert_eq!(c.cue().1, Phase::Still);
+    let status = c.timing().lines().join(" ");
+    for k in [
+        "82 batches, n 10",
+        "UTC A/G 100..103 / 101..102 ms",
+        "offset max 1 ms",
+        "Tick A/G 100..103 / 101..102",
+        "PC 58..143 ms",
+        "age 78 ms",
+        "drift 45 ms",
+    ] {
+        assert!(status.contains(k), "{status}");
+    }
+}
+#[test]
+fn arm_event_guide_three_turns_are_not_tied_to_an_8200ms_deadline() {
+    let t = Instant::now();
+    let mut i = 0;
+    let mut c = Capture::new((7, 8));
+    for (step, wait, sweep) in [(0, 13, 5), (1, 119, 20), (2, 34, 40)] {
+        for k in 0..wait + sweep + 14 {
+            let b = paced(t, i, step, k as i64 - wait as i64, sweep, 90.);
+            if let Some(report) = c.ingest(b[0].received, &b).unwrap() {
+                assert_eq!(step, 2);
+                assert!(report.has_case_axes());
+                assert!(report.max_error < 0.25);
+                return;
+            }
+            i += 1;
+        }
+    }
+    panic!("The three correctly labelled turns must finish outside the old windows");
+}
 pub(crate) fn make(origin: Instant, i: u64, fault: u8) -> Vec<Pair> {
     let ms = i * 100;
-    let leg = ms / 8200;
-    let offset = ms % 8200;
+    // Run the control turn later so existing encrypted 25-second
+    // fixtures still exercise long streams, including their final hold.
+    let leg = (ms / 8200).min(2);
+    let offset = if leg == 2 {
+        ms.saturating_sub(18_100)
+    } else {
+        ms % 8200
+    };
     let (a, b, gyro) = match if fault == 1 && leg == 2 { 1 } else { leg } {
         0 => ([0, 1200, 0], [0, 0, -1200], [4, -3, 3007]),
         1 => ([0, 1200, 0], [1200, 0, 0], [4, 2997, 7]),
@@ -27,7 +128,7 @@ pub(crate) fn make(origin: Instant, i: u64, fault: u8) -> Vec<Pair> {
                 tick: 1000 + ms,
                 gyro_tick: 2000 + ms,
                 utc_ms: 1_800_000_000_000 + ms,
-                gyro_utc_ms: 1_800_000_000_000 + ms + i % 2,
+                gyro_utc_ms: 1_800_000_000_000 + ms + (i % 2) * u64::from(i < 241),
                 batch_index: k,
                 batch_count: 10,
                 acc,
@@ -48,15 +149,24 @@ fn foreground_three_independent_right_angles_use_only_the_third_for_validation()
         if i < 246 {
             assert!(report.is_none());
             let (step, stage, left) = capture.cue();
-            assert_eq!(step, i as usize / 82);
-            let want = match i % 82 {
-                0..=29 => Phase::Prepare,
-                30..=41 => Phase::Still,
-                42..=69 => Phase::Turn,
+            assert_eq!(
+                step,
+                if i < 65 {
+                    0
+                } else if i < 147 {
+                    1
+                } else {
+                    2
+                }
+            );
+            let want = match i {
+                0..=4 | 65..=86 | 147..=168 => Phase::Prepare,
+                5..=49 | 87..=131 | 169..=230 => Phase::Still,
+                50..=59 | 132..=141 | 231..=240 => Phase::Turn,
                 _ => Phase::Hold,
             };
-            assert_eq!(stage, want);
-            assert!(left > 0 && left <= 3000);
+            assert_eq!(stage, want, "batch {i}");
+            assert!(left > 0 && left <= IDLE_MS);
         }
     }
     assert!(report.unwrap().max_error < 0.1);
@@ -71,7 +181,7 @@ fn third_duplicate_axis_or_wrong_gyro_gain_never_produces_a_report() {
         for i in 0..=246 {
             let mut rows = make(t, i, fault);
             for p in &mut rows {
-                if fault == 2 && (214..224).contains(&i) {
+                if fault == 2 && (231..241).contains(&i) {
                     p.gyro[0] /= 2;
                 }
                 if fault == 3 {
@@ -87,7 +197,16 @@ fn third_duplicate_axis_or_wrong_gyro_gain_never_produces_a_report() {
                 }
             }
         }
-        assert!(failed);
+        assert!(
+            !failed,
+            "Movement mistakes can be corrected without a new radio session"
+        );
+        match fault {
+            1 => assert_eq!(capture.progress().issue, Some(Issue::Position)),
+            2 => assert_eq!(capture.progress().issue, Some(Issue::Control)),
+            3 => assert_eq!(capture.cue().0, 0),
+            _ => unreachable!(),
+        }
     }
 }
 #[test]
@@ -306,7 +425,7 @@ fn arm_clock_complete_trial_across_offset_reversal_and_different_tick_units() {
     let mut report = None;
     for i in 0_u64..=243 {
         let ms = i * 1015 / 10;
-        let mut batch = make(origin, (i / 81) * 82 + i % 81, 0);
+        let mut batch = make(origin, if i >= 164 { i + 3 } else { i }, 0);
         let host = ms + ((i % 17) * 51 / 16);
         let offset = match i {
             5 | 40 | 90 => 1,
@@ -329,4 +448,381 @@ fn arm_clock_complete_trial_across_offset_reversal_and_different_tick_units() {
     assert!(report.has_case_axes());
     assert!(report.errors_deg().iter().all(|v| *v < 0.1));
     assert_eq!(capture.timing().batches, 244);
+}
+
+struct Run {
+    c: Capture,
+    t: Instant,
+    i: u64,
+}
+impl Run {
+    fn new() -> Self {
+        Self {
+            c: Capture::new((7, 8)),
+            t: Instant::now(),
+            i: 0,
+        }
+    }
+    fn batch(&mut self, step: u64, k: i64, span: u64, degrees: f64) -> Option<Report> {
+        let v = paced(self.t, self.i, step, k, span, degrees);
+        self.i += 1;
+        self.c.ingest(v[0].received, &v).unwrap()
+    }
+    fn leg(&mut self, step: u64, span: u64, degrees: f64) -> Option<Report> {
+        for k in -12..span as i64 + 8 {
+            if let Some(r) = self.batch(step, k, span, degrees) {
+                return Some(r);
+            }
+        }
+        None
+    }
+}
+#[test]
+fn arm_event_guide_short_arc_can_continue_forward_only_before_commit() {
+    let mut r = Run::new();
+    for k in -12..8 {
+        assert!(r.batch(0, k, 10, 90.).is_none());
+    }
+    for _ in 0..8 {
+        let mut b = paced(r.t, r.i, 0, 20, 10, 72.);
+        for row in &mut b {
+            row.gyro = [4, -3, 7];
+        }
+        r.i += 1;
+        assert!(r.c.ingest(b[0].received, &b).unwrap().is_none());
+    }
+    assert_eq!(r.c.cue().1, Phase::Turn);
+    assert_eq!(r.c.progress().issue, Some(Issue::Short));
+    assert!(r.c.progress().on_axis);
+    assert!((r.c.progress().angle.unwrap() - 72.).abs() < 0.1);
+    for k in 8..18 {
+        assert!(r.batch(0, k, 10, 90.).is_none());
+    }
+    assert_eq!(r.c.cue().0, 1);
+    assert!(!r.c.retry(0), "stale Retry must not clear the next step");
+    assert!(r.leg(1, 10, 90.).is_none());
+    assert!(r.leg(2, 10, 90.).unwrap().has_case_axes());
+}
+#[test]
+fn arm_event_guide_overshoot_does_not_consume_return_or_erase_other_steps() {
+    let mut r = Run::new();
+    assert!(r.leg(0, 10, 90.).is_none());
+    assert_eq!(r.c.cue().0, 1);
+    assert!(r.leg(1, 10, 99.).is_none());
+    let saved = r.c.progress().done[0];
+    assert!(saved.is_some());
+    assert_eq!(r.c.cue().1, Phase::Retry);
+    assert_eq!(r.c.progress().issue, Some(Issue::Over));
+    assert!(!r.c.progress().on_axis);
+    assert!((r.c.progress().angle.unwrap() - 99.).abs() < 0.1);
+    assert!(r.leg(1, 10, 90.).is_none());
+    assert_eq!(r.c.cue().0, 1);
+    assert!(r.c.retry(1));
+    assert_eq!(r.c.progress().done[0], saved);
+    assert!(r.leg(1, 12, 90.).is_none());
+    assert_eq!(r.c.cue().0, 2);
+    assert!(r.leg(2, 15, 96.).is_none());
+    assert_eq!(r.c.progress().issue, Some(Issue::Over));
+    assert!(r.c.retry(2));
+    assert!(r.leg(2, 10, 90.).unwrap().max_error < 0.25);
+}
+#[test]
+fn arm_event_guide_same_axis_reverse_or_short_gyro_never_accepted() {
+    let mut r = Run::new();
+    assert!(r.leg(0, 10, 90.).is_none());
+    assert!(r.leg(0, 10, 90.).is_none());
+    assert_eq!(r.c.progress().issue, Some(Issue::Axis));
+    assert_eq!(r.c.cue().0, 1);
+    assert!(r.c.retry(1));
+    assert!(r.leg(0, 10, 70.).is_none());
+    assert!(!r.c.progress().on_axis);
+    assert_eq!(r.c.progress().issue, Some(Issue::Axis));
+    for v in [2, 3, 4] {
+        assert!(r.c.retry(1));
+        for k in -12..18 {
+            let mut rows = paced(r.t, r.i, 1, k, 10, 90.);
+            if (0..10).contains(&k) {
+                for z in &mut rows {
+                    match v {
+                        2 if k > 5 => z.gyro[1] = -3003,
+                        3 => z.gyro[1] = 1497,
+                        4 => z.gyro = [4, -3, 7],
+                        _ => (),
+                    }
+                }
+            }
+            r.i += 1;
+            assert!(r.c.ingest(rows[0].received, &rows).unwrap().is_none());
+        }
+        assert_eq!(r.c.cue().0, 1);
+        assert!(matches!(
+            r.c.progress().issue,
+            Some(Issue::Bend | Issue::Tilt | Issue::NoMotion)
+        ));
+    }
+}
+#[test]
+fn arm_event_guide_spike_early_end_unsteady_and_fast_or_slow_motion_are_not_a_report() {
+    for (span, issue) in [(2, Issue::TooFast), (64, Issue::TooSlow)] {
+        let mut r = Run::new();
+        r.leg(0, span, 90.);
+        assert_eq!(r.c.progress().issue, Some(issue), "span {span}");
+        assert_eq!(r.c.cue().0, 0);
+    }
+    let mut r = Run::new();
+    for k in 0..40 {
+        let mut rows = paced(r.t, r.i, 0, -1, 10, 90.);
+        rows[2].acc[1] += if k % 2 == 0 { 100 } else { -100 };
+        r.i += 1;
+        assert!(r.c.ingest(rows[0].received, &rows).unwrap().is_none());
+    }
+    assert_eq!(r.c.cue().1, Phase::Prepare);
+    assert_eq!(r.c.progress().issue, Some(Issue::Still));
+    for k in -12..12 {
+        assert!(r.batch(0, k, 10, 90.).is_none());
+    }
+    assert_eq!(r.c.cue().1, Phase::Hold);
+    for k in 12..88 {
+        let mut rows = paced(r.t, r.i, 0, k, 10, 90.);
+        rows[1].gyro[2] += 1300;
+        r.i += 1;
+        assert!(r.c.ingest(rows[0].received, &rows).unwrap().is_none());
+    }
+    assert_eq!(r.c.cue().0, 0);
+    assert_eq!(r.c.cue().1, Phase::Retry);
+}
+#[test]
+fn arm_event_guide_idle_has_a_bounded_ring_and_stops_even_with_an_unstable_forearm() {
+    for unstable in [false, true] {
+        let mut r = Run::new();
+        for i in 0..=600 {
+            let mut b = paced(r.t, i, 0, -1, 10, 90.);
+            if unstable {
+                b[0].acc[0] = 900;
+            }
+            let result = r.c.ingest(b[0].received, &b);
+            if i == 600 {
+                assert!(result.unwrap_err().contains("60 s"));
+                assert!(r.c.0.is_none());
+            } else {
+                assert!(matches!(result, Ok(None)));
+                assert!(r.c.0.as_ref().unwrap().raw.len() <= 70);
+            }
+        }
+    }
+}
+#[test]
+fn arm_event_guide_malformed_companion_of_last_batch_revokes_private_fit() {
+    let mut r = Run::new();
+    for i in 0..246 {
+        let b = make(r.t, i, 0);
+        assert!(r.c.ingest(b[0].received, &b).unwrap().is_none());
+    }
+    let mut last = make(r.t, 246, 0);
+    last.extend(make(r.t, 247, 0));
+    last[18].gyro[1] = i16::MIN;
+    assert!(r.c.ingest(last[19].received, &last).is_err());
+}
+
+#[test]
+fn arm_event_guide_intermediate_axes_and_outlier_do_not_disappear_in_the_fit() {
+    for mode in 0..4 {
+        let t = Instant::now();
+        let mut c = Capture::new((7, 8));
+        for i in 0..=70 {
+            let mut rows = make(t, i, 0);
+            match mode {
+                0 if (52..56).contains(&i) => {
+                    for p in &mut rows {
+                        p.acc = if i % 2 == 0 {
+                            [1200, 0, 0]
+                        } else {
+                            [-1200, 0, 0]
+                        };
+                    }
+                }
+                1 if (52..56).contains(&i) => {
+                    // Gradual path drift. Adjacent axes differ by less than
+                    // 12 degrees; they do not agree with the endpoint plane.
+                    for p in &mut rows {
+                        let phi = ([10., 20., 20., 10.][(i - 52) as usize] as f64).to_radians();
+                        let x = f64::from(p.acc[2]);
+                        p.acc[2] = (x * phi.cos()).round() as i16;
+                        p.acc[0] = (x * phi.sin()).round() as i16;
+                    }
+                }
+                2 if (52..56).contains(&i) => {
+                    for (j, p) in rows.iter_mut().enumerate() {
+                        p.acc = if j % 2 == 0 {
+                            [0, 1200, 0]
+                        } else {
+                            [0, -1200, 0]
+                        };
+                    }
+                }
+                3 if i == 56 => {
+                    for p in &mut rows {
+                        p.acc = [0, -100, -1196];
+                    }
+                }
+                _ => (),
+            }
+            assert!(c.ingest(rows[0].received, &rows).unwrap().is_none());
+        }
+        assert_eq!(c.cue().0, 0, "bad path {mode} must not be recorded");
+        assert_eq!(c.cue().1, Phase::Retry, "bad path {mode} must be retryable");
+    }
+}
+#[test]
+fn arm_event_guide_spike_before_fast_motion_cannot_pad_its_duration() {
+    let t = Instant::now();
+    let mut c = Capture::new((7, 8));
+    for i in 0..22 {
+        let mut b = paced(t, i, 0, i as i64 - 12, 2, 90.);
+        if i == 10 {
+            b[0].gyro[2] += 40;
+        }
+        assert!(c.ingest(b[0].received, &b).unwrap().is_none());
+    }
+    assert_eq!(c.cue().0, 0);
+    assert_eq!(c.progress().issue, Some(Issue::TooFast));
+}
+#[test]
+fn arm_event_guide_brief_overshoot_must_not_ask_for_more_after_a_reversal() {
+    let t = Instant::now();
+    let mut c = Capture::new((7, 8));
+    for i in 0..31 {
+        let mut b = paced(t, i, 0, i as i64 - 10, 10, 75.);
+        if i == 19 {
+            for p in &mut b {
+                p.acc = [0, -125, -1193];
+            }
+        }
+        assert!(c.ingest(b[0].received, &b).unwrap().is_none());
+    }
+    assert_eq!(c.cue().0, 0);
+    assert!(!c.progress().on_axis);
+}
+
+#[test]
+fn arm_event_guide_both_clocks_must_span_500ms_for_each_rest() {
+    let t = Instant::now();
+    let mut c = Capture::new((7, 8));
+    for i in 0..=66 {
+        let mut b = make(t, i, 0);
+        for p in &mut b {
+            p.gyro_utc_ms = p.utc_ms + u64::from(i == 0 || i == 60);
+        }
+        assert!(c.ingest(b[0].received, &b).unwrap().is_none());
+        match i {
+            5 => assert_eq!(c.cue().1, Phase::Prepare),
+            6 => assert_eq!(c.cue().1, Phase::Still),
+            65 => assert_eq!(c.cue().0, 0),
+            66 => assert_eq!(c.cue().0, 1),
+            _ => (),
+        }
+    }
+}
+#[test]
+fn arm_event_guide_fixed_reference_and_independent_control_still_apply() {
+    for (a, accepted) in [
+        (86.8, false),
+        (87.2, true),
+        (90., true),
+        (92.8, true),
+        (93.2, false),
+    ] {
+        let mut r = Run::new();
+        assert!(r.leg(0, 10, a).is_none());
+        assert_eq!(
+            r.c.cue().0,
+            usize::from(accepted),
+            "{a}: {:?}",
+            r.c.progress()
+        );
+        if accepted {
+            assert!(
+                (r.c.0.as_ref().unwrap().turns[0]
+                    .unwrap()
+                    .reference_degrees()
+                    - 90.)
+                    .abs()
+                    < 1e-10
+            );
+        }
+    }
+}
+#[test]
+fn arm_event_guide_any_missing_data_on_retry_revokes_the_whole_owner() {
+    for kind in 0..3 {
+        let mut r = Run::new();
+        r.leg(0, 10, 90.);
+        r.leg(1, 10, 99.);
+        assert_eq!(r.c.cue().1, Phase::Retry);
+        let mut b = paced(r.t, r.i, 1, -1, 10, 90.);
+        for p in &mut b {
+            match kind {
+                0 => p.session += 1,
+                1 => p.stream += 1,
+                _ => p.sequence += 10,
+            }
+        }
+        assert!(r.c.ingest(b[0].received, &b).is_err());
+        assert!(!r.c.retry(1));
+        assert!(r.c.0.is_none());
+    }
+}
+
+#[test]
+fn arm_event_guide_partial_control_requires_signed_gyro_and_still_end() {
+    for fault in 0..4 {
+        let mut r = Run::new();
+        r.leg(0, 10, 90.);
+        r.leg(1, 10, 90.);
+        for k in -12..18 {
+            let mut rows = paced(r.t, r.i, 2, k, 10, 72.);
+            if (0..10).contains(&k) {
+                for p in &mut rows {
+                    match fault {
+                        1 => p.gyro = [4, 2397, 7],
+                        2 => p.gyro = [-2396, -3, 7],
+                        _ => (),
+                    }
+                }
+            }
+            if k >= 10 && fault == 3 {
+                rows[1].gyro[2] += 1300;
+                rows[2].gyro[2] -= 1300;
+            }
+            r.i += 1;
+            assert!(r.c.ingest(rows[0].received, &rows).unwrap().is_none());
+        }
+        let p = r.c.progress();
+        assert_eq!(p.on_axis, fault == 0, "case {fault}: {p:?}");
+        assert_eq!(
+            p.issue,
+            Some(match fault {
+                0 => Issue::Short,
+                3 => Issue::Still,
+                _ => Issue::Axis,
+            })
+        );
+    }
+}
+
+#[test]
+fn arm_event_guide_does_not_prompt_continuation_after_time_runs_out() {
+    let mut r = Run::new();
+    r.leg(0, 10, 90.);
+    r.leg(1, 10, 90.);
+    assert!(r.leg(2, 55, 72.).is_none());
+    let p = r.c.progress();
+    assert!(
+        !p.on_axis,
+        "waiting for a finish plateau already consumed the available integration time: {p:?}"
+    );
+    assert_eq!(p.issue, Some(Issue::TooSlow));
+    assert!(matches!(r.c.cue(), (2, Phase::Retry, _)));
+    assert!(r.c.retry(2));
+    assert!(r.leg(2, 10, 90.).unwrap().has_case_axes());
 }
