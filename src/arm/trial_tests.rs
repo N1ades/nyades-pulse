@@ -478,7 +478,7 @@ impl Run {
     }
 }
 #[test]
-fn arm_event_guide_short_arc_can_continue_forward_only_before_commit() {
+fn natural_guide_stable_endpoint_is_enough_no_need_to_chase_a_mark() {
     let mut r = Run::new();
     for k in -12..8 {
         assert!(r.batch(0, k, 10, 90.).is_none());
@@ -491,10 +491,10 @@ fn arm_event_guide_short_arc_can_continue_forward_only_before_commit() {
         r.i += 1;
         assert!(r.c.ingest(b[0].received, &b).unwrap().is_none());
     }
-    assert_eq!(r.c.cue().1, Phase::Turn);
-    assert_eq!(r.c.progress().issue, Some(Issue::Short));
-    assert!(r.c.progress().on_axis);
-    assert!((r.c.progress().angle.unwrap() - 72.).abs() < 0.1);
+
+    assert_eq!(r.c.cue().0, 1);
+    assert!((r.c.progress().done[0].unwrap() - 72.).abs() < 0.1);
+    // Continuing after a usable rest is not a new gesture.
     for k in 8..18 {
         assert!(r.batch(0, k, 10, 90.).is_none());
     }
@@ -504,25 +504,26 @@ fn arm_event_guide_short_arc_can_continue_forward_only_before_commit() {
     assert!(r.leg(2, 10, 90.).unwrap().has_case_axes());
 }
 #[test]
-fn arm_event_guide_overshoot_does_not_consume_return_or_erase_other_steps() {
+fn natural_guide_too_long_does_not_consume_return_or_erase_other_steps() {
     let mut r = Run::new();
     assert!(r.leg(0, 10, 90.).is_none());
     assert_eq!(r.c.cue().0, 1);
-    assert!(r.leg(1, 10, 99.).is_none());
+    assert!(r.leg(1, 10, 128.).is_none());
     let saved = r.c.progress().done[0];
     assert!(saved.is_some());
     assert_eq!(r.c.cue().1, Phase::Retry);
-    assert_eq!(r.c.progress().issue, Some(Issue::Over));
-    assert!(!r.c.progress().on_axis);
-    assert!((r.c.progress().angle.unwrap() - 99.).abs() < 0.1);
-    assert!(r.leg(1, 10, 90.).is_none());
+    assert_eq!(r.c.progress().issue, Some(Issue::Long));
+    assert!((r.c.progress().angle.unwrap() - 128.).abs() < 0.1);
+    for _ in 0..10 {
+        r.batch(1, 20, 10, 128.);
+    }
     assert_eq!(r.c.cue().0, 1);
     assert!(r.c.retry(1));
     assert_eq!(r.c.progress().done[0], saved);
     assert!(r.leg(1, 12, 90.).is_none());
     assert_eq!(r.c.cue().0, 2);
-    assert!(r.leg(2, 15, 96.).is_none());
-    assert_eq!(r.c.progress().issue, Some(Issue::Over));
+    assert!(r.leg(2, 15, 130.).is_none());
+    assert_eq!(r.c.progress().issue, Some(Issue::Long));
     assert!(r.c.retry(2));
     assert!(r.leg(2, 10, 90.).unwrap().max_error < 0.25);
 }
@@ -535,7 +536,6 @@ fn arm_event_guide_same_axis_reverse_or_short_gyro_never_accepted() {
     assert_eq!(r.c.cue().0, 1);
     assert!(r.c.retry(1));
     assert!(r.leg(0, 10, 70.).is_none());
-    assert!(!r.c.progress().on_axis);
     assert_eq!(r.c.progress().issue, Some(Issue::Axis));
     for v in [2, 3, 4] {
         assert!(r.c.retry(1));
@@ -557,7 +557,7 @@ fn arm_event_guide_same_axis_reverse_or_short_gyro_never_accepted() {
         assert_eq!(r.c.cue().0, 1);
         assert!(matches!(
             r.c.progress().issue,
-            Some(Issue::Bend | Issue::Tilt | Issue::NoMotion)
+            Some(Issue::Bend | Issue::Tilt | Issue::NoMotion | Issue::Control)
         ));
     }
 }
@@ -701,7 +701,7 @@ fn arm_event_guide_brief_overshoot_must_not_ask_for_more_after_a_reversal() {
         assert!(c.ingest(b[0].received, &b).unwrap().is_none());
     }
     assert_eq!(c.cue().0, 0);
-    assert!(!c.progress().on_axis);
+    assert_eq!(c.cue().1, Phase::Retry);
 }
 
 #[test]
@@ -724,13 +724,18 @@ fn arm_event_guide_both_clocks_must_span_500ms_for_each_rest() {
     }
 }
 #[test]
-fn arm_event_guide_fixed_reference_and_independent_control_still_apply() {
+fn natural_guide_uses_observed_reference_without_rounding_to_90() {
     for (a, accepted) in [
-        (86.8, false),
+        (24., false),
+        (65., true),
+        (86.8, true),
         (87.2, true),
         (90., true),
         (92.8, true),
-        (93.2, false),
+        (93.04, true),
+        (93.2, true),
+        (103., true),
+        (132., false),
     ] {
         let mut r = Run::new();
         assert!(r.leg(0, 10, a).is_none());
@@ -745,9 +750,9 @@ fn arm_event_guide_fixed_reference_and_independent_control_still_apply() {
                 (r.c.0.as_ref().unwrap().turns[0]
                     .unwrap()
                     .reference_degrees()
-                    - 90.)
+                    - a)
                     .abs()
-                    < 1e-10
+                    < 0.1
             );
         }
     }
@@ -757,7 +762,7 @@ fn arm_event_guide_any_missing_data_on_retry_revokes_the_whole_owner() {
     for kind in 0..3 {
         let mut r = Run::new();
         r.leg(0, 10, 90.);
-        r.leg(1, 10, 99.);
+        r.leg(1, 10, 128.);
         assert_eq!(r.c.cue().1, Phase::Retry);
         let mut b = paced(r.t, r.i, 1, -1, 10, 90.);
         for p in &mut b {
@@ -776,6 +781,7 @@ fn arm_event_guide_any_missing_data_on_retry_revokes_the_whole_owner() {
 #[test]
 fn arm_event_guide_partial_control_requires_signed_gyro_and_still_end() {
     for fault in 0..4 {
+        let mut passed = false;
         let mut r = Run::new();
         r.leg(0, 10, 90.);
         r.leg(1, 10, 90.);
@@ -795,34 +801,36 @@ fn arm_event_guide_partial_control_requires_signed_gyro_and_still_end() {
                 rows[2].gyro[2] -= 1300;
             }
             r.i += 1;
-            assert!(r.c.ingest(rows[0].received, &rows).unwrap().is_none());
+
+            if let Some(report) = r.c.ingest(rows[0].received, &rows).unwrap() {
+                assert!(report.has_case_axes());
+                passed = true;
+                break;
+            }
         }
         let p = r.c.progress();
-        assert_eq!(p.on_axis, fault == 0, "case {fault}: {p:?}");
-        assert_eq!(
-            p.issue,
-            Some(match fault {
-                0 => Issue::Short,
-                3 => Issue::Still,
-                _ => Issue::Axis,
-            })
-        );
+        assert_eq!(passed, fault == 0, "case {fault}: {p:?}");
+        if fault != 0 {
+            assert!(
+                matches!(p.issue, Some(Issue::Control | Issue::Axis | Issue::Still)),
+                "{p:?}"
+            );
+        }
     }
 }
 
 #[test]
-fn arm_event_guide_does_not_prompt_continuation_after_time_runs_out() {
+fn natural_guide_outside_integration_never_prompts_to_continue() {
     let mut r = Run::new();
     r.leg(0, 10, 90.);
     r.leg(1, 10, 90.);
-    assert!(r.leg(2, 55, 72.).is_none());
+    assert!(r.leg(2, 64, 72.).is_none());
     let p = r.c.progress();
-    assert!(
-        !p.on_axis,
-        "waiting for a finish plateau already consumed the available integration time: {p:?}"
-    );
     assert_eq!(p.issue, Some(Issue::TooSlow));
     assert!(matches!(r.c.cue(), (2, Phase::Retry, _)));
     assert!(r.c.retry(2));
     assert!(r.leg(2, 10, 90.).unwrap().has_case_axes());
 }
+
+#[path = "trial_natural_tests.rs"]
+mod natural;

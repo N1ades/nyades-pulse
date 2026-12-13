@@ -549,7 +549,13 @@ fn arm_stop_protected_session_and_ui_25s_focus_loss_or_normal_completion() {
                 let ms = i * 1015 / 10;
                 let at = start + Duration::from_millis(ms + (i * 17) % 30);
                 let mut events = Vec::new();
-                let batch = crate::arm::demo(start, if i >= 164 { i + 3 } else { i }, 0);
+                let batch = if mode == 0 {
+                    let step = (i / 82).min(2);
+                    let k = i as i64 - [50, 132, 228][step as usize];
+                    crate::arm::demo_tilt(start, i, step, k, 10, [93.04, 72., 81.][step as usize])
+                } else {
+                    crate::arm::demo(start, if i >= 164 { i + 3 } else { i }, 0)
+                };
                 for slot in if i % 2 == 0 { [71, 32] } else { [32, 71] } {
                     let mut b = vec![slot];
                     let stamp = 1_800_000_000_000 + ms + u64::from(slot == 32 && i % 17 == 0);

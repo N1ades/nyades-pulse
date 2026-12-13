@@ -20,32 +20,28 @@ Open Watch > Accelerometer > Wrist calibration. If this viewer is receiving
 motion, the button requests Stop for that stream. Pulse waits for a matching
 reply and a quiet period. Opening the panel does not start either sensor.
 If Stop is not verified, check the watch and reconnect before starting.
-Use a right-angle guide. Secure the watch just above your wrist. Use a
-comfortable supported position and keep the case fixed on your forearm.
-Never force a wrist movement. Stop if a turn is uncomfortable.
-12 means the top edge of the watch face. 3 means the right edge.
-Select Start calibration once. Keep Pulse in front. The accelerometer
-and gyroscope must both acknowledge Start. Hold the start position until
-Ready to turn appears. Check the picture: Ready means the watch was
-steady, not that Pulse can see the printed face. There is no countdown.
+Keep the watch secure on your forearm. Move your whole arm slowly,
+as if holding a full cup. Pause where comfortable. No exact angle or
+countdown. Never force your wrist. Stop if a movement is uncomfortable.
 
-1. Face up. Raise the 12 edge until the display is vertical, 12 at top.
-2. Return to face up and wait for Ready. Raise the 3 edge until the
-   display is vertical, 3 at top. Use a different axis, not the reverse
-   of the first turn. Lift the side of your arm by the indicated edge.
-3. Start with the display vertical, 12 at top. Keep the display facing
-   you. Rotate the case in its own plane until 3 is at the top.
+12 is the top edge of the watch face; 3 is the right edge. Select Start
+calibration once. Keep Pulse in front. Both sensors must acknowledge
+Start. Pause in each starting position until Ready to turn appears.
+It means Pulse detected a pause, not that it can read the dial.
 
-Make a single smooth quarter turn, preferably in 1 to 2 seconds. Stay
-still at both ends. The angle estimate uses the change in the support
-direction, not the gyroscope scale. Motion can affect the estimate.
-Target 90 degrees, tolerance 3 degrees. If short, check the edge
-direction. If you go too far or turn on the wrong axis, do not rock back
-to the target. Return to the illustrated starting pose and choose Retry
-step. Earlier turns stay in memory during the same uninterrupted stream.
-A retry does not start another stream. Use Stop or Esc to cancel.
-For safety Pulse also requests Stop after 60 seconds with no completed
-step or explicit retry. The wrist should never need to bend.
+1. With the screen facing up, raise the 12 side in one broad, easy tilt.
+   Pause at the end so Pulse can check the first movement.
+2. Return to face up and pause. Now raise the 3 side and pause again.
+   This is a different motion, not the reverse of the first.
+3. Keep the screen upright, facing you, with 12 at the top. Rotate the
+   face toward the 3 side going up, in its own plane. Pause.
+
+Pulse looks for a useful sweep between two rests. If it cannot check a
+movement, return to its starting pose and pause. The same step becomes
+ready automatically, keeping the previous good steps in this stream.
+Reset step discards only the current attempt. It does not restart the
+sensors. Use Stop or Esc to cancel. After 60 seconds with no completed
+step or explicit reset, Pulse requests Stop for both sensors.
 
 The third turn checks the fit from the first two. Pulse displays the errors
 only after the watch confirms both stops and the stream becomes quiet.
@@ -61,7 +57,12 @@ A new connection clears the old warning. It does not confirm the prior
 Stop, start a new measurement, or restore a result. Diagnostic details
 stay in memory only.
 
-After a successful check, select Save profile to export the derived values
+If the sensor check passes but the orientation of the watch face cannot
+be confirmed, Pulse shows Sensor fit only. Save sensor fit exports the
+derived sensor values without a case frame, wrist or mounting position.
+It is not a tracking pose.
+
+After a full check, select Save profile to export the derived values
 locally. To include mounting information, choose both the wrist and the
 edge closest to the fingers. Otherwise leave both fields blank. No wrist
 or mounting direction is inferred. Save before closing or running another

@@ -65,7 +65,7 @@ Build with feature `arm-calibration` to add the manual wizard. It enables
 `arm-source`. The offline peer encoder is a test-only module. No driver,
 OSC route or network sender for motion is compiled into the application.
 The on-screen instructions and the Windows package guide describe the
-three right-angle tilts. The third axis validates the fit; it never
+three guided movements. The third axis validates the fit; it never
 participates in estimating the gain. Show all three residuals after a
 fault-free trial with both Stop confirmations and a quiet tail. Retain
 the fit for the current connection in memory. Never publish a pose.
@@ -143,44 +143,44 @@ Do not start a device or restore a pose when reading an exported fit.
   that failure. Long, encrypted wizard runs and interrupted turns were
   tested with generated samples and a virtual clock, not a physical fit.
 
-## Event-guided calibration in rc.20
 
-The previous wizard attempted to fit at 8.2 s, even when the user had
-not moved or had already finished. Several different errors produced the
-same text. The 82-batch timing summary alone cannot recover the movement,
-an angle, an incorrect edge or an unstable endpoint.
+## Natural motion calibration in rc.21
 
-- Keep only one bounded reference window while waiting. Require 50 or more
-  samples and a span of at least 500 ms on **both** clocks for each rest.
-  Rest still rejects more than 6% acceleration variation. The two outer
-  batch means must agree to half the 3-degree reference tolerance.
-- Follow actual movement, keeping its onset. During the turn each instant
-  estimate is approximate, based on a batch mean. The stable endpoint
-  estimate is acos(dot(unit(start), unit(end))). It is NOT the known
-  calibration angle. The reference stays 90 degrees with a 3 degree
-  tolerance, and the previous 0.3 to 6 s integration window still applies.
-  An additional short-impulse check ignores leading/trailing travel below
-  3/90 of the net rotation, at the resolution of whole packets; this does
-  not modify the samples or window used for the integrated turn.
-- Require the original 0.96 gyro net/path ratio with actual batch timing.
-  Check intermediate batch means against one plane, allowing for the two
-  6-degree edge uncertainties. A reversal larger than two endpoint
-  tolerances or conflicting evidence invalidates that attempt. Linear
-  acceleration can cause rejection; do not infer a body pose from it.
-- Recheck the two training turns before requesting the control. The third
-  is never used to fit scale, zero or basis. Only this control can receive
-  an explicit same-direction continuation cue: require an independent
-  signed gyro direction, a matching plane, rest and sufficient headroom.
-  A confirmed overshoot never accepts a correction backwards. Failed
-  attempts require a local Retry of the current step. This keeps only
-  the previously accepted reference turns and never starts another stream.
-- Unlike the old lab option to export a result with an unknown case, this
-  wizard requires the three labelled directions to agree before exporting.
-  They remain operator labels, not proof of the watch face or strap pose.
-  An internally consistent set of mislabelled edges cannot be distinguished
-  without an independent external reference.
-- Request both Stops after 60 s without a completed step or explicit retry,
-  on focus loss or cancellation, on a broken timeline, or on completion.
-  No result or Save until two positive replies and a quiet, clean tail.
-  No automatic save. No real device, physical motion, driver or network
-  output was used in the rc.20 wizard tests.
+The former rc.20 wizard treated 90 degrees as a known calibration
+reference. An observed angle of 93.02 degrees could be displayed as
+93.0 while failing the test. The new guide does not score a human
+against a nominal angle. It checks whether the observations support
+calibration of the sensors. Direction labels are still a user input,
+not an independent identification of the physical edge.
+
+- Require a rest on both UTC clocks (>=500 ms and >=50 pairs), then
+  one smooth movement and a second rest. Do not lose a slow onset or
+  include deceleration as bias. Keep the home direction across small
+  adjustments and automatic retries. An automatic return does not
+  extend the 60 s per-step watchdog. Returning cannot clear a gap,
+  source mismatch, lost foreground, abnormal read or an unknown Stop.
+- Each endpoint pair proposes an angle by atan2(norm(cross),dot).
+  This is observable from gravity only under a horizontal-axis
+  assumption. Reject insufficient arcs, near-degeneracy, small-circle
+  evidence, rotation reversals, translational shocks and inconsistent
+  rates. The coverage domain is 55..110 degrees, with only a count
+  quantization allowance (<=0.1 degree). This is not a requested target.
+  The original 0.3..6 s integration window is complemented by a
+  concentration test on the individual increments. It avoids treating
+  a brief impulse plus quiet samples as a long rotation.
+- Check direction, support and gyroscope increments in short windows.
+  Use only the first two independent motions to estimate the common
+  rate scale, rotation, gravity norm and bias. Validate vector errors
+  both at the ends and in separate angular sections. The third is a
+  veto, never an optimizer input. Its signed direction is checked against
+  the two references; its arc length need not equal either of theirs.
+- Only a fully validated sensor fit can survive a verified Stop for both
+  sensors and a clean, quiet final read. If alignment with the case is
+  less certain than the sensor fit, keep that distinction: no inferred
+  case frame or wrist assignment, no mounting UI; optional sensor-only
+  export. Only an explicit local save writes a new numbered profile.
+- These tests use synthetic signals and an in-memory encrypted wire.
+  Controlled inertial models can challenge the estimator. They cannot
+  prove hardware calibration: some combinations of gravity and
+  acceleration are indistinguishable, and inertial data alone cannot
+  establish a fixed global heading, strap alignment or an elbow pose.

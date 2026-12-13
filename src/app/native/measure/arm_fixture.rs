@@ -275,39 +275,78 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     let (api, feed) = crate::watch::arm_api::fixture::start(93);
     ui.attach_arm(93, Ok(api));
     let t = Instant::now();
-    for i in 0..92 {
+
+    for i in 0..120 {
         let v = match i {
-            0..=29 => crate::arm::demo_tilt(t, i, 0, i as i64 - 10, 10, 90.),
-            30..=59 => crate::arm::demo_tilt(t, i, 1, i as i64 - 40, 10, 72.),
-            _ => crate::arm::demo_tilt(t, i, 1, i as i64 - 72, 10, 96.),
+            0..=29 => crate::arm::demo_tilt(t, i, 0, i as i64 - 10, 10, 93.04),
+            30..=59 => crate::arm::demo_tilt(t, i, 1, i as i64 - 40, 10, 23.),
+            60..=89 => crate::arm::demo_tilt(t, i, 1, i as i64 - 70, 10, 72.),
+            _ => crate::arm::demo_tilt(t, i, 2, i as i64 - 100, 10, 81.),
         };
         let now = v[0].received;
         feed.push(v);
         ui.motion.wizard.tick(now, Some(93));
-        if i == 59 {
-            assert_eq!(ui.arm_status(), "Not far enough yet");
-            image(&mut ui, &mut cv, "under")?;
-            assert!(matches!(
-                click(&mut ui, &mut cv, 809., 625.),
-                UiAction::None
-            ));
-            assert_eq!(ui.arm_status(), "Set the starting position");
+        match i {
+            29 => image(&mut ui, &mut cv, "natural-93")?,
+            59 => {
+                assert_eq!(ui.arm_status(), "Try a broader motion");
+                image(&mut ui, &mut cv, "natural-short")?;
+            }
+            68 => {
+                assert_eq!(ui.arm_status(), "Ready to turn");
+                image(&mut ui, &mut cv, "natural-automatic")?;
+            }
+            89 => image(&mut ui, &mut cv, "natural-check")?,
+            _ => {}
+        }
+        if feed.cancelled() {
+            break;
         }
     }
-    assert_eq!(ui.arm_status(), "Past the target");
-    image(&mut ui, &mut cv, "over")?;
-    assert!(!feed.cancelled());
+    assert!(feed.cancelled());
+    assert_eq!(ui.arm_status(), "Stopping both sensors");
+    feed.finish(true);
+    ui.sync(&snap.borrow());
+    assert_eq!(ui.arm_status(), "Three turns checked");
+    image(&mut ui, &mut cv, "natural-passed")?;
+
     assert!(matches!(
-        click(&mut ui, &mut cv, 809., 625.),
-        UiAction::None
+        click(&mut ui, &mut cv, 809., 548.),
+        UiAction::CalibrateArm(93)
     ));
-    assert_eq!(ui.arm_status(), "Set the starting position");
-    image(&mut ui, &mut cv, "retry")?;
-    ui.window_blur();
+    let (api, feed) = crate::watch::arm_api::fixture::start(93);
+    ui.attach_arm(93, Ok(api));
+    let t = Instant::now();
+    for i in 0..90 {
+        let step = i / 30;
+        let mut b = crate::arm::demo_tilt(
+            t,
+            i,
+            step,
+            (i % 30) as i64 - 10,
+            10,
+            [93.04, 69., 81.][step as usize],
+        );
+        if step == 2 {
+            let (s, c) = 9_f64.to_radians().sin_cos();
+            for p in &mut b {
+                let [x, _, z] = p.acc.map(f64::from);
+                p.acc[0] = (c * x - s * z).round() as i16;
+                p.acc[2] = (s * x + c * z).round() as i16;
+            }
+        }
+        let now = b[0].received;
+        feed.push(b);
+        ui.motion.wizard.tick(now, Some(93));
+        if feed.cancelled() {
+            break;
+        }
+    }
     assert!(feed.cancelled());
     feed.finish(true);
     ui.sync(&snap.borrow());
-    assert_eq!(ui.arm_status(), "Calibration cancelled");
+    assert_eq!(ui.arm_status(), "Sensor fit only");
+    image(&mut ui, &mut cv, "natural-sensors")?;
     assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
 
     Ok(())

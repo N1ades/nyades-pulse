@@ -1,4 +1,4 @@
-//! Foreground-only capture. Fit two known right-angle tilts and use a
+//! Foreground-only capture. Fit two independent observed arcs and use a
 //! third independent turn for validation. No mounting or endpoint output.
 use super::calibration::{Rest, V, add, cross, dot, mul, norm, sub, unit};
 use super::{Fit, Instant, Pair, Stamp, Turn, calibration::signed, recent};
@@ -6,7 +6,8 @@ use super::{Fit, Instant, Pair, Stamp, Turn, calibration::signed, recent};
 // If the user leaves this screen in the foreground without completing a
 // step or deliberately retrying, release the stream instead of running forever.
 const IDLE_MS: u64 = 60_000;
-const LIMIT: f64 = 3.0;
+// Position sensitivity for triggering capture, not a goal for the wearer.
+const MOVE: f64 = 3.0;
 // Bound the transient data for one tilt. Never accumulate a session log.
 const MAX_ROWS: usize = (128 * 1024) / std::mem::size_of::<Pair>();
 const CLOCK: &str = "U07: An irregular interval may indicate a missing pair.";
@@ -34,7 +35,8 @@ impl Report {
         self.fit.case.is_some()
     }
     pub fn save(self, wear: Option<super::profile::Wear>) -> Result<String, &'static str> {
-        super::profile::save(self.fit, wear)
+        // A sensor-only export cannot silently claim a mounting.
+        super::profile::save(self.fit, if self.has_case_axes() { wear } else { None })
     }
 }
 #[derive(Default)]
@@ -45,6 +47,9 @@ struct Trial {
     start: Option<u64>,
     elapsed: u64,
     turn: Option<Rest>,
+    // Direction only. After an unusable sweep, do not arm on its far
+    // endpoint. A new attempt needs a settled return, not a countdown.
+    home: Option<V>,
     phase: Phase,
     ui: Progress,
     // UTC boundaries, never translated into an individual sample timestamp.
@@ -71,7 +76,7 @@ pub(crate) enum Issue {
     TooFast,
     TooSlow,
     Short,
-    Over,
+    Long,
     Bend,
     Axis,
     Tilt,
@@ -84,7 +89,7 @@ pub(crate) enum Issue {
 pub(crate) struct Progress {
     pub angle: Option<f64>,
     pub issue: Option<Issue>,
-    pub on_axis: bool,
+
     pub done: [Option<f64>; 2],
 }
 impl Capture {

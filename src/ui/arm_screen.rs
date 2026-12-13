@@ -82,25 +82,27 @@ impl Wizard {
                     (Cue::Prepare, Some(Issue::Position)) => "Match the starting pose",
                     (Cue::Prepare, _) => "Set the starting position",
                     (Cue::Still, _) => "Ready to turn",
-                    (Cue::Turn, Some(Issue::Short)) => "Not far enough yet",
                     (Cue::Turn, Some(Issue::Axis)) => "Check the direction",
                     (Cue::Turn, Some(Issue::NoMotion)) => "No clear turn yet",
                     (Cue::Turn, _) => "Turn in one smooth arc",
-                    (Cue::Hold, _) => "Hold this position",
+                    (Cue::Hold, _) => "Pause while it settles",
                     (Cue::Retry, Some(Issue::NoMotion)) => "No clear rotation",
-                    (Cue::Retry, Some(Issue::Over)) => "Past the target",
-                    (Cue::Retry, Some(Issue::Short)) => "Stopped short",
+                    (Cue::Retry, Some(Issue::Long)) => "Use a gentler arc",
+                    (Cue::Retry, Some(Issue::Short)) => "Try a broader motion",
                     (Cue::Retry, Some(Issue::TooFast)) => "Turn was too fast",
                     (Cue::Retry, Some(Issue::TooSlow)) => "Turn took too long",
                     (Cue::Retry, Some(Issue::Bend)) => "Direction changed",
                     (Cue::Retry, Some(Issue::Axis)) => "Check the rotation axis",
-                    (Cue::Retry, Some(Issue::Tilt)) => "Reference turns disagree",
-                    (Cue::Retry, Some(Issue::Control)) => "Check turn did not match",
+                    (Cue::Retry, Some(Issue::Tilt)) => "Try a steadier turn",
+                    (Cue::Retry, Some(Issue::Control)) => "Try a slower sweep",
                     (Cue::Retry, Some(Issue::Bias)) => "Unsteady start",
                     (Cue::Retry, _) => "Unsteady finish",
                 }
             }
             Stage::Closing => "Stopping both sensors",
+            Stage::Complete if self.pending_report.is_some_and(|r| !r.has_case_axes()) => {
+                "Sensor fit only"
+            }
             Stage::Complete => "Three turns checked",
             Stage::Failed => "Calibration incomplete",
             Stage::Cancelled => "Calibration cancelled",
@@ -116,71 +118,62 @@ impl Wizard {
     fn guide_line(&self) -> String {
         let (step, stage, _) = self.cue();
         let info = self.progress();
-        let next = if step == 0 { "12" } else { "3" };
+
         let start = if step == 2 { "12 on top" } else { "face up" };
-        let angle = info.angle.unwrap_or_default();
         match (stage, info.issue) {
             (Cue::Prepare, _) if step == 2 => {
-                "Hold the display upright, 12 at the top. Wait for Ready.".into()
+                "Face the screen toward you, upright with 12 at the top. Pause.".into()
             }
             (Cue::Prepare, _) if step == 1 => {
-                "Return to face up. Hold still and wait for Ready.".into()
+                "Bring the screen back to face up. Pause until Ready.".into()
             }
             (Cue::Prepare, _) => {
                 "Rest your forearm with the screen facing up. Wait for Ready.".into()
             }
-            (Cue::Turn, Some(Issue::Short)) if info.on_axis && step == 2 => format!(
-                "About {:.1}° to go. Continue the same way, then hold still.",
-                90. - angle
-            ),
-            (Cue::Turn, Some(Issue::Short)) => format!(
-                "About {:.1}° short. Check the {next} edge is rising. Do not reverse.",
-                90. - angle
-            ),
-            (Cue::Retry, Some(Issue::NoMotion)) => {
-                format!("No clear turn. Return to {start} and retry this step.")
+            (Cue::Still, _) if step == 2 => {
+                "Keep the screen facing you. Turn the 3 side upward, then pause.".into()
             }
-            (Cue::Turn, Some(Issue::Axis)) => {
-                format!("Check the {next} edge. If the turn changed direction, retry this step.")
+            (Cue::Still, _) if step == 1 => {
+                "This time lift the 3 side with your whole arm. Pause where comfortable.".into()
             }
-            (Cue::Turn, Some(Issue::NoMotion)) => "Hold the start pose and retry this step.".into(),
-            (Cue::Turn | Cue::Still, _) if step == 2 => {
-                "Keep the display upright. Rotate it until 3 is at the top.".into()
+            (Cue::Still, _) => {
+                "Lift the 12 side in a broad, easy tilt. Pause where comfortable.".into()
             }
-            (Cue::Turn | Cue::Still, _) if step == 1 => {
-                "Lift the 3 side with your whole arm. Stop with 3 at the top.".into()
+            (Cue::Turn, _) if step == 2 => {
+                "Keep the screen facing you. Pause at a comfortable point.".into()
             }
-            (Cue::Turn | Cue::Still, _) => {
-                "Lift the 12 side. Stop with the display upright and 12 at the top.".into()
+            (Cue::Turn, _) => {
+                "Pause anywhere comfortable. No need to hit a mark or turn back.".into()
             }
-            (Cue::Hold, Some(Issue::Still)) => {
-                "Keep your arm still. Checking the angle against the start.".into()
+            (Cue::Hold, _) => "Rest your arm here while Pulse checks the movement.".into(),
+            (Cue::Retry, Some(Issue::Short)) => {
+                format!("Return to {start} and pause. Try a wider sweep if comfortable.")
             }
-            (Cue::Hold, _) => format!("Hold {next} at the top while the angle settles."),
-            (Cue::Retry, Some(Issue::Over)) => format!(
-                "About {:.1}° over. Return to {start} and retry this step.",
-                angle - 90.
-            ),
-            (Cue::Retry, Some(Issue::Short)) => format!(
-                "About {:.1}° short. Return to {start} and retry this step.",
-                90. - angle
-            ),
-            (Cue::Retry, Some(Issue::TooFast | Issue::TooSlow)) => {
-                format!("Return to {start}. Retry in one smooth 1–2 second turn.")
+            (Cue::Retry, Some(Issue::Long)) => {
+                format!("Return to {start} and pause. Stop earlier in the next sweep.")
             }
-            (Cue::Retry, Some(Issue::Bias)) => {
-                format!("Return to {start}. Rest your arm before rotating.")
+            (Cue::Retry, Some(Issue::TooFast)) => {
+                format!("Return to {start} and pause. Use a slow, smooth movement.")
             }
-            (Cue::Retry, Some(Issue::Axis | Issue::Control)) if step == 2 => {
-                "Start with 12 up, finish with 3 up. Keep the display upright.".into()
+            (Cue::Retry, Some(Issue::TooSlow)) => {
+                format!("Return to {start} and pause. Move once without stopping halfway.")
             }
-            (Cue::Retry, Some(Issue::Axis | Issue::Tilt)) => {
-                "Return to face up. Raise the 3 side, not 12. Do not twist.".into()
+            (Cue::Retry, Some(Issue::Bias | Issue::NoMotion)) => {
+                format!("Return to {start} and rest your forearm. Wait for Ready.")
             }
-            (Cue::Retry, Some(Issue::Bend)) => {
-                format!("Return to {start} and retry in one direction, without reversing.")
+            (Cue::Retry, Some(Issue::Control | Issue::Tilt)) => {
+                format!("Return to {start} and pause. Try a slower sweep, like holding a full cup.")
             }
-            (Cue::Retry, _) => format!("Return to {start} and retry. Hold still at both ends."),
+            (Cue::Retry, Some(Issue::Axis)) if step == 2 => {
+                "Set 12 on top again. Keep the screen facing you as you rotate it.".into()
+            }
+            (Cue::Retry, Some(Issue::Axis)) if step == 1 => {
+                "Return to face up and pause. Lift the 3 side this time, not the 12.".into()
+            }
+            (Cue::Retry, Some(Issue::Bend | Issue::Axis)) => {
+                format!("Return to {start} and pause. Move one way without twisting.")
+            }
+            (Cue::Retry, _) => format!("Return to {start} and pause. Keep still at both ends."),
         }
     }
     fn cue(&self) -> (usize, Cue, u64) {
@@ -355,7 +348,7 @@ impl Wizard {
         match self.stage {
             Stage::Ready => ready
                 .err()
-                .unwrap_or("Start face up. Wait for Ready before each turn. Aim for 90° ±3°.")
+                .unwrap_or("Start face up. Wait for Ready, make one easy tilt, then pause.")
                 .into(),
             Stage::Connecting => "Reading this watch's sensor list. Keep the app in focus.".into(),
             Stage::Starting => {
@@ -364,6 +357,9 @@ impl Wizard {
             Stage::Waiting => "Keep the watch face up and wait for Ready.".into(),
             Stage::Capturing => self.guide_line(),
             Stage::Closing => "Checking both Stop replies before showing a result.".into(),
+            Stage::Complete if self.pending_report.is_some_and(|r| !r.has_case_axes()) => {
+                "Both stops confirmed. Case orientation unknown. No wrist tracking.".into()
+            }
             Stage::Complete => format!(
                 "Largest fit error: {:.2}°. Both stops confirmed. No tracking output.",
                 self.pending_report.map_or(0., |r| r.max_error)
@@ -525,7 +521,7 @@ impl Wizard {
                 "Check the watch. Go to Connection and reconnect before any new test. No result was saved."
             }
             _ => {
-                "Keep your wrist straight. Move your whole forearm. Use a right-angle guide. Never force a turn."
+                "Move slowly, as if holding a full cup. Pause where comfortable. No exact angle needed."
             }
         };
         cv.text(R, 14., 58., 166., p.muted, caption);
@@ -556,9 +552,9 @@ impl Wizard {
             draw_stop_result(cv, p, self.stop_detail);
         } else {
             for (i, (heading, source, dest)) in [
-                ("Raise the 12 edge", "Face up", "12 at top"),
-                ("Raise the 3 edge", "Face up", "3 at top"),
-                ("Rotate the face", "12 at top", "3 at top"),
+                ("Lift the 12 side", "Face up", "Raise 12"),
+                ("Lift the 3 side", "Face up", "Raise 3"),
+                ("Rotate the face", "12 at top", "Turn 3 upward"),
             ]
             .into_iter()
             .enumerate()
@@ -593,7 +589,7 @@ impl Wizard {
                 let take_start = active && matches!(cue, Cue::Prepare | Cue::Retry);
                 let take_end = active && !take_start;
                 miniature(cv, p, x + 72., 334., if i == 2 { 1 } else { 0 }, take_start);
-                miniature(cv, p, x + 216., 334., if i == 0 { 1 } else { 2 }, take_end);
+                miniature(cv, p, x + 216., 334., 3 + i as u8, take_end);
                 cv.line(x + 129., 334., x + 159., 334., 2., color);
                 for a in [-1., 1.] {
                     cv.line(x + 151., 334. + a * 7., x + 159., 334., 2., color);
@@ -614,21 +610,21 @@ impl Wizard {
                     if done {
                         progress.done.get(i).copied().flatten().map_or_else(
                             || "Recorded".to_string(),
-                            |d| format!("Recorded   {d:.1}°"),
+                            |d| format!("Observed  ≈{d:.0}°"),
                         )
                     } else if active {
                         match cue {
                             Cue::Prepare => "Hold the starting pose",
-                            Cue::Still => "Stable • check the diagram",
+                            Cue::Still => "Steady · move when ready",
                             Cue::Turn => "One smooth arc",
-                            Cue::Hold => "Hold still • checking",
-                            Cue::Retry => "Retry this step only",
+                            Cue::Hold => "Checking the pause",
+                            Cue::Retry => "Return and pause to try again",
                         }
                         .into()
                     } else if i == 2 {
                         "Independent check".into()
                     } else {
-                        "Finish with the display upright".into()
+                        "Pause where comfortable".into()
                     };
                 cv.text_clip(
                     R,
@@ -656,38 +652,36 @@ impl Wizard {
         );
 
         if running {
-            let display = progress.angle.map_or_else(
-                || "Target 90° ±3°".into(),
-                |d| format!("≈{d:.1}°  /  90° ±3°"),
-            );
+            // This is a phase indicator, not a target angle or a timer.
+            let prefix = match cue {
+                Cue::Retry => "Return to start",
+                Cue::Still => "Start steady",
+                Cue::Turn => "In motion",
+                Cue::Hold => "Checking rest",
+                Cue::Prepare => "Settle",
+            };
             cv.text_clip(
                 B,
-                17.,
-                Rect::new(447., 500., 235., 37.),
+                16.,
+                Rect::new(423., 500., 257., 37.),
                 state_color,
-                &display,
+                &format!("{} of 3   ·   {prefix}", step + 1),
                 true,
             );
-            let rail = Rect::new(59., 574., 609., 5.);
-            cv.rounded(rail, 2., p.edge, 120);
-            // 0..105 degrees. The highlighted band is the endpoint tolerance,
-            // not a time countdown. Never draw the tolerance as an accepted fit.
-            let mark = |d: f32| 59. + 609. * (d / 105.).clamp(0., 1.);
-            cv.rounded(
-                Rect::new(mark(87.), 570., mark(93.) - mark(87.), 13.),
-                5.,
-                p.ok,
-                115,
-            );
-            for d in [87., 93.] {
-                cv.line(mark(d), 570., mark(d), 583., 2., p.ok);
-            }
-            if let Some(angle) = progress.angle {
-                let end = mark(angle as f32);
-                if end > 60. {
-                    cv.rounded(Rect::new(59., 574., end - 59., 5.), 2., state_color, 240);
-                }
-                cv.dot(end, 576.5, 5., p.fg);
+            let active = match cue {
+                Cue::Still | Cue::Turn => 1,
+                Cue::Hold => 2,
+                _ => 0,
+            };
+            for i in 0..3 {
+                let (ink, a) = if i == active {
+                    (state_color, 220)
+                } else if i < active {
+                    (p.ok, 160)
+                } else {
+                    (p.edge, 115)
+                };
+                cv.rounded(Rect::new(59. + i as f32 * 206., 574., 197., 5.), 2., ink, a);
             }
         }
         cv.text_clip(
@@ -724,11 +718,11 @@ impl Wizard {
         } else if running {
             let label = if ms <= 10_000 {
                 format!(
-                    "No step recorded. Stopping in {} s unless you retry.",
+                    "Stopping in {} s without a step or manual reset.",
                     ms.div_ceil(1000)
                 )
             } else {
-                "Stay in Pulse. Stops after 60 s without a step or retry.".to_string()
+                "Stay in Pulse. Stops after 60 s without a step or reset.".to_string()
             };
             cv.text_clip(
                 R,
@@ -748,7 +742,7 @@ impl Wizard {
             if !inp.down || inp.clicked {
                 self.step_press = None;
             }
-            let label = format!("Retry step {}", step + 1);
+            let label = format!("Reset step {}", step + 1);
             if draw_btn(cv, p, RETRY, &label, cue == Cue::Retry, false, inp)
                 && (key_retry || was_down)
                 && let Some(reader) = &self.reader
@@ -964,72 +958,98 @@ impl Export {
             },
         );
         cv.surface(Rect::new(426., 224., 502., 244.), p.panel, p.line);
-        cv.text(B, 18., 450., 244., p.fg, "How you wear the watch");
-        cv.text(
-            R,
-            14.,
-            450.,
-            279.,
-            p.muted,
-            "Optional. Select both fields or leave both blank.",
-        );
-        cv.text(R, 15., 450., 328., p.fg, "Wrist");
-        cv.text(R, 15., 450., 389., p.fg, "Edge nearest");
-        cv.text(R, 15., 450., 409., p.fg, "your fingers");
+
+        let have_case = report.has_case_axes();
         let locked = self.saved.is_some();
-        let mut option = |r: Rect, label: &str, selected: bool| {
-            if locked {
-                if selected {
-                    cv.text_clip(B, 15., r, p.accent, label, true);
-                }
-                false
-            } else {
-                draw_btn(cv, p, r, label, selected, false, inp)
-            }
-        };
-        for (i, (side, label)) in [(Side::Left, "Left"), (Side::Right, "Right")]
+        if !have_case {
+            self.side = None;
+            self.edge = None;
+            cv.text(B, 18., 450., 244., p.fg, "Sensor calibration only");
+            for (i, line) in [
+                "The third movement agreed with the two sensor axes.",
+                "It did not confirm the watch face orientation.",
+                "A saved profile will not include a wrist or strap position.",
+                "It cannot provide a tracking pose.",
+            ]
             .into_iter()
             .enumerate()
-        {
-            let selected = self.side == Some(side);
-            if option(
-                Rect::new(568. + i as f32 * 170., 317., 160., 42.),
-                label,
-                selected,
-            ) {
-                self.side = (!selected).then_some(side);
-                self.error = None;
-            }
-        }
-        for (i, (toward, label)) in [
-            (TowardHand::Twelve, "12"),
-            (TowardHand::Three, "3"),
-            (TowardHand::Six, "6"),
-            (TowardHand::Nine, "9"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let selected = self.edge == Some(toward);
-            if option(
-                Rect::new(568. + i as f32 * 85., 387., 75., 42.),
-                label,
-                selected,
-            ) {
-                self.edge = (!selected).then_some(toward);
-                self.error = None;
-            }
-        }
-        if locked && self.side.is_none() {
-            for y in [317., 387.] {
+            {
                 cv.text_clip(
                     R,
                     15.,
-                    Rect::new(568., y, 330., 42.),
+                    Rect::new(445., 280. + i as f32 * 36., 457., 31.),
                     p.muted,
-                    "Not specified",
-                    true,
+                    line,
+                    false,
                 );
+            }
+        } else {
+            cv.text(B, 18., 450., 244., p.fg, "How you wear the watch");
+            cv.text(
+                R,
+                14.,
+                450.,
+                279.,
+                p.muted,
+                "Optional. Select both fields or leave both blank.",
+            );
+            cv.text(R, 15., 450., 328., p.fg, "Wrist");
+            cv.text(R, 15., 450., 389., p.fg, "Edge nearest");
+            cv.text(R, 15., 450., 409., p.fg, "your fingers");
+            let mut option = |r: Rect, label: &str, selected: bool| {
+                if locked {
+                    if selected {
+                        cv.text_clip(B, 15., r, p.accent, label, true);
+                    }
+                    false
+                } else {
+                    draw_btn(cv, p, r, label, selected, false, inp)
+                }
+            };
+            for (i, (side, label)) in [(Side::Left, "Left"), (Side::Right, "Right")]
+                .into_iter()
+                .enumerate()
+            {
+                let selected = self.side == Some(side);
+                if option(
+                    Rect::new(568. + i as f32 * 170., 317., 160., 42.),
+                    label,
+                    selected,
+                ) {
+                    self.side = (!selected).then_some(side);
+                    self.error = None;
+                }
+            }
+            for (i, (toward, label)) in [
+                (TowardHand::Twelve, "12"),
+                (TowardHand::Three, "3"),
+                (TowardHand::Six, "6"),
+                (TowardHand::Nine, "9"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let selected = self.edge == Some(toward);
+                if option(
+                    Rect::new(568. + i as f32 * 85., 387., 75., 42.),
+                    label,
+                    selected,
+                ) {
+                    self.edge = (!selected).then_some(toward);
+                    self.error = None;
+                }
+            }
+            if locked && self.side.is_none() {
+                for y in [317., 387.] {
+                    cv.text_clip(
+                        R,
+                        15.,
+                        Rect::new(568., y, 330., 42.),
+                        p.muted,
+                        "Not specified",
+                        true,
+                    );
+                }
             }
         }
         if inp.pressed {
@@ -1041,9 +1061,31 @@ impl Export {
         }
         let wear = self.wear();
         if locked || wear.is_err() {
-            liquid::muted_button(cv, p, SAVE, if locked { "Saved" } else { "Save profile" });
-        } else if draw_btn(cv, p, SAVE, "Save profile", true, false, inp)
-            && hit
+            liquid::muted_button(
+                cv,
+                p,
+                SAVE,
+                if locked {
+                    "Saved"
+                } else if have_case {
+                    "Save profile"
+                } else {
+                    "Save sensor fit"
+                },
+            );
+        } else if draw_btn(
+            cv,
+            p,
+            SAVE,
+            if have_case {
+                "Save profile"
+            } else {
+                "Save sensor fit"
+            },
+            true,
+            false,
+            inp,
+        ) && hit
             && let Ok(wear) = wear
         {
             match report.save(wear) {
@@ -1092,8 +1134,8 @@ impl Export {
         }
     }
 }
-// 0: a watch lying flat, with the screen pointing up. 1/2: upright,
-// the relevant edge of the case labelled at the top.
+// Poses are illustrative, not acceptance targets. Use sloped edges and
+// a partial in-plane rotation rather than a second rigid upright endpoint.
 fn miniature(cv: &mut Canvas, p: Paint, x: f32, y: f32, pose: u8, emphasis: bool) {
     let ink = if emphasis { p.accent } else { p.muted };
     let dark = theme::blend(p.panel, p.fg, 0.065);
@@ -1106,6 +1148,10 @@ fn miniature(cv: &mut Canvas, p: Paint, x: f32, y: f32, pose: u8, emphasis: bool
         for d in [-5., 5.] {
             cv.line(x, y - 33., x + d, y - 28., 1.6, p.accent);
         }
+        return;
+    }
+    if pose >= 3 {
+        tilt_example(cv, p, x, y, pose, ink);
         return;
     }
     let (w, h) = if pose == 1 { (50., 62.) } else { (62., 50.) };
@@ -1130,6 +1176,63 @@ fn miniature(cv: &mut Canvas, p: Paint, x: f32, y: f32, pose: u8, emphasis: bool
     cv.line(x, y + 5., x, y - 4., 1.6, p.fg);
     cv.line(x, y + 5., x + 7., y + 10., 1.6, p.fg);
 }
+fn tilt_example(cv: &mut Canvas, p: Paint, x: f32, y: f32, pose: u8, ink: u32) {
+    // The label follows the lifted edge. Step three keeps the screen
+    // normal fixed and rotates the case counter-clockwise in its plane.
+    let (angle, w, h, squash, skew): (f32, f32, f32, f32, f32) = match pose {
+        3 => (0., 26., 31., 0.74, -0.28),
+        4 => (0., 32., 26., 0.78, 0.3),
+        _ => (-1.08, 25., 31., 1., 0.),
+    };
+    let (s, c) = angle.sin_cos();
+    let at = |a: f32, b: f32| (x + c * a - s * b + skew * b, y + s * a + c * b * squash);
+    let point = |i: usize| {
+        let k = i % 24;
+        let (u, v) = match k / 6 {
+            0 => (1., -1.),
+            1 => (1., 1.),
+            2 => (-1., 1.),
+            _ => (-1., -1.),
+        };
+        let t = (k / 6) as f32 * std::f32::consts::FRAC_PI_2 - std::f32::consts::FRAC_PI_2
+            + (k % 6) as f32 * std::f32::consts::FRAC_PI_2 / 5.;
+        at(u * (w - 8.) + 8. * t.cos(), v * (h - 8.) + 8. * t.sin())
+    };
+    let mut line =
+        |a: (f32, f32), b: (f32, f32), width: f32, col| cv.line(a.0, a.1, b.0, b.1, width, col);
+    for sign in [-1., 1.] {
+        for ofs in -11..=11 {
+            let f = ofs as f32;
+            let (a, b) = if pose == 4 {
+                (at(w * sign, f), at((w + 9.) * sign, f))
+            } else {
+                (at(f, h * sign), at(f, (h + 10.) * sign))
+            };
+            line(a, b, 1.3, theme::blend(p.panel, ink, 0.12));
+        }
+    }
+    for i in 0..24 {
+        line(point(i), point(i + 1), 1.6, ink);
+    }
+    let (l, r, m) = if pose == 5 {
+        (at(w, -h + 8.), at(w, h - 8.), at(w - 11., 0.))
+    } else {
+        (at(-w + 8., -h), at(w - 8., -h), at(0., -h + 13.))
+    };
+    line(l, r, 2.7, p.accent);
+    line(at(0., 4.), at(0., -4.), 1.6, ink);
+    line(at(0., 4.), at(7., 10.), 1.6, ink);
+    cv.dot(x, y + 3., 2.8, ink);
+    cv.text_clip(
+        B,
+        13.,
+        Rect::new(m.0 - 17., m.1 - 9.5, 34., 19.),
+        p.accent,
+        if pose == 3 { "12" } else { "3" },
+        true,
+    );
+}
+
 impl UiState {
     pub(crate) fn arm_ready_for(&self, session: u64) -> bool {
         let w = &self.motion.wizard;

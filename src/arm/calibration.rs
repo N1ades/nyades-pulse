@@ -81,6 +81,7 @@ pub struct Rest {
     pub(super) a: V,
     pub(super) b: V,
     pub(super) peak_rate: f64,
+    creep: bool,
 }
 impl Rest {
     pub fn from_counts(data: &[([i16; 3], [i16; 3])]) -> Option<Self> {
@@ -102,7 +103,20 @@ impl Rest {
             }
             peak_rate = peak_rate.max(norm(sub(signed(y)?, b)));
         }
-        Some(Self { a, b, peak_rate })
+        // Estimate consistency of the rest direction across three subwindows.
+        // Six percent for individual samples is not an uncertainty bound on g.
+        let creep = data.chunks(data.len().div_ceil(3)).any(|slice| {
+            let sum = slice
+                .iter()
+                .fold([0.; 3], |v, (p, _)| add(v, p.map(f64::from)));
+            dot(sum, a) < 1.5_f64.to_radians().cos() * norm(sum) * norm(a)
+        });
+        Some(Self {
+            a,
+            b,
+            peak_rate,
+            creep,
+        })
     }
 }
 
@@ -116,9 +130,9 @@ pub struct Turn {
     pub(super) raw: V,
     pub(super) physical: V,
     angle: f64,
+    witnesses: Option<[Witness; 3]>,
 }
 impl Turn {
-    #[cfg(test)]
     pub(super) fn reference_degrees(self) -> f64 {
         self.angle.to_degrees()
     }
@@ -161,6 +175,7 @@ impl Turn {
             raw,
             physical,
             angle,
+            witnesses: None,
         })
     }
 }
@@ -238,13 +253,30 @@ impl Fit {
         Self::fit(a, b, None).is_some()
     }
     /// The control never trains the basis. Check direction only using
-    /// the two references, even when the third tilt has not reached 90°.
+    /// the first two references, independent of the final arc extent.
     pub(super) fn predicts_axis(a: Turn, b: Turn, integral: V, axis: V) -> bool {
         Self::fit(a, b, None)
             .and_then(|f| unit(f.map(integral)))
             .is_some_and(|mapped| dot(mapped, axis) >= 6_f64.to_radians().cos())
     }
     fn fit(a: Turn, b: Turn, holdout: Option<Turn>) -> Option<Self> {
+        let natural = a.witnesses.is_some();
+        if natural != b.witnesses.is_some()
+            || holdout.is_some_and(|c| c.witnesses.is_some() != natural)
+        {
+            return None;
+        }
+        if natural {
+            let frame = GuideAxes::from_references(a, b)?;
+            if holdout.is_some_and(|c| !frame.start(c.a.a) || !frame.axis(c.physical)) {
+                return None;
+            }
+            // The common calibration may not average away inconsistent individual gains.
+            let (ga, gb) = (a.angle / norm(a.raw), b.angle / norm(b.raw));
+            if (ga - gb).abs() > 0.05 * ga.min(gb) {
+                return None;
+            }
+        }
         let gyro = basis(a.raw, b.raw)?;
         let acc = basis(a.physical, b.physical)?;
         if holdout.is_some_and(|t| dot(t.physical, acc[2]).abs() < 0.5) {
@@ -265,7 +297,13 @@ impl Fit {
             acc,
             zero,
             errors: [0.; 3],
-            case: holdout.and_then(|t| CaseAxes::estimate(a, b, t)),
+            case: holdout.and_then(|t| {
+                if natural {
+                    GuideAxes::from_references(a, b)?.frame(t)
+                } else {
+                    CaseAxes::estimate(a, b, t)
+                }
+            }),
         };
         let transform = out;
         for (error, turn) in out.errors.iter_mut().zip([a, b].into_iter().chain(holdout)) {
@@ -280,6 +318,26 @@ impl Fit {
             let err = norm(sub(transform.map(turn.raw), mul(turn.physical, turn.angle)));
             if err > 3_f64.to_radians() || err > 0.05 * turn.angle {
                 return None;
+            }
+            if let Some(samples) = turn.witnesses {
+                let mut last = Witness::default();
+                let limit = 3_f64.to_radians().min(0.05 * turn.angle);
+                for point in samples.into_iter().chain([Witness {
+                    omega: turn.raw,
+                    angle: turn.angle,
+                }]) {
+                    let (delta, span) = (sub(point.omega, last.omega), point.angle - last.angle);
+                    // The holdout can veto the fit, never update it.
+                    if norm(sub(transform.map(delta), mul(turn.physical, span))) > limit
+                        || norm(sub(
+                            transform.map(point.omega),
+                            mul(turn.physical, point.angle),
+                        )) > limit
+                    {
+                        return None;
+                    }
+                    last = point;
+                }
             }
             *error = err;
         }
@@ -314,3 +372,271 @@ impl Fit {
 }
 #[path = "guided.rs"]
 mod guided;
+
+/// Broad motion range, not target angles. At 55 degrees the midpoint of a
+/// horizontal arc is already 11% of g above its endpoint chord. Up to 110
+/// degrees, projection onto a labelled screen edge stays >= sin(55 degrees).
+pub(super) const MIN_ARC: f64 = 55.;
+pub(super) const MAX_ARC: f64 = 110.;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NaturalError {
+    Short,
+    Long,
+    TooFast,
+    TooSlow,
+    Unsteady,
+    Axis,
+    Bend,
+    Bias,
+    Control,
+}
+
+// Keep three integrated checkpoints, not raw telemetry. The fit checks
+// their vectors with the two-reference transform, including on the third arc.
+#[derive(Clone, Copy, Default)]
+struct Witness {
+    omega: V,
+    angle: f64,
+}
+
+impl Turn {
+    /// An actual tilt angle is observable from gravity only when the axis is
+    /// horizontal. A rotation around an inclined axis traces a SMALL circle.
+    /// Check curvature, heading and rate along the arc, not just its endpoints.
+    /// This cannot distinguish every combination of linear force and rotation.
+    pub(super) fn natural(
+        a: Rest,
+        b: Rest,
+        readings: &[([i16; 3], [i16; 3], f64)],
+    ) -> Result<Self, NaturalError> {
+        use NaturalError::*;
+        let u = unit(a.a).ok_or(Unsteady)?;
+        let v = unit(b.a).ok_or(Unsteady)?;
+        let plane = cross(v, u);
+        let angle = norm(plane).atan2(dot(u, v));
+        let g = (norm(a.a) + norm(b.a)) * 0.5;
+        if (norm(a.a) - norm(b.a)).abs() > 0.05 * g || a.creep || b.creep {
+            return Err(Unsteady);
+        }
+        // Two quantized unit directions. Never round the angle used to fit.
+        let rounding = 3_f64.sqrt().atan2(g).min(0.1_f64.to_radians());
+        if angle + rounding < MIN_ARC.to_radians() {
+            return Err(Short);
+        }
+        if angle - rounding > MAX_ARC.to_radians() {
+            return Err(Long);
+        }
+        let physical = unit(plane).ok_or(Axis)?;
+        let center = unit(add(u, v)).ok_or(Axis)?;
+        let bias = mul(add(a.b, b.b), 0.5);
+        let mut raw = [0.; 3];
+        let (mut length, mut energy, mut duration) = (0., 0., 0.);
+        for &(acc, gyro, dt) in readings {
+            if !(dt > 0. && dt <= 0.05) {
+                return Err(Unsteady);
+            }
+            let acc = signed(acc).ok_or(Unsteady)?;
+            if (norm(acc) / g - 1.).abs() > 0.20 {
+                return Err(Unsteady);
+            }
+            let w = sub(signed(gyro).ok_or(Unsteady)?, bias);
+            raw = add(raw, mul(w, dt));
+            length += norm(w) * dt;
+            energy += dot(w, w) * dt;
+            duration += dt;
+        }
+        if duration > 6. + 1e-9 {
+            return Err(TooSlow);
+        }
+        if readings.len() < 12 || duration + 1e-9 < 0.3 {
+            return Err(TooFast);
+        }
+        let total = norm(raw);
+        let direction = unit(raw).ok_or(Bend)?;
+        if total < 0.96 * length {
+            return Err(Bend);
+        }
+        // Effective duration equals the true active width of a rectangular
+        // pulse. Waiting at either end cannot turn a short impulse into a tilt.
+        // Allow one millisecond of UTC quantization, not a whole batch.
+        if length * length < 0.299 * energy {
+            return Err(TooFast);
+        }
+        let local = angle / total;
+        if a.peak_rate * local > 0.05
+            || b.peak_rate * local > 0.05
+            || norm(sub(a.b, b.b)) * local > 0.04
+        {
+            return Err(Bias);
+        }
+        let limit = 3_f64.to_radians().min(0.05 * angle);
+        // A whole motion bin is about 50 ms, not a percentage of the total
+        // capture. A pause does not change the dimension of a gesture.
+        let width = (0.050 * readings.len() as f64 / duration).round().max(1.) as usize;
+        let mut witnesses = [Witness::default(); 3];
+        let mut best = [f64::INFINITY; 3];
+        let mut integrated = [0.; 3];
+        let mut previous = Witness::default();
+        let mut max_angle = 0_f64;
+        let (mut lever, mut transverse) = (0., 0.);
+        for chunk in readings.chunks(width) {
+            let (mut acc_sum, mut prefix_sum) = ([0.; 3], [0.; 3]);
+            let mut duration = 0.;
+            for &(acc, gyro, dt) in chunk {
+                integrated = add(
+                    integrated,
+                    mul(sub(signed(gyro).ok_or(Unsteady)?, bias), dt),
+                );
+                acc_sum = add(acc_sum, mul(signed(acc).ok_or(Unsteady)?, dt));
+                prefix_sum = add(prefix_sum, mul(integrated, dt));
+                duration += dt;
+            }
+            let mean = mul(acc_sum, 1. / duration);
+            let dir = unit(mean).ok_or(Unsteady)?;
+            if (norm(mean) / g - 1.).abs() > 0.12 {
+                return Err(Unsteady);
+            }
+            let omega = mul(prefix_sum, 1. / duration);
+            let observed = dot(cross(dir, u), physical).atan2(dot(dir, u));
+            let along = dot(omega, direction);
+            let sideways = norm(sub(omega, mul(direction, along)));
+            let offset = dot(physical, dir);
+            if offset.abs() > 6_f64.to_radians().sin()
+                || observed < max_angle - limit
+                || observed > angle + limit
+                || sideways * local > limit
+                || (observed - along * local).abs() > 2. * limit
+            {
+                return Err(Bend);
+            }
+            max_angle = max_angle.max(observed);
+            let now = Witness {
+                omega,
+                angle: observed,
+            };
+            let delta = sub(omega, previous.omega);
+            let mismatch = norm(sub(
+                mul(delta, local),
+                mul(direction, observed - previous.angle),
+            ));
+            if mismatch > 2. * limit {
+                return Err(Bend);
+            }
+            previous = now;
+            let position = observed / angle;
+            if (0.15..=0.85).contains(&position) {
+                // In the plane of a small circle, departure from the great
+                // circle is proportional to height above the endpoint chord.
+                // RMS prevents opposite departures from cancelling each other.
+                let height = dot(center, dir) - (0.5 * angle).cos();
+                transverse += duration * offset * offset;
+                lever += duration * height * height;
+            }
+            for (i, d) in best.iter_mut().enumerate() {
+                let dist = (position - (i + 1) as f64 * 0.25).abs();
+                if dist < *d {
+                    *d = dist;
+                    witnesses[i] = now;
+                }
+            }
+        }
+        if best.into_iter().any(|d| d > 0.125)
+            || lever <= 1e-10
+            || transverse > lever * 6_f64.to_radians().tan().powi(2)
+        {
+            return Err(Bend);
+        }
+        let mut last = Witness::default();
+        for p in witnesses.into_iter().chain([Witness { omega: raw, angle }]) {
+            if p.angle <= last.angle {
+                return Err(Bend);
+            }
+            let expected = mul(direction, p.angle - last.angle);
+            if norm(sub(mul(sub(p.omega, last.omega), local), expected)) > limit {
+                return Err(Control);
+            }
+            last = p;
+        }
+        Ok(Self {
+            a,
+            b,
+            raw,
+            physical,
+            angle,
+            witnesses: Some(witnesses),
+        })
+    }
+}
+/// The motion labels identify the case edges. Incomplete tilts end with
+/// a component along the screen normal; project it out, not into the frame.
+#[derive(Clone, Copy)]
+struct GuideAxes {
+    z: V,
+    x: V,
+    y: V,
+}
+impl GuideAxes {
+    fn from_references(a: Turn, b: Turn) -> Option<Self> {
+        let u = unit(a.a.a)?;
+        let v = unit(b.a.a)?;
+        if dot(u, v) < 12_f64.to_radians().cos()
+            || dot(a.physical, b.physical).abs() > 12_f64.to_radians().sin()
+        {
+            return None;
+        }
+        let z = unit(add(u, v))?;
+        let projection = |p: V| unit(sub(p, mul(z, dot(z, p))));
+        let x = projection(b.b.a)?;
+        let y = projection(a.b.a)?;
+        if dot(x, y).abs() > 12_f64.to_radians().sin() {
+            return None;
+        }
+        Some(Self { x, y, z })
+    }
+    fn start(self, pose: V) -> bool {
+        let Some(p) = unit(pose) else { return false };
+        let d = dot(p, self.z);
+        d.abs() <= 6_f64.to_radians().sin()
+            && unit(sub(p, mul(self.z, d)))
+                .is_some_and(|p| dot(p, self.y) >= 12_f64.to_radians().cos())
+    }
+    fn axis(self, axis: V) -> bool {
+        unit(axis)
+            .zip(unit(cross(self.x, self.y)))
+            .is_some_and(|(a, h)| dot(a, h) >= 12_f64.to_radians().cos())
+    }
+    fn frame(self, c: Turn) -> Option<CaseAxes> {
+        let top = unit(cross(self.z, self.x))?;
+        let sign = if dot(top, self.y) < 0. { -1_i8 } else { 1_i8 };
+        let s = f64::from(sign);
+        let twelve = mul(top, s);
+        let tol = 6_f64.to_radians().cos();
+        if dot(self.y, twelve) < tol
+            || dot(unit(c.a.a)?, twelve) < tol
+            || dot(c.physical, unit(cross(self.x, twelve))?) < tol
+        {
+            return None;
+        }
+        // Check the direction and plane, not a nominal right angle.
+        let finish = add(mul(twelve, c.angle.cos()), mul(self.x, c.angle.sin()));
+        if dot(unit(c.b.a)?, finish) < tol {
+            return None;
+        }
+        Some(CaseAxes {
+            axes: [mul(self.x, s), top, mul(self.z, s)],
+            support_sign: sign,
+        })
+    }
+}
+impl Fit {
+    pub(super) fn third_start(a: Turn, b: Turn, pose: V) -> bool {
+        GuideAxes::from_references(a, b).is_some_and(|r| r.start(pose))
+    }
+    pub(super) fn third_axis(a: Turn, b: Turn, axis: V) -> bool {
+        GuideAxes::from_references(a, b).is_some_and(|r| r.axis(axis))
+    }
+}
+
+#[cfg(test)]
+#[path = "calibration_natural_tests.rs"]
+mod natural_tests;

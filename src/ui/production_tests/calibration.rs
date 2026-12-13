@@ -491,8 +491,14 @@ fn arm_event_guide_watchdog_asks_for_stop_even_when_stationary_or_awaiting_retry
         let feed = launch(&mut f);
         let t = Instant::now();
         for i in 0..=600 {
-            let b =
-                crate::arm::demo_tilt(t, i, 0, if mode == 0 { -1 } else { i as i64 - 10 }, 10, 99.);
+            let b = crate::arm::demo_tilt(
+                t,
+                i,
+                0,
+                if mode == 0 { -1 } else { i as i64 - 10 },
+                10,
+                128.,
+            );
             let now = b[0].received;
             feed.push(b);
             f.ui.motion.wizard.tick(now, Some(77));
@@ -517,7 +523,7 @@ fn arm_event_guide_watchdog_asks_for_stop_even_when_stationary_or_awaiting_retry
     }
 }
 #[test]
-fn arm_event_guide_under_over_replay_surface_does_not_restart_the_radio() {
+fn natural_guide_auto_recovers_a_bad_step_on_all_dpi_and_never_restarts_the_radio() {
     for dpi in [1., 1.25, 1.5, 2.] {
         let mut f = enter(dpi).unwrap();
         let feed = launch(&mut f);
@@ -530,18 +536,23 @@ fn arm_event_guide_under_over_replay_surface_does_not_restart_the_radio() {
                 step,
                 (i % 30) as i64 - 10,
                 10,
-                if step == 0 { 90. } else { 96. },
+                if step == 0 { 93.04 } else { 26. },
             );
             let now = b[0].received;
             feed.push(b);
             f.ui.motion.wizard.tick(now, Some(77));
         }
-        assert_eq!(f.ui.arm_status(), "Past the target");
-        assert!(matches!(f.local(810., 625.), UiAction::None));
-        assert_eq!(f.ui.arm_status(), "Set the starting position");
+        assert_eq!(f.ui.arm_status(), "Try a broader motion");
         assert!(!feed.cancelled());
         for i in 60..120 {
-            let b = crate::arm::demo_tilt(t, i, i / 30 - 1, (i % 30) as i64 - 10, 10, 90.);
+            let b = crate::arm::demo_tilt(
+                t,
+                i,
+                i / 30 - 1,
+                (i % 30) as i64 - 10,
+                10,
+                if i < 90 { 72. } else { 98. },
+            );
             let now = b[0].received;
             feed.push(b);
             f.ui.motion.wizard.tick(now, Some(77));
@@ -558,5 +569,55 @@ fn arm_event_guide_under_over_replay_surface_does_not_restart_the_radio() {
         f.settle();
         assert_eq!(f.ui.arm_status(), "Three turns checked");
         assert!(f.ui.focus.hit(815., 625.).is_some());
+    }
+}
+
+#[test]
+fn natural_sensor_only_ui_accepts_an_independent_signed_third_but_cannot_claim_mount() {
+    for dpi in [1., 1.5, 2.] {
+        let mut f = enter(dpi).unwrap();
+        let feed = launch(&mut f);
+        let start = Instant::now();
+        for i in 0..90 {
+            let step = i / 30;
+            let mut rows = crate::arm::demo_tilt(
+                start,
+                i,
+                step,
+                (i % 30) as i64 - 10,
+                10,
+                [93.04, 69., 81.][step as usize],
+            );
+            if step == 2 {
+                // Same sensor axis, orientation of the labelled start
+                // edge is not independently known to within six degrees.
+                let (s, c) = 9_f64.to_radians().sin_cos();
+                for p in &mut rows {
+                    let [x, _, z] = p.acc.map(f64::from);
+                    p.acc[0] = (c * x - s * z).round() as i16;
+                    p.acc[2] = (s * x + c * z).round() as i16;
+                }
+            }
+            let at = rows[0].received;
+            feed.push(rows);
+            f.ui.motion.wizard.tick(at, Some(77));
+            if feed.cancelled() {
+                break;
+            }
+        }
+        assert!(feed.cancelled(), "{}", f.ui.arm_status());
+        assert_eq!(f.ui.arm_status(), "Stopping both sensors");
+        f.settle();
+        assert!(f.ui.focus.hit(810., 622.).is_none());
+        feed.finish(true);
+        f.settle();
+        assert_eq!(f.ui.arm_status(), "Sensor fit only");
+        assert!(f.ui.focus.hit(671., 336.).is_none());
+        assert!(f.ui.focus.hit(690., 408.).is_none());
+        assert!(f.ui.focus.hit(810., 624.).is_some());
+        // Saving is disabled at the file API inside this fixture.
+        f.local(810., 624.);
+        assert!(f.ui.arm_export_state().is_some());
+        assert!(!f.ui.arm_ready_for(77));
     }
 }
