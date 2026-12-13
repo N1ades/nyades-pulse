@@ -116,3 +116,29 @@ edge are optional user inputs. Do not substitute any of these values for
 heading or session yaw. Check file size, schema, CRC32 and geometry on
 readback. CRC32 detects damage; it is not an authenticity guarantee.
 Do not start a device or restore a pose when reading an exported fit.
+
+## Stop verification in rc.19
+
+- Display the trigger separately from the result. For each sensor, show
+  the Stop response and elapsed time, the batch counts before and after
+  that response, the count after both responses and any repeated Stop or
+  late Start replies. The counts measure receipt and processing, not
+  continued physical sampling. Do not retain identifiers, absolute
+  timestamps, packet bodies or sensor values in this report.
+- Keep a failed Stop blocked on its original connection. A transient
+  offline, zero-generation, conflicting or unconfirmed snapshot cannot
+  clear the warning. Refreshing a gallery does not change the transport.
+  A new authenticated D3 connection clears the stale
+  status only. It cannot grant an automatic Start, retry or export.
+- A separate boundary error could report success before dispatching a
+  late frame or observing a read error. Complete the 450 ms observation
+  only after a successful read and dispatch of the whole returned batch.
+  If the parser discarded a frame, do not verify. At the first read at
+  least one receive quantum (250 ms) past the observation deadline,
+  also reject a frame that is still incomplete. An intact unrelated
+  reply goes to its regular consumer and is not sensor traffic.
+  No extra Stop, no additional subscription, no longer ACK timeout.
+- The previous on-screen failure was not reproduced in a short hardware
+  check. Neither the stale heading nor the false-success edge explains
+  that failure. Long, encrypted wizard runs and interrupted turns were
+  tested with generated samples and a virtual clock, not a physical fit.

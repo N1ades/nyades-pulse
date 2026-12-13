@@ -455,8 +455,11 @@ impl Session {
                 return Err(e);
             }
         };
+        Ok(self.dispatch_received_at(pkts,Instant::now()))
+    }
+
+    fn dispatch_received_at(&mut self, pkts: Vec<Packet>, now: Instant) -> Vec<Packet> {
         let mut other=Vec::with_capacity(pkts.len());
-        let now=Instant::now();
         for packet in pkts {
             if packet.sid==48 && matches!(packet.cid,1|2) {
                 self.motion_packet(packet,now);
@@ -464,7 +467,9 @@ impl Session {
                 other.push(proto::decrypt_packet(packet,self.key.as_deref(),self.link.uses_gcm()));
             }
         }
-        Ok(other)
+        #[cfg(feature="arm-source")]
+        self.arm.end_read(now,self.parser.at_message_boundary(),self.parser.take_discard());
+        other
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -934,7 +939,9 @@ impl Session {
         let prev_finding=ctx.snap.link.connected().is_some_and(|w|w.finding);
         static FACE_SESSION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let mut w = ConnectedWatch {
-            motion: self.motion.view,
+            motion: self.motion_snapshot(),
+            #[cfg(feature="arm-calibration")]
+            motion_link: if self.authenticated_d3_endpoint && !self.negotiating && self.key.is_some() && !self.reset_link { self.wrist_session } else { 0 },
             finding:prev_finding,
             layout_session:FACE_SESSION.fetch_add(1,Ordering::Relaxed),
             name: self.name.clone(),

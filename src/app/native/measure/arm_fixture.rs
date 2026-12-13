@@ -39,6 +39,7 @@ fn arm_calibration_native_proof() -> Result<(), String> {
         .str(0x07, "7.0.0.109(SP28C00M01)");
     let mut w = ConnectedWatch {
         layout_session: 91,
+        motion_link: 51,
         info: crate::proto::ProductInfo::parse(&raw),
         name: "HUAWEI WATCH D3".into(),
         ..Default::default()
@@ -207,9 +208,41 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     ));
     let (reader, feed) = crate::watch::arm_api::fixture::start(91);
     ui.attach_arm(91, Ok(reader));
-    feed.finish(false);
+    ui.window_blur();
+    feed.missed_stop(false);
     ui.sync(&snap.borrow());
     assert_eq!(ui.arm_status(), "Stop not verified");
     image(&mut ui, &mut cv, "unverified")?;
+    snap.borrow_mut()
+        .watch
+        .link
+        .connected_mut()
+        .unwrap()
+        .layout_session = 92;
+    ui.sync(&snap.borrow());
+    assert_eq!(ui.arm_status(), "Stop not verified");
+    snap.borrow_mut()
+        .watch
+        .link
+        .connected_mut()
+        .unwrap()
+        .motion_link = 52;
+    ui.sync(&snap.borrow());
+    assert_eq!(ui.arm_status(), "Ready to calibrate");
+    image(&mut ui, &mut cv, "fresh-connection")?;
+    assert!(matches!(
+        click(&mut ui, &mut cv, 809., 548.),
+        UiAction::CalibrateArm(92)
+    ));
+    let (reader, feed) = crate::watch::arm_api::fixture::start(92);
+    ui.attach_arm(92, Ok(reader));
+    assert!(matches!(
+        click(&mut ui, &mut cv, 809., 548.),
+        UiAction::None
+    ));
+    feed.missed_stop(true);
+    ui.sync(&snap.borrow());
+    assert_eq!(ui.arm_status(), "Stop not verified");
+    image(&mut ui, &mut cv, "unexpected-data")?;
     Ok(())
 }

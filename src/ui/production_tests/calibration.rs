@@ -119,6 +119,7 @@ fn arm_calibration_never_restarts_on_a_stale_ready_snapshot_after_unverified_sto
     assert_eq!(f.ui.arm_status(), "Stop not verified");
     assert!(matches!(f.local(800., 550.), UiAction::None));
     f.snap.watch.link.connected_mut().unwrap().layout_session = 99;
+    f.snap.watch.link.connected_mut().unwrap().motion_link = 52;
     f.settle();
     assert!(!f.ui.arm_ready_for(99));
     assert!(matches!(f.local(800., 550.), UiAction::CalibrateArm(99)));
@@ -330,4 +331,134 @@ fn arm_export_failed_write_is_visible_and_does_not_start_or_overwrite() {
     f.nav(Page::History, 213.);
     f.nav(Page::Motion, 438.);
     assert_eq!(f.ui.arm_status(), "Three turns checked");
+}
+
+#[test]
+fn arm_stop_report_is_not_the_previous_sessions_status_after_reconnect() {
+    let mut f = enter(1.).unwrap();
+    let feed = launch(&mut f);
+    f.ui.window_blur();
+    assert!(feed.cancelled());
+    feed.finish(false);
+    f.settle();
+    assert_eq!(f.ui.arm_status(), "Stop not verified");
+    assert!(f.ui.focus.hit(810., 550.).is_none());
+    // A disconnected snapshot is not a new authenticated session.
+    let old = f.snap.watch.link.clone();
+    f.snap.watch.link = LinkState::default();
+    f.settle();
+    f.snap.watch.link = old;
+    f.settle();
+    assert_eq!(f.ui.arm_status(), "Stop not verified");
+    assert!(matches!(f.local(810., 550.), UiAction::None));
+    use crate::watch::contact_gate::ContactDevice;
+    for (id, link, verdict) in [
+        (0, 52, ContactDevice::CurrentD3),
+        (78, 52, ContactDevice::Unconfirmed),
+        (78, 52, ContactDevice::Conflict),
+        (77, 51, ContactDevice::CurrentD3),
+        (78, 0, ContactDevice::CurrentD3),
+        (78, 50, ContactDevice::CurrentD3),
+        (78, 51, ContactDevice::CurrentD3),
+    ] {
+        let w = f.snap.watch.link.connected_mut().unwrap();
+        w.layout_session = id;
+        w.motion_link = link;
+        w.contact_device = verdict;
+        f.settle();
+        assert_eq!(f.ui.arm_status(), "Stop not verified");
+        assert!(matches!(f.local(810., 550.), UiAction::None));
+    }
+    f.snap.watch.link.connected_mut().unwrap().contact_device = ContactDevice::CurrentD3;
+    f.snap.watch.link.connected_mut().unwrap().layout_session = 78;
+    f.snap.watch.link.connected_mut().unwrap().motion_link = 52;
+    f.settle();
+    assert_eq!(f.ui.arm_status(), "Ready to calibrate");
+    assert!(!f.ui.arm_ready_for(78));
+}
+
+#[test]
+fn arm_stop_report_displays_why_the_worker_did_not_verify_a_release() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        for tail in [true, false] {
+            let mut f = enter(dpi).unwrap();
+            let feed = launch(&mut f);
+            if tail {
+                f.ui.window_blur();
+            } else {
+                f.local(810., 550.);
+            }
+            assert!(feed.cancelled());
+            feed.missed_stop(tail);
+            f.settle();
+            assert_eq!(f.ui.arm_status(), "Stop not verified");
+            assert_eq!(
+                f.ui.arm_stop_source(),
+                Some(if tail {
+                    "The window changed or lost focus."
+                } else {
+                    "You selected Stop."
+                })
+            );
+            assert_eq!(
+                f.ui.arm_stop_cause(),
+                Some(if tail {
+                    "Data arrived after Stop acknowledgement."
+                } else {
+                    "Gyroscope Stop timed out after 3200 ms."
+                })
+            );
+            assert!(f.ui.focus.hit(810., 550.).is_none());
+            assert!(f.ui.focus.hit(816., 626.).is_none());
+            assert!(matches!(f.local(810., 550.), UiAction::None));
+            assert!(!f.ui.arm_ready_for(77));
+        }
+    }
+}
+
+// Test-only adapter for the fake encrypted worker. It uses the actual
+// Canvas click and UI hand-off; it cannot start a real runtime or radio.
+impl UiState {
+    pub(crate) fn arm_fixture_ui(reader: crate::watch::arm_api::ArmRequest) -> Self {
+        let mut f = enter(1.).unwrap();
+        let session = reader.view(Instant::now()).session;
+        f.snap.watch.link.connected_mut().unwrap().layout_session = session;
+        assert!(matches!(f.local(810.,550.),UiAction::CalibrateArm(id) if id==session));
+        f.ui.attach_arm(session, Ok(reader));
+        f.ui
+    }
+}
+
+#[test]
+fn arm_stop_boundary_keep_final_diagnosis_if_the_link_also_dropped() {
+    let mut f = enter(1.).unwrap();
+    let feed = launch(&mut f);
+    f.ui.window_blur();
+    feed.missed_stop(true);
+    f.snap.watch.link = LinkState::default();
+    f.settle();
+    assert_eq!(f.ui.arm_status(), "Stop not verified");
+    assert_eq!(
+        f.ui.arm_stop_cause(),
+        Some("Data arrived after Stop acknowledgement.")
+    );
+    assert!(matches!(f.local(810., 550.), UiAction::None));
+    assert!(!f.ui.arm_ready_for(77));
+}
+
+#[test]
+fn arm_stop_boundary_refresh_is_not_a_reconnect() {
+    let mut f = enter(1.).unwrap();
+    let feed = launch(&mut f);
+    f.ui.window_blur();
+    feed.missed_stop(true);
+    f.settle();
+    let w = f.snap.watch.link.connected_mut().unwrap();
+    // RefreshAll advances the gallery session without reopening the transport.
+    w.layout_session += 1;
+    w.motion.phase = Phase::Ready;
+    f.settle();
+    assert_eq!(f.ui.arm_status(), "Stop not verified");
+    assert!(matches!(f.local(810., 550.), UiAction::None));
+    assert!(!f.ui.arm_ready_for(78));
 }

@@ -28,6 +28,8 @@ impl Panel {
             snap.watch.link.connected().map(|w| w.layout_session),
         );
         #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        self.wizard.fresh_connection(snap);
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
         self.wizard
             .sync_viewer(snap, self.request.as_ref().is_none_or(Request::done));
         let Some(r) = &self.request else {

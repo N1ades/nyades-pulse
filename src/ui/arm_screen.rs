@@ -4,7 +4,7 @@ use super::*;
 use crate::arm::profile::{Side, TowardHand, Wear};
 use crate::{
     arm::{Capture, Phase as Cue, Report},
-    watch::arm_api::{ArmPhase, ArmRequest},
+    watch::arm_api::{ArmPhase, ArmRequest, StopDetail},
 };
 use Font::{Regular as R, Semibold as B};
 
@@ -40,10 +40,13 @@ pub(crate) struct Wizard {
     capture: Option<Capture>,
     stage: Stage,
     problem: Option<&'static str>,
+    stop_detail: Option<StopDetail>,
+    stop_source: Option<&'static str>,
     pending_report: Option<Report>,
     timing: crate::arm::Timing,
     export: Export,
     owner: u64,
+    owner_link: u64,
 }
 impl Wizard {
     pub(super) fn dirty(&self) -> bool {
@@ -54,10 +57,10 @@ impl Wizard {
             return Err("Closing the previous session.");
         }
         let w = snap.watch.link.contact_target()?;
-        if self.stage == Stage::Unverified && self.owner == w.layout_session {
+        if self.stage == Stage::Unverified {
             return Err("Check the watch and reconnect before starting another sensor stream.");
         }
-        if !w.motion.can_start() {
+        if w.motion_link == 0 || !w.motion.can_start() {
             return Err("The sensors are busy or not verified. Check the connection.");
         }
         Ok(w.layout_session)
@@ -98,7 +101,13 @@ impl Wizard {
         self.stage = phase;
         self.problem = problem;
     }
+    pub(super) fn note_stop(&mut self, reason: &'static str) {
+        if self.reader.is_some() && self.stage != Stage::Closing {
+            self.stop_source.get_or_insert(reason);
+        }
+    }
     pub(super) fn cancel(&mut self) {
+        self.note_stop("The viewer closed or was interrupted.");
         self.export.armed = false;
         self.switching = None;
         self.entry_press = None;
@@ -119,15 +128,30 @@ impl Wizard {
     pub(crate) fn tick(&mut self, now: Instant, session: Option<u64>) {
         if self.owner != 0 && Some(self.owner) != session {
             if self.dirty() {
+                // A failed terminal read and a disconnect may be delivered
+                // together. Retain the old owner's inert diagnosis, never
+                // its reader, a pending fit or its authority to Start.
+                let terminal = self
+                    .reader
+                    .as_ref()
+                    .map(|r| r.view(now))
+                    .filter(|v| v.session == self.owner && v.phase == ArmPhase::Unverified);
+                self.note_stop("The connection changed.");
                 self.cancel();
-                self.end(
-                    Stage::Unverified,
-                    Some("Connection changed. Check the watch before starting again."),
-                );
+                self.stop_detail = terminal.map(|v| v.stop_detail);
+                let why = self
+                    .stop_detail
+                    .map(|d| d.cause())
+                    .unwrap_or("Connection changed. Check the watch before starting again.");
+                self.end(Stage::Unverified, Some(why));
             } else if self.stage == Stage::Complete {
                 self.end(Stage::Ready, None);
             }
-            self.owner = 0;
+            // Never forget the unverified generation on a transient offline
+            // snapshot: a stale ready frame for that same owner is still unsafe.
+            if self.stage != Stage::Unverified {
+                self.owner = 0;
+            }
             self.timing = Default::default();
             return;
         }
@@ -152,10 +176,8 @@ impl Wizard {
                 }
             }
             ArmPhase::Unverified => {
-                self.end(
-                    Stage::Unverified,
-                    Some("Check the watch and reconnect before starting another sensor stream."),
-                );
+                self.stop_detail = Some(v.stop_detail);
+                self.end(Stage::Unverified, Some(v.stop_detail.cause()));
             }
             ArmPhase::Stopped => {
                 if self.pending_report.is_some()
@@ -213,8 +235,14 @@ impl Wizard {
                 self.timing = trial.timing();
                 match result {
                     Ok(None) => return,
-                    Ok(Some(report)) => self.pending_report = Some(report),
-                    Err(message) => self.problem = Some(message),
+                    Ok(Some(report)) => {
+                        self.stop_source = Some("The three turns ended.");
+                        self.pending_report = Some(report);
+                    }
+                    Err(message) => {
+                        self.stop_source = Some(message);
+                        self.problem = Some(message);
+                    }
                 }
                 self.capture = None;
                 r.stop();
@@ -274,6 +302,27 @@ impl Wizard {
         self.entry_press = None;
         if !matches!(self.stage, Stage::Unverified | Stage::Complete) {
             self.end(Stage::Ready, None);
+        }
+    }
+
+    pub(super) fn fresh_connection(&mut self, snap: &AppSnapshot) {
+        use crate::watch::contact_gate::ContactDevice;
+        if self.stage != Stage::Unverified || self.dirty() {
+            return;
+        }
+        if snap.watch.link.connected().is_some_and(|w| {
+            w.layout_session != 0
+                && w.layout_session != self.owner
+                && w.motion_link > self.owner_link
+                && w.contact_device == ContactDevice::CurrentD3
+        }) {
+            // A new connection does not confirm the previous Stop. Remove
+            // the stale warning only. No stream is started and no fit survives.
+            self.end(Stage::Ready, None);
+            self.owner = 0;
+            self.stop_detail = None;
+            self.owner_link = 0;
+            self.stop_source = None;
         }
     }
 
@@ -382,9 +431,18 @@ impl Wizard {
         };
         cv.surface(Rect::new(32., 113., 896., 96.), p.panel, p.line);
         cv.text(B, 21., 58., 129., p.fg, "Wrist calibration");
-        cv.text(R,14.,58.,166.,p.muted,if self.stage==Complete {
-            "Both sensors stopped. Saving is optional. No raw samples, device identifiers or live pose are included."
-        }else{"Fasten the watch just above your wrist. Move your forearm, not your wrist. Never force a turn."});
+        let caption = match self.stage {
+            Complete => {
+                "Both Stop replies were verified. Saving is optional. No raw samples, identifiers or pose are included."
+            }
+            Unverified => {
+                "Check the watch. Go to Connection and reconnect before any new test. No result was saved."
+            }
+            _ => {
+                "Fasten the watch just above your wrist. Move your forearm, not your wrist. Never force a turn."
+            }
+        };
+        cv.text(R, 14., 58., 166., p.muted, caption);
         draw_status_pill(
             cv,
             p,
@@ -407,6 +465,8 @@ impl Wizard {
         });
         if let Some(report) = verified {
             self.export.draw(cv, p, inp, key_save, report);
+        } else if self.stage == Unverified {
+            draw_stop_result(cv, p, self.stop_detail);
         } else {
             for (i, (heading, source, dest)) in [
                 ("Raise the 12 edge", "Face up", "12 at top"),
@@ -527,12 +587,28 @@ impl Wizard {
             false,
         );
         if draw_btn(cv, p, BACK, "Back to viewer", false, false, inp) {
+            self.note_stop("You returned to the viewer.");
             self.cancel();
             self.open = false;
             self.timing = Default::default();
             return UiAction::None;
         }
         if verified.is_some() { /* footer belongs to Export */
+        } else if self.stage == Unverified {
+            let context = self
+                .stop_detail
+                .map(|d| d.trigger)
+                .filter(|s| !s.is_empty() && *s != "Requested stop.")
+                .or(self.stop_source)
+                .unwrap_or("Sensor session interrupted.");
+            cv.text_clip(
+                R,
+                14.,
+                Rect::new(213., 606., 710., 38.),
+                p.muted,
+                context,
+                false,
+            );
         } else if self.stage == Failed && self.timing.batches != 0 {
             for (i, line) in self.timing.lines().iter().enumerate() {
                 cv.text_clip(
@@ -568,6 +644,7 @@ impl Wizard {
             liquid::muted_button(cv, p, START, "Stopping");
         } else if self.dirty() {
             if draw_btn(cv, p, START, "Stop", false, true, inp) {
+                self.note_stop("You selected Stop.");
                 self.cancel();
             }
         } else if let Some(session) = target {
@@ -588,7 +665,10 @@ impl Wizard {
                 self.export = Default::default();
                 self.press = None;
                 self.pending = Some(session);
+                self.stop_detail = None;
+                self.stop_source = None;
                 self.owner = session;
+                self.owner_link = snap.watch.link.connected().map_or(0, |w| w.motion_link);
                 self.pending_report = None;
                 self.problem = None;
                 self.stage = Connecting;
@@ -599,6 +679,87 @@ impl Wizard {
             liquid::muted_button(cv, p, START, "Start calibration");
         }
         UiAction::None
+    }
+}
+
+fn draw_stop_result(cv: &mut Canvas, p: Paint, report: Option<StopDetail>) {
+    for (i, name) in ["Accelerometer", "Gyroscope"].into_iter().enumerate() {
+        let x = 32. + 454. * i as f32;
+        cv.surface(Rect::new(x, 224., 442., 244.), p.panel, p.line);
+        cv.text(B, 18., x + 24., 244., p.fg, name);
+        let Some(detail) = report else {
+            cv.text(
+                R,
+                15.,
+                x + 24.,
+                304.,
+                p.muted,
+                "No reply information on this connection.",
+            );
+            continue;
+        };
+        let lane = detail.sensors[i];
+        let status = if !lane.required {
+            "Start was not sent".to_string()
+        } else if !lane.tried {
+            "Stop was not sent".into()
+        } else if !lane.written {
+            "Stop write not confirmed".into()
+        } else if let Some(c) = lane.code {
+            format!("Stop reply: {c} in {} ms", lane.elapsed_ms)
+        } else if detail.timed_out {
+            format!("Not verified by {} ms", lane.elapsed_ms)
+        } else {
+            "Stop sent. Reply unknown.".into()
+        };
+        cv.text_clip(
+            B,
+            16.,
+            Rect::new(x + 19., 278., 400., 30.),
+            if lane.code == Some(200) { p.fg } else { p.warn },
+            &status,
+            false,
+        );
+        cv.line(x + 24., 320., x + 418., 320., 1., p.line);
+        if !lane.required {
+            continue;
+        }
+        let after = if lane.after_ack > 0 {
+            format!("{}  (last +{} ms)", lane.after_ack, lane.last_after_ms)
+        } else {
+            "0".to_string()
+        };
+        for (row, (key, value)) in [
+            ("Batches while stopping", lane.before_ack.to_string()),
+            ("After this sensor replied OK", after),
+            ("After both replied OK", lane.in_tail.to_string()),
+            (
+                "Duplicate Stop / late Start",
+                format!("{} / {}", lane.duplicates, lane.late_starts),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 335. + 30. * row as f32;
+            cv.text(R, 14., x + 24., y, p.muted, key);
+            let ink = if (row == 1 && lane.after_ack != 0)
+                || (row == 2 && lane.in_tail != 0)
+                || (row == 3 && lane.duplicates != 0)
+            {
+                p.warn
+            } else {
+                p.fg
+            };
+            cv.text_clip(
+                B,
+                14.,
+                Rect::new(x + 249., y - 3., 175., 24.),
+                ink,
+                &value,
+                false,
+            );
+        }
     }
 }
 
@@ -852,6 +1013,14 @@ impl UiState {
     #[cfg(test)]
     pub(crate) fn arm_export_state(&self) -> Option<&'static str> {
         self.motion.wizard.export.error
+    }
+    #[cfg(test)]
+    pub(crate) fn arm_stop_source(&self) -> Option<&'static str> {
+        self.motion.wizard.stop_source
+    }
+    #[cfg(test)]
+    pub(crate) fn arm_stop_cause(&self) -> Option<&'static str> {
+        self.motion.wizard.problem
     }
     #[cfg(test)]
     pub(crate) fn arm_status(&self) -> &'static str {

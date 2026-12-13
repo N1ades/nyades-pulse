@@ -127,9 +127,9 @@ impl StopDetail {
             } else if let Some(code) = s.code {
                 format!("{code} in {} ms", s.elapsed_ms)
             } else if self.timed_out {
-                format!("no reply in {} ms", s.elapsed_ms)
+                format!("not verified by {} ms", s.elapsed_ms)
             } else {
-                format!("sent, no reply ({} ms)", s.elapsed_ms)
+                format!("sent, reply not verified ({} ms)", s.elapsed_ms)
             };
             let mut line = format!(
                 "{name}: {state} | data before/after ACK: {}/{} | tail: {}",
@@ -384,6 +384,45 @@ pub(crate) mod fixture {
                 [approved; 2],
                 "",
                 approved,
+            );
+            self.0.lease.finish();
+        }
+        pub(crate) fn missed_stop(&self, tail: bool) {
+            let acc = StopLane {
+                required: true,
+                tried: true,
+                written: true,
+                code: Some(200),
+                elapsed_ms: 36,
+                before_ack: 1,
+                ..Default::default()
+            };
+            let gyro = StopLane {
+                code: tail.then_some(200),
+                elapsed_ms: if tail { 15 } else { 3200 },
+                after_ack: u32::from(tail),
+                in_tail: u32::from(tail),
+                last_after_ms: if tail { 90 } else { 0 },
+                ..acc
+            };
+            let d = StopDetail {
+                sensors: [acc, gyro],
+                timed_out: !tail,
+                trigger: "Requested stop.",
+                issue: if tail {
+                    "Data arrived after Stop acknowledgement."
+                } else {
+                    ""
+                },
+                ..Default::default()
+            };
+            self.0.publish_view(
+                ArmPhase::Unverified,
+                [true; 2],
+                [true, tail],
+                d.cause(),
+                false,
+                d,
             );
             self.0.lease.finish();
         }

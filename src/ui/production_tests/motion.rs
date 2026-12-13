@@ -4,6 +4,8 @@ use crate::watch::acc_api::{Phase, Request, View};
 fn setup(scale: f32) -> Result<Surface, String> {
     let mut f = Surface::new(scale, Settings::default())?;
     let mut w = studio_sample();
+    #[cfg(feature="arm-calibration")]
+    { w.motion_link=51; }
     w.motion.phase = Phase::Ready;
     f.snap.watch.link = LinkState::Connected(Box::new(w));
     f.nav(Page::Motion, 438.);

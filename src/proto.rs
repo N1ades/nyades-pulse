@@ -226,14 +226,33 @@ pub fn serialize_sliced(sid: u8, cid: u8, body: &[u8], slice_size: usize) -> Vec
 pub struct PacketParser {
     buf: Vec<u8>,
     slices: Vec<u8>,
+    // A discarded frame is not an empty read. The observer retains no bytes.
+    #[cfg(feature="arm-source")]
+    discarded: bool,
 }
 
 impl PacketParser {
+    #[cfg(feature="arm-source")]
+    pub(crate) fn take_discard(&mut self) -> bool {
+        std::mem::take(&mut self.discarded)
+    }
+
+    fn note_discard(&mut self) {
+        #[cfg(feature="arm-source")]
+        { self.discarded = true; }
+    }
+
+    #[cfg(feature="arm-source")]
+    pub(crate) fn at_message_boundary(&self) -> bool {
+        self.buf.is_empty() && self.slices.is_empty()
+    }
+
     pub fn feed(&mut self, data: &[u8]) -> Vec<Packet> {
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
         while !self.buf.is_empty() {
             if self.buf.first() != Some(&0x5A) {
+                self.note_discard();
                 if let Some(pos) = self.buf.iter().position(|&b| b == 0x5A) {
                     self.buf.drain(..pos);
                 } else {
@@ -247,6 +266,7 @@ impl PacketParser {
             };
             let exp = (usize::from(b1) << 8) | usize::from(b2);
             if exp == 0 || exp > 0x7FFF {
+                self.note_discard();
                 self.buf.clear();
                 self.slices.clear();
                 break;
@@ -265,9 +285,11 @@ impl PacketParser {
                 frame.get(..3 + exp),
                 frame.get(3 + extra..3 + exp),
             ) else {
+                self.note_discard();
                 continue;
             };
             if exp < extra || u16::from_be_bytes([c0, c1]) != crc16_xmodem(head) {
+                self.note_discard();
                 self.slices.clear();
                 continue;
             }
@@ -284,6 +306,8 @@ impl PacketParser {
                 (payload.first(), payload.get(1), payload.get(2..))
             {
                 out.push(Packet::new(sid, cid, body));
+            } else {
+                self.note_discard();
             }
         }
         out

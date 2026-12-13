@@ -42,8 +42,15 @@ The third turn checks the fit from the first two. Pulse displays the errors
 only after the watch confirms both stops and the stream becomes quiet.
 A timing error shows a reason and relative timing ranges, not sensor values.
 A and G mean accelerometer and gyroscope. UTC and PC intervals are in ms.
-Device ticks are counters. Their units are not known. If Stop is not verified,
-check the watch and reconnect before starting another test.
+Device ticks are counters. Their units are not known.
+
+If you see Stop not verified, check the two sensor results. A 200 reply
+means the watch acknowledged the request. Pulse also checks for further
+data. A missing confirmation does not tell you if the sensor is still on.
+Check the watch. Go to Connection and reconnect before any new test.
+A new connection clears the old warning. It does not confirm the prior
+Stop, start a new measurement, or restore a result. Diagnostic details
+stay in memory only.
 
 After a successful check, select Save profile to export the derived values
 locally. To include mounting information, choose both the wrist and the

@@ -449,20 +449,48 @@ impl Engine {
                     }
                     self.finish(ArmPhase::Unverified, "");
                 }
-                ArmPhase::Tail if self.bad_stop || !self.stops_confirmed() => self.finish(
-                    ArmPhase::Unverified,
-                    "Sensor data or an unexpected reply followed Stop.",
-                ),
-                ArmPhase::Tail => self.finish(
-                    ArmPhase::Stopped,
-                    if self.note.is_empty() {
-                        "Stop acknowledged."
-                    } else {
-                        self.note
-                    },
-                ),
                 _ => {}
             }
+        }
+    }
+    /// The deadline alone is insufficient: a pre-read drive, a failed read,
+    /// or the first frame of a coalesced read must never certify a quiet tail.
+    /// The dispatcher calls this once, after processing every returned frame.
+    pub(in crate::watch) fn end_read(&mut self, now: Instant, complete: bool, discarded: bool) {
+        if discarded && matches!(self.phase, ArmPhase::Stopping | ArmPhase::Tail) {
+            self.invalid(now, "A discarded watch frame prevented Stop verification.");
+        }
+        let Some(deadline) = self.deadline else {
+            return;
+        };
+        if self.phase != ArmPhase::Tail || now < deadline {
+            return;
+        }
+        if !complete && !self.bad_stop {
+            // A fragment can be a late sensor record OR unrelated traffic.
+            // Process its continuation through the normal dispatcher. Bound
+            // this by one existing receive quantum (win::bounded_io). No
+            // additional command, retries, or extension of the ACK deadline.
+            if now.saturating_duration_since(deadline) < Duration::from_millis(250) {
+                return;
+            }
+            self.invalid(
+                now,
+                "An incomplete watch packet prevented Stop verification.",
+            );
+        }
+        if self.bad_stop || !self.stops_confirmed() {
+            self.finish(
+                ArmPhase::Unverified,
+                "Sensor data or an unexpected reply followed Stop.",
+            );
+        } else {
+            let note = if self.note.is_empty() {
+                "Stop acknowledged."
+            } else {
+                self.note
+            };
+            self.finish(ArmPhase::Stopped, note);
         }
     }
     fn make(&self, w: Write) -> Tlv {

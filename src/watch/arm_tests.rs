@@ -204,6 +204,7 @@ fn arm_publishes_only_after_both_start_results_and_forgets_all_before_both_stops
     assert_eq!(r.view(t).phase, ArmPhase::Tail);
     assert!(e.step(t + Duration::from_millis(449), true).is_none());
     assert!(e.active());
+    e.end_read(t + Duration::from_millis(450), true, false);
     assert!(e.step(t + Duration::from_millis(450), true).is_none());
     assert_eq!(r.view(t).phase, ArmPhase::Stopped);
     assert!(!e.active());
@@ -302,6 +303,7 @@ fn arm_no_output_after_disconnect_bad_frame_one_sided_stream_or_late_data() {
         e.input(2, &status(20002, 200), closing);
         e.input(1, &frame(32, 314, 10), closing);
         e.input(2, &status(20003, 200), closing);
+        e.end_read(closing + Duration::from_secs(1), true, false);
         e.step(closing + Duration::from_secs(1), true);
         assert_eq!(r.view(closing).phase, ArmPhase::Unverified);
     }
@@ -378,6 +380,7 @@ fn arm_unwritten_enable_does_not_authorize_gyro_stop_and_partial_breaks_the_chan
     expect_op(&mut e, t, 3, true); // ACC only
     assert!(e.step(t, true).is_none());
     e.input(2, &status(20003, 200), t);
+    e.end_read(t + Duration::from_secs(1), true, false);
     e.step(t + Duration::from_secs(1), true);
     assert_eq!(r.view(t).phase, ArmPhase::Stopped);
     assert_eq!(r.view(t).stop_ack, [true, false]);
@@ -469,6 +472,7 @@ fn arm_cadence_late_stop_dispatch_gets_its_full_ack_window() {
     let stamp = at + Duration::from_millis(3100);
     e.input(2, &status(20002, 200), stamp);
     e.input(2, &status(20003, 200), stamp);
+    e.end_read(stamp + Duration::from_millis(500), true, false);
     e.step(stamp + Duration::from_millis(500), false);
     assert_eq!(r.view(stamp).phase, ArmPhase::Stopped);
 }
@@ -556,6 +560,7 @@ fn arm_stop_report_does_not_conflate_duplicate_and_tail_data() {
         } else {
             e.input(2, &status(20002, 200), t);
         }
+        e.end_read(t + QUIET, true, false);
         e.step(t + QUIET, false);
         let v = r.view(t + QUIET);
         assert!(e.blocked && v.phase == ArmPhase::Unverified);
@@ -609,6 +614,7 @@ fn arm_stop_report_is_observational_for_order_cancel_and_timing() {
         if mode == 13 {
             e.input(1, &frame(32, 317, 10), at(28));
         }
+        e.end_read(at(4000), true, false);
         assert!(e.step(at(4000), false).is_none());
         let v = r.view(at(4000));
         let d = v.stop_detail;
@@ -662,10 +668,63 @@ fn arm_stop_report_does_not_invent_release_for_untouched_sensor() {
     r.stop();
     expect_op(&mut e, t, 3, true);
     e.input(2, &status(20003, 200), t);
+    e.end_read(t + QUIET, true, false);
     e.step(t + QUIET, true);
     let v = r.view(t + QUIET);
     assert_eq!(v.stop_ack, [true, false]);
     assert!(v.stop_detail.closed);
     assert_eq!(v.stop_detail.sensors[0].code, Some(200));
     assert_eq!(v.stop_detail.sensors[1], Default::default());
+}
+
+// Boundary of the post-ACK window. A clock tick before the receive
+// dispatch is not proof that the corresponding read was quiet.
+fn quiet_edge() -> (Engine, ArmRequest, Instant) {
+    let (mut e, r, t) = live();
+    r.stop();
+    close(&mut e, t);
+    e.input(2, &status(20002, 200), t);
+    e.input(2, &status(20003, 200), t);
+    assert_eq!(r.view(t).phase, ArmPhase::Tail);
+    (e, r, t + QUIET)
+}
+
+#[test]
+fn arm_stop_boundary_late_data_is_not_a_clean_stop() {
+    for late in [0, 237] {
+        let (mut e, r, t) = quiet_edge();
+        let at = t + Duration::from_millis(late);
+        e.input(1, &frame(32, 215, 10), at);
+        e.end_read(at, true, false);
+        assert!(e.step(at, false).is_none());
+        let v = r.view(at);
+        assert_eq!(v.phase, ArmPhase::Unverified);
+        assert_eq!(v.stop_detail.sensors[1].in_tail, 1);
+        assert!(e.blocked && !v.clean_stop && !v.stop_detail.closed);
+        assert_eq!(v.stop_ack, [true, true]);
+    }
+}
+
+#[test]
+fn arm_stop_boundary_read_error_is_not_a_clean_stop() {
+    let (mut e, r, at) = quiet_edge();
+    // Exactly the order used by arm_on_read_error: cancel, flush, disconnect.
+    e.cancel();
+    assert!(e.step(at, false).is_none());
+    e.disconnected();
+    let v = r.view(at);
+    assert_eq!(v.phase, ArmPhase::Unverified);
+    assert!(e.blocked && v.stop_detail.lost && !v.clean_stop);
+    assert_eq!(v.stop_ack, [true, true]);
+}
+
+#[test]
+fn arm_stop_boundary_quiet_read_is_clean() {
+    let (mut e, r, at) = quiet_edge();
+    assert!(e.step(at, true).is_none());
+    assert_eq!(r.view(at).phase, ArmPhase::Tail);
+    e.end_read(at, true, false);
+    let v = r.view(at);
+    assert_eq!(v.phase, ArmPhase::Stopped);
+    assert!(v.stop_detail.closed && v.clean_stop && !e.blocked);
 }

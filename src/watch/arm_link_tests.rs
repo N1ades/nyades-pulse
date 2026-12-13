@@ -76,6 +76,7 @@ fn arm_prod_joint_strict_results_cancel_and_single_sensor_reuse_have_disjoint_se
         assert_stops(s);
         enqueue(s, vec![result(20003, 200), result(20002, 200)]);
         s.pump().unwrap();
+        s.dispatch_received_at(vec![], Instant::now() + Duration::from_secs(1));
         s.drive_motion_at(ctx, true, Instant::now() + Duration::from_secs(1));
         assert_eq!(r.view(Instant::now()).phase, ArmPhase::Stopped);
         assert!(command(s, 5).is_none());
@@ -276,6 +277,7 @@ fn arm_prod_reopen_same_session_rejects_previous_packet_even_after_new_acks() {
         s.drive_motion(ctx, false);
         enqueue(s, vec![result(20002, 200), result(20003, 200)]);
         s.pump().unwrap();
+        s.dispatch_received_at(vec![], Instant::now() + Duration::from_secs(1));
         s.drive_motion_at(ctx, true, Instant::now() + Duration::from_secs(1));
         assert_eq!(first.view(Instant::now()).phase, ArmPhase::Stopped);
         let next = ArmRequest::new(91);
@@ -393,6 +395,7 @@ fn arm_prod_protected_pair_to_three_tilts_to_correlated_cleanup() {
         assert_stops(s);
         s.motion_packet(result(20003, 200), done);
         s.motion_packet(result(20002, 200), done);
+        s.dispatch_received_at(vec![], done + Duration::from_millis(500));
         s.drive_motion_at(ctx, false, done + Duration::from_millis(500));
         assert_eq!(r.view(done).stop_ack, [true; 2]);
         assert_eq!(r.view(done).phase, ArmPhase::Stopped);
@@ -432,4 +435,332 @@ fn arm_cadence_complete_catalogue_without_gyro_does_not_disable_acc() {
         assert!(!next.done());
         assert_eq!(command(s, 1).unwrap().get(1).unwrap().len(), 16);
     });
+}
+
+#[test]
+fn arm_stop_boundary_protected_read_dispatches_all_before_completion() {
+    for mode in 0..5 {
+        scenario(false, |s, ctx| {
+            let r = open(s, ctx);
+            two_acks_and_data(s);
+            r.stop();
+            s.drive_motion(ctx, false);
+            assert_stops(s);
+            let t = Instant::now();
+            let at = t + Duration::from_millis(450);
+            s.dispatch_received_at(vec![result(20002, 200), result(20003, 200)], t);
+            assert_eq!(r.view(t).phase, ArmPhase::Tail);
+            s.drive_motion_at(ctx, false, at);
+            assert_eq!(r.view(at).phase, ArmPhase::Tail, "a tick is not a read");
+            let reply = Packet::new(25, 1, &Tlv::new().u32(127, 100000).serialize());
+            match mode {
+                0 => {
+                    assert!(s.dispatch_received_at(vec![], at).is_empty());
+                }
+                1 => {
+                    let others = s.dispatch_received_at(
+                        vec![reply, result(20000, 200), packet(1, data(32, 106))],
+                        at,
+                    );
+                    assert_eq!(others.len(), 1);
+                    assert_eq!(others[0].sid, 25);
+                }
+                2 => {
+                    assert!(s.pump().is_err());
+                }
+                3 => {
+                    s.dispatch_received_at(vec![reply, result(20002, 200)], at);
+                }
+                4 => {
+                    s.dispatch_received_at(vec![reply, Packet::new(48, 1, b"bad")], at);
+                }
+                _ => unreachable!(),
+            }
+            let v = r.view(at);
+            assert_eq!(
+                v.phase,
+                if mode == 0 {
+                    ArmPhase::Stopped
+                } else {
+                    ArmPhase::Unverified
+                }
+            );
+            assert_eq!(v.clean_stop, mode == 0);
+            assert_eq!(s.arm.blocked, mode != 0);
+            assert_eq!(s.motion_snapshot().can_start(), mode == 0);
+            assert_eq!(v.stop_detail.lost, mode == 2);
+            assert_eq!(v.stop_detail.sensors[1].in_tail, u32::from(mode == 1));
+            assert_eq!(v.stop_detail.sensors[1].duplicates, u16::from(mode == 3));
+            if mode == 4 {
+                assert!(v.note.contains("protected"));
+            }
+            assert_stops(s);
+        });
+    }
+}
+
+#[cfg(all(
+    feature = "arm-calibration",
+    feature = "rust-glass-ui",
+    not(feature = "study")
+))]
+#[test]
+fn arm_stop_protected_session_and_ui_25s_focus_loss_or_normal_completion() {
+    // Measured control timing; all sensor values below are invented.
+    // Split each authenticated message across synthetic RFCOMM chunks
+    // and share the same dispatcher with unrelated HR/notification replies.
+    fn deliver(s: &mut Session, pkts: Vec<Packet>, at: Instant) -> Vec<Packet> {
+        let mut bytes = Vec::new();
+        for p in pkts {
+            assert!(p.is_encrypted());
+            let body = p.tlv.unwrap().serialize();
+            for frame in crate::proto::serialize_sliced(p.sid, p.cid, &body, 64) {
+                bytes.extend_from_slice(&frame);
+            }
+        }
+        let mut decoded = Vec::new();
+        for part in bytes.chunks(37) {
+            decoded.extend(s.parser.feed(part));
+        }
+        s.dispatch_received_at(decoded, at)
+    }
+    let unrelated = |sid: u8| {
+        let b =
+            crate::proto::encrypt_body(&Tlv::new().u32(127, 100000).serialize(), &[0x42; 32], true)
+                .unwrap();
+        Packet::new(sid, 1, &b)
+    };
+    for mode in 0..4 {
+        scenario(false, |s, ctx| {
+            let reader = open(s, ctx);
+            let ticket = reader.submit();
+            let mut ui = crate::ui::UiState::arm_fixture_ui(reader);
+            let start = Instant::now() + Duration::from_millis(500);
+            let extra = deliver(
+                s,
+                vec![result(20000, 200), unrelated(25), result(20001, 200)],
+                start,
+            );
+            assert_eq!(extra.len(), 1);
+            assert_eq!(extra[0].result_code(), Some(100000));
+            let cancel = mode == 1;
+            let last = if cancel { 239 } else { 243 };
+            for i in 0..=last {
+                let ms = i * 1015 / 10;
+                let at = start + Duration::from_millis(ms + (i * 17) % 30);
+                let mut events = Vec::new();
+                let batch = crate::arm::demo(start, i, 0);
+                for slot in if i % 2 == 0 { [71, 32] } else { [32, 71] } {
+                    let mut b = vec![slot];
+                    let stamp = 1_800_000_000_000 + ms + u64::from(slot == 32 && i % 17 == 0);
+                    b.extend_from_slice(&(ms + u64::from(slot) * 1000).to_be_bytes());
+                    b.extend_from_slice(&stamp.to_be_bytes());
+                    for p in &batch {
+                        for value in if slot == 71 { p.acc } else { p.gyro } {
+                            b.extend_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                    events.push(packet(1, b));
+                }
+                if i % 31 == 0 {
+                    events.insert(1, unrelated(2));
+                }
+                let others = deliver(s, events, at);
+                assert_eq!(others.len(), usize::from(i % 31 == 0));
+                assert!(
+                    others
+                        .iter()
+                        .all(|p| p.sid == 2 && p.result_code() == Some(100000))
+                );
+                s.drive_motion_at(ctx, true, at);
+                ui.motion.wizard.tick(at, Some(91));
+                if i < last || cancel {
+                    assert!(!ticket.lease.cancelled(), "{i}: {}", ui.arm_status());
+                }
+            }
+            if cancel {
+                ui.window_blur();
+                ui.window_blur();
+                assert_eq!(
+                    ui.arm_stop_source(),
+                    Some("The window changed or lost focus.")
+                );
+            }
+            assert!(ticket.lease.cancelled());
+            assert_eq!(ui.arm_status(), "Stopping both sensors");
+            let out = start + Duration::from_millis(last * 1015 / 10 + 50);
+            s.drive_motion_at(ctx, false, out);
+            assert_stops(s);
+            let reply = |ms| out + Duration::from_millis(ms);
+            let others = deliver(
+                s,
+                vec![
+                    packet(1, data(32, 26000)),
+                    packet(1, data(71, 26000)),
+                    unrelated(25),
+                    result(20002, 200),
+                ],
+                reply(24),
+            );
+            assert_eq!(others.len(), 1);
+            ui.motion.wizard.tick(reply(24), Some(91));
+            assert_eq!(ui.arm_status(), "Stopping both sensors");
+            deliver(s, vec![result(20003, 200)], reply(29));
+            let check = reply(29 + 687);
+            s.drive_motion_at(ctx, false, check);
+            ui.motion.wizard.tick(check, Some(91));
+            assert_eq!(ui.arm_status(), "Stopping both sensors");
+            if mode == 2 {
+                deliver(s, vec![unrelated(2), packet(1, data(71, 26102))], check);
+            } else if mode == 3 {
+                assert!(s.pump().is_err());
+            } else {
+                deliver(s, vec![], check);
+            }
+            ui.motion.wizard.tick(check, Some(91));
+            assert_eq!(
+                ui.arm_status(),
+                match mode {
+                    0 => "Three turns checked",
+                    1 => "Calibration cancelled",
+                    _ => "Stop not verified",
+                }
+            );
+            assert_eq!(s.arm.blocked, mode >= 2);
+            if mode == 2 {
+                assert_eq!(
+                    ui.arm_stop_cause(),
+                    Some("Data arrived after Stop acknowledgement.")
+                );
+            }
+            if mode == 3 {
+                assert_eq!(
+                    ui.arm_stop_cause(),
+                    Some("The connection ended before Stop was verified.")
+                );
+            }
+            assert!(ticket.lease.done());
+            assert!(!ui.arm_ready_for(91));
+            assert_stops(s);
+        });
+    }
+}
+
+#[test]
+fn arm_stop_boundary_fragment_must_be_accounted_for_before_success() {
+    for mode in 0..3 {
+        scenario(false, |s, ctx| {
+            let r = open(s, ctx);
+            two_acks_and_data(s);
+            r.stop();
+            s.drive_motion(ctx, false);
+            let t = Instant::now();
+            let at = t + Duration::from_millis(450);
+            s.dispatch_received_at(vec![result(20002, 200), result(20003, 200)], t);
+            let partial = if mode == 0 {
+                packet(1, data(32, 106))
+            } else {
+                let b = crate::proto::encrypt_body(
+                    &Tlv::new().u32(127, 100000).serialize(),
+                    &[0x42; 32],
+                    true,
+                )
+                .unwrap();
+                Packet::new(25, 1, &b)
+            };
+            let b = partial.tlv.as_ref().unwrap().serialize();
+            let fragments = crate::proto::serialize_sliced(partial.sid, partial.cid, &b, 64);
+            let bytes = fragments.concat();
+            let cut = if mode == 0 { fragments[0].len() } else { 3 };
+            let packets = s.parser.feed(&bytes[..cut]);
+            assert!(packets.is_empty());
+            s.dispatch_received_at(packets, at);
+            assert_eq!(r.view(at).phase, ArmPhase::Tail);
+            let next = if mode == 2 {
+                at + Duration::from_millis(260)
+            } else {
+                at + Duration::from_millis(2)
+            };
+            let packets = if mode == 2 {
+                vec![]
+            } else {
+                s.parser.feed(&bytes[cut..])
+            };
+            let others = s.dispatch_received_at(packets, next);
+            assert_eq!(others.len(), usize::from(mode == 1));
+            let v = r.view(next);
+            assert_eq!(
+                v.phase,
+                if mode == 1 {
+                    ArmPhase::Stopped
+                } else {
+                    ArmPhase::Unverified
+                }
+            );
+            assert_eq!(v.stop_detail.sensors[1].in_tail, u32::from(mode == 0));
+            assert_eq!(v.clean_stop, mode == 1);
+            if mode == 2 {
+                assert!(v.note.contains("incomplete"));
+            }
+            assert_stops(s);
+        })
+    }
+}
+
+#[test]
+fn arm_stop_boundary_lost_frame_does_not_count_as_quiet() {
+    for mode in 0..4 {
+        scenario(false, |s, ctx| {
+            let r = open(s, ctx);
+            two_acks_and_data(s);
+            r.stop();
+            s.drive_motion(ctx, false);
+            let t = Instant::now();
+            let at = t + Duration::from_millis(450);
+            s.dispatch_received_at(vec![result(20002, 200), result(20003, 200)], t);
+            let p = packet(1, data(32, 106));
+            let mut raw = crate::proto::serialize_unsliced(48, 1, &p.tlv.unwrap().serialize());
+            let cut = if mode == 0 { 5 } else { 0 };
+            if cut > 0 {
+                let half = s.parser.feed(&raw[..cut]);
+                s.dispatch_received_at(half, at);
+                assert_eq!(r.view(at).phase, ArmPhase::Tail);
+            }
+            *raw.last_mut().unwrap() ^= 0x40;
+            let mut bad = match mode {
+                0 | 1 => raw[cut..].to_vec(), // CRC
+                2 => vec![0x5a, 0, 0],        // invalid length
+                3 => vec![0xf1, 0x04, 0xc0],  // discarded prefix
+                _ => unreachable!(),
+            };
+            let ok = crate::proto::encrypt_body(
+                &Tlv::new().u32(127, 100000).serialize(),
+                &[0x42; 32],
+                true,
+            )
+            .unwrap();
+            let valid = crate::proto::serialize_unsliced(25, 1, &ok);
+            if mode != 2 {
+                bad.extend_from_slice(&valid);
+            }
+            let frames = s.parser.feed(&bad);
+            let when = if mode == 1 {
+                t + Duration::from_millis(50)
+            } else {
+                at + Duration::from_millis(1)
+            };
+            let outs = s.dispatch_received_at(frames, when);
+            if mode != 2 {
+                assert_eq!(outs.len(), 1);
+                assert_eq!(outs[0].result_code(), Some(100000));
+            }
+            if mode == 1 {
+                s.dispatch_received_at(vec![], at);
+            }
+            let v = r.view(at + Duration::from_millis(5));
+            assert_eq!(v.phase, ArmPhase::Unverified);
+            assert!(s.arm.blocked && !v.clean_stop && v.note.contains("discarded"));
+            assert_stops(s);
+        })
+    }
 }

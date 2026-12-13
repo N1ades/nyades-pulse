@@ -89,7 +89,7 @@ impl Session {
             self.motion.input(pkt.cid, v, now);
         }
     }
-    fn publish_motion(&self, ctx: &mut Ctx<'_>) {
+    pub(super) fn motion_snapshot(&self) -> super::acc_api::View {
         let view = self.motion.view;
         #[cfg(feature = "arm-source")]
         let view = if self.arm.active() || self.arm.blocked {
@@ -105,6 +105,10 @@ impl Session {
         } else {
             view
         };
+        view
+    }
+    fn publish_motion(&self, ctx: &mut Ctx<'_>) {
+        let view = self.motion_snapshot();
         if let Some(w) = ctx.snap.link.connected_mut()
             && w.motion != view
         {

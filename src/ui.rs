@@ -533,6 +533,8 @@ impl UiState {
                     self.focus.cancel();
                     self.overlay = Overlay::None;
                 } else if self.page==Page::Motion {
+                    #[cfg(all(feature="arm-calibration",not(feature="study")))]
+                    self.motion.wizard.note_stop("You pressed Esc.");
                     self.cancel_motion();
                 } else if self.page==Page::History && std::mem::take(&mut self.history.picker){
                     self.focus.cancel();
@@ -639,6 +641,8 @@ impl UiState {
     }
     pub(crate) fn cancel_motion(&mut self){self.motion.cancel();}
     pub fn window_blur(&mut self){
+        #[cfg(all(feature="arm-calibration",not(feature="study")))]
+        self.motion.wizard.note_stop("The window changed or lost focus.");
         self.cancel_motion();
         self.interval.press=None;
         if self.overlay==Overlay::CallTest { self.close_call_sheet(); }
