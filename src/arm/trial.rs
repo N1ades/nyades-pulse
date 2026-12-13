@@ -86,6 +86,9 @@ struct Trial {
     // Maximal settled partial arc and its plane; never walk the
     // reference through a succession of small reversals.
     partial: Option<(f64, V)>,
+    // One fixed-size rest witness. No second motion buffer or wall-clock
+    // timeout. A pause can only be extended on real, complete windows.
+    still: Option<Witness>,
     raw: Vec<Sample>,
     turns: [Option<Turn>; 2],
 }
@@ -110,14 +113,47 @@ pub(crate) enum Issue {
     Bias,
     NoMotion,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum RestGate {
+    #[default]
+    Window,
+    Tilt,
+    Gravity,
+    Rotation,
+    Noise,
+    Zero,
+    Drift,
+    Pause,
+}
+
+#[derive(Clone, Copy)]
+struct Witness {
+    pose: Rest,
+    end: usize,
+    through: usize,
+    gate: RestGate,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Progress {
     pub angle: Option<f64>,
+    // Unsigned gravity-vector change from the starting rest. This is
+    // never a verified case heading or a calibration score.
+    pub tilt: Option<f64>,
+    pub gate: RestGate,
     pub issue: Option<Issue>,
 
     pub done: [Option<f64>; 2],
 }
 impl Capture {
+    // A coarse cue, not acceptance. Dynamic acceleration can change the
+    // estimate. Only the full rest and path checks decide the step.
+    pub(crate) fn pause_cue(&self) -> bool {
+        self.0.as_ref().is_some_and(|t| {
+            t.phase == Phase::Turn && t.ui.tilt.is_some_and(|v| v >= super::calibration::MIN_ARC)
+        })
+    }
+
     pub(crate) fn new(owner: (u64, u64)) -> Self {
         Self(
             Some(Trial {
@@ -139,6 +175,12 @@ impl Capture {
     }
     pub(crate) fn progress(&self) -> Progress {
         self.0.as_ref().map_or_else(Default::default, |c| c.ui)
+    }
+    pub(crate) fn fresh(&self, now: Instant) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|trial| trial.last)
+            .is_some_and(|s| recent(now, s.host, 200))
     }
     /// Explicit local action only; neither a radio request nor a new owner.
     pub(crate) fn retry(&mut self, step: usize) -> bool {

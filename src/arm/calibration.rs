@@ -81,9 +81,16 @@ pub struct Rest {
     pub(super) a: V,
     pub(super) b: V,
     pub(super) peak_rate: f64,
-    creep: bool,
+    pub(super) creep: bool,
 }
 impl Rest {
+    // The same support-magnitude guard for the final fit and any proposed
+    // extension of a still pose. A collinear force can change magnitude.
+    pub(super) fn compatible(self, other: Self) -> bool {
+        let g = (norm(self.a) + norm(other.a)) * 0.5;
+        (norm(self.a) - norm(other.a)).abs() <= 0.05 * g && !self.creep && !other.creep
+    }
+
     pub fn from_counts(data: &[([i16; 3], [i16; 3])]) -> Option<Self> {
         if data.len() < 50 {
             return None;
@@ -429,7 +436,7 @@ impl Turn {
         let plane = cross(v, u);
         let angle = norm(plane).atan2(dot(u, v));
         let g = (norm(a.a) + norm(b.a)) * 0.5;
-        if (norm(a.a) - norm(b.a)).abs() > 0.05 * g || a.creep || b.creep {
+        if !a.compatible(b) {
             return Err(Unsteady);
         }
         // Two quantized unit directions. Never round the angle used to fit.

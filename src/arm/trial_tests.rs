@@ -837,3 +837,133 @@ fn patient_six_second_boundary_cannot_cancel_held_out_check() {
 
 #[path = "trial_natural_tests.rs"]
 mod natural;
+
+// Invented batches with exact 100 ms clocks. A full, quiet first pose,
+// a two-second turn and a switchable inertial tail. No sensor logs.
+pub(crate) fn plateau(t: Instant, i: u64, fault: u8) -> Vec<Pair> {
+    let a = if fault == 5 { 35. } else { 90. };
+    let mut batch = paced(t, i, 0, i as i64 - 10, 20, a);
+    for (j, p) in batch.iter_mut().enumerate() {
+        p.gyro_utc_ms = p.utc_ms;
+        if i < 10 {
+            if fault != 2 {
+                p.gyro[2] += if j % 2 == 0 { 1 } else { -1 };
+            }
+        } else if i < 30 {
+            p.gyro[2] = 107;
+        } else {
+            match fault {
+                1 => p.gyro[2] += 3, // nonzero residual just inside the quiet band
+                2 if (i - 30) % 6 == 0 && j == 4 => p.gyro[2] += 2, // one noisy rate in every suffix
+                3 if j == 3 => p.acc[0] += 150,
+                4 | 5 => p.gyro[2] += 1,
+                6 => p.gyro[2] += 100,
+                7 => p.gyro[2] += 10,
+                8 => p.acc[0] += if i % 2 == 0 { 38 } else { -38 },
+                _ => (),
+            }
+        }
+    }
+    batch
+}
+#[test]
+fn feedback_stable_nonzero_bias_is_not_an_endless_hold_or_a_forged_fit() {
+    for fault in [1, 2] {
+        let t = Instant::now();
+        let mut c = Capture::new((7, 8));
+        for i in 0..90 {
+            let b = plateau(t, i, fault);
+            assert!(c.ingest(b[0].received, &b).unwrap().is_none());
+        }
+        assert_eq!(c.cue().0, 0);
+        assert_eq!(c.cue().1, Phase::Retry, "fault={fault} {:?}", c.progress());
+        assert_eq!(c.progress().done, [None; 2]);
+    }
+}
+#[test]
+fn feedback_stable_partial_remains_a_partial_after_a_long_identical_rest() {
+    let t = Instant::now();
+    let mut c = Capture::new((7, 8));
+    for i in 0..147 {
+        let b = plateau(t, i, 5);
+        assert!(c.ingest(b[0].received, &b).unwrap().is_none());
+        if i == 36 || i == 146 {
+            assert_eq!(
+                c.progress().issue,
+                Some(Issue::Short),
+                "i={i} {:?}",
+                c.progress()
+            );
+            assert_eq!(c.cue().0, 0);
+        }
+    }
+}
+
+#[test]
+fn feedback_stable_valid_ending_decided_once_and_bad_ones_explain_their_gate() {
+    for (fault, gate) in [
+        (0, None),
+        (4, None),
+        (1, Some(RestGate::Drift)),
+        (2, Some(RestGate::Noise)),
+        (3, Some(RestGate::Gravity)),
+        (6, Some(RestGate::Rotation)),
+        (8, Some(RestGate::Tilt)),
+    ] {
+        let t = Instant::now();
+        let mut c = Capture::new((7, 8));
+        let mut decision = None;
+        for i in 0..475 {
+            let b = plateau(t, i, fault);
+            assert!(c.ingest(b[0].received, &b).unwrap().is_none());
+            if i == 36 || i == 130 || i == 474 {
+                if let Some(gate) = gate {
+                    if gate != RestGate::Tilt || i == 36 {
+                        assert_eq!(
+                            c.progress().gate,
+                            gate,
+                            "fault={fault}/{i} {:?}",
+                            c.progress()
+                        );
+                    }
+                    assert_eq!(c.cue().0, 0);
+                    if matches!(fault, 1 | 2 | 6) && i >= 130 {
+                        assert_eq!(c.cue().1, Phase::Retry);
+                    }
+                } else {
+                    assert_eq!(c.cue().0, 1);
+                    let turn = c.0.as_ref().unwrap().turns[0].unwrap();
+                    let proof = (turn.raw, turn.reference_degrees());
+                    assert_eq!(*decision.get_or_insert(proof), proof);
+                }
+            }
+        }
+        assert_eq!(c.cue().0, usize::from(gate.is_none()));
+    }
+}
+#[test]
+fn feedback_no_live_readout_before_rest_after_rejection_or_on_stale_input() {
+    let t = Instant::now();
+    let mut c = Capture::new((7, 8));
+    assert!(!c.fresh(t));
+    for i in 0..49 {
+        let b = plateau(t, i, 1);
+        let at = b[0].received;
+        assert!(c.ingest(at, &b).unwrap().is_none());
+        assert!(c.fresh(at));
+        assert!(!c.fresh(at + Duration::from_millis(201)));
+        assert!(!c.fresh(at - Duration::from_millis(1)));
+        let v = c.progress().tilt;
+        if i <= 4 || i >= 43 {
+            assert_eq!(v, None);
+        }
+        if i == 14 {
+            assert!((v.unwrap() - 20.5).abs() < 0.3);
+        }
+        if i == 25 {
+            assert!((v.unwrap() - 70.).abs() < 0.3);
+        }
+    }
+    assert!(c.retry(0));
+    assert_eq!(c.progress().tilt, None);
+}

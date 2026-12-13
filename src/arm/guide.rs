@@ -16,7 +16,7 @@ fn average(rows: &[Sample]) -> Option<V> {
 }
 // Smallest WHOLE suffix spanning at least 500 ms and 50 samples. The
 // extra direction check rejects a slow creep within the original 6% ball.
-fn suffix(rows: &[Sample]) -> Option<(usize, Option<Rest>)> {
+fn suffix(rows: &[Sample]) -> Option<(usize, Result<Rest, RestGate>)> {
     let n = usize::from(rows.first()?.count);
     if n == 0 {
         return None;
@@ -32,13 +32,17 @@ fn suffix(rows: &[Sample]) -> Option<(usize, Option<Rest>)> {
     })?;
     let tail = &rows[offset..];
     let still = (|| {
-        let a = average(&tail[..n])?;
-        let b = average(&tail[tail.len() - n..])?;
-        if separation(a, b)? > MOVE / 2. {
-            return None;
+        let a = average(&tail[..n]).ok_or(RestGate::Gravity)?;
+        let b = average(&tail[tail.len() - n..]).ok_or(RestGate::Gravity)?;
+        if separation(a, b).ok_or(RestGate::Gravity)? > MOVE / 2. {
+            return Err(RestGate::Tilt);
         }
         let samples: Vec<_> = tail.iter().map(|p| (p.acc, p.gyro)).collect();
-        Rest::from_counts(&samples)
+        let pose = Rest::from_counts(&samples).ok_or(RestGate::Gravity)?;
+        if pose.creep {
+            return Err(RestGate::Tilt);
+        }
+        Ok(pose)
     })();
     Some((offset, still))
 }
@@ -50,10 +54,19 @@ fn away(batch: &[Sample], base: Rest) -> bool {
         .iter()
         .any(|r| signed(r.gyro).is_some_and(|v| norm(sub(v, base.b)) > noise))
 }
+// The same resolution-aware test as the rolling *starting* rest.
+// Never walk this reference forward by comparing adjacent windows.
+fn same_rest(fixed: Rest, current: Rest, len: usize) -> bool {
+    separation(fixed.a, current.a)
+        .is_some_and(|d| d.to_radians() <= 3_f64.sqrt().atan2(norm(fixed.a)))
+        && norm(sub(current.b, fixed.b))
+            <= (fixed.peak_rate + current.peak_rate + 3_f64.sqrt()) / (len as f64).sqrt()
+}
 impl Trial {
     pub(super) fn clear_step(&mut self) {
         self.raw.clear();
         self.before = 0;
+        self.still = None;
         self.turn = None;
         self.home = None;
         self.partial = None;
@@ -72,7 +85,33 @@ impl Trial {
         // buffer and no reset of the watchdog or packet sequence.
         self.turn = None;
         self.ui.issue = Some(issue);
+        self.still = None;
+        self.ui.tilt = None;
         self.phase = Phase::Retry;
+    }
+
+    fn wait_at_end(&mut self, gate: RestGate, pose: Rest, end: usize) {
+        self.phase = Phase::Hold;
+        self.ui.gate = gate;
+        self.ui.issue = Some(Issue::Still);
+        // Only two nonoverlapping, fully qualified rest windows at the
+        // same support direction and sensor zero may end a stuck hold.
+        // This is a conservative rejection, NEVER a path to acceptance.
+        if let Some(first) = self.still
+            && first.gate == gate
+            && same_rest(first.pose, pose, self.raw.len() - end)
+        {
+            if end >= first.through {
+                self.reject(Issue::Bias);
+            }
+            return;
+        }
+        self.still = Some(Witness {
+            pose,
+            end,
+            through: self.raw.len(),
+            gate,
+        });
     }
 
     fn matches_start(&self, pose: V) -> bool {
@@ -96,11 +135,15 @@ impl Trial {
             return;
         };
         self.raw.drain(..start);
-        let Some(pose) = pose else {
-            if self.phase != Phase::Retry {
-                self.ui.issue = Some(Issue::Still);
+        let pose = match pose {
+            Ok(pose) => pose,
+            Err(reason) => {
+                if self.phase != Phase::Retry {
+                    self.ui.issue = Some(Issue::Still);
+                    self.ui.gate = reason;
+                }
+                return;
             }
-            return;
         };
         if !self.matches_start(pose.a) {
             if self.phase != Phase::Retry {
@@ -121,6 +164,9 @@ impl Trial {
         self.turn = Some(pose);
         self.ui.issue = None;
         self.ui.angle = Some(0.);
+        self.ui.tilt = Some(0.);
+        self.ui.gate = RestGate::Window;
+        self.still = None;
     }
 
     fn evaluate(&self, pre: Rest, post: Rest, end: usize) -> Result<Turn, Issue> {
@@ -171,21 +217,27 @@ impl Trial {
         let batch = &self.raw[appended..];
         let latest = average(batch).and_then(|v| separation(base.a, v));
         self.ui.angle = latest;
+        self.ui.tilt = latest;
+        self.ui.gate = RestGate::Window;
         if self.phase == Phase::Still {
             if latest.is_some_and(|d| d <= MOVE) {
+                // Pure spin about gravity has no visible tilt. Tell the
+                // wearer only after a full suffix showed both facts.
+                if let Some((i, Ok(_))) = suffix(&self.raw)
+                    && self.raw[i..].chunks_exact(n).all(|b| away(b, base))
+                {
+                    self.ui.gate = RestGate::Rotation;
+                }
                 // Keep one rolling rest, not all the time spent waiting.
                 // Freeze the pre-motion boundary on the first gyro evidence.
                 if !away(batch, base)
-                    && let Some((i, Some(pose))) = suffix(&self.raw)
+                    && let Some((i, Ok(pose))) = suffix(&self.raw)
                     && self.matches_start(pose.a)
                     // Freeze the first actual rest, not the most recent
                     // almost-flat part of a gradual acceleration. A short
                     // ring may discard *only* direction- and rate-neutral
                     // windows relative to the original ready reference.
-                    && separation(base.a,pose.a).is_some_and(|d|
-                        d.to_radians() <= 3_f64.sqrt().atan2(norm(base.a)))
-                    && norm(sub(pose.b,base.b)) <=
-                        (base.peak_rate+pose.peak_rate+3_f64.sqrt())/((self.raw.len()-i) as f64).sqrt()
+                    && same_rest(base,pose,self.raw.len()-i)
                     && self.raw[i..].chunks_exact(n).all(|b| !away(b, base))
                 {
                     self.raw.drain(..i);
@@ -209,35 +261,74 @@ impl Trial {
         if end <= self.before * n {
             return Ok(None);
         }
-        let Some(post) = post else {
-            if self.phase == Phase::Hold {
+        let post = match post {
+            Ok(rest) => rest,
+            Err(gate) => {
+                self.still = None;
+                if self.phase == Phase::Hold {
+                    self.ui.gate = gate;
+                    self.ui.issue = Some(Issue::Still);
+                }
+                return Ok(None);
+            }
+        };
+        let pre = base;
+        let mut tail = self.raw[end..].chunks_exact(n);
+        if tail.clone().any(|b| away(b, pre)) {
+            if tail.all(|b| away(b, pre)) {
+                // In motion, not proof of a quiet zero shift.
+                self.phase = Phase::Hold;
                 self.ui.issue = Some(Issue::Still);
+                self.ui.gate = RestGate::Rotation;
+                if norm(sub(post.b, pre.b)) > pre.peak_rate + post.peak_rate + 3_f64.sqrt() {
+                    // A coherent rate with a stationary support direction
+                    // may also be yaw. Never turn it into a valid rest.
+                    self.wait_at_end(RestGate::Rotation, post, end);
+                } else {
+                    self.still = None;
+                }
+            } else {
+                // Intermittent spikes. Keep the whole path and ask for an
+                // uncontaminated window; never discard individual points.
+                self.wait_at_end(RestGate::Noise, post, end);
             }
             return Ok(None);
-        };
-        // Ready already passed the complete plateau checks. Its
-        // physical zero must not follow the first few degrees of travel.
-        let pre = base;
-        let Some(deg) = separation(pre.a, post.a) else {
+        }
+
+        // A qualified partial rest is the endpoint of movement *so far*.
+        // Rechecking it against a longer and longer span of stationary
+        // noise tightened the 1% test each time a fresh packet arrived.
+        // Freeze the cut and pose while this same quiet rest persists.
+        // New evidence restores the entire raw path, including the pause.
+        let prior = self.still.filter(|s| {
+            s.gate == RestGate::Pause
+                && s.pose.compatible(post)
+                && same_rest(s.pose, post, self.raw.len() - end)
+        });
+        let current_end = end;
+        let end = prior.map_or(end, |s| s.end);
+        let Some(deg) = separation(pre.a, prior.map_or(post, |s| s.pose).a) else {
             self.reject(Issue::Unsteady);
             return Ok(None);
         };
         self.ui.angle = Some(deg);
-        // In-flight samples can flatten out briefly. A brake within the
-        // endpoint window is not a stationary endpoint. Delay judgement
-        // until this actual rest is supported by both sensors.
-        // A slow eased stop may barely change the support vector and
-        // still have a long braking tail. Do not mix it into the bias
-        // estimate. Wait for a complete gyro rest, not just quiet gravity.
-        if self.raw[end..].chunks_exact(n).any(|b| away(b, pre)) {
+        if prior.is_some() {
+            // The already qualified rest can never turn into a pass merely
+            // by waiting. A real resumption must be evaluated in full.
+            for row in &mut self.raw[current_end..] {
+                row.paused = true;
+            }
+            self.ui.issue = Some(Issue::Short);
+            self.ui.gate = RestGate::Pause;
             self.phase = Phase::Hold;
-            self.ui.issue = Some(Issue::Still);
             return Ok(None);
         }
         // A genuine return home is a new starting rest, never a
         // continuation through a reversal. The watchdog is unchanged.
         if deg <= MOVE {
             self.turn = None;
+            self.still = None;
+            self.ui.tilt = None;
             self.phase = Phase::Prepare;
             self.align(n);
             return Ok(None);
@@ -253,8 +344,12 @@ impl Trial {
         }
         let predicted_gain = deg.to_radians() / support;
         if post.peak_rate * predicted_gain > 0.05 || rate * predicted_gain > 0.04 {
-            self.phase = Phase::Hold;
-            self.ui.issue = Some(Issue::Still);
+            let why = if post.peak_rate * predicted_gain > 0.05 {
+                RestGate::Noise
+            } else {
+                RestGate::Zero
+            };
+            self.wait_at_end(why, post, current_end);
             return Ok(None);
         }
         // A very slow braking tail can stay under the single-sample
@@ -267,10 +362,10 @@ impl Trial {
             .map(|p| p.dt())
             .sum::<f64>();
         if 0.5 * rate * duration > 0.01 * support {
-            self.phase = Phase::Hold;
-            self.ui.issue = Some(Issue::Still);
+            self.wait_at_end(RestGate::Drift, post, current_end);
             return Ok(None);
         }
+        self.still = None;
         let turn = match self.evaluate(pre, post, end) {
             Ok(t) => t,
             Err(Issue::Short) => {
@@ -322,6 +417,13 @@ impl Trial {
                     }
                     self.phase = Phase::Hold;
                     self.ui.issue = Some(Issue::Short);
+                    self.still = Some(Witness {
+                        pose: post,
+                        end,
+                        through: self.raw.len(),
+                        gate: RestGate::Pause,
+                    });
+                    self.ui.gate = RestGate::Pause;
                 }
                 return Ok(None);
             }
@@ -337,9 +439,10 @@ impl Trial {
             self.reject(Issue::Bias);
             return Ok(None);
         }
+        // Turn::natural also checks both fitted peak rates and relative
+        // zero. Never accept a mismatch if its internal contract changes.
         if post.peak_rate * gain > 0.05 || rate * gain > 0.04 {
-            self.phase = Phase::Hold;
-            self.ui.issue = Some(Issue::Still);
+            self.reject(Issue::Bias);
             return Ok(None);
         }
         if self.index == 1 {

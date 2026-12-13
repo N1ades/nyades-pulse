@@ -28,6 +28,11 @@ countdown. Never force your wrist. Stop if a movement is uncomfortable.
 calibration once. Keep Pulse in front. Both sensors must acknowledge
 Start. Pause in each starting position until Ready to turn appears.
 It means Pulse detected a pause, not that it can read the dial.
+The arrow shows which edge to lift. The needle shows estimated tilt
+from the starting pose, not a goal, percentage, or elbow position.
+Movement and acceleration affect the estimate. The needle disappears
+without fresh readings. If the guide asks you to return, settle in the
+starting pose to retry just this step. Previous accepted steps stay.
 
 1. With the screen facing up, raise the 12 side in one broad, easy tilt.
    Pause at the end so Pulse can check the first movement.

@@ -209,3 +209,32 @@ not an independent identification of the physical edge.
 - Only the calibration controls and their local backdrop use a foreground
   plate to keep text readable on bright and dark windows. Glass opacity
   on other pages and the user's saved appearance stay unchanged.
+
+### rc.23 - one step, one current action
+
+Keep the wizard on its existing authenticated session. Present a single
+instruction separate from the observed signal. The watch illustration
+marks the requested edge; before calibration it is not evidence that the
+user lifted that edge. The unsigned approximate change in apparent gravity
+compares the latest *whole* batch against the fixed starting rest. Do not
+interpolate, display a goal, or expose a retained rejected angle as live.
+
+- P1-P5: establish a stable start. Distinguish an incorrect starting
+  direction from an unstable watch. M0: rotation but little tilt. M1-M3:
+  ready, moving, pause suggestion only. D0: no fresh sample at render;
+  remove needle. H01/H02 in capture still stop a stale stream.
+- H0-H5: full quiet window needed, support direction changing, uneven
+  acceleration, rotation, gyro spikes, or changed resting rate. H6:
+  partial rest; keep the first qualified endpoint and all original data.
+  H7: the zero-rate shift risks biasing this motion. It is not a request
+  for a more precise endpoint.
+- Two non-overlapping, equivalent windows that repeat a rate failure
+  can reject this step, never accept it. R3/R4/R7: return to the start.
+  Real support, rate or direction changes force full re-evaluation.
+  An automatic return does not extend the watchdog or reopen a stream.
+- Step 2 follows one accepted motion, step 3 checks the first two. No
+  export before both Stop replies and the quiet tail. No network output.
+
+Regression cases: 0.7/12/45 s at rest; a stable small offset and a larger
+one; episodic spikes and continuous motion; no data; freshness/cancel;
+DPI and hidden synthetic GPU through the viewer and Start buttons.

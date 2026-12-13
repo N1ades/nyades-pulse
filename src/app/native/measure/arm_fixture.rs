@@ -51,6 +51,7 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     snap.watch.link = LinkState::Connected(Box::new(w));
     ui.sync(&snap);
     let snap = std::cell::RefCell::new(snap);
+    let fixture_now = std::cell::Cell::new(None);
     let render =
         |ui: &mut UiState, cv: &mut Canvas, x: f32, y: f32, pressed: bool, clicked: bool| {
             cv.begin(1220, 700, 1., ui.settings.theme.palette()[0]);
@@ -65,7 +66,7 @@ fn arm_calibration_native_proof() -> Result<(), String> {
                     down: pressed,
                     clicked,
                     wheel: 0.,
-                    now: Instant::now(),
+                    now: fixture_now.get().unwrap_or_else(Instant::now),
                 },
             )
         };
@@ -238,6 +239,15 @@ fn arm_calibration_native_proof() -> Result<(), String> {
         }
         if i == 61 {
             image(&mut ui, &mut cv, "settling")?;
+        }
+        if i == 125 {
+            image(&mut ui, &mut cv, "step2-ready")?;
+        }
+        if i == 227 {
+            image(&mut ui, &mut cv, "step3-ready")?;
+        }
+        if i == 233 {
+            image(&mut ui, &mut cv, "step3-turn")?;
         }
         if i == 77 {
             image(&mut ui, &mut cv, "return")?;
@@ -423,6 +433,78 @@ fn arm_calibration_native_proof() -> Result<(), String> {
     ui.sync(&snap.borrow());
     assert_eq!(ui.arm_status(), "Sensor fit only");
     image(&mut ui, &mut cv, "natural-sensors")?;
+    // Exercise the real Start / Stop buttons for every new generation.
+    // The test stream goes into ArmRequest and the production Wizard.
+    for (fault, code, late) in [
+        (1, "H7", "R7"),
+        (2, "H4", "R4"),
+        (3, "H2", "H2"),
+        (6, "H3", "R3"),
+        (8, "H1", "H1"),
+        (5, "H6", "H6"),
+    ] {
+        assert!(matches!(
+            click(&mut ui, &mut cv, 809., 548.),
+            UiAction::CalibrateArm(93)
+        ));
+        let (api, feed) = crate::watch::arm_api::fixture::start(93);
+        ui.attach_arm(93, Ok(api));
+        let t = Instant::now() + Duration::from_secs(2);
+        for i in 0..90 {
+            let v = crate::arm::demo_plateau(t, i, fault);
+            let now = v[0].received;
+            feed.push(v);
+            ui.motion.wizard.tick(now, Some(93));
+            let (id, angle, _, arrow) = ui.arm_feedback(now);
+            if i == 36 {
+                assert_eq!(id, code, "gate on fault={fault}");
+                assert!(angle.is_some());
+                assert_eq!(arrow, fault == 5);
+                for theme in [0, 1] {
+                    let before = ui.settings.theme;
+                    ui.settings.theme.index = theme;
+                    image(&mut ui, &mut cv, &format!("hold-{code}-{theme}"))?;
+                    ui.settings.theme = before;
+                }
+            }
+            if fault == 1 {
+                match i {
+                    13 | 20 | 26 => image(&mut ui, &mut cv, &format!("live-{i}"))?,
+                    89 => image(&mut ui, &mut cv, "feedback-new-drift")?,
+                    _ => (),
+                }
+            }
+            if i == 89 {
+                assert_eq!(id, late, "gate on fault={fault}");
+                if late.starts_with('R') {
+                    assert!(angle.is_none());
+                }
+                if fault == 1 {
+                    assert_eq!(ui.arm_status(), "Sensor zero shifted");
+                }
+                if fault == 5 {
+                    let stale = now + Duration::from_millis(201);
+                    assert_eq!(ui.arm_feedback(stale).0, "D0");
+                    assert_eq!(ui.arm_feedback(stale).1, None);
+                    fixture_now.set(Some(stale));
+                    image(&mut ui, &mut cv, "feedback-no-data")?;
+                    ui.motion.wizard.tick(stale, Some(93));
+                    assert_eq!(ui.arm_status(), "Stopping both sensors");
+                    image(&mut ui, &mut cv, "feedback-expired")?;
+                    fixture_now.set(None);
+                }
+            }
+        }
+        if fault != 5 {
+            assert!(matches!(
+                click(&mut ui, &mut cv, 809., 548.),
+                UiAction::None
+            ));
+        }
+        assert!(feed.cancelled());
+        feed.finish(true);
+        ui.sync(&snap.borrow());
+    }
     assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
 
     Ok(())

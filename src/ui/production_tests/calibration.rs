@@ -621,3 +621,92 @@ fn natural_sensor_only_ui_accepts_an_independent_signed_third_but_cannot_claim_m
         assert!(!f.ui.arm_ready_for(77));
     }
 }
+
+// Real viewer hit targets and cancellation. The injected batches are
+// independent inputs, not assignments to Wizard / Progress / headline.
+#[test]
+fn feedback_live_tilt_comes_from_the_current_batch_and_never_acts_as_a_score() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        let mut f = enter(dpi).unwrap();
+        let feed = launch(&mut f);
+        let t = Instant::now();
+        for i in 0..56 {
+            let v = crate::arm::demo_plateau(t, i, 1);
+            let now = v[0].received;
+            feed.push(v);
+            f.ui.motion.wizard.tick(now, Some(77));
+            let (code, angle, _, arrow) = f.ui.arm_feedback(now);
+            match i {
+                2 => {
+                    assert_eq!(code, "P1");
+                    assert_eq!(angle, None);
+                }
+                8 => {
+                    assert_eq!(code, "M1");
+                    assert_eq!(angle, Some(0.));
+                    assert!(arrow);
+                }
+                15 => {
+                    assert_eq!(code, "M2");
+                    assert!((angle.unwrap() - 25.).abs() < 0.3);
+                    assert!(arrow);
+                }
+                27 => {
+                    assert_eq!(code, "M3");
+                    assert!(angle.unwrap() > 76.);
+                    assert!(!arrow);
+                }
+                36 => {
+                    assert_eq!(code, "H7");
+                    assert!(!arrow);
+                    assert!(angle.is_some());
+                }
+                53 => {
+                    assert_eq!(code, "R7");
+                    assert!(!arrow);
+                    assert_eq!(angle, None);
+                }
+                _ => (),
+            }
+            assert_eq!(
+                f.ui.arm_feedback(now + std::time::Duration::from_millis(201))
+                    .1,
+                None
+            );
+            assert!(!feed.cancelled());
+        }
+        for i in 56..155 {
+            let (step, offset) = match i {
+                56..=85 => (0, 56),
+                86..=115 => (1, 86),
+                _ => (2, 116),
+            };
+            let b = crate::arm::demo_tilt(t, i, step, (i - offset) as i64 - 10, 10, 75.);
+            let now = b[0].received;
+            feed.push(b);
+            f.ui.motion.wizard.tick(now, Some(77));
+            if [63, 93, 123].contains(&i) {
+                let (code, _, act, arrow) = f.ui.arm_feedback(now);
+                assert!(arrow);
+                assert_eq!(code, "M1");
+                assert_eq!(
+                    act,
+                    [
+                        "Lift the top edge",
+                        "Lift the right edge",
+                        "Turn the right edge up"
+                    ][step as usize]
+                );
+            }
+            if feed.cancelled() {
+                break;
+            }
+        }
+        assert!(feed.cancelled());
+        assert_eq!(f.ui.arm_status(), "Stopping both sensors");
+        assert_eq!(f.ui.arm_feedback(t).1, None);
+        feed.finish(true);
+        f.settle();
+        assert_eq!(f.ui.arm_status(), "Three turns checked");
+    }
+}

@@ -163,6 +163,6 @@ impl Timing {
 
 mod trial;
 #[cfg(test)]
-pub(crate) use trial::tests::{make as demo, paced as demo_tilt};
+pub(crate) use trial::tests::{make as demo, paced as demo_tilt, plateau as demo_plateau};
 
-pub(crate) use trial::{Capture, Issue, Phase, Progress, Report};
+pub(crate) use trial::{Capture, Issue, Phase, Progress, Report, RestGate};

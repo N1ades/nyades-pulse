@@ -8,6 +8,10 @@ use crate::{
 };
 use Font::{Regular as R, Semibold as B};
 
+#[path = "arm_feedback.rs"]
+mod feedback;
+use crate::arm::RestGate;
+use feedback::{Signal, draw_guide};
 pub(super) const OPEN: Rect = Rect::new(694., 606., 234., 38.);
 const BACK: Rect = Rect::new(32., 606., 168., 38.);
 const SAVE: Rect = Rect::new(706., 606., 194., 38.);
@@ -41,6 +45,7 @@ pub(crate) struct Wizard {
     reader: Option<ArmRequest>,
     capture: Option<Capture>,
     stage: Stage,
+    tick_at: Option<Instant>,
     problem: Option<&'static str>,
     stop_detail: Option<StopDetail>,
     stop_source: Option<&'static str>,
@@ -81,12 +86,25 @@ impl Wizard {
                     (Cue::Prepare, Some(Issue::Still)) => "Steady the starting pose",
                     (Cue::Prepare, Some(Issue::Position)) => "Match the starting pose",
                     (Cue::Prepare, _) => "Set the starting position",
+                    (Cue::Still, _) if info.gate == RestGate::Rotation => {
+                        "Rotation with little tilt"
+                    }
+                    (Cue::Turn, _) if self.capture.as_ref().is_some_and(Capture::pause_cue) => {
+                        "Tilt detected"
+                    }
                     (Cue::Still, _) => "Ready to turn",
-                    (Cue::Turn, Some(Issue::Axis)) => "Check the direction",
-                    (Cue::Turn, Some(Issue::NoMotion)) => "No clear turn yet",
                     (Cue::Turn, _) => "Turn in one smooth arc",
                     (Cue::Hold, Some(Issue::Short)) => "Paused partway",
-                    (Cue::Hold, _) => "Pause while it settles",
+                    (Cue::Hold, _) => match info.gate {
+                        RestGate::Window => "Measuring the pause",
+                        RestGate::Tilt => "Tilt still changing",
+                        RestGate::Gravity => "Uneven acceleration",
+                        RestGate::Rotation => "Rotation detected",
+                        RestGate::Noise => "Uneven gyro readings",
+                        RestGate::Zero => "Resting rate changed",
+                        RestGate::Drift => "Possible sensor drift",
+                        RestGate::Pause => "Paused partway",
+                    },
                     (Cue::Retry, Some(Issue::NoMotion)) => "No clear rotation",
                     (Cue::Retry, Some(Issue::Long)) => "Use a gentler arc",
                     (Cue::Retry, Some(Issue::Short)) => "Try a broader motion",
@@ -95,7 +113,12 @@ impl Wizard {
                     (Cue::Retry, Some(Issue::Axis)) => "Check the rotation axis",
                     (Cue::Retry, Some(Issue::Tilt)) => "Try a steadier turn",
                     (Cue::Retry, Some(Issue::Control)) => "Try a slower sweep",
-                    (Cue::Retry, Some(Issue::Bias)) => "Unsteady start",
+                    (Cue::Retry, Some(Issue::Bias)) => match info.gate {
+                        RestGate::Drift | RestGate::Zero => "Sensor zero shifted",
+                        RestGate::Noise => "Repeated gyro spikes",
+                        RestGate::Rotation => "Rotation did not settle",
+                        _ => "Unsteady start",
+                    },
                     (Cue::Retry, _) => "Unsteady finish",
                 }
             }
@@ -115,67 +138,6 @@ impl Wizard {
             .as_ref()
             .map_or_else(Default::default, Capture::progress)
     }
-    fn guide_line(&self) -> String {
-        let (step, stage, _) = self.cue();
-        let info = self.progress();
-
-        let start = if step == 2 { "12 on top" } else { "face up" };
-        match (stage, info.issue) {
-            (Cue::Prepare, _) if step == 2 => {
-                "Face the screen toward you, upright with 12 at the top. Pause.".into()
-            }
-            (Cue::Prepare, _) if step == 1 => {
-                "Bring the screen back to face up. Pause until Ready.".into()
-            }
-            (Cue::Prepare, _) => {
-                "Rest your forearm with the screen facing up. Wait for Ready.".into()
-            }
-            (Cue::Still, _) if step == 2 => {
-                "Keep the screen facing you. Turn the 3 side upward, then pause.".into()
-            }
-            (Cue::Still, _) if step == 1 => {
-                "This time lift the 3 side with your whole arm. Pause where comfortable.".into()
-            }
-            (Cue::Still, _) => {
-                "Lift the 12 side in a broad, easy tilt. Pause where comfortable.".into()
-            }
-            (Cue::Turn, _) if step == 2 => {
-                "Keep the screen facing you. Pause at a comfortable point.".into()
-            }
-            (Cue::Turn, _) => {
-                "Pause anywhere comfortable. No need to hit a mark or turn back.".into()
-            }
-            (Cue::Hold, Some(Issue::Short)) => {
-                "Pause if you need to. Follow the arrow when you're ready.".into()
-            }
-            (Cue::Hold, _) => "Rest your arm here while Pulse checks the movement.".into(),
-            (Cue::Retry, Some(Issue::Short)) => {
-                format!("Return to {start} and pause. Try a wider sweep if comfortable.")
-            }
-            (Cue::Retry, Some(Issue::Long)) => {
-                format!("Return to {start} and pause. Stop earlier in the next sweep.")
-            }
-            (Cue::Retry, Some(Issue::TooFast)) => {
-                format!("Return to {start} and pause. Use a slow, smooth movement.")
-            }
-            (Cue::Retry, Some(Issue::Bias | Issue::NoMotion)) => {
-                format!("Return to {start} and rest your forearm. Wait for Ready.")
-            }
-            (Cue::Retry, Some(Issue::Control | Issue::Tilt)) => {
-                format!("Return to {start} and pause. Try a slower sweep, like holding a full cup.")
-            }
-            (Cue::Retry, Some(Issue::Axis)) if step == 2 => {
-                "Set 12 on top again. Keep the screen facing you as you rotate it.".into()
-            }
-            (Cue::Retry, Some(Issue::Axis)) if step == 1 => {
-                "Return to face up and pause. Lift the 3 side this time, not the 12.".into()
-            }
-            (Cue::Retry, Some(Issue::Bend | Issue::Axis)) => {
-                format!("Return to {start} and pause. Move one way without twisting.")
-            }
-            (Cue::Retry, _) => format!("Return to {start} and pause. Keep still at both ends."),
-        }
-    }
     fn cue(&self) -> (usize, Cue, u64) {
         self.capture
             .as_ref()
@@ -192,6 +154,7 @@ impl Wizard {
             self.pending_report = None;
         }
         self.stage = phase;
+        self.tick_at = None;
         self.problem = problem;
     }
     pub(super) fn note_stop(&mut self, reason: &'static str) {
@@ -321,6 +284,7 @@ impl Wizard {
                 };
                 let rows = r.drain(now);
                 self.stage = Stage::Capturing;
+                self.tick_at = Some(now);
                 let result = if v.gaps != 0 || v.start_ack != [true, true] {
                     Err("The paired stream had a gap. Start a new calibration.")
                 } else {
@@ -348,15 +312,18 @@ impl Wizard {
         match self.stage {
             Stage::Ready => ready
                 .err()
-                .unwrap_or("Start face up. Wait for Ready, make one easy tilt, then pause.")
+                .unwrap_or("Start when comfortable. The guide changes as you move.")
                 .into(),
             Stage::Connecting => "Reading this watch's sensor list. Keep the app in focus.".into(),
             Stage::Starting => {
                 "Waiting for the accelerometer and gyroscope to confirm Start.".into()
             }
             Stage::Waiting => "Keep the watch face up and wait for Ready.".into(),
-            Stage::Capturing => self.guide_line(),
-            Stage::Closing => "Checking both Stop replies before showing a result.".into(),
+            Stage::Capturing => String::new(), // Live guidance is derived in draw().
+            Stage::Closing => self
+                .problem
+                .unwrap_or("Checking both Stop replies before showing a result.")
+                .into(),
             Stage::Complete if self.pending_report.is_some_and(|r| !r.has_case_axes()) => {
                 "Both stops confirmed. Case orientation unknown. No wrist tracking.".into()
             }
@@ -521,21 +488,24 @@ impl Wizard {
                 "Check the watch. Go to Connection and reconnect before any new test. No result was saved."
             }
             _ => {
-                "Move slowly, as if holding a full cup. Pause where comfortable. No exact angle needed."
+                "The D3 senses forearm rotation, not elbow position. Two turns set the axes. A third checks the result."
             }
         };
         cv.text(R, 14., 58., 166., p.muted, caption);
-        draw_status_pill(
-            cv,
-            p,
-            Rect::new(703., 130., 196., 26.),
-            p.accent,
-            "Local check only",
-        );
-
-        let (step, cue, ms) = self.cue();
-        let progress = self.progress();
+        let (step, _, ms) = self.cue();
         let running = self.stage == Capturing;
+        let guide = self.feedback(Instant::now().max(inp.now));
+        let state_color = if guide.signal == Signal::Stale {
+            p.warn
+        } else {
+            state_color
+        };
+        let tag = if running {
+            format!("Step {} of 3", step + 1)
+        } else {
+            "Local check only".into()
+        };
+        draw_status_pill(cv, p, Rect::new(703., 130., 196., 26.), p.accent, &tag);
         let verified = self.pending_report.filter(|_| {
             self.stage == Complete
                 && self.owner != 0
@@ -551,91 +521,7 @@ impl Wizard {
         } else if self.stage == Unverified {
             draw_stop_result(cv, p, self.stop_detail);
         } else {
-            for (i, (heading, source, dest)) in [
-                ("Lift the 12 side", "Face up", "Raise 12"),
-                ("Lift the 3 side", "Face up", "Raise 3"),
-                ("Rotate the face", "12 at top", "Turn 3 upward"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let x = 32. + i as f32 * 304.;
-                let tile = Rect::new(x, 224., 288., 244.);
-                let active = running && i == step;
-                let done = self.stage == Complete || running && i < step;
-                let color = if active && matches!(cue, Cue::Retry | Cue::Still) {
-                    state_color
-                } else if done {
-                    p.ok
-                } else if active {
-                    p.accent
-                } else {
-                    p.muted
-                };
-                cv.surface(tile, p.panel, p.line);
-                if active {
-                    cv.ring(tile, 18., 2., color);
-                }
-                cv.dot(x + 32., 256., 14., theme::blend(p.panel, color, 0.22));
-                cv.text_clip(
-                    B,
-                    14.,
-                    Rect::new(x + 15., 240., 34., 32.),
-                    color,
-                    &(i + 1).to_string(),
-                    true,
-                );
-                cv.text(B, 17., x + 58., 244., p.fg, heading);
-                let take_start = active && matches!(cue, Cue::Prepare | Cue::Retry);
-                let take_end = active && !take_start;
-                miniature(cv, p, x + 72., 334., if i == 2 { 1 } else { 0 }, take_start);
-                miniature(cv, p, x + 216., 334., 3 + i as u8, take_end);
-                cv.line(x + 129., 334., x + 159., 334., 2., color);
-                for a in [-1., 1.] {
-                    cv.line(x + 151., 334. + a * 7., x + 159., 334., 2., color);
-                }
-                for (dx, text, highlight) in [(0., source, take_start), (144., dest, take_end)] {
-                    cv.text_clip(
-                        B,
-                        14.,
-                        Rect::new(x + dx + 4., 382., 136., 30.),
-                        if highlight { p.accent } else { p.fg },
-                        text,
-                        true,
-                    );
-                }
-                cv.line(x + 20., 417., x + 268., 417., 1., p.line);
-
-                let note =
-                    if done {
-                        progress.done.get(i).copied().flatten().map_or_else(
-                            || "Recorded".to_string(),
-                            |d| format!("Observed  ≈{d:.0}°"),
-                        )
-                    } else if active {
-                        match cue {
-                            Cue::Prepare => "Hold the starting pose",
-                            Cue::Still => "Steady · move when ready",
-                            Cue::Turn => "One smooth arc",
-                            Cue::Hold if progress.issue == Some(Issue::Short) => "Pause recorded",
-                            Cue::Hold => "Checking the pause",
-                            Cue::Retry => "Return and pause to try again",
-                        }
-                        .into()
-                    } else if i == 2 {
-                        "Independent check".into()
-                    } else {
-                        "Pause where comfortable".into()
-                    };
-                cv.text_clip(
-                    R,
-                    13.,
-                    Rect::new(x + 6., 423., 276., 32.),
-                    color,
-                    &note,
-                    true,
-                );
-            }
+            draw_guide(cv, p, step, guide, state_color);
         }
         cv.surface(Rect::new(32., 485., 896., 110.), p.panel, p.line);
         cv.dot(62., 519., 4., state_color);
@@ -647,51 +533,33 @@ impl Wizard {
             p.fg,
             if self.stage == Ready && ready.is_err() {
                 "Calibration unavailable"
+            } else if guide.signal == Signal::Stale {
+                "No fresh sensor data"
             } else {
                 self.headline()
             },
         );
-
-        if running {
-            // This is a phase indicator, not a target angle or a timer.
-            let prefix = match cue {
-                Cue::Retry => "Return to start",
-                Cue::Still => "Start steady",
-                Cue::Turn => "In motion",
-                Cue::Hold if progress.issue == Some(Issue::Short) => "Paused",
-                Cue::Hold => "Checking rest",
-                Cue::Prepare => "Settle",
-            };
+        if running && !guide.code.starts_with('M') {
             cv.text_clip(
                 B,
-                16.,
-                Rect::new(423., 500., 257., 37.),
-                state_color,
-                &format!("{} of 3   ·   {prefix}", step + 1),
+                12.,
+                Rect::new(613., 543., 62., 22.),
+                theme::legible(p.muted, &[p.panel]),
+                guide.code,
                 true,
             );
-            let active = match cue {
-                Cue::Still | Cue::Turn => 1,
-                Cue::Hold => 2,
-                _ => 0,
-            };
-            for i in 0..3 {
-                let (ink, a) = if i == active {
-                    (state_color, 220)
-                } else if i < active {
-                    (p.ok, 160)
-                } else {
-                    (p.edge, 115)
-                };
-                cv.rounded(Rect::new(59. + i as f32 * 206., 574., 197., 5.), 2., ink, a);
-            }
         }
+        let message = if running {
+            guide.note.into()
+        } else {
+            self.instruction(ready)
+        };
         cv.text_clip(
             R,
-            14.,
-            Rect::new(53., 537., 637., 32.),
-            p.muted,
-            &self.instruction(ready),
+            15.,
+            Rect::new(53., 537., if running { 558. } else { 637. }, 32.),
+            theme::legible(p.muted, &[p.panel]),
+            &message,
             false,
         );
         if draw_btn(cv, p, BACK, "Back to viewer", false, false, inp) {
@@ -745,7 +613,7 @@ impl Wizard {
                 self.step_press = None;
             }
             let label = format!("Reset step {}", step + 1);
-            if draw_btn(cv, p, RETRY, &label, cue == Cue::Retry, false, inp)
+            if draw_btn(cv, p, RETRY, &label, false, false, inp)
                 && (key_retry || was_down)
                 && let Some(reader) = &self.reader
                 && reader.view(inp.now).session == self.owner
@@ -1136,105 +1004,6 @@ impl Export {
         }
     }
 }
-// Poses are illustrative, not acceptance targets. Use sloped edges and
-// a partial in-plane rotation rather than a second rigid upright endpoint.
-fn miniature(cv: &mut Canvas, p: Paint, x: f32, y: f32, pose: u8, emphasis: bool) {
-    let ink = if emphasis { p.accent } else { p.muted };
-    let dark = theme::blend(p.panel, p.fg, 0.065);
-    if pose == 0 {
-        cv.rounded(Rect::new(x - 43., y + 6., 86., 9.), 4., ink, 155);
-        cv.rounded(Rect::new(x - 29., y - 4., 58., 21.), 6., dark, 255);
-        cv.ring(Rect::new(x - 29., y - 4., 58., 21.), 6., 1.6, ink);
-        cv.line(x - 25., y - 4., x + 25., y - 4., 3., p.accent);
-        cv.line(x, y - 12., x, y - 33., 1.6, p.accent);
-        for d in [-5., 5.] {
-            cv.line(x, y - 33., x + d, y - 28., 1.6, p.accent);
-        }
-        return;
-    }
-    if pose >= 3 {
-        tilt_example(cv, p, x, y, pose, ink);
-        return;
-    }
-    let (w, h) = if pose == 1 { (50., 62.) } else { (62., 50.) };
-    let strap = if pose == 1 {
-        Rect::new(x - 15., y - 42., 30., 84.)
-    } else {
-        Rect::new(x - 42., y - 15., 84., 30.)
-    };
-    cv.rounded(strap, 5., ink, 116);
-    let face = Rect::new(x - w * 0.5, y - h * 0.5, w, h);
-    cv.rounded(face, 10., dark, 255);
-    cv.ring(face, 10., 1.8, ink);
-    cv.text_clip(
-        B,
-        14.,
-        Rect::new(x - 19., y - h * 0.5, 38., 23.),
-        p.accent,
-        if pose == 1 { "12" } else { "3" },
-        true,
-    );
-    cv.dot(x, y + 5., 2.8, p.fg);
-    cv.line(x, y + 5., x, y - 4., 1.6, p.fg);
-    cv.line(x, y + 5., x + 7., y + 10., 1.6, p.fg);
-}
-fn tilt_example(cv: &mut Canvas, p: Paint, x: f32, y: f32, pose: u8, ink: u32) {
-    // The label follows the lifted edge. Step three keeps the screen
-    // normal fixed and rotates the case counter-clockwise in its plane.
-    let (angle, w, h, squash, skew): (f32, f32, f32, f32, f32) = match pose {
-        3 => (0., 26., 31., 0.74, -0.28),
-        4 => (0., 32., 26., 0.78, 0.3),
-        _ => (-1.08, 25., 31., 1., 0.),
-    };
-    let (s, c) = angle.sin_cos();
-    let at = |a: f32, b: f32| (x + c * a - s * b + skew * b, y + s * a + c * b * squash);
-    let point = |i: usize| {
-        let k = i % 24;
-        let (u, v) = match k / 6 {
-            0 => (1., -1.),
-            1 => (1., 1.),
-            2 => (-1., 1.),
-            _ => (-1., -1.),
-        };
-        let t = (k / 6) as f32 * std::f32::consts::FRAC_PI_2 - std::f32::consts::FRAC_PI_2
-            + (k % 6) as f32 * std::f32::consts::FRAC_PI_2 / 5.;
-        at(u * (w - 8.) + 8. * t.cos(), v * (h - 8.) + 8. * t.sin())
-    };
-    let mut line =
-        |a: (f32, f32), b: (f32, f32), width: f32, col| cv.line(a.0, a.1, b.0, b.1, width, col);
-    for sign in [-1., 1.] {
-        for ofs in -11..=11 {
-            let f = ofs as f32;
-            let (a, b) = if pose == 4 {
-                (at(w * sign, f), at((w + 9.) * sign, f))
-            } else {
-                (at(f, h * sign), at(f, (h + 10.) * sign))
-            };
-            line(a, b, 1.3, theme::blend(p.panel, ink, 0.12));
-        }
-    }
-    for i in 0..24 {
-        line(point(i), point(i + 1), 1.6, ink);
-    }
-    let (l, r, m) = if pose == 5 {
-        (at(w, -h + 8.), at(w, h - 8.), at(w - 11., 0.))
-    } else {
-        (at(-w + 8., -h), at(w - 8., -h), at(0., -h + 13.))
-    };
-    line(l, r, 2.7, p.accent);
-    line(at(0., 4.), at(0., -4.), 1.6, ink);
-    line(at(0., 4.), at(7., 10.), 1.6, ink);
-    cv.dot(x, y + 3., 2.8, ink);
-    cv.text_clip(
-        B,
-        13.,
-        Rect::new(m.0 - 17., m.1 - 9.5, 34., 19.),
-        p.accent,
-        if pose == 3 { "12" } else { "3" },
-        true,
-    );
-}
-
 impl UiState {
     pub(crate) fn arm_ready_for(&self, session: u64) -> bool {
         let w = &self.motion.wizard;
@@ -1274,6 +1043,14 @@ impl UiState {
     #[cfg(test)]
     pub(crate) fn arm_stop_cause(&self) -> Option<&'static str> {
         self.motion.wizard.problem
+    }
+    #[cfg(test)]
+    pub(crate) fn arm_feedback(
+        &self,
+        now: Instant,
+    ) -> (&'static str, Option<f64>, &'static str, bool) {
+        let v = self.motion.wizard.feedback(now);
+        (v.code, v.tilt, v.action, v.arrow)
     }
     #[cfg(test)]
     pub(crate) fn arm_status(&self) -> &'static str {
