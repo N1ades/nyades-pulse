@@ -50,7 +50,7 @@ try {
     $pe=[BitConverter]::ToInt32($raw,60)
     Check ([BitConverter]::ToUInt32($raw,$pe) -eq 0x4550 -and [BitConverter]::ToUInt16($raw,$pe+4) -eq 0x8664 -and [BitConverter]::ToUInt16($raw,$pe+92) -eq 2) 'Expected a Windows x64 GUI build'
     $ascii=[Text.Encoding]::ASCII.GetString($raw)
-    foreach($marker in '0.3.0-rc.32','SteamVR dashboard','--pulse-vr-diagnostic-proof','--elbow-diagnostic-transport'){
+    foreach($marker in '0.3.0-rc.32','SteamVR dashboard','vr-replay.jsonl','elbow_diagnostic_transport','preview_start_denied'){
         Check ($ascii.Contains($marker)) "Missing QA feature marker: $marker"
     }
     $wide=[Text.Encoding]::Unicode.GetString($raw)
