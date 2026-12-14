@@ -4,7 +4,7 @@
 #include "provider.hpp"
 #include <cstring>
 #include <limits>
-#if defined(NYADES_ELBOW_QA_TRACE)
+#if defined(NYADES_ELBOW_QA_TRACE) || defined(NYADES_ELBOW_STABLE_HEALTH)
 #include "sidecar.hpp"
 #endif
 #if defined(NYADES_ELBOW_DIAGNOSTIC_POLICY_HEADER)
@@ -39,9 +39,15 @@ class NoQualifiedProducer final : public Feed {
 };
 }
 extern "C" __declspec(dllexport) auto HmdDriverFactory(const char* version,int* err) noexcept -> void* {
-#if defined(NYADES_ELBOW_QA_TRACE)
-    static Trace trace{true};
-    static Sidecar sidecar{trace,approved_runtime_sidecar_directory()};
+#if defined(NYADES_ELBOW_QA_TRACE) || defined(NYADES_ELBOW_STABLE_HEALTH)
+#if defined(NYADES_ELBOW_STABLE_HEALTH)
+    constexpr auto profile=SidecarProfile::Health;
+    static Trace trace{TraceMode::Health};
+#else
+    constexpr auto profile=SidecarProfile::Qa;
+    static Trace trace{TraceMode::Qa};
+#endif
+    static Sidecar sidecar{trace,approved_runtime_sidecar_directory(profile)};
     auto* lifecycle=static_cast<TraceLifecycle*>(&sidecar);
 #else
     static Trace trace{false};

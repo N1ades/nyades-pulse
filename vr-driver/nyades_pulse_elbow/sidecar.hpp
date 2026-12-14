@@ -31,5 +31,6 @@ public:
     void stop() noexcept override;
     auto startup_failure() noexcept -> bool override;
 };
-auto approved_runtime_sidecar_directory() noexcept -> std::wstring;
+enum class SidecarProfile {Qa,Health};
+auto approved_runtime_sidecar_directory(SidecarProfile profile=SidecarProfile::Qa) noexcept -> std::wstring;
 }

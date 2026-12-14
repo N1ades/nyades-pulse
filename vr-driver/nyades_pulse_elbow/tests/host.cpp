@@ -184,7 +184,11 @@ int wmain(int argc,wchar_t** argv){
     std::array<char,32768> trace_response{};
     fake.tracker->DebugRequest(trace_request,trace_response.data(),static_cast<std::uint32_t>(trace_response.size()));
     const auto stored=std::string_view(trace_response.data());
-#if defined(EXPECT_QA_TRACE)
+#if defined(EXPECT_STABLE_HEALTH)
+    CHECK(stored.find("\"schema\":\"nyades-elbow-health/v1\"")!=stored.npos && stored.find("\"enabled\":true")!=stored.npos);
+    CHECK(stored.find("\"event\":\"factory\"")!=stored.npos && stored.find("\"elapsed_ms\"")!=stored.npos);
+    CHECK(stored.find("\"seq\"")==stored.npos && stored.find("created_qpc_ns")==stored.npos && stored.find("\"age_ms\"")==stored.npos);
+#elif defined(EXPECT_QA_TRACE)
     CHECK(stored.find("\"enabled\":true")!=stored.npos && stored.find("\"startup\":")!=stored.npos);
     CHECK(stored.find("\"event\":\"factory\"")!=stored.npos && stored.find("\"reason\":\"wrong_interface\"")!=stored.npos);
     CHECK(stored.find("\"event\":\"driver_init\"")!=stored.npos && stored.find("\"event\":\"register\"")!=stored.npos);

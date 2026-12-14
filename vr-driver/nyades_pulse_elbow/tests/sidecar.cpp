@@ -83,5 +83,17 @@ int wmain(int argc,wchar_t**argv) {
     CHECK(until([&]{return read(current).find("\"seq\":\"59\"")!=std::string::npos;}));
     restarted.stop();
     CHECK(read(previous)==final); // A later Init cannot destroy just-ended run.
+    CHECK(approved_runtime_sidecar_directory(SidecarProfile::Health).empty());
+    const auto health_dir=folder/L"health-only fixture";
+    CHECK(std::filesystem::create_directory(health_dir));
+    Trace public_health{TraceMode::Health};
+    Sidecar compact{public_health,health_dir.native()};
+    public_health.record({qpc_now(),113137,21,78,Event::Factory,Reason::WrongInterface,Hand::Left,91,92,93});
+    public_health.record({qpc_now(),7317,17,141,Event::PoseAccepted,Reason::Valid,Hand::Left,11,45,87});
+    CHECK(compact.startup_failure());
+    const auto health_log=read(health_dir/current_sidecar);
+    CHECK(health_log.size()<16384 && health_log.find("nyades-elbow-health/v1")!=health_log.npos);
+    CHECK(health_log.find("wrong_interface")!=health_log.npos && health_log.find("created_qpc_ns")==health_log.npos);
+    CHECK(health_log.find("pose_accepted")==health_log.npos && health_log.find("113137")==health_log.npos);
     std::printf("PASS bounded startup + crash-surviving sidecar: %u assertions, isolated directory only\n",assertions);
 }

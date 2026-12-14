@@ -126,7 +126,7 @@ auto Sidecar::save(HANDLE held_lease) noexcept -> bool {
         return true;
     } catch(...) {return false;}
 }
-auto approved_runtime_sidecar_directory() noexcept -> std::wstring {
+auto approved_runtime_sidecar_directory(SidecarProfile profile) noexcept -> std::wstring {
     try {
         std::array<wchar_t,2048> exe{};
         const auto n=GetModuleFileNameW(nullptr,exe.data(),static_cast<DWORD>(exe.size()));
@@ -142,7 +142,7 @@ auto approved_runtime_sidecar_directory() noexcept -> std::wstring {
         if(!directory_ok(local,false)) return {};
         const auto app=local+L"\\NyadesPulse";
         if(!directory_ok(app,true)) return {};
-        const auto target=app+L"\\DriverQA";
+        const auto target=app+(profile==SidecarProfile::Health ? L"\\DriverHealth" : L"\\DriverQA");
         return directory_ok(target,true)?target:std::wstring{};
     } catch(...) {return {};}
 }
