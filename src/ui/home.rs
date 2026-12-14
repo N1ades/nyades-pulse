@@ -91,6 +91,8 @@ impl UiState {
         if page!=Page::Motion {self.cancel_motion();}
         if self.page==Page::History && page!=Page::History {self.history.leave();}
         if self.page==Page::Pulse && page!=Page::Pulse {self.timeline.leave();self.interval.leave();}
+        #[cfg(all(feature = "vr-diagnostic-capture", not(any(test, feature = "study"))))]
+        crate::diagnostics::forensics::page(self.page, page);
         self.page = page;
         self.custom_picker = None;
         self.rail_folded=shell::expand(page,self.rail_folded);

@@ -299,13 +299,20 @@ pub fn run(background: bool) -> Result<(), String> {
     }
 
     diag(DiagSub::App, DiagOp::Startup, DiagResult::Started);
+    #[cfg(all(feature="vr-diagnostic-capture",not(any(test,feature="study"))))]
+    crate::diagnostics::forensics::lifecycle(None, None);
     #[cfg(not(any(test, feature="study")))]
     {
         let original = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             // Fixed category only. A panic or process abort need not
-            // leave time for the writer; never wait in this hook.
+            // leave time for the writer; QA performs one bounded best-effort drain.
             diag(DiagSub::App, DiagOp::Panic, DiagResult::Failed);
+            #[cfg(feature="vr-diagnostic-capture")]
+            {
+                crate::diagnostics::forensics::lifecycle(info.location().map(|l| l.line()), info.location().map(|l| l.column()));
+                let _ = crate::diagnostics::flush(std::time::Duration::from_millis(150));
+            }
             original(info);
         }));
     }

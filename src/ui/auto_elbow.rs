@@ -392,6 +392,8 @@ impl Auto {
         self.press = None;
     }
     fn stop(&mut self, why: &'static str) {
+        #[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+        crate::diagnostics::forensics::preview_stop(why, self.left);
         self.press = None;
         if !self.dirty() || self.stage == Stage::Closing {
             return;
@@ -690,6 +692,8 @@ impl Auto {
         let f = self
             .model
             .advance(now, pose, self.left == Some(true), waist);
+        #[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+        crate::diagnostics::forensics::estimate(f, self.variant as u8, now);
         self.frame = self.variant.select(f);
         self.views = Some(f);
         self.update(match f.hybrid {
@@ -793,7 +797,7 @@ impl Auto {
         if fire {
             match shown {
                 PreviewControl::Start { session, link, .. } => self.begin(session, link),
-                PreviewControl::Stop(_) => self.stop("Start again to reconnect. No motion was saved."),
+                PreviewControl::Stop(_) => self.stop(if cfg!(feature="vr-diagnostic-capture") {"Stopped by user. Local diagnostic log stays on this PC."} else {"Start again to reconnect. No motion was saved."}),
                 PreviewControl::Disabled | PreviewControl::Closing => {}
             }
         }
@@ -1173,7 +1177,7 @@ impl Auto {
                 214.,
                 602.,
                 p.muted,
-                if cfg!(feature="vr-dashboard") {"The local preview does not send poses to the game."} else {"Switching apps or leaving this page stops the preview. No motion data is saved."},
+                if cfg!(feature="vr-diagnostic-capture") {"Local QA log active. The preview does not send game poses."} else if cfg!(feature="vr-dashboard") {"The local preview does not send poses to the game."} else {"Switching apps or leaving this page stops the preview. No motion data is saved."},
             );
         }
     }

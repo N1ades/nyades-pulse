@@ -686,7 +686,7 @@ impl Wizard {
                 228.,
                 617.,
                 p.muted,
-                "No VR output or recording. Leaving this page or switching apps requests Stop.",
+                if cfg!(feature="vr-diagnostic-capture") {"Local QA log active. No VR output. Switching apps stops the sensors."} else {"No VR output or recording. Leaving this page or switching apps requests Stop."},
             );
         }
         let target = ready.ok();

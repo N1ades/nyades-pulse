@@ -1,6 +1,8 @@
 //! Bounded local Pulse diagnostics. Public producers never receive a path,
 //! free-form text, packet samples, watch identity, or a disk error.
 mod events;
+#[cfg(any(test, feature = "vr-diagnostic-capture"))]
+pub(crate) mod forensics;
 pub(crate) use events::*;
 
 use std::{
@@ -21,6 +23,8 @@ const FILE: &str = "pulse.log";
 const PREVIOUS: &str = "pulse.log.1";
 const FILES: [&str; 4] = [FILE, PREVIOUS, "pulse.log.2", "pulse.log.3"];
 const MAX_FILE: u64 = 1024 * 1024;
+#[cfg(feature = "vr-diagnostic-capture")]
+const REPLAY_FILES: [&str; 4] = ["vr-replay.jsonl", "vr-replay.jsonl.1", "vr-replay.jsonl.2", "vr-replay.jsonl.3"];
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const QUEUE: usize = 256;
 const NORMAL: usize = QUEUE - 32;
@@ -371,6 +375,8 @@ impl Application {
 enum Item {
     Wrist(Event),
     Application(Application),
+    #[cfg(feature = "vr-diagnostic-capture")]
+    Replay(String),
     Flush(SyncSender<bool>),
 }
 
@@ -379,6 +385,7 @@ struct Queued {
     normal: bool,
     at: Instant,
     abs: Option<u64>,
+    qpc_ns: Option<u64>,
 }
 
 #[derive(Default)]
@@ -434,6 +441,33 @@ fn port() -> Option<&'static Port> {
     .as_ref()
 }
 
+fn clock_origin() -> Instant {
+    static ZERO: OnceLock<Instant> = OnceLock::new();
+    *ZERO.get_or_init(Instant::now)
+}
+
+#[cfg(all(windows, feature = "vr-diagnostic-capture"))]
+fn qpc_ns() -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryPerformanceCounter(value: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(value: *mut i64) -> i32;
+    }
+    static FREQUENCY: OnceLock<Option<u64>> = OnceLock::new();
+    let hz = (*FREQUENCY.get_or_init(|| {
+        let mut f = 0i64;
+        // The API writes only to the initialized, live scalar.
+        let ok = unsafe { QueryPerformanceFrequency(&raw mut f) };
+        (ok != 0 && f > 0).then_some(f as u64)
+    }))?;
+    let mut counter = 0i64;
+    let ok = unsafe { QueryPerformanceCounter(&raw mut counter) };
+    if ok == 0 || counter < 0 { return None; }
+    u64::try_from(u128::from(counter as u64) * 1_000_000_000u128 / u128::from(hz)).ok()
+}
+#[cfg(not(all(windows, feature = "vr-diagnostic-capture")))]
+fn qpc_ns() -> Option<u64> { None }
+
 fn queue(tx: &SyncSender<Queued>, stats: &Stats, item: Item, priority: bool) {
     let normal = !priority;
     if normal
@@ -447,6 +481,7 @@ fn queue(tx: &SyncSender<Queued>, stats: &Stats, item: Item, priority: bool) {
         stats.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    let _ = clock_origin();
     let at = Instant::now();
     if tx
         .try_send(Queued {
@@ -454,6 +489,7 @@ fn queue(tx: &SyncSender<Queued>, stats: &Stats, item: Item, priority: bool) {
             normal,
             at,
             abs: utc(),
+            qpc_ns: qpc_ns(),
         })
         .is_err()
     {
@@ -559,6 +595,11 @@ pub(crate) fn record(sub: Subsystem, op: Operation, outcome: Outcome) {
         record_at(p, sub, op, outcome)
     }
 }
+#[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+fn enqueue_replay(line: String) {
+    if let Some(p) = port() { queue(&p.tx, &p.stats, Item::Replay(line), false); }
+}
+
 fn record_at(p: &Port, sub: Subsystem, op: Operation, outcome: Outcome) {
     let level = match outcome.level() {
         "ERROR" => "ERROR",
@@ -595,6 +636,7 @@ pub(crate) fn flush(timeout: Duration) -> bool {
         normal: false,
         at: Instant::now(),
         abs: None,
+        qpc_ns: qpc_ns(),
     };
     loop {
         match p.tx.try_send(command) {
@@ -622,9 +664,19 @@ fn dropped_line(n: u64) -> String {
 }
 
 fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) {
+    #[cfg(feature = "vr-diagnostic-capture")]
+    let mut replay = Sink::new(sink.dir.clone(), 32 * 1024 * 1024);
+    #[cfg(feature = "vr-diagnostic-capture")]
+    { replay.names = REPLAY_FILES; }
+    let started = clock_origin();
+    let session = format!("{}-{}", utc().unwrap_or_default(), std::process::id());
     let mut throttle = Throttle::default();
     let mut app_recent: VecDeque<((Subsystem, Operation, Outcome), Instant)> = VecDeque::new();
     let mut backoff = None;
+    #[cfg(feature = "vr-diagnostic-capture")]
+    let mut replay_backoff = None;
+    #[cfg(feature = "vr-diagnostic-capture")]
+    let mut last_replay_sync = Instant::now();
     for q in rx {
         if q.normal {
             stats.normal.fetch_sub(1, Ordering::Relaxed);
@@ -649,16 +701,40 @@ fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) 
                     a.line(q.abs)
                 }
             }
+            #[cfg(feature = "vr-diagnostic-capture")]
+            Item::Replay(line) => {
+                let now = Instant::now();
+                if replay_backoff.is_some_and(|until| now < until) {
+                    stats.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let stamped = stamp(line, &session, q.abs, started, q.at, q.qpc_ns);
+                if replay.persist(&stamped).is_err() {
+                    stats.dropped.fetch_add(1, Ordering::Relaxed);
+                    replay_backoff = Some(now + RETRY_IO);
+                } else {
+                    replay_backoff = None;
+                    if now.duration_since(last_replay_sync) >= Duration::from_secs(2) {
+                        if replay.file.as_ref().is_some_and(|f| f.sync_data().is_err()) {
+                            stats.dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        last_replay_sync = now;
+                    }
+                }
+                continue;
+            }
             Item::Flush(reply) => {
                 let lost = stats.dropped.swap(0, Ordering::Relaxed);
                 let mut ok = true;
-                if lost != 0 && sink.persist(&dropped_line(lost)).is_err() {
+                if lost != 0 && sink.persist(&stamp(dropped_line(lost), &session, utc(), started, q.at, q.qpc_ns)).is_err() {
                     stats.dropped.fetch_add(lost, Ordering::Relaxed);
                     ok = false;
                 }
                 if let Some(file) = &sink.file {
                     ok &= file.sync_data().is_ok();
                 }
+                #[cfg(feature = "vr-diagnostic-capture")]
+                if let Some(file) = &replay.file { ok &= file.sync_data().is_ok(); }
                 let _ = reply.try_send(ok);
                 continue;
             }
@@ -671,16 +747,23 @@ fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) 
             continue;
         }
         let dropped = stats.dropped.swap(0, Ordering::Relaxed);
-        if dropped != 0 && sink.persist(&dropped_line(dropped)).is_err() {
+        if dropped != 0 && sink.persist(&stamp(dropped_line(dropped), &session, utc(), started, q.at, q.qpc_ns)).is_err() {
             stats.dropped.fetch_add(dropped, Ordering::Relaxed);
         }
-        if sink.persist(&line).is_err() {
+        if sink.persist(&stamp(line, &session, q.abs, started, q.at, q.qpc_ns)).is_err() {
             stats.dropped.fetch_add(1, Ordering::Relaxed);
             backoff = Some(Instant::now() + RETRY_IO);
         } else {
             backoff = None;
         }
     }
+}
+
+fn stamp(row: String, session: &str, utc_ms: Option<u64>, zero: Instant, at: Instant, qpc: Option<u64>) -> String {
+    let tail = row.strip_prefix('{').unwrap_or_default().trim_end();
+    let micros = at.saturating_duration_since(zero).as_micros();
+    let qpc = qpc.map_or_else(|| "null".into(), |n| format!("\"{n}\""));
+    format!("{{\"session\":\"{session}\",\"session_us\":{micros},\"qpc_ns\":{qpc},\"logged_utc_ms\":{},{tail}\n", json_number(utc_ms))
 }
 
 fn denied() -> io::Error {
@@ -793,6 +876,7 @@ struct Sink {
     file: Option<File>,
     size: u64,
     limit: u64,
+    names: [&'static str; 4],
 }
 
 impl Sink {
@@ -802,6 +886,7 @@ impl Sink {
             file: None,
             size: 0,
             limit,
+            names: FILES,
         }
     }
 
@@ -816,7 +901,7 @@ impl Sink {
 
     fn open_next(&mut self) -> io::Result<()> {
         self.file = None;
-        let paths = FILES.map(|n| self.dir.join(n));
+        let paths = self.names.map(|n| self.dir.join(n));
         let present: Vec<bool> = paths
             .iter()
             .map(|p| self.has_plain(p))
@@ -1003,7 +1088,7 @@ mod tests {
     #[test]
     fn provisional_checks_cannot_suppress_paired_window_metrics() {
         let t = Instant::now();
-        let mut throttle = Throttle::default();
+    let mut throttle = Throttle::default();
         for code in ["V8", "V9", "V10"] {
             for kind in [
                 EventKind::RotationWindow,
@@ -1020,7 +1105,7 @@ mod tests {
     #[test]
     fn repeated_transition_is_throttled_but_stop_is_not() {
         let t = Instant::now();
-        let mut throttle = Throttle::default();
+    let mut throttle = Throttle::default();
         let e = event(EventKind::Reason, Reason::from_code("R7"));
         assert!(throttle.admit(e, t));
         assert!(throttle.admit(event(EventKind::Reason, Reason::from_code("R4")), t));
@@ -1085,3 +1170,6 @@ mod tests {
         assert!(testing(|| {}).is_empty());
     }
 }
+
+#[cfg(test)]
+mod forensics_tests;
