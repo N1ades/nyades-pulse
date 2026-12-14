@@ -119,6 +119,29 @@ fn pulse_icon(size: usize) -> Vec<u8> {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(dashboard_native)");
+    println!("cargo:rerun-if-env-changed=NYADES_DASHBOARD_NATIVE_DIR");
+    #[allow(clippy::expect_used, reason = "a missing or invalid linked artifact must fail the build")]
+    if env::var_os("CARGO_FEATURE_VR_DASHBOARD").is_some()
+        && env::var_os("CARGO_FEATURE_STUDY").is_none()
+        && let (Some(dir),Some(out))=(env::var_os("NYADES_DASHBOARD_NATIVE_DIR"),env::var_os("OUT_DIR"))
+    {
+        let dir=PathBuf::from(dir);
+        let out=PathBuf::from(out);
+        let native=dir.join("pulse_dashboard.lib");
+        assert!(dir.is_absolute() && native.is_file(),"missing verified dashboard native archive");
+        for (src,dst) in [("left.bin","dashboard-left.bin"),("right.bin","dashboard-right.bin")]{
+            let from=dir.join(src);
+            assert_eq!(fs::metadata(&from).map(|m|m.len()).unwrap_or(0),31200);
+            fs::copy(&from,out.join(dst)).expect("stage fixed-size dashboard replay clip");
+            println!("cargo:rerun-if-changed={}",from.display());
+        }
+        println!("cargo:rerun-if-changed={}",native.display());
+        println!("cargo:rustc-cfg=dashboard_native");
+        println!("cargo:rustc-link-search=native={}",dir.display());
+        println!("cargo:rustc-link-lib=static=pulse_dashboard");
+        for lib in ["d3d11","dxgi","gdiplus","gdi32","user32","kernel32","advapi32","bcrypt","ole32","shell32"]{println!("cargo:rustc-link-lib={lib}");}
+    }
     println!("cargo:rerun-if-changed=build.rs");
     let mut res = Vec::new();
     resource(&mut res, 0, 0, &[]);

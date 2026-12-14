@@ -373,6 +373,8 @@ pub fn run(background: bool) -> Result<(), String> {
     let _ = set_tray_icon(hwnd, icon, NIM_DELETE, "");
     unsafe { let _ = DestroyWindow(hwnd); }
     diag(DiagSub::App, DiagOp::Shutdown, DiagResult::Started);
+    #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+    crate::vr_dashboard::shutdown();
     rt.shutdown();
     // A tray quit may bypass the UI window. Only persist applied settings;
     // uncommitted editor drafts never reach Runtime.
@@ -567,6 +569,8 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
             UiAction::None
         }else{key_act};
         let act = if matches!(ui_act, UiAction::None) { key_act } else { ui_act };
+        #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+        let act = if matches!(act, UiAction::Dashboard(true)) && (!surface.focused() || surface.minimized() || surface.size() != (pw,ph)) { UiAction::None } else { act };
 
         if inp.mx>=-crate::ui::RAIL&&inp.my>=0.&&inp.mx<LOGICAL_W&&inp.my<LOGICAL_H {surface.cursor(ui.hover_input,ui.hover_button);}
 
@@ -744,6 +748,8 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
         },
         #[cfg(all(feature="arm-calibration",not(feature="study")))]
         UiAction::PreviewArm(session) => ui.connect_auto(session, Instant::now(), |s|rt.start_arm(s)),
+        #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+        UiAction::Dashboard(start) => if let Err(reason)=crate::vr_dashboard::request(start){ui.set_err(reason);},
         UiAction::TestTouch(zone, session) => match rt.test_touch(zone, session) {
             Ok(()) => ui.set_info(if cfg!(feature="study"){"Simulated alert only. Nothing sent to a watch."}else{"Test requested. Waiting for the Watch D3 reply."}),
             Err(reason) => ui.set_err(reason),

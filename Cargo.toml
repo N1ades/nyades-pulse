@@ -1,6 +1,6 @@
 [package]
 name = "nyades-pulse"
-version = "0.3.0-rc.28"
+version = "0.3.0-rc.29"
 edition = "2024"
 publish = false
 
@@ -11,6 +11,8 @@ study=[]
 arm-source=[]
 # Foreground motion UI: calibration and local Auto Elbow preview. No pose transmitter.
 arm-calibration=["arm-source"]
+# Guarded read-only dashboard. Native archive is wired by the build wrapper.
+vr-dashboard=["arm-calibration"]
 appearance-proof=["rust-glass-study","windows/Win32_Graphics_Direct2D","windows/Win32_Graphics_Direct2D_Common"]
 rust-glass-ui=["dep:rust-glass"]
 rust-glass-study=["study","rust-glass-ui"]

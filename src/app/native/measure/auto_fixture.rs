@@ -275,3 +275,31 @@ fn auto_elbow_temporal_variants_proof() -> Result<(), String> {
     assert!(p.ui.motion.auto.frame.is_none() && !p.ui.motion.auto.dirty());
     Ok(())
 }
+
+#[cfg(feature = "vr-dashboard")]
+#[test]
+#[ignore = "Hidden native dashboard setting; no provider, device or SteamVR"]
+fn dashboard_switch_visible_without_opening_a_device() -> Result<(), String> {
+    use crate::vr_dashboard::{Status, with_status};
+    let d = std::path::Path::new("target/dashboard-fixtures/gpu");
+    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    let mut p = Proof::new()?;
+    p.snapshot.watch.link = Default::default();
+    let _ = p.click(t, AUTO);
+    let _ = p.idle(t);
+    p.image(d, "dashboard-off")?;
+    with_status(Status::Enabled, || {
+        assert!(matches!(p.idle(t), UiAction::None));
+        assert!(matches!(
+            p.click(t, (527., 193.)),
+            UiAction::Dashboard(false)
+        ));
+        assert!(matches!(p.idle(t), UiAction::None));
+        p.image(d, "dashboard-waiting")
+    })?;
+    p.ui.window_blur();
+    assert!(p.ui.motion.auto.frame.is_none());
+    assert!(!p.ui.motion.auto.dirty());
+    Ok(())
+}

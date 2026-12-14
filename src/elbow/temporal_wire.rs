@@ -1,5 +1,5 @@
-//! Diagnostic fixture bytes only. No shared-memory endpoint, network,
-//! protocol registration, tracked-device ABI or regular runtime write.
+//! Diagnostic visualization bytes. No network, tracker ABI, or registration.
+//! The opt-in dashboard uses exactly the same V1 encoding as the fixtures.
 use super::*;
 
 const BYTES: usize = 480;
@@ -34,8 +34,8 @@ impl Bytes {
     }
 }
 impl Diagnostic {
-    /// This is a staged, fixed-size local fixture. Source clock is supplied by
-    /// the fixture caller and is not manufactured from a Rust Instant.
+    /// Fixed-size local diagnostic view. The caller supplies the shared
+    /// capture clock, never manufactured from the layout of a Rust Instant.
     pub(crate) fn fixture_bytes(self, now: Instant, capture_tick: u64) -> [u8; BYTES] {
         let mut b = Bytes([0; BYTES]);
         b.u64(0, self.epoch);

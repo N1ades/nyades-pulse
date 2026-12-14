@@ -117,6 +117,8 @@ pub enum UiAction {
     CalibrateArm(u64),
     #[cfg(all(feature="arm-calibration",not(feature="study")))]
     PreviewArm(u64),
+    #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+    Dashboard(bool),
     DragWindow,
     Minimize,
     Hide,

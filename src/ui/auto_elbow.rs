@@ -17,6 +17,8 @@ const LEFT: Rect = Rect::new(494., 132., 94., 42.);
 const RIGHT: Rect = Rect::new(602., 132., 94., 42.);
 const START: Rect = Rect::new(722., 132., 200., 42.);
 const BACK: Rect = Rect::new(39., 594., 154., 40.);
+#[cfg(feature = "vr-dashboard")]
+const DASH: Rect = Rect::new(437., 181., 179., 24.);
 const MODES: [Rect; 3] = [
     Rect::new(42., 181., 123., 24.),
     Rect::new(171., 181., 123., 24.),
@@ -207,6 +209,8 @@ impl Auto {
         }
     }
     fn withdraw(&mut self) {
+        #[cfg(feature = "vr-dashboard")]
+        crate::vr_dashboard::offer(None);
         self.arm_optical = false;
         self.pending = false;
         self.frame = None;
@@ -572,6 +576,7 @@ impl Auto {
         i: InputState,
         snap: &AppSnapshot,
         keys: [bool; 7],
+        #[cfg(feature = "vr-dashboard")] dash_key: bool,
     ) -> UiAction {
         cv.text(B, 24., 42., 123., p.fg, "Auto Elbow");
         cv.text(
@@ -609,6 +614,32 @@ impl Auto {
                 self.frame = self.views.and_then(|f| v.select(f));
             }
         }
+        #[cfg(feature = "vr-dashboard")]
+        {
+            use crate::vr_dashboard::{Status, status};
+            let phase = status();
+            let on = matches!(phase, Status::Starting | Status::Enabled);
+            let hit = self.hit(DASH, i, dash_key, 7, 0);
+            let mut action = None;
+            if matches!(phase, Status::Unavailable | Status::Closing) {
+                liquid::muted_button(cv, p, DASH, "SteamVR dashboard");
+            } else if draw_btn(cv, p, DASH, "SteamVR dashboard", on, false, i) && hit {
+                action = Some(UiAction::Dashboard(!on));
+            }
+            cv.text_clip(
+                R,
+                13.,
+                Rect::new(627., 181., 293., 24.),
+                p.muted,
+                phase.label(),
+                false,
+            );
+            if let Some(a) = action {
+                self.press = None;
+                self.display(cv, p, snap);
+                return a;
+            }
+        }
         let target = self.target(snap);
         if self.stage == Stage::Closing {
             liquid::muted_button(cv, p, START, "Stopping");
@@ -636,6 +667,8 @@ impl Auto {
             self.press = None;
         }
         let action = self.poll(i.now, snap);
+        #[cfg(feature = "vr-dashboard")]
+        crate::vr_dashboard::offer(self.diagnostic());
         self.display(cv, p, snap);
         action
     }
@@ -746,7 +779,11 @@ impl Auto {
                 213.,
                 601.,
                 p.muted,
-                "Switching views only changes the display. Nothing is sent to SteamVR.",
+                if cfg!(feature = "vr-dashboard") {
+                    "View only. No tracker poses are sent to SteamVR."
+                } else {
+                    "Switching views only changes the display. Nothing is sent to SteamVR."
+                },
             );
         } else {
             let (title, line1, line2) = match self.stage {
@@ -756,9 +793,17 @@ impl Auto {
                     "Choose Baseline to see the estimate from your headset and controller.",
                 ),
                 Stage::Idle if self.target(snap).is_err() => (
-                    "Connect your Watch D3",
+                    if cfg!(feature = "vr-dashboard") {
+                        "Hybrid needs a Watch D3"
+                    } else {
+                        "Connect your Watch D3"
+                    },
                     "Connect the watch from Connection, then return to Auto Elbow.",
-                    "No wrist calibration or extra tracker is needed.",
+                    if cfg!(feature = "vr-dashboard") {
+                        "Baseline and the SteamVR dashboard work without the watch."
+                    } else {
+                        "No wrist calibration or extra tracker is needed."
+                    },
                 ),
                 Stage::Idle if self.left.is_none() => (
                     "Which hand wears the D3?",
@@ -844,7 +889,7 @@ impl Auto {
                 214.,
                 602.,
                 p.muted,
-                "Switching apps or leaving this page stops the preview. No motion data is saved.",
+                if cfg!(feature="vr-dashboard") {"Leaving pauses this local preview, not the SteamVR dashboard."} else {"Switching apps or leaving this page stops the preview. No motion data is saved."},
             );
         }
     }
@@ -863,6 +908,12 @@ impl UiState {
         let split = std::mem::replace(&mut cv.split, false);
         let opacity = std::mem::replace(&mut cv.glass[4], 1.);
         cv.rounded(Rect::new(16., 101., 928., 558.), 24., p.bg, 255);
+        #[cfg(feature = "vr-dashboard")]
+        let a = self
+            .motion
+            .auto
+            .draw(cv, p, inp, snap, keys, self.focus.focused(DASH));
+        #[cfg(not(feature = "vr-dashboard"))]
         let a = self.motion.auto.draw(cv, p, inp, snap, keys);
         cv.glass[4] = opacity;
         #[cfg(feature = "rust-glass-ui")]

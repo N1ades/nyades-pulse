@@ -371,3 +371,26 @@ fn estimator_variants_are_preview_only_and_optical_can_run_without_a_watch() -> 
     }
     Ok(())
 }
+
+#[cfg(feature="vr-dashboard")]
+#[test]
+fn dashboard_click_only_emits_opt_in_and_does_not_arm_d3() -> Result<(), String> {
+    use crate::vr_dashboard::{Status,status,with_status};
+    for scale in [1.,1.5] {
+        let mut f=setup(scale)?;
+        let _=f.local(580.,625.);
+        assert!(f.ui.motion.auto.open);
+        assert!(status()==Status::Off);
+        assert!(!f.ui.motion.auto.dirty());
+        assert!(matches!(f.local(530.,193.),UiAction::Dashboard(true)));
+        assert!(status()==Status::Off, "paint only emits an opt-in action");
+        with_status(Status::Unavailable,||assert!(matches!(f.local(530.,193.),UiAction::None)));
+        with_status(Status::Closing,||assert!(matches!(f.local(530.,193.),UiAction::None)));
+        with_status(Status::Enabled,||assert!(matches!(f.local(530.,193.),UiAction::Dashboard(false))));
+        assert!(!f.ui.motion.auto.dirty(), "panel has no authority over D3");
+        assert!(f.ui.motion.auto.sim.is_none());
+        f.ui.window_blur();
+        assert!(matches!(tick(&mut f,Instant::now()),UiAction::None));
+    }
+    Ok(())
+}

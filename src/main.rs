@@ -26,6 +26,8 @@ mod arm;
 mod elbow;
 #[cfg(all(feature="arm-calibration",not(feature="study")))]
 mod vr_source;
+#[cfg(all(feature="vr-dashboard", not(feature="study")))]
+mod vr_dashboard;
 mod ui;
 mod wear_layout;
 #[cfg_attr(feature="study",path="watch/api.rs")]mod watch;
@@ -74,6 +76,8 @@ impl Launch {
 #[cfg(not(feature="study"))]
 fn main() {
     use diagnostics::{Operation as Op, Outcome as Out, Subsystem as Sub, record};
+    #[cfg(all(feature="vr-dashboard",not(test)))]
+    if let Some(code)=vr_dashboard::early_entry(){std::process::exit(code);}
     let launch=Launch::current();
     let failure=if launch.is_err(){Op::Launch}else{Op::Shutdown};
     let res=launch.and_then(|mode| app::run(mode.background));
