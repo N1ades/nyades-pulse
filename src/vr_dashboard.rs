@@ -38,7 +38,7 @@ impl Status {
             Self::Unavailable => "Unavailable in this build",
             Self::Off => "Off",
             Self::Starting => "Starting panel worker",
-            Self::Enabled => "On. Opens when SteamVR is running.",
+            Self::Enabled => "Open SteamVR dashboard → Nyades",
             Self::Closing => "Closing panel",
             Self::Ended => "Panel stopped. Select to retry.",
         }
@@ -468,7 +468,24 @@ fn child_result(c: &mut Child) -> Option<i32> {
     None
 }
 
-#[cfg(all(dashboard_native, not(test)))]
+#[cfg(dashboard_native)]
+pub(crate) fn teaching_image(side: u32, view: u32,tick:u32) -> Option<Vec<u8>> {
+    unsafe extern "C" {
+        fn PulseArmatureExample(pixels: *mut u8, count: u32, side: u32, view: u32,tick:u32) -> i32;
+    }
+    const N: usize = 1700 * 446 * 4;
+    let mut image = vec![0_u8; N];
+    // SAFETY: exactly N mutable BGRA bytes; the linked renderer checks the
+    // length, copies synchronously and never retains the pointer or opens VR.
+    let ok = unsafe { PulseArmatureExample(image.as_mut_ptr(), N as u32, side, view,tick) };
+    (ok == 1).then_some(image)
+}
+#[cfg(not(dashboard_native))]
+pub(crate) fn teaching_image(_: u32, _: u32,_:u32) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(dashboard_native)]
 mod abi {
     use std::time::{Duration, Instant};
     #[repr(C)]
@@ -499,6 +516,46 @@ mod abi {
         assert!(std::mem::size_of::<Baseline>() == 28);
         assert!(std::mem::size_of::<FrameBytes>() == 480);
     };
+    #[repr(C)]
+    struct SkeletalPreview {
+        optical: Optical,
+        observed_ms:u64, accepted_ms:u64, epoch:u64, origin:u64,
+        selected:u32,index:u32,side:u32,level:u32,
+        position:[f32;3],
+    }
+    const _: () = {
+        assert!(std::mem::size_of::<SkeletalPreview>()==144);
+        assert!(std::mem::offset_of!(SkeletalPreview,selected)==112);
+        assert!(std::mem::offset_of!(SkeletalPreview,position)==128);
+    };
+    // This is a synchronous, in-process stack argument. An untrusted V1
+    // packet cannot upgrade a raw hand to a wrist by setting a flag.
+    #[unsafe(no_mangle)]
+    extern "C" fn nyades_skeletal_preview(value:SkeletalPreview)->Baseline{
+        use crate::elbow::endpoint::{WristEvidence,wrist_preview};
+        let raw=value.optical;
+        // SAFETY: kernel32's monotonic clock takes no arguments and retains
+        // no state from us. Same clock as the native observation and receipt.
+        let tick=unsafe{super::GetTickCount64()};
+        if raw.side>1 || raw.epoch==0 || raw.age>80 || value.selected!=value.index ||
+           value.observed_ms==0 || tick<value.accepted_ms ||
+           value.accepted_ms.checked_sub(value.observed_ms)!=Some(u64::from(raw.age)){
+            return Baseline::default();
+        }
+        let age=tick-value.observed_ms;
+        if age>80{return Baseline::default();}
+        let now=Instant::now();
+        let Some(at)=now.checked_sub(Duration::from_millis(age)) else{return Baseline::default()};
+        let pose=crate::vr_source::Pose{at,epoch:raw.epoch,
+            head:raw.head.map(f64::from), hand:raw.hand.map(f64::from), right:raw.right.map(f64::from),
+            forward:raw.forward.map(f64::from), up:raw.up.map(f64::from)};
+        let evidence=WristEvidence{epoch:value.epoch,origin:value.origin,index:value.index,side:value.side,
+            level:value.level,age_ms:age as u32,position:value.position.map(f64::from)};
+        let Some((shoulder,elbow))=wrist_preview(now,pose,raw.side==0,evidence) else {
+            return Baseline::default();
+        };
+        Baseline{ok:1,shoulder:shoulder.map(|v|v as f32),elbow:elbow.map(|v|v as f32)}
+    }
     #[unsafe(no_mangle)]
     extern "C" fn nyades_baseline(src: Optical) -> Baseline {
         if src.side > 1 || src.age > 80 || src.epoch == 0 {

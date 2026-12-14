@@ -1,17 +1,8 @@
 #pragma once
 #include "draw.hpp"
 #include "inbox.hpp"
+#include "wrist.hpp"
 namespace ny {
-inline Vec column(const vr::TrackedDevicePose_t& p,unsigned c){
-    auto& m=p.mDeviceToAbsoluteTracking.m;
-    return {m[0][c],m[1][c],m[2][c]};
-}
-inline bool validPose(const vr::TrackedDevicePose_t& p){
-    if(!p.bPoseIsValid || !p.bDeviceIsConnected || p.eTrackingResult!=vr::TrackingResult_Running_OK)return false;
-    auto x=column(p,0),y=column(p,1),z=column(p,2);
-    return finite(column(p,3)) && std::abs(dot(x,x)-1)<.02f && std::abs(dot(y,y)-1)<.02f && std::abs(dot(z,z)-1)<.02f &&
-        std::abs(dot(x,y))<.01f && std::abs(dot(x,z))<.01f && std::abs(dot(y,z))<.01f && dot(cross(x,y),z)>.99f;
-}
 inline u64 millis(){return GetTickCount64();}
 template<class System,class Overlay>
 class Loop final {
@@ -22,16 +13,28 @@ class Loop final {
     u64 last{},stamp=0;
     u32 index=Invalid;
     const Inbox* inbox=nullptr;
+    using Sample=std::optional<MatchedWrist> (*)(void*,WristReader&,System&,const ControllerRaw&,u64(*)(),Optical);
+    Sample sampleWrist=nullptr;
+    void* actionOwner=nullptr;
+    WristReader reader;
+    std::optional<MatchedWrist> current;
+    bool fromParent=false;
+    void selectSource(bool parent){
+        if(parent!=fromParent){ui.drop();fromParent=parent;}
+    }
     u64 rebindAfter=0;
     vr::VROverlayHandle_t main=0,thumb=0;
-    bool visible=false,quit=false,changed=false;
-    void reset(){index=Invalid;ui.drop();rebindAfter=clock();}
+    bool visible=false,quit=false,changed=false,standby=false;
+    void reset(){index=Invalid;ui.drop();rebindAfter=clock();reader.reset();current.reset();}
     void receive(const vr::VREvent_t& e){
         using namespace vr;
         auto event=e.eventType;
         if(event==VREvent_Quit || event==VREvent_DriverRequestedQuit || event==VREvent_RestartRequested){
             if(!quit && event==VREvent_Quit)sys.AcknowledgeQuit_Exiting();
             quit=true;
+        }
+        if(event==VREvent_EnterStandbyMode || event==VREvent_LeaveStandbyMode){
+            standby=event==VREvent_EnterStandbyMode;changed=true;reset();
         }
         if((event>=800 && event<=808) || event==VREvent_TrackedDeviceRoleChanged ||
            event==VREvent_TrackedDeviceActivated || event==VREvent_TrackedDeviceDeactivated ||
@@ -52,7 +55,9 @@ class Loop final {
         using namespace vr;
         const u64 start=clock();
         const auto role=ui.side==0?TrackedControllerRole_LeftHand:TrackedControllerRole_RightHand;
+        const auto other=ui.side==0?TrackedControllerRole_RightHand:TrackedControllerRole_LeftHand;
         const u32 expected=sys.GetTrackedDeviceIndexForControllerRole(role);
+        if(sys.GetTrackedDeviceIndexForControllerRole(other)==expected)return {};
         if(expected==0 || expected>=k_unMaxTrackedDeviceCount)return {};
         std::array<TrackedDevicePose_t,k_unMaxTrackedDeviceCount> rows{};
         sys.GetDeviceToAbsoluteTrackingPose(TrackingUniverseStanding,0,rows.data(),k_unMaxTrackedDeviceCount);
@@ -64,7 +69,8 @@ class Loop final {
             if(selected!=Invalid)return {};
             selected=i;
         }
-        if(selected!=expected || !validPose(rows[selected]) || sys.GetTrackedDeviceIndexForControllerRole(role)!=selected)return {};
+        if(selected!=expected || !validPose(rows[selected]) || sys.GetTrackedDeviceIndexForControllerRole(role)!=selected ||
+            sys.GetTrackedDeviceIndexForControllerRole(other)==selected || sys.GetControllerRoleForTrackedDeviceIndex(selected)!=role)return {};
         systemEvents();
         const u64 now=clock();
         if(changed || quit || now<start || now-start>80)return {};
@@ -83,7 +89,16 @@ class Loop final {
         if(baseline.ok==1){
             auto& e=s.views[0];e.state=Inferred;e.shoulder=baseline.shoulder;e.point=baseline.elbow;
         }
-        if(inbox){if(auto richer=inbox->match(s,now,rebindAfter))return richer;}
+        // Action ownership must be established by the embedding application.
+        // The shipping reader has no owner and does not request IVRInput.
+        if(ui.mode==0 && sampleWrist){
+            current=sampleWrist(actionOwner,reader,sys,{stamp,start,p.side,index,rows[selected]},clock,p);
+            systemEvents();
+            if(changed || quit || standby)return {};
+            if(current){selectSource(false);return s;}
+        }
+        if(inbox){if(auto richer=inbox->match(s,now,rebindAfter)){selectSource(true);return richer;}}
+        selectSource(false);
         return s;
     }
     bool showing(){return ov.IsOverlayVisible(main) && ov.IsActiveDashboardOverlay(main);}
@@ -122,6 +137,16 @@ public:
         return gpu.push(ov,thumb,icon,true) && gpu.push(ov,main,frame);
     }
     void setInbox(const Inbox* src){inbox=src;}
+    // An opt-in API for offline injection. Production never calls it.
+    // The owner must outlive Loop; the active set cannot be swapped in place.
+    template<class Input>void attachOwnedInput(Input& owner){
+        if(actionOwner)return;
+        reset();actionOwner=&owner;
+        sampleWrist=[](void* context,WristReader& r,System& sysRef,const ControllerRaw& raw,
+                       u64(*time)(),Optical p){
+            return readEndpoint(r,*static_cast<Input*>(context),sysRef,raw,time,p);
+        };
+    }
     bool active()const{return visible;}
     bool step(){
         using namespace vr;
@@ -161,16 +186,26 @@ public:
             if(ui.paused && ui.snap && !dirty)return true;
             ui.tick(elapsed);
         }else{
-            auto input=changed?std::optional<Snapshot>{}:read();
+            current.reset();
+            auto input=(changed || standby)?std::optional<Snapshot>{}:read();
             if(quit)return false;
             if(!input)reset();
-            ui.sample(input,clock());
+            ui.sample(input,clock(),current);
         }
         draw(frame,ui);
-        if(!ui.demo && ui.snap && !validated(*ui.snap,ui.side,clock())){
-            reset();draw(frame,ui);
-        }
+        // Overlay visibility is a runtime call, so do not put it between
+        // the final age check and the texture handoff.
         if(!showing()){failed=!hide();return !failed;}
+        // Rendering can itself cross a sensor deadline. Redraw if even one
+        // source (not just the HMD/controller pair) expired. At most three
+        // source masks plus three estimate slots can be withdrawn; never
+        // re-accept the older pixels or keep a pose alive by re-stamping it.
+        for(int pass=0;!ui.demo && ui.snap;pass++){
+            auto fresh=validated(*ui.snap,ui.side,clock());
+            if(!fresh || pass>=7){reset();draw(frame,ui);break;}
+            if(sameCoverage(*ui.snap,*fresh))break;
+            ui.sample(fresh,clock(),ui.wrist);draw(frame,ui);
+        }
         failed=!gpu.push(ov,main,frame);
         return !failed;
     }

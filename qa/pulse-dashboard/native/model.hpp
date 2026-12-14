@@ -18,7 +18,10 @@ inline std::optional<Snapshot> validated(Snapshot s,u32 side,u64 now){
        || s.observed>15 || (s.observed&3)!=3 || !finite(s.head) || !finite(s.hand) || !finite(s.waist))return {};
     const auto age=now-s.source_ms;
     if(s.optical_age_ms+age>80)return {};
-    if(!(s.observed&Waist) || s.waist_age_ms+age>80){
+    // V1 carries no independent "hybrid used waist" bit. If a waist
+    // participated, conservatively retire all dependent hypotheses with it.
+    const bool lostWaist=(s.observed&Waist)!=0 && s.waist_age_ms+age>80;
+    if(!(s.observed&Waist) || lostWaist){
         s.observed&=~Waist;
         s.waist={};
     }
@@ -36,6 +39,7 @@ inline std::optional<Snapshot> validated(Snapshot s,u32 side,u64 now){
         }
         if(!hasModel(e.state)){e=unavailable(static_cast<State>(e.state));continue;}
         if(i==1 && !(s.observed&Waist)){e=unavailable(s.waist_age_ms==Invalid?NeedWaist:Stale);continue;}
+        if(i==2 && lostWaist){e=unavailable(Stale);continue;}
         if(i==2 && !(s.observed&Watch)){e=unavailable(s.d3_age_ms==Invalid?NeedWatch:Stale);continue;}
         if(e.oldest_age_ms+age>(i==2?200u:80u)){e=unavailable(Stale);continue;}
         if(distance(e.shoulder,s.head)>2 || distance(e.shoulder,s.hand)>3)return {};
@@ -44,9 +48,15 @@ inline std::optional<Snapshot> validated(Snapshot s,u32 side,u64 now){
     }
     return s;
 }
+inline bool sameCoverage(const Snapshot& a,const Snapshot& b){
+    if(a.observed!=b.observed)return false;
+    for(u32 i=0;i<3;i++)if(a.views[i].state!=b.views[i].state)return false;
+    return true;
+}
 inline Rect rect(Control c){
     // Touch surfaces >= 80 px. The chart and controller targets never move.
     switch(c){
+    case RecoverBase:case RecoverDemo:return {363,590,392,96};
     case Live:return {844,25,202,84};case Demo:return {1058,25,234,84};case Replay:return {1304,25,254,84};
     case Base:case Torso:case Hybrid:case Compare:return {42+384.f*(int(c)-int(Base)),137,364,84};
     case Left:return {1116,293,215,80};case Right:return {1343,293,215,80};
@@ -114,18 +124,55 @@ inline Snapshot fixture(u32 side,u32 ms){
     }
     return s;
 }
+// Recovery belongs only to a currently visible empty live card. A change of
+// source between press and release cancels rather than firing a hidden action.
+inline bool Ui::supportsTrace()const{
+    const auto s=drawing();
+    if(!s || mode>3)return false;
+    const auto& v=s->views;
+    if(demo && !clip){
+        if(mode==3)return hasModel(v[0].state)||hasModel(v[1].state)||hasModel(v[2].state);
+        return hasModel(v[mode].state);
+    }
+    if(mode==3 && v[2].state==Many)return false;
+    return hasPoint(v[mode==3?0:mode].state);
+}
+inline Control Ui::recovery()const{
+    if(demo)return None;
+    if(!snap)return RecoverDemo;
+    if(mode==0 && wrist)return None;
+    const auto& v=snap->views;
+    if(mode<3 && hasModel(v[mode].state))return None;
+    if(mode==3 && (hasModel(v[0].state)||hasModel(v[1].state)||hasModel(v[2].state)))return None;
+    return mode!=0 && hasModel(v[0].state)?RecoverBase:RecoverDemo;
+}
 inline void Ui::cancel(){hot=pressed=None;owner=cursor=Invalid;}
-inline void Ui::drop(){snap.reset();trail.clear();epoch=0;}
-inline void Ui::sample(std::optional<Snapshot> s,u64 now){
+inline void Ui::drop(){snap.reset();wrist.reset();trail.clear();epoch=0;}
+inline std::optional<Snapshot> Ui::drawing()const{
+    // Private copy for a drawing, never submitted to Inbox or a tracker.
+    auto copy=snap;
+    if(copy && wrist && !demo && mode==0){
+        copy->hand=wrist->wrist.position;
+        auto& e=copy->views[0];e={};e.state=Inferred;
+        e.shoulder=wrist->result.shoulder;e.point=wrist->result.elbow;
+    }
+    return copy;
+}
+inline void Ui::sample(std::optional<Snapshot> s,u64 now,std::optional<MatchedWrist> value){
     auto safe=s?validated(*s,side,now):std::nullopt;
     if(!safe){drop();return;}
     if(safe->epoch!=epoch || (snap && (safe->source_ms<snap->source_ms || safe->source_ms-snap->source_ms>200)))drop();
+    if(value && (demo || mode!=0 || value->epoch!=safe->epoch || value->time!=safe->source_ms ||
+        value->side!=side || safe->observed!=(Hmd|Hand) || !value->wrist.origin || value->result.ok!=1 ||
+        !finite(value->wrist.position) || !finite(value->result.shoulder) || !finite(value->result.elbow)))value.reset();
+    if(bool(wrist)!=bool(value) || (value && wrist && (value->wrist.origin!=wrist->wrist.origin ||
+        value->wrist.level!=wrist->wrist.level)))trail.clear();
     epoch=safe->epoch;
-    snap=safe;
+    snap=safe;wrist=value;
     const auto& e=snap->views[mode==3?0:mode];
-    if(!trace || !hasPoint(e.state)){trail.clear();return;}
+    if(!trace || (!wrist && !hasPoint(e.state))){trail.clear();return;}
     const auto t=snap->source_ms;
-    if(trail.empty() || t>trail.back().first)trail.emplace_back(t,e.point-snap->head);
+    if(trail.empty() || t>trail.back().first)trail.emplace_back(t,(wrist?wrist->result.elbow:e.point)-snap->head);
     while(trail.size()>72 || (!trail.empty() && t-trail.front().first>1350))trail.pop_front();
 }
 struct FrameBytes{std::array<std::uint8_t,480> bytes;};
@@ -151,7 +198,11 @@ inline void Ui::event(const vr::VREvent_t& e){
     if(type!=vr::VREvent_MouseMove && m.button!=vr::VRMouseButton_Left)return;
     if(!std::isfinite(m.x) || !std::isfinite(m.y)){cancel();return;}
     hot=hit({m.x,H-m.y},demo);
-    if(standalone && hot==Live)hot=None;
+    if(auto next=recovery();next!=None && hot==None){
+        const auto b=rect(next);
+        if(m.x>=b.x && m.x<b.x+b.w && H-m.y>=b.y && H-m.y<b.y+b.h)hot=next;
+    }
+    if((standalone && hot==Live) || (hot==Trace && !supportsTrace()))hot=None;
     if(type==vr::VREvent_MouseButtonDown){
         if(pressed!=None || hot==None)return;
         pressed=hot;owner=e.trackedDeviceIndex;cursor=m.cursorIndex;
@@ -172,10 +223,21 @@ inline void Ui::event(const vr::VREvent_t& e){
     if(type!=vr::VREvent_MouseButtonUp)return;
     auto action=pressed==hot?pressed:None;
     pressed=None;owner=cursor=Invalid;
+    // A teaching hand and solver are not live routing preferences.
+    // Capture once, including the empty-state shortcut; preserve them when
+    // switching between the two kinds of examples.
+    if(!demo && (action==Demo || action==Replay || action==RecoverDemo)){
+        liveSide=side;liveMode=mode;
+    }
     switch(action){
+    case RecoverDemo:
+        drop();demo=true;clip=false;at=3400;paused=false;mode=3;break;
+    case RecoverBase:mode=0;trail.clear();break;
     case Demo:case Live:case Replay:
         if(demo!=(action!=Live) || clip!=(action==Replay)){
-            drop();demo=action!=Live;clip=action==Replay;at=0;paused=false;mode=demo?3:0;
+            drop();demo=action!=Live;clip=action==Replay;at=0;paused=false;
+            if(demo)mode=3;
+            else {side=liveSide;mode=liveMode;}
         }
         break;
     case Base:case Torso:case Hybrid:case Compare:mode=u32(action-Base);trail.clear();break;

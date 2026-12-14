@@ -1,6 +1,97 @@
 //! Synthetic trajectories, never a body or watch recording.
 use super::*;
 
+#[test]
+fn no_single_elbow_when_the_direction_is_unobservable() {
+    let now=Instant::now();
+    for left in [false,true] {
+        let s=if left {-1.} else {1.};
+        let mut tracker=temporal::Tracker::default();
+        for dz in [-0.01,-0.0001,0.,0.0001,0.01]{
+            let mut p=pose(now,[s*0.388,1.10,0.07+dz]);
+            p.head[1]=1.65;
+            assert!(Estimator::default().render(now,p,left).is_none(),"near pole {s} {dz}");
+            let f=tracker.advance(now,p,left,None);
+            assert!(f.baseline.is_none() && f.hybrid.is_none());
+            assert!(f.diagnostic.views.iter().all(|v| v.point.is_none()));
+        }
+        for deg in [85.0_f64,89.9,90.,90.1,95.]{
+            let mut p=pose(now,[0.,1.4,-0.30]);
+            p.head[1]=1.65;
+            let (sin,cos)=deg.to_radians().sin_cos();
+            p.right=[cos,sin,0.];
+            assert!(Estimator::default().render(now,p,left).is_none(),"unobservable heading {s} {deg}");
+            assert!(tracker.advance(now,p,left,None).optical().is_none());
+        }
+        let clear=pose(now,[s*0.3,1.34,-0.43]);
+        assert!(tracker.advance(now,clear,left,None).baseline.is_some());
+    }
+}
+
+#[test]
+fn independently_anchored_shoulder_has_its_own_reach_gate() {
+    let now=Instant::now();
+    for left in [true,false]{
+        let side=if left {-1.} else {1.};
+        let mut p=pose(now,[side*0.18,1.42,0.07-0.643]);
+        p.head[1]=1.65;
+        let w=temporal::Waist {at:now,epoch:p.epoch,pos:[0.,1.,-0.38]};
+        let mut solver=temporal::Tracker::default();
+        let f=solver.advance(now,p,left,Some(w));
+        assert!(f.baseline.is_none(),"do not stretch the old arm");
+        let preview=f.torso.expect("independent waist should permit this drawing");
+        assert!((len(sub(preview.shoulder,p.hand))-0.618).abs()<0.003);
+        assert!(preview.hypotheses.is_none());
+        let lost=solver.advance(now,p,left,None);
+        assert!(lost.optical().is_none() && lost.hybrid.is_none());
+    }
+}
+
+#[test]
+fn wrist_model_is_distinct_from_the_rotating_controller_on_both_hands() {
+    use endpoint::{WristEvidence, wrist_preview};
+    let now=Instant::now();
+    for left in [false,true] {
+        let s=if left {-1.0} else {1.0};
+        let shoulder=[s*0.18,1.39,0.07];
+        let position=add(shoulder,[s*0.53,0.,0.]);
+        let wrist=WristEvidence {
+            epoch:1, origin:6, index:3, side:u32::from(!left), level:1, age_ms:1, position
+        };
+        let mut old_points = Vec::new();
+        let mut corrected = Vec::new();
+        for theta in [0_f64,180.,90.,-90.,37.] {
+            let (sin,cos)=theta.to_radians().sin_cos();
+            let raw=pose(now,sub(position,[s*0.05*cos,0.,-s*0.05*sin]));
+            let old=Estimator::default().render(now,raw,left).unwrap();
+            let (anchor,point)=wrist_preview(now,raw,left,wrist).unwrap();
+            assert!(len(sub(anchor,shoulder))<1e-8);
+            assert!((len(sub(point,anchor))-0.31).abs()<1e-8);
+            assert!((len(sub(point,position))-0.26).abs()<1e-8);
+            old_points.push(old.estimate);
+            corrected.push(point);
+            for bad in [
+                WristEvidence{epoch:2,..wrist},WristEvidence{origin:0,..wrist},
+                WristEvidence{side:2,..wrist},WristEvidence{side:u32::from(left),..wrist},
+                WristEvidence{age_ms:81,..wrist},WristEvidence{level:0,..wrist},
+                WristEvidence{index:0,..wrist},WristEvidence{index:64,..wrist},
+                WristEvidence{level:3,..wrist},WristEvidence{position:[f64::NAN;3],..wrist},
+            ] {assert!(wrist_preview(now,raw,left,bad).is_none());}
+            assert!(wrist_preview(now+Duration::from_millis(81),raw,left,wrist).is_none());
+        }
+        let raw_shift=len(sub(old_points[0],old_points[1]))*100.;
+        assert!((raw_shift-9.249).abs()<0.001);
+        assert!(corrected.iter().all(|v| len(sub(*v,corrected[0]))<1e-8));
+        println!("side {s}: raw elbow moved {raw_shift:.3} cm, matched wrist moved 0 cm");
+        let long=add(shoulder,[s*0.62,0.,0.]);
+        let over=WristEvidence{position:long,..wrist};
+        for r in [0.57,0.67]{
+            let raw=pose(now,add(shoulder,[s*r,0.,0.]));
+            assert!(wrist_preview(now,raw,left,over).is_none(),"do not silently lengthen the anatomical drawing");
+        }
+    }
+}
+
 const ORIGIN: V = [0.; 3];
 pub(crate) fn pose(t: Instant, hand: V) -> Pose {
     Pose {

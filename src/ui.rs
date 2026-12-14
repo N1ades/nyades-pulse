@@ -539,6 +539,8 @@ impl UiState {
                     self.focus.cancel();
                     self.overlay = Overlay::None;
                 } else if self.page==Page::Motion {
+                    #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+                    if self.motion.auto.exit_example(){self.focus.cancel();return UiAction::None;}
                     #[cfg(all(feature="arm-calibration",not(feature="study")))]
                     self.motion.wizard.note_stop("You pressed Esc.");
                     self.cancel_motion();
@@ -626,6 +628,8 @@ impl UiState {
         self.focus.hit(input.mx,input.my).map(|r| (r.x.round() as i32,r.y.round() as i32))
     }
     pub(crate) fn animating(&self)->bool {
+        #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+        if self.page==Page::Motion && self.overlay==Overlay::None && self.motion.auto.example_playing(){return true;}
         let target=self.nav_target();
         let ripple=self.page==Page::Contacts && self.overlay==Overlay::None && self.touch_map.ripple.is_some();
         let nav=!self.focus.by_keyboard && self.lens_pos>=0. && (self.lens_pos-target).abs()>0.002;

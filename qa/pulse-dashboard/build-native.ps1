@@ -3,7 +3,8 @@ param()
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $src=Join-Path $PSScriptRoot 'native'
-$work=Join-Path $root 'target\dashboard-native-from-source'
+$manifestKey=(Get-FileHash -LiteralPath (Join-Path $src 'source-sha256.txt')).Hash.Substring(0,16)
+$work=Join-Path $root "target\dashboard-native-from-source\$manifestKey"
 $out=Join-Path $work 'out\embed'
 $pf=[Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
 $vc=Join-Path $pf 'Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207'

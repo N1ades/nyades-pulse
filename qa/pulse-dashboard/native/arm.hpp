@@ -36,7 +36,7 @@ inline Snapshot armToy(const Snapshot& f){
     // Rigidly rotate each teaching snapshot to a natural reaching pose.
     // These are synthetic inputs: marks are not data from a device.
     const auto old0=unit(f.hand),old1=Vec{sign*old0.y,-sign*old0.x,0},old2=Vec{0,0,1};
-    const auto turn=std::sin((float(f.source_ms)-5500.f)*.0011f)*.075f;
+    const auto turn=std::sin((float(f.source_ms)-5500.f)*.0011f)*.29f;
     const auto now0=unit({sign*(.20f+turn),-.31f,-.925f});
     const auto side=Vec{sign,0,0};
     const auto out=unit(side-now0*dot(side,now0));
@@ -73,16 +73,24 @@ inline ArmCamera armCamera(const Snapshot& s,const Ui& ui,Pt center,float maxSca
     const Vec look{-r.z,0,r.x};
     const Vec yawR{std::cos(ui.demo?0.f:ui.heading),0,std::sin(ui.demo?0.f:ui.heading)};
     auto anchor=s.head+Vec{0,-.320f,0}+yawR*(sign*.035f);
-    float radius=.53f;
-    auto extend=[&](Vec q){radius=std::max(radius,distance(anchor,q));};
-    extend(s.hand);
+    ArmCamera cam{anchor,r,Vec{0,std::cos(pitch),0}+look*std::sin(pitch),
+        look*std::cos(pitch)-Vec{0,std::sin(pitch),0},center,maxScale};
+    // Fit joint volumes, not just centrelines, inside each actual 472 x 392 crop.
+    // Use the near edge in perspective and identical scale for both cards.
+    auto include=[&](Vec pos,float radius){
+        auto v=pos-anchor;
+        const float k=2.5f/std::clamp(2.5f+dot(v,cam.depth)-radius,.6f,6.f);
+        cam.zoom=std::min(cam.zoom,224.f/((std::abs(dot(v,cam.right))+radius)*k));
+        cam.zoom=std::min(cam.zoom,184.f/((std::abs(dot(v,cam.up))+radius)*k));
+    };
+    include(s.head,.11f); include(s.hand,.045f);
+    include(s.head-Vec{0,.49f,0},.145f);
+    if(s.observed&Waist)include(s.waist,.022f);
     for(const auto& e:s.views)if(hasModel(e.state)){
-        extend(e.shoulder);if(hasPoint(e.state))extend(e.point);
-        for(u32 j=0;j<e.n;j++)extend(e.choices[j]);
+        include(e.shoulder,.045f); if(hasPoint(e.state))include(e.point,.045f);
+        for(u32 j=0;j<e.n;j++)include(e.choices[j],.045f);
     }
-    auto z=std::min(maxScale,228.f/radius);
-    return {anchor,r,Vec{0,std::cos(pitch),0}+look*std::sin(pitch),
-        look*std::cos(pitch)-Vec{0,std::sin(pitch),0},center,z};
+    return cam;
 }
 inline Ui teachingUi(){
     Ui ui;

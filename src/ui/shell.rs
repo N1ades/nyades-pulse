@@ -41,7 +41,9 @@ const HINTS: [&str; 11] = [
     "Messages, weather and controls for your PC.",
     "Your activity, heart rate monitoring and alarms.",
     "Manage music, applications, PC audio and your Huawei ID.",
-    "Read motion from the watch while this page is in focus.",
+    if cfg!(all(feature="vr-dashboard",not(feature="study"))) {
+        "Preview your elbow or explore a 3D example. Nothing is sent to the game."
+    } else { "Read motion from the watch while this page is in focus." },
     "Design a photo or video background and set its layout.",
     "Organize gallery slots and installed watch faces.",
 ];

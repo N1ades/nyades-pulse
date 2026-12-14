@@ -130,25 +130,41 @@ inline void mannequin(PenPlot& p,const Snapshot& s,const Ui& ui,const ArmCamera&
         paint.sphere(shoulder,{.034f,.034f,.034f},0xffadbbc8);
         paint.sphere(elbow,{.037f,.037f,.037f},color);
         if(ui.locus)ring(p,c,arm);
-        if(ui.trace && ui.demo && !ui.clip && (arm.type==BranchA || arm.type==BranchB)){
+    }
+    if(s.observed&Hand)paint.sphere(s.hand,{.035f,.040f,.035f},ui.wrist?rose:cyan);
+    paint.output(p);
+    if(arm.type!=NoArm){
+        // A dotted centreline keeps occluded joints legible as model estimates.
+        const auto color=armColor(arm.type);
+        const auto j=c(arm.elbow);
+        p.line(c(arm.shoulder),j,0xb0101820,2.4f,true);
+        p.line(j,c(arm.hand),0xb0101820,2.4f,true);
+        p.line(c(arm.shoulder),j,(color&0xffffff)|0x99000000,1.3f,true);
+        p.line(j,c(arm.hand),(color&0xffffff)|0x99000000,1.3f,true);
+        p.marker(j,6.f,color,Ring);
+        // Paint after mesh rasterization. A line drawn into the background
+        // first would be hidden inside the joint it was meant to explain.
+        if(ui.trace && ui.demo && !ui.clip){
             auto last=arm.elbow;
-            const auto t=ui.at;
-            for(u32 step=1;step<=18 && t>=step*53;step++){
-                auto f=armToy(fixture(ui.side,t-step*53));const auto& e=f.views[2];
-                if(e.state!=Many)break;
-                auto next=e.choices[arm.type==BranchA?0:1];
-                p.line(c(last),c(next),(color&0xffffff)|(static_cast<Ink>(132-step*5)<<24),3.7f);
-                last=next;
+            for(u32 step=1;step<=23 && ui.at>=step*55;step++){
+                const auto f=armToy(fixture(ui.side,ui.at-step*55));
+                const auto poses=chooseArms(&f,ui.mode);
+                const ArmPose* match=nullptr;
+                for(u32 k=0;k<poses.count;k++)if(poses.slot[k].type==arm.type)match=&poses.slot[k];
+                if(!match)break; // never connect different hypotheses
+                const auto col=(color&0xffffff)|(static_cast<Ink>(230-step*6)<<24);
+                p.line(c(last),c(match->elbow),col,3.8f);
+                if(step%5==0)p.marker(c(match->elbow),3.7f,col,Disk);
+                last=match->elbow;
             }
-        }else if(ui.trace && (arm.type==BaseArm && ui.mode==3 || ui.mode!=3) && !(ui.demo && !ui.clip)){
-            auto n=ui.trail.size();
-            if(n>=2)for(size_t i=1;i<n;i++)
+        }else if(ui.trace && (ui.mode!=3 || arm.type==BaseArm)){
+            const auto count=ui.trail.size();
+            for(size_t i=1;i<count;i++)
                 p.line(c(s.head+ui.trail[i-1].second),c(s.head+ui.trail[i].second),
-                    (color&0xffffff)|static_cast<Ink>(142*i/n)<<24,3.8f);
+                    (color&0xffffff)|static_cast<Ink>(210*i/count)<<24,3.8f);
         }
     }
-    if(s.observed&Hand)paint.sphere(s.hand,{.035f,.040f,.035f},cyan);
-    paint.output(p);
+    if(s.observed&Hand)p.marker(c(s.hand),5.f,ui.wrist?rose:cyan,ui.wrist?Ring:Disk);
     if((s.observed&Waist) && (ui.mode==1 || ui.mode==3))
         p.marker(c(s.waist),7,0xff5898a7,Disk);
 }

@@ -303,3 +303,78 @@ fn dashboard_switch_visible_without_opening_a_device() -> Result<(), String> {
     assert!(!p.ui.motion.auto.dirty());
     Ok(())
 }
+
+#[cfg(all(feature = "vr-dashboard",dashboard_native))]
+#[test]
+#[ignore = "Offline click proof; requires the reviewed native demo archive, no real runtime or watch"]
+fn wrist_desktop_example_without_any_device() -> Result<(), String> {
+    let dir = std::path::Path::new("target/wrist-qa/desktop");
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    let mut p = Proof::new()?;
+    p.snapshot.watch.link = Default::default();
+    let _ = p.click(t, AUTO);
+    let _ = p.idle(t);
+    p.image(dir, "idle")?;
+    let snapshot = |p:&Proof| {
+        let c=&p.canvas;
+        c.content.iter().chain(&c.pixels).copied().collect::<Vec<_>>()
+    };
+    let entry = snapshot(&p);
+    let example = (821., 614.);
+    assert!(matches!(p.click(t, example), UiAction::None));
+    let _ = p.idle(t);
+    let first = snapshot(&p);
+    let changed = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(x,y)| x != y).count();
+    p.image(dir, "3d-angle")?;
+    assert!(changed(&first, &entry) > 40000, "no visible local 3D view: {} pixels", changed(&first, &entry));
+    for (idx, position) in [(527., 612.), (648., 612.), (398., 612.)].into_iter().enumerate() {
+        let prior = snapshot(&p);
+        assert!(matches!(p.click(t,position), UiAction::None));
+        let _ = p.idle(t);
+        assert!(changed(&snapshot(&p), &prior) > 2500, "angle did not change");
+        assert!(!p.ui.motion.auto.dirty() && p.ui.motion.auto.diagnostic().is_none());
+        p.image(dir, &format!("3d-view-{idx}"))?;
+    }
+    let later=t+Duration::from_millis(560);
+    let _=p.idle(later);
+    assert!(changed(&snapshot(&p),&first)>900,"no motion in the example");
+    assert!(matches!(p.click(later,START_STOP),UiAction::None));
+    let _=p.idle(later);
+    let paused=snapshot(&p);
+    p.image(dir,"paused")?;
+    let _=p.idle(later+Duration::from_secs(2));
+    assert!(changed(&snapshot(&p),&paused)<30,"pause did not freeze");
+    assert!(matches!(p.click(later,(534.,153.)),UiAction::None));
+    let _=p.idle(later);
+    assert!(changed(&snapshot(&p),&paused)>2500,"example hand did not mirror");
+    p.image(dir,"mirror")?;
+    assert!(matches!(p.click(later,(350.,192.)),UiAction::None));
+    let _=p.idle(later);
+    assert!(changed(&snapshot(&p),&entry)>40000,"active example leaked a hit to live controls");
+    assert!(matches!(p.click(t, example), UiAction::None));
+    let _ = p.idle(t);
+    assert!(!p.ui.motion.auto.dirty() && p.ui.motion.auto.diagnostic().is_none());
+    assert!(changed(&snapshot(&p), &entry) < 1500, "example leaked after close");
+    let _=p.click(t,RIGHT);
+    let _=p.idle(t);
+    let live_right=snapshot(&p);
+    let _=p.click(t,example);
+    let _=p.click(t,(534.,153.));
+    let _=p.idle(t);
+    assert!(matches!(p.ui.on_key(crate::ui::Key::Escape,None),UiAction::None));
+    let _=p.idle(t);
+    assert!(changed(&snapshot(&p),&live_right)<1500,"Esc did not return to live right");
+    assert!(!p.ui.motion.auto.dirty() && p.ui.motion.auto.diagnostic().is_none());
+    let mut entrypoint=Proof::new()?;
+    entrypoint.snapshot.watch.link=Default::default();
+    let _=entrypoint.idle(t);
+    entrypoint.image(dir,"first")?;
+    assert!(matches!(entrypoint.click(t,(763.,335.)),UiAction::None));
+    let _=entrypoint.idle(t);
+    entrypoint.image(dir,"direct")?;
+    assert!(entrypoint.ui.motion.auto.open && !entrypoint.ui.motion.auto.dirty());
+    assert!(changed(&snapshot(&entrypoint),&first)<1500,"direct link opens a different screen");
+
+    Ok(())
+}

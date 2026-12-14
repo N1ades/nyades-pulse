@@ -262,6 +262,22 @@ impl UiState {
             })
             .next_power_of_two();
         cv.surface(Rect::new(32., 227., 896., 258.), p.panel, p.line);
+        #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+        let show_example = cfg!(dashboard_native) && axes.is_none() && !v.active()
+            && self.motion.request.is_none() && !self.motion.auto.blocks()
+            && !self.motion.wizard.dirty() && !self.motion.wizard.switching()
+            && !matches!(v.phase, Phase::Unverified | Phase::Blocked) && !self.motion.lost;
+        #[cfg(not(all(feature="vr-dashboard",not(feature="study"))))]
+        let show_example = false;
+        #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+        if show_example {
+            cv.text(B,21.,64.,286.,p.fg,"See the elbow in 3D");
+            cv.text(R,15.,64.,332.,p.fg,"One controller position, two possible elbows.");
+            cv.text(R,15.,64.,363.,p.muted,"No watch, SteamVR or wrist calibration needed for the example.");
+            cv.text(R,14.,64.,412.,p.muted,"For a live preview, choose Auto Elbow below. No pose is sent to the game.");
+            self.motion.auto.example_entry(cv,p,inp,self.focus.focused(super::auto_elbow::EXAMPLE_ENTRY));
+        }
+        if !show_example {
         cv.text(B, 16., 56., 249., p.fg, "Axis");
         cv.text_clip(
             B,
@@ -306,6 +322,7 @@ impl UiState {
                 &value,
                 true,
             );
+        }
         }
         cv.surface(Rect::new(32., 503., 896., 94.), p.panel, p.line);
         let rate = v

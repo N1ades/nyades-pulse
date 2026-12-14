@@ -1,0 +1,3 @@
+# Preserve the original Windows result-file bytes for checksum replay.
+optical-*.json -text whitespace=cr-at-eol
+optical-protocol.md -text

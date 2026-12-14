@@ -296,7 +296,9 @@ fn soften(p: Pose, w: Waist, left: bool) -> Option<Model> {
     if p.epoch != w.epoch || !w.pos.iter().all(|v| v.is_finite()) || len(w.pos) < 1e-6 {
         return None;
     }
-    let old = model(p, left)?;
+    // The verified independent belt has its own reach test. Never require
+    // a reachable head-only arm before computing the soft anchor.
+    let (prior_right, neutral) = neutral_shoulder(p, left)?;
     let dir = sub(p.head, w.pos);
     if dir[1] <= 0.25 || !(0.25..=1.3).contains(&len(dir)) {
         return None;
@@ -313,16 +315,16 @@ fn soften(p: Pose, w: Waist, left: bool) -> Option<Model> {
             add(mul(up, -DROP), mul(forward, -BEHIND)),
         ),
     );
-    let mut shift = mul(sub(anchor, old.shoulder), BELT_WEIGHT);
+    let mut shift = mul(sub(anchor, neutral), BELT_WEIGHT);
     let extent = len(shift);
     if extent > BELT_LIMIT {
         shift = mul(shift, BELT_LIMIT / extent);
     }
-    let shoulder = add(old.shoulder, shift);
+    let shoulder = add(neutral, shift);
     Some(Model {
         shoulder,
-        right: old.right, // retain optical hand/heading prior and both sides
-        gravity: Circle::from_points(shoulder, p.hand, ARM, LOWER)?,
+        right: prior_right, // retain the same heading prior and both sides
+        gravity: endpoint::raw_circle(shoulder, p)?,
     })
 }
 fn plain(p: Pose, m: Model) -> Option<Preview> {
@@ -502,7 +504,7 @@ impl Tracker {
             Some(Model {
                 right: a.right,
                 shoulder: s,
-                gravity: Circle::from_points(s, p.hand, ARM, LOWER)?,
+                gravity: endpoint::raw_circle(s, p)?,
             })
         });
         let models = [baseline_model, middle, torso_model];

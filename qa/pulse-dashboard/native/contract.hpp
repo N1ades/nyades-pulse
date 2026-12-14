@@ -39,13 +39,35 @@ struct Optical {u64 epoch;u32 side,age;Vec head,hand,right,up,forward;};
 struct Result {u32 ok; Vec shoulder,elbow;};
 static_assert(sizeof(Optical)==80 && offsetof(Optical,head)==16 && sizeof(Result)==28);
 extern "C" Result nyades_baseline(Optical optical);
+// A stack argument in the current process only. Never accepted on the IPC
+// channel: V1 remains 480 bytes with raw controller endpoints exclusively.
+struct SkeletalPreview {
+    Optical optical;
+    u64 observed_ms,accepted_ms,epoch,origin;
+    u32 selected,index,side,level;
+    Vec position;
+};
+static_assert(sizeof(SkeletalPreview)==144 && offsetof(SkeletalPreview,selected)==112 &&
+    offsetof(SkeletalPreview,position)==128);
+extern "C" Result nyades_skeletal_preview(SkeletalPreview value);
+struct SkeletalWrist {
+    Vec position;
+    vr::EVRSkeletalTrackingLevel level;
+    vr::VRInputValueHandle_t origin;
+};
+struct MatchedWrist {
+    SkeletalWrist wrist;
+    Result result;
+    u64 epoch,time;
+    u32 side;
+};
 constexpr float W=1600, H=1000;
 struct Pt {float x,y;};
-enum Control {None, Live, Demo, Replay, Base, Torso, Hybrid, Compare, Left, Right, TurnHome, Front, Top, TurnLeft, TurnRight, Trace, Locus, Pause, Scrub, Total};
+enum Control {None, Live, Demo, Replay, Base, Torso, Hybrid, Compare, Left, Right, TurnHome, Front, Top, TurnLeft, TurnRight, Trace, Locus, Pause, Scrub, Total, RecoverBase, RecoverDemo};
 struct Rect {float x,y,w,h;};
 struct Ui {
     bool demo=false,clip=false,standalone=false,top=false,paused=false,trace=false,locus=false;
-    u32 side=0,mode=0;
+    u32 side=0,mode=0,liveSide=0,liveMode=0;
     int orbit=0;
     bool oblique=true;
     float heading=0;
@@ -54,9 +76,14 @@ struct Ui {
     std::deque<std::pair<u64,Vec>> trail;
     u64 epoch=0;
     std::optional<Snapshot> snap;
+    // Not wire data; attached to exactly one raw optical observation.
+    std::optional<MatchedWrist> wrist;
+    std::optional<Snapshot> drawing()const;
+    Control recovery()const;
+    bool supportsTrace()const;
     void cancel();
     void drop();
-    void sample(std::optional<Snapshot> s,u64 now);
+    void sample(std::optional<Snapshot> s,u64 now,std::optional<MatchedWrist> value={});
     void event(const vr::VREvent_t& event);
     void tick(u32 ms);
 };

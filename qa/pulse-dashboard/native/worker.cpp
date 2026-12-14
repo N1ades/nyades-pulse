@@ -19,3 +19,18 @@ extern "C" int PulseDashboardMain(unsigned action,unsigned parent_pid,std::uintp
         return runNative(true,action==4?nullptr:&gate,action==2);
     }catch(...){return 70;}
 }
+
+// Local desktop rendering is separate from the guarded OpenVR child.
+#include "example.hpp"
+extern "C" int PulseArmatureExample(std::uint8_t* pixels,std::uint32_t count,
+    std::uint32_t side,std::uint32_t view,std::uint32_t tick) noexcept {
+    using namespace ny;
+    if(!pixels || count!=ExampleWidth*ExampleHeight*4 || side>1 || view>2)return 0;
+    try{
+        GdiSetup canvas; if(!canvas.ok())return 0;
+        Frame f(ExampleWidth,ExampleHeight);
+        if(!drawExample(f,side,view,tick))return 0;
+        std::memcpy(pixels,f.pixels.data(),count);
+        return 1;
+    } catch(...) {return 0;}
+}

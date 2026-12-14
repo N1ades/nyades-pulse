@@ -15,6 +15,7 @@ const MAX_AGE: Duration = Duration::from_millis(150);
 pub(crate) struct Pose {
     pub at: Instant,
     pub head: [f64; 3],
+    /// Raw controller origin only (V1 bytes 36..48). Not grip, aim or a wrist.
     pub hand: [f64; 3],
     pub right: [f64; 3],
     /// Local controller +Y in standing space; for display, not elbow inference.
@@ -270,7 +271,7 @@ mod native {
             })
         }
 
-        fn drain(self, hand: Option<u32>) -> Result<(), Fault> {
+        fn drain(self, hand: Option<u32>, standby: &mut bool) -> Result<(), Fault> {
             for _ in 0..EVENT_BUDGET {
                 let mut e = VrEvent::default();
                 // SAFETY: exact Windows OpenVR event layout and writable buffer.
@@ -279,6 +280,8 @@ mod native {
                 }
                 let selected = e.device == HMD || Some(e.device) == hand;
                 match e.kind {
+                    // Keep the fence even when stale connected poses survive sleep.
+                    106 | 107 => {*standby=e.kind==106;return Err(Fault::Changed);}
                     // Quit, DriverRequestedQuit, RestartRequested.
                     700 | 704 | 705 => return Err(Fault::Changed),
                     // Chaperone/world origin changed, seated/standing zero reset.
@@ -303,6 +306,7 @@ mod native {
     #[derive(Default)]
     pub(super) struct Tracker {
         hand: Option<u32>,
+        standby: bool,
         good: bool,
         epoch: u64,
     }
@@ -315,10 +319,16 @@ mod native {
             at: Instant,
         ) -> Result<Pose, Fault> {
             let was_good = std::mem::take(&mut self.good);
-            table.drain(self.hand)?;
+            table.drain(self.hand,&mut self.standby)?;
+            if self.standby {return Err(Fault::Stale);}
             let side = if left { LEFT } else { RIGHT };
             // SAFETY: selector and handedness constants are from OpenVR.
             let expected = unsafe { (table.hint)(side) };
+            let other = if left { RIGHT } else { LEFT };
+            // SAFETY: OpenVR's two hand roles may never alias one device.
+            if expected < DEVICE_COUNT as u32 && unsafe { (table.hint)(other) }==expected {
+                return Err(if self.hand.is_some() {Fault::Changed} else {Fault::Hand});
+            }
             let mut rows = [TrackingPose::default(); DEVICE_COUNT];
             // SAFETY: exact tracking array layout, 64 writable entries, zero prediction.
             unsafe { (table.poses)(STANDING, 0., rows.as_mut_ptr(), DEVICE_COUNT as u32) };
@@ -356,14 +366,15 @@ mod native {
             let idx = selected.filter(|i| *i == expected).ok_or(Fault::Hand)?;
             let (hand, hand_axes) = transform(&rows[idx as usize]).ok_or(Fault::Hand)?;
             // Another role result / recenter received mid-read may invalidate the pose.
-            if unsafe { (table.hint)(side) } != idx {
+            // SAFETY: selectors and the already validated index are bounded.
+            if unsafe { (table.hint)(side) != idx || (table.hint)(other) == idx || (table.role)(idx) != side } {
                 return Err(if self.hand.is_some() {
                     Fault::Changed
                 } else {
                     Fault::Hand
                 });
             }
-            table.drain(Some(idx))?;
+            table.drain(Some(idx),&mut self.standby)?;
             if !was_good {
                 self.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
             }
@@ -686,6 +697,25 @@ mod tests {
         assert_eq!(offset_of!(FunctionTable, class), 160);
         assert_eq!(offset_of!(FunctionTable, connected), 168);
         assert_eq!(offset_of!(FunctionTable, poll), 240);
+    }
+
+    #[test]
+    fn both_hands_reject_alias_and_wait_through_standby() {
+        for left in [false,true] {
+            let at=Instant::now();
+            let tables=with_thunks();
+            let mut reader=Tracker::default();
+            let first=reader.read(tables,left,at).unwrap();
+            FIXTURE.with_borrow_mut(|f| f.hint=[if left {1} else {2};2]);
+            assert!(reader.read(tables,left,at).is_err(),"shared role index must not specify a hand");
+            FIXTURE.with_borrow_mut(|f|{f.hint=[1,2]; f.deferred=Some((106,0));});
+            assert!(reader.read(tables,left,at).is_err(),"enter standby mid-read");
+            assert!(reader.read(tables,left,at).is_err(),"still asleep");
+            FIXTURE.with_borrow_mut(|f|f.events.push_back((107,0)));
+            assert!(reader.read(tables,left,at).is_err(),"discard boundary sample");
+            let resumed=reader.read(tables,left,at).unwrap();
+            assert_ne!(first.epoch,resumed.epoch);
+        }
     }
 
     #[test]

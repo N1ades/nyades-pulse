@@ -6,12 +6,16 @@ use crate::{vr_source::Pose, watch::arm_api::Pair};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 pub(crate) type V = [f64; 3];
+#[path = "elbow/endpoint.rs"]
+#[allow(dead_code, reason="offline-verified skeletal adapter, no registered live actions")]
+pub(crate) mod endpoint;
 const Y: V = [0., 1., 0.];
 const SIDE: f64 = 0.18;
 const DROP: f64 = 0.23;
 const BEHIND: f64 = 0.07;
 // Fixed drawing proportions in metres, not measurements of the wearer.
-// The endpoint is a controller grip proxy, not the wrist joint.
+// The optical endpoint is a raw device origin, not a grip, aim or wrist.
+// LOWER is a drawing length to that controller, not an anatomical forearm.
 const ARM: f64 = 0.31;
 const LOWER: f64 = 0.33;
 const MAX_AGE: Duration = Duration::from_millis(200);
@@ -46,7 +50,11 @@ fn unit(a: V) -> Option<V> {
     (n.is_finite() && n > 1e-8).then(|| mul(a, 1. / n))
 }
 fn horizontal(a: V) -> Option<V> {
-    unit([a[0], 0., a[2]])
+    // Do not normalize a near-vertical HMD right axis into an arbitrary
+    // left/right direction. Same usable heading floor as the dashboard.
+    let flat = [a[0], 0., a[2]];
+    if len(flat) <= 0.30 { return None; }
+    unit(flat)
 }
 fn angle(a: V, b: V) -> f64 {
     dot(a, b).clamp(-1., 1.).acos().to_degrees()
@@ -69,6 +77,7 @@ pub(crate) fn usable(now: Instant, p: Pose) -> bool {
 #[derive(Clone, Copy)]
 struct Circle {
     center: V,
+    reach: f64,
     normal: V,
     high: V,
     side: V,
@@ -80,7 +89,8 @@ impl Circle {
     fn from_points(s: V, w: V, upper: f64, lower: f64) -> Option<Self> {
         let span = sub(w, s);
         let d = len(span);
-        if d < (upper - lower).abs() || d > upper + lower || lower <= 0. || upper <= 0. {
+        if !d.is_finite() || !upper.is_finite() || !lower.is_finite()
+            || d < (upper - lower).abs() || d > upper + lower || lower <= 0. || upper <= 0. {
             return None;
         }
         let normal = unit(span)?;
@@ -92,6 +102,7 @@ impl Circle {
         let side = unit(cross(normal, high))?;
         Some(Self {
             center,
+            reach: d,
             normal,
             high,
             side,
@@ -103,8 +114,13 @@ impl Circle {
     fn prior(self, right: V) -> Option<V> {
         // A visible heuristic, not evidence. Neither wrist angle, handedness
         // nor the previous frame may disambiguate gravity hypotheses.
-        let aim = sub(mul(right, 0.65), Y);
-        let v = unit(sub(aim, mul(self.normal, dot(aim, self.normal)))).unwrap_or(self.high);
+        // Aiming nearly along the segment makes the projected bend direction
+        // ill-conditioned. If the existing drawing uncertainty reaches the
+        // singular line, neither branch has priority. Withdraw; never hold.
+        let aim = unit(sub(mul(right, 0.65), Y))?;
+        let transverse = sub(aim, mul(self.normal, dot(aim, self.normal)));
+        if len(transverse) * self.reach <= MODEL_METRES { return None; }
+        let v = unit(transverse)?;
         Some(add(self.center, mul(v, self.r)))
     }
     fn solutions(self, c: f64) -> (V, V) {
@@ -161,14 +177,18 @@ struct Model {
     shoulder: V,
     gravity: Circle,
 }
-fn model(p: Pose, left: bool) -> Option<Model> {
+fn neutral_shoulder(p: Pose, left: bool) -> Option<(V,V)> {
     let right = horizontal(p.right)?;
     let dir = mul(right, if left { -1. } else { 1. });
     let shoulder = add(
         add(p.head, mul(dir, SIDE)),
         add(mul(Y, -DROP), mul(cross(Y, right), -BEHIND)),
     );
-    let gravity = Circle::from_points(shoulder, p.hand, ARM, LOWER)?;
+    Some((dir, shoulder))
+}
+fn model(p: Pose, left: bool) -> Option<Model> {
+    let (dir, shoulder) = neutral_shoulder(p,left)?;
+    let gravity = endpoint::raw_circle(shoulder, p)?;
     Some(Model {
         right: dir,
         shoulder,

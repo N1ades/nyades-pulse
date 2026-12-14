@@ -12,6 +12,116 @@ use crate::{
 };
 use Font::{Regular as R, Semibold as B};
 
+#[cfg(feature = "vr-dashboard")]
+#[derive(Default)]
+pub(super) struct Example {
+    active: bool,
+    angle: usize,
+    left:bool,
+    since:Option<Instant>,
+    elapsed:Duration,
+    cache: Option<((u32,u32,u32), Vec<u8>)>,
+}
+#[cfg(feature = "vr-dashboard")]
+const EXAMPLE: Rect = Rect::new(722., 594., 200., 40.);
+#[cfg(feature = "vr-dashboard")]
+const ANGLES: [Rect; 3] = [
+    Rect::new(341., 594., 110., 40.),
+    Rect::new(462., 594., 110., 40.),
+    Rect::new(583., 594., 110., 40.),
+];
+
+#[cfg(feature = "vr-dashboard")]
+impl Auto {
+    pub(super) fn example_entry(&mut self, cv:&mut Canvas, p:Paint, i:InputState, focused:bool) {
+        let r = EXAMPLE_ENTRY;
+        let hit = self.hit(r, i, focused, 12, 0);
+        if draw_btn(cv,p,r,"3D example",true,false,i) && hit {
+            self.press=None;
+            self.open=true;
+            self.start_example(i.now,p.still);
+        }
+    }
+    fn start_example(&mut self, now:Instant, still:bool) {
+        self.example=Example{active:true,left:self.left.unwrap_or(false),since:(!still).then_some(now),..Example::default()};
+        self.press=None;
+    }
+    pub(super) fn exit_example(&mut self) -> bool {
+        if !self.example.active{return false;}
+        self.example=Example::default();
+        self.press=None;
+        true
+    }
+    pub(super) fn example_playing(&self)->bool {
+        self.open && self.example.active && self.example.since.is_some()
+    }
+    fn show_example(&mut self, cv:&mut Canvas, p:Paint, i:InputState, keys:[bool;4],buttons:[bool;7]) -> bool {
+        if self.blocks() || !cfg!(dashboard_native) {
+            self.example=Example::default();
+            return false;
+        }
+        let hit=self.hit(EXAMPLE,i,keys[0],8,0);
+        let label=if self.example.active {"Close example"} else {"3D example"};
+        if draw_btn(cv,p,EXAMPLE,label,true,false,i) && hit && !self.exit_example() {
+            self.start_example(i.now,p.still);
+        }
+        if !self.example.active {return false;}
+        // This is a separate screen. No live action, hand or variant control
+        // is drawn, registered for tab navigation, or mutated by this example.
+        cv.text(B,24.,42.,123.,p.fg,"3D example");
+        cv.text(R,14.,43.,160.,p.muted,"No watch, SteamVR or wrist calibration needed.");
+        cv.text(B,14.,43.,182.,p.accent,"Demo only. No pose is sent to the game.");
+        cv.text(B,14.,366.,144.,p.fg,"Demo hand");
+        for (index,r) in [LEFT,RIGHT].into_iter().enumerate() {
+            let hit=self.hit(r,i,buttons[index],13+index as u8,0);
+            let name=if index==0 {"Left"} else {"Right"};
+            if draw_btn(cv,p,r,name,self.example.left==(index==0),false,i) && hit {
+                self.example.left=index==0;
+            }
+        }
+        let play=self.hit(START,i,buttons[2],15,0);
+        let label=if self.example.since.is_some() {"Pause"} else {"Play"};
+        if draw_btn(cv,p,START,label,false,false,i) && play {
+            if let Some(start)=self.example.since.take() {
+                self.example.elapsed+=i.now.saturating_duration_since(start);
+            } else {
+                self.example.since=Some(i.now);
+            }
+        }
+        for (index,(r,label)) in ANGLES.into_iter().zip(["3/4","Front","Top"]).enumerate(){
+            let hit=self.hit(r,i,keys[1+index],9+index as u8,0);
+            if draw_btn(cv,p,r,label,index==self.example.angle,false,i) && hit {
+                self.example.angle=index;
+                self.press=None;
+            }
+        }
+        let back=self.hit(BACK,i,buttons[3],16,0);
+        if draw_btn(cv,p,BACK,"Back",false,false,i) && back {
+            self.exit_example();self.open=false;return true;
+        }
+        let elapsed=self.example.elapsed+self.example.since.map(|s|i.now.saturating_duration_since(s)).unwrap_or_default();
+        let tick=((elapsed.as_millis()/80)%60) as u32;
+        let key=(u32::from(!self.example.left),self.example.angle as u32,tick);
+        if self.example.cache.as_ref().is_none_or(|(k,_)|*k!=key){
+            self.example.cache=crate::vr_dashboard::teaching_image(key.0,key.1,key.2).map(|image|(key,image));
+            if self.example.cache.is_none(){self.example.since=None;}
+        }
+        cv.surface(Rect::new(40.,206.,882.,358.),p.panel,p.line);
+        cv.text(B,20.,60.,225.,p.fg,"One controller path, two possible elbows");
+        cv.text(R,14.,60.,256.,p.muted,"Both cyan points move together. Compare the elbows: they stay 18.6 cm apart.");
+        if let Some((_,image))=&self.example.cache {
+            cv.blit_bgra(Rect::new(56.,286.,850.,223.),1700,446,image);
+        } else {
+            cv.text(B,18.,62.,349.,p.warn,"Example unavailable. Close it to return to the controls.");
+        }
+        cv.text(R,14.,60.,523.,p.fg,"A and B are two possible poses, not tracking modes. Mirroring this example does not change your live hand.");
+        cv.text(B,15.,224.,604.,p.muted,"Camera");
+        true
+    }
+}
+#[cfg(feature = "vr-dashboard")]
+pub(super) const EXAMPLE_ENTRY:Rect=Rect::new(659.,303.,227.,60.);
+
 pub(super) const OPEN: Rect = Rect::new(486., 606., 192., 38.);
 const LEFT: Rect = Rect::new(494., 132., 94., 42.);
 const RIGHT: Rect = Rect::new(602., 132., 94., 42.);
@@ -35,9 +145,9 @@ impl Variant {
     const ALL: [Self; 3] = [Self::Baseline, Self::Torso, Self::Hybrid];
     fn label(self) -> &'static str {
         match self {
-            Self::Baseline => "Baseline",
-            Self::Torso => "Torso",
-            Self::Hybrid => "Hybrid",
+            Self::Baseline => "Controller",
+            Self::Torso => "+ Waist",
+            Self::Hybrid => "+ D3",
         }
     }
     fn select(self, f: Frame) -> Option<Preview> {
@@ -68,6 +178,8 @@ enum Stage {
 #[derive(Default)]
 pub(crate) struct Auto {
     pub(crate) open: bool,
+    #[cfg(feature = "vr-dashboard")]
+    example: Example,
     left: Option<bool>,
     press: Option<(u8, u64)>,
     stage: Stage,
@@ -241,6 +353,10 @@ impl Auto {
         }
     }
     pub(super) fn cancel(&mut self) {
+        #[cfg(feature="vr-dashboard")]
+        if let Some(s)=self.example.since.take() {
+            self.example.elapsed+=Instant::now().saturating_duration_since(s);
+        }
         self.stop("Preview left the foreground. Start again to resume.");
     }
     fn finish(&mut self, stage: Stage) {
@@ -577,7 +693,14 @@ impl Auto {
         snap: &AppSnapshot,
         keys: [bool; 7],
         #[cfg(feature = "vr-dashboard")] dash_key: bool,
+        #[cfg(feature = "vr-dashboard")] demo_keys: [bool;4],
     ) -> UiAction {
+        #[cfg(feature = "vr-dashboard")]
+        if self.show_example(cv,p,i,demo_keys,keys) {
+            if !i.down || i.clicked {self.press=None;}
+            crate::vr_dashboard::offer(None);
+            return UiAction::None;
+        }
         cv.text(B, 24., 42., 123., p.fg, "Auto Elbow");
         cv.text(
             R,
@@ -585,7 +708,7 @@ impl Auto {
             43.,
             160.,
             p.muted,
-            "Local preview only. No virtual tracker or role changes.",
+            "Preview only. No pose is sent to the game.",
         );
         let active = self.dirty();
         for (r, side, label, idx) in [
@@ -610,6 +733,8 @@ impl Auto {
         for (i_mode, v) in Variant::ALL.iter().copied().enumerate() {
             let hit = self.hit(MODES[i_mode], i, keys[i_mode + 4], 4 + i_mode as u8, 0);
             if draw_btn(cv, p, MODES[i_mode], v.label(), self.variant == v, false, i) && hit {
+                #[cfg(feature = "vr-dashboard")]
+                { self.example=Example::default(); }
                 self.variant = v;
                 self.frame = self.views.and_then(|f| v.select(f));
             }
@@ -753,9 +878,9 @@ impl Auto {
                 cv.text(R, 14., 679., y + 26., p.muted, desc);
             }
             let note = match self.variant {
-                Variant::Baseline => "Headset and hand only".into(),
+                Variant::Baseline => "Controller, not wrist".into(),
                 Variant::Torso => "Waist is a soft cue".into(),
-                Variant::Hybrid if self.owner == 0 => "Start Hybrid to use D3".into(),
+                Variant::Hybrid if self.owner == 0 => "Stop, select + D3, then start".into(),
                 Variant::Hybrid => {
                     if let Some(width) = self.views.and_then(|f| f.advisory_width()) {
                         format!("Spread at most   {:.0} cm", (width * 100.).ceil())
@@ -780,7 +905,7 @@ impl Auto {
                 601.,
                 p.muted,
                 if cfg!(feature = "vr-dashboard") {
-                    "View only. No tracker poses are sent to SteamVR."
+                    "Controller origin, not your wrist. Not sent to the game."
                 } else {
                     "Switching views only changes the display. Nothing is sent to SteamVR."
                 },
@@ -789,30 +914,37 @@ impl Auto {
             let (title, line1, line2) = match self.stage {
                 Stage::Ik | Stage::Range | Stage::Outside if self.variant == Variant::Torso => (
                     "No current waist pose",
-                    "Torso needs a separate waist reading. It will not reuse the Baseline estimate.",
-                    "Choose Baseline to see the estimate from your headset and controller.",
+                    "This view needs a verified waist tracker. A foot tracker cannot substitute.",
+                    "Choose Controller to see an estimate without the waist tracker.",
+                ),
+                #[cfg(feature="vr-dashboard")]
+                Stage::Idle if matches!(crate::vr_dashboard::status(),
+                    crate::vr_dashboard::Status::Enabled | crate::vr_dashboard::Status::Starting) => (
+                    "Find Nyades in the SteamVR dashboard",
+                    "Start SteamVR yourself when ready. Open its dashboard and choose Nyades.",
+                    "For an offline comparison, choose 3D example below. It does not use a watch.",
                 ),
                 Stage::Idle if self.target(snap).is_err() => (
                     if cfg!(feature = "vr-dashboard") {
-                        "Hybrid needs a Watch D3"
+                        "3D example works without a watch"
                     } else {
                         "Connect your Watch D3"
                     },
-                    "Connect the watch from Connection, then return to Auto Elbow.",
+                    "For + D3 only, connect the watch in Connection, then return to Auto Elbow.",
                     if cfg!(feature = "vr-dashboard") {
-                        "Baseline and the SteamVR dashboard work without the watch."
+                        "Use Controller without a watch, or open 3D example below without SteamVR."
                     } else {
                         "No wrist calibration or extra tracker is needed."
                     },
                 ),
                 Stage::Idle if self.left.is_none() => (
-                    "Which hand wears the D3?",
+                    if self.variant == Variant::Hybrid {"Which hand wears the D3?"} else {"Choose the controller hand"},
                     "Choose Left or Right, then start the preview with the controller in that hand.",
                     "Your Vive trackers stay on your waist and feet.",
                 ),
                 Stage::Idle => (
                     "Ready for a local preview",
-                    "Baseline uses your headset and controller. Hybrid can also use D3.",
+                    "Controller uses the headset and controller. The + D3 view also needs the watch.",
                     "No calibration routine. The preview does not start SteamVR.",
                 ),
                 Stage::Optical(Fault::Missing) => (
@@ -841,8 +973,8 @@ impl Auto {
                     "No previous motion will appear here.",
                 ),
                 Stage::Outside => (
-                    "The estimate is out of reach",
-                    "The controller lies outside this simple arm model.",
+                    "No reliable estimate for this pose",
+                    "The pose is outside this model or has no stable direction.",
                     "The preview returns when the pose fits. No old pose is held.",
                 ),
                 Stage::Gap => (
@@ -889,7 +1021,7 @@ impl Auto {
                 214.,
                 602.,
                 p.muted,
-                if cfg!(feature="vr-dashboard") {"Leaving pauses this local preview, not the SteamVR dashboard."} else {"Switching apps or leaving this page stops the preview. No motion data is saved."},
+                if cfg!(feature="vr-dashboard") {"The local preview does not send poses to the game."} else {"Switching apps or leaving this page stops the preview. No motion data is saved."},
             );
         }
     }
@@ -912,7 +1044,8 @@ impl UiState {
         let a = self
             .motion
             .auto
-            .draw(cv, p, inp, snap, keys, self.focus.focused(DASH));
+            .draw(cv,p,inp,snap,keys,self.focus.focused(DASH),
+                [EXAMPLE,ANGLES[0],ANGLES[1],ANGLES[2]].map(|r| self.focus.focused(r)));
         #[cfg(not(feature = "vr-dashboard"))]
         let a = self.motion.auto.draw(cv, p, inp, snap, keys);
         cv.glass[4] = opacity;
