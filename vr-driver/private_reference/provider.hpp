@@ -3,7 +3,7 @@
 #include <mutex>
 #include <openvr_driver.h>
 namespace nyades::reference {
-#ifdef NYADES_FOREARM_OUTPUT
+#if defined(NYADES_FOREARM_OUTPUT) || defined(NYADES_FOREARM_BOOTSTRAP)
 inline constexpr char name[]="nyades_pulse_forearm";
 inline constexpr char settings_section[]="driver_nyades_pulse_forearm";
 inline constexpr auto serial(Hand h) noexcept {

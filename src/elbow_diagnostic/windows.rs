@@ -151,6 +151,9 @@ impl Pipe {
 
     #[cfg(feature="private-reference-probe")]
     pub(crate) fn open_reference_probe(name:&str)->Option<Self>{
+        #[cfg(feature="forearm-bootstrap")]
+        let suffix=name.strip_prefix(r"\\.\pipe\Nyades.Pulse.ForearmBootstrap.v3.Local.")?;
+        #[cfg(not(feature="forearm-bootstrap"))]
         let suffix=name.strip_prefix(r"\\.\pipe\Nyades.Pulse.Reference.Probe.Local.")?;
         let (owner,token)=suffix.split_once('.')?;
         if owner.parse::<u32>().ok()?!=session_id(std::process::id())? || token.len()!=32 ||

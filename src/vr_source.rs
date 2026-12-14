@@ -1,6 +1,9 @@
 //! Read-only, manually armed OpenVR pose source with a one-snapshot mailbox.
 #[path = "vr_space.rs"]
 mod vr_space;
+#[cfg(feature="forearm-bootstrap")]
+#[path="forearm_bootstrap.rs"]
+mod forearm_bootstrap;
 #[allow(unused_imports)] // The pose publisher may read metadata, not build it.
 pub(crate) use vr_space::{Binding, RawSpace};
 use std::{
@@ -1685,9 +1688,15 @@ mod win {
         let mut sends=0u32;
         let mut echoes=0u32;
         let mut after=initial.read_finished_qpc_ns;
+        #[cfg(feature="forearm-bootstrap")]
+        let start=space_qpc_ns().ok_or("ClockUnavailable")?;
+        #[cfg(feature="forearm-bootstrap")]
+        let mut checks:Vec<(u64,Option<crate::optical_acceptance::Pose6>,crate::optical_acceptance::Pose6)>=Vec::new();
         // A single deliberate geometry trial, no auto rearm. Source cadence
         // is not a hardware clock and each frame is checked independently.
-        for _ in 0..96 {
+        for _ in 0..if cfg!(feature="forearm-bootstrap"){600}else{96} {
+            #[cfg(feature="forearm-bootstrap")]
+            if space_qpc_ns().ok_or("ClockUnavailable")?.checked_sub(start).ok_or("ClockChanged")?>=11_200_000_000 {break;}
             let frame=snapshot()?;
             if frame.universe!=initial.universe || frame.basis_identity!=initial.basis_identity ||
                frame.read_started_qpc_ns<=after{return Err("OriginOrClockChanged");}
@@ -1696,6 +1705,8 @@ mod win {
             let submission=submission.ok_or("NativeSubmissionNotWitnessed")?;
             sends+=1;
             echoes+=u32::from(frame.virtual_echo.is_some());
+            #[cfg(feature="forearm-bootstrap")]
+            checks.push((frame.read_started_qpc_ns.saturating_sub(start),frame.virtual_echo,submission.writer_pose_6dof));
             if request.local_motion {raw.push(json!({"sent_sequence":seq.to_string(),
                 "standalone_read_not_matched":frame,"applied":submission}));}
             std::thread::sleep(Duration::from_millis(12));
@@ -1725,6 +1736,14 @@ mod win {
           "own_echo_observed_unpaired":echoes,"requested_prediction_s":0.0,"source_hardware_qpc_ns":null,
           "applied_means_driver_submitted_not_steamvr_or_game_acknowledged":true,
           "driver_sha256":crate::optical_acceptance::probe::hex(&actual),"local_motion_included":request.local_motion});
+        #[cfg(feature="forearm-bootstrap")]
+        {
+            // Fixed slots chosen before the first send. Never pair dynamic
+            // points or cherry-pick convenient dwell times after the run.
+            result["bootstrap_auto_check"]=json!(super::forearm_bootstrap::evaluate(&checks,
+                crate::forearm_space::Context{universe:initial.universe,basis_digest:basis,
+                   side:if request.side.is_left(){1}else{2},driver_digest:actual},withdrawn));
+        }
         if request.local_motion{result["local_motion"]=json!(raw);}
         Ok(result)
     }

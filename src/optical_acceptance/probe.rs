@@ -12,7 +12,10 @@ use std::ptr;
 use std::sync::atomic::{compiler_fence,Ordering};
 
 const NS_MS:u64=1_000_000;
+#[cfg(not(feature="forearm-bootstrap"))]
 pub(crate) const DLL:&str="driver_nyades_pulse_ref_acceptance.dll";
+#[cfg(feature="forearm-bootstrap")]
+pub(crate) const DLL:&str="driver_nyades_pulse_forearm.dll";
 const SERVER:&str=r"C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64\vrserver.exe";
 const SERVER_SHA:&str="509DBEA26305C9803A0D60F569A6CBD19794DC6304284623FCB3C128C59079FF";
 const OWNER_VERSION:&[u8;8]=b"NYOWN1\0\0";
@@ -140,6 +143,9 @@ fn save_new(base:&Path,name:&str,bytes:&[u8])->Option<()>{
     f.write_all(bytes).ok()?; f.sync_all().ok()
 }
 fn pipe_name(owner:u32,trial:&[u8;16])->String{
+    #[cfg(feature="forearm-bootstrap")]
+    return format!(r"\\.\pipe\Nyades.Pulse.ForearmBootstrap.v3.Local.{owner}.{}",hex(trial));
+    #[cfg(not(feature="forearm-bootstrap"))]
     format!(r"\\.\pipe\Nyades.Pulse.Reference.Probe.Local.{owner}.{}",hex(trial))
 }
 pub(super) fn prepare(req:&Request,base:&Path)->Option<serde_json::Value>{
@@ -215,7 +221,7 @@ pub(crate) struct Submitted {
     capture_binding_sha256:String,
     phase:&'static str,
     virtual_serial:&'static str,
-    writer_pose_6dof:Pose6,
+    pub(crate) writer_pose_6dof:Pose6,
 }
 pub(crate) struct Client<'a> {
     pipe:Pipe,

@@ -166,6 +166,8 @@ auto Provider::Activate(vr::TrackedDeviceIndex_t index) noexcept ->vr::EVRInitEr
     const auto c=p.TrackedDeviceToPropertyContainer(index);
     #ifdef NYADES_FOREARM_OUTPUT
     constexpr char model_label[]="Nyades Pulse Forearm - Estimated";
+#elif defined(NYADES_FOREARM_BOOTSTRAP)
+    constexpr char model_label[]="Nyades Forearm Geometry Auto Check - Temporary";
 #else
     constexpr char model_label[]="Nyades Optical Reference - Geometry Probe Only";
 #endif

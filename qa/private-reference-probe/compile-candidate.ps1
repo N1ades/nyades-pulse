@@ -4,7 +4,7 @@ param(
   [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$AppSha256,
   [Parameter(Mandatory)][ValidateSet('left','right')][string]$Hand,
   [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_.:-]{1,64}$')][string]$PhysicalReference,
-  [switch]$OfflinePlaceholder
+  [switch]$OfflinePlaceholder,[switch]$ForearmBootstrap
 )
 $ErrorActionPreference='Stop'
 function Check([bool]$Pass,[string]$Why){ if(!$Pass){throw $Why} }
@@ -89,7 +89,7 @@ $summary=[ordered]@{
   exact_probe_dll_declined_other_host=$true; exact_sender_preflight_without_openvr=$true
   exact_dpapi_private_credential_reopened=$true; wrong_reference_declined=$true
   app='Nyades Pulse Optical Trial.exe'; app_bytes=(Get-Item -LiteralPath $sender).Length; app_sha256=$AppSha256.ToUpperInvariant()
-  driver='nyades_pulse_ref_acceptance/bin/win64/driver_nyades_pulse_ref_acceptance.dll'
+  driver=(+'/bin/win64/driver_'++'.dll'); bootstrap_only=[bool]
   dll_bytes=(Get-Item -LiteralPath $dll).Length; dll_sha256=$hash
   enrolled_pubkey_sha256=$data.public_key_sha256; source=(git -C $repo rev-parse HEAD)
   candidate_directory=$build; manual_live_install_not_authorized=$true

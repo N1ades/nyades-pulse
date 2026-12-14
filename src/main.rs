@@ -102,12 +102,16 @@ impl Launch {
     }
 }
 
-#[cfg(all(windows,target_arch="x86_64",feature="private-optical-acceptance",not(any(test,feature="study"))))]
+#[cfg(all(windows,target_arch="x86_64",feature="private-optical-acceptance",not(any(test,feature="study",feature="forearm-bootstrap"))))]
 fn main() { std::process::exit(optical_acceptance::entry()); }
 
-#[cfg(all(not(feature="study"), not(all(windows,target_arch="x86_64",feature="private-optical-acceptance"))))]
+#[cfg(all(not(feature="study"), not(all(windows,target_arch="x86_64",feature="private-optical-acceptance",not(feature="forearm-bootstrap")))))]
 fn main() {
     use diagnostics::{Operation as Op, Outcome as Out, Subsystem as Sub, record};
+    #[cfg(all(windows,target_arch="x86_64",feature="forearm-bootstrap",not(test)))]
+    if std::env::args_os().nth(1).is_some_and(|x|x=="--prepare-local-reference-trial" || x=="--check-local-reference-credential" || x=="--run-steamvr-only-optical-probe" || x=="--preflight"){
+        std::process::exit(optical_acceptance::entry());
+    }
     #[cfg(all(windows,target_arch="x86_64",feature="steamvr-forearm"))]
     {
         if let Some(code)=forearm_identity::cli(){std::process::exit(code);}

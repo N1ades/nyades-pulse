@@ -2,6 +2,9 @@
 #include <cstring>
 // The standard driver factory cannot include this source. An explicitly
 // pinned private enrollment is required; the fixture authority cannot coexist.
+#if defined(NYADES_FOREARM_OUTPUT) && defined(NYADES_FOREARM_BOOTSTRAP)
+#error "Do not ship gameplay and physical bootstrap authority in the same factory"
+#endif
 #if defined(NYADES_FOREARM_OUTPUT)
 #if !defined(NYADES_FOREARM_ENROLLED_POLICY) || defined(NYADES_REF_ENROLLED_POLICY) || defined(NYADES_REF_OFFLINE_FIXTURE)
 #error "Forearm publication requires its own private enrollment"
@@ -15,6 +18,9 @@
 #endif
 extern "C" __declspec(dllexport) auto HmdDriverFactory(const char* version,int* err) noexcept->void* {
     using namespace nyades::reference;
+#if defined(NYADES_FOREARM_OUTPUT) && defined(NYADES_FOREARM_BOOTSTRAP)
+#error "Do not ship gameplay and physical bootstrap authority in the same factory"
+#endif
 #if defined(NYADES_FOREARM_OUTPUT)
     static const auto policy=nyades_forearm_enrollment();
 #else

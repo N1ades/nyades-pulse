@@ -24,6 +24,7 @@ private-optical-acceptance=["elbow-pose-transport"]
 # Separate private optical-only writer. Never part of standard Pulse or diagnostics.
 private-reference-probe=["private-optical-acceptance"]
 steamvr-forearm=["elbow-pose-transport"]
+forearm-bootstrap=["steamvr-forearm","private-reference-probe"]
 appearance-proof=["rust-glass-study","windows/Win32_Graphics_Direct2D","windows/Win32_Graphics_Direct2D_Common"]
 rust-glass-ui=["dep:rust-glass"]
 rust-glass-study=["study","rust-glass-ui"]

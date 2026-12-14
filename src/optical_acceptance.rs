@@ -8,6 +8,9 @@ pub(crate) enum Side { Left, Right }
 impl Side {
     pub(crate) fn is_left(self) -> bool { self == Self::Left }
     pub(crate) fn virtual_serial(self) -> &'static str {
+        #[cfg(feature="forearm-bootstrap")]
+        return match self { Self::Left => "NYADES-PULSE-FOREARM-L", Self::Right => "NYADES-PULSE-FOREARM-R" };
+        #[cfg(not(feature="forearm-bootstrap"))]
         match self { Self::Left => "NYADES-PULSE-REFERENCE-ACCEPT-L", Self::Right => "NYADES-PULSE-REFERENCE-ACCEPT-R" }
     }
 }
@@ -90,7 +93,8 @@ pub(crate) fn select(request: &Request, devices: &[Identity], left: u32, right: 
     };
     let reference = choose(&request.serial).map_err(|()| Issue::ReferenceIdentity)?
         .ok_or(Issue::ReferenceMissing)?;
-    if reference.index != other || reference.class != CONTROLLER || reference.system != "lighthouse" ||
+    let expected=if cfg!(feature="forearm-bootstrap"){same}else{other};
+    if reference.index != expected || reference.class != CONTROLLER || reference.system != "lighthouse" ||
         reference.registered_type.is_empty() || reference.registered_type.starts_with("nyades_") ||
         !reference.connected {
         return Err(Issue::ReferenceIdentity);
@@ -100,10 +104,10 @@ pub(crate) fn select(request: &Request, devices: &[Identity], left: u32, right: 
     }
     let echo = choose(request.side.virtual_serial()).map_err(|()| Issue::VirtualIdentity)?;
     if echo.is_some_and(|e| e.index == same || e.index == other || e.index == 0 || e.class != TRACKER || e.system != "nyades" ||
-        e.registered_type.strip_prefix("nyades_pulse_ref_acceptance/") != Some(request.side.virtual_serial())) {
+        e.registered_type.strip_prefix(if cfg!(feature="forearm-bootstrap"){"nyades_pulse_forearm/"}else{"nyades_pulse_ref_acceptance/"}) != Some(request.side.virtual_serial())) {
         return Err(Issue::VirtualIdentity);
     }
-    Ok(Selected { reference:other,same_hand:same,echo:echo.map(|e|e.index) })
+    Ok(Selected { reference:expected,same_hand:same,echo:echo.map(|e|e.index) })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
