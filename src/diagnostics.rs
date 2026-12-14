@@ -1,6 +1,7 @@
 //! Bounded local Pulse diagnostics. Public producers never receive a path,
 //! free-form text, packet samples, watch identity, or a disk error.
 mod events;
+mod report;
 #[cfg(any(test, feature = "vr-diagnostic-capture"))]
 pub(crate) mod forensics;
 pub(crate) use events::*;
@@ -377,6 +378,7 @@ enum Item {
     Application(Application),
     #[cfg(feature = "vr-diagnostic-capture")]
     Replay(String),
+    Report(SyncSender<Option<String>>),
     Flush(SyncSender<bool>),
 }
 
@@ -656,6 +658,13 @@ pub(crate) fn flush(timeout: Duration) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn bug_report() -> Option<String> {
+    let p = port()?;
+    let (reply, result) = mpsc::sync_channel(1);
+    queue(&p.tx, &p.stats, Item::Report(reply), true);
+    result.recv_timeout(Duration::from_millis(1500)).ok().flatten()
+}
+
 fn dropped_line(n: u64) -> String {
     format!(
         "{{\"schema\":1,\"version\":\"{VERSION}\",\"utc_unix_ms\":{},\"kind\":\"dropped\",\"count\":{n}}}\n",
@@ -677,6 +686,7 @@ fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) 
     let mut replay_backoff = None;
     #[cfg(feature = "vr-diagnostic-capture")]
     let mut last_replay_sync = Instant::now();
+    let mut last_app_sync = Instant::now();
     for q in rx {
         if q.normal {
             stats.normal.fetch_sub(1, Ordering::Relaxed);
@@ -723,6 +733,10 @@ fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) 
                 }
                 continue;
             }
+            Item::Report(reply) => {
+                let _ = reply.try_send(report::gather(&sink.dir));
+                continue;
+            }
             Item::Flush(reply) => {
                 let lost = stats.dropped.swap(0, Ordering::Relaxed);
                 let mut ok = true;
@@ -755,6 +769,12 @@ fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) 
             backoff = Some(Instant::now() + RETRY_IO);
         } else {
             backoff = None;
+            if last_app_sync.elapsed() >= Duration::from_secs(2) {
+                if sink.file.as_ref().is_some_and(|f| f.sync_data().is_err()) {
+                    stats.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                last_app_sync = Instant::now();
+            }
         }
     }
 }

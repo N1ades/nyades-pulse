@@ -50,6 +50,8 @@ const NIM_SETFOCUS: u32 = 3;
 const IDM_OPEN: u32 = 1001;
 const IDM_STARTUP: u32 = 1002;
 const IDM_QUIT: u32 = 1003;
+#[cfg(not(feature="study"))]
+const IDM_BUG_REPORT: u32 = 1004;
 
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const HTCAPTION: usize = 2;
@@ -180,6 +182,8 @@ unsafe extern "system" {
     fn LoadImageW(inst: H, name: *const u16, ty: u32, cx: i32, cy: i32, flags: u32) -> H;
     fn GetCursorPos(pt: *mut Point) -> i32;
     fn CreatePopupMenu() -> H;
+    #[cfg(not(feature="study"))]
+    fn MessageBoxW(owner: H, text: *const u16, title: *const u16, flags: u32) -> i32;
     fn AppendMenuW(menu: H, flags: u32, id: usize, text: *const u16) -> i32;
     fn TrackPopupMenuEx(menu: H, flags: u32, x: i32, y: i32, hwnd: H, params: usize) -> u32;
     fn DestroyMenu(menu: H) -> i32;
@@ -305,14 +309,13 @@ pub fn run(background: bool) -> Result<(), String> {
     {
         let original = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            // Fixed category only. A panic or process abort need not
-            // leave time for the writer; QA performs one bounded best-effort drain.
+            // Only structured failure data; never export the panic payload.
             diag(DiagSub::App, DiagOp::Panic, DiagResult::Failed);
             #[cfg(feature="vr-diagnostic-capture")]
             {
                 crate::diagnostics::forensics::lifecycle(info.location().map(|l| l.line()), info.location().map(|l| l.column()));
-                let _ = crate::diagnostics::flush(std::time::Duration::from_millis(150));
             }
+            let _ = crate::diagnostics::flush(std::time::Duration::from_millis(150));
             original(info);
         }));
     }
@@ -400,6 +403,8 @@ fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>) {
         let _ = AppendMenuW(menu, 0, IDM_OPEN as usize, wide(if cfg!(feature="study"){"Open Pulse simulation"}else{"Open Nyades Pulse"}).as_ptr());
         let st_flags = if win::startup_enabled() { 0x0008 } else { 0 };
         let _ = AppendMenuW(menu, st_flags, IDM_STARTUP as usize, wide(if cfg!(feature="study"){"Simulate startup"}else{"Start with Windows"}).as_ptr());
+        #[cfg(not(feature="study"))]
+        let _ = AppendMenuW(menu, 0, IDM_BUG_REPORT as usize, wide("Save bug report...").as_ptr());
         let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
         let _ = AppendMenuW(menu, 0, IDM_QUIT as usize, wide("Quit").as_ptr());
         let mut pt = Point::default();
@@ -412,9 +417,35 @@ fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>) {
         match cmd {
             IDM_OPEN => open_or_focus_window(rt),
             IDM_STARTUP => { let _ = win::set_startup(!win::startup_enabled()); }
+            #[cfg(not(feature="study"))]
+            IDM_BUG_REPORT => save_bug_report(hwnd),
             IDM_QUIT => PostQuitMessage(0),
             _ => { let _ = set_tray_icon(hwnd, 0, NIM_SETFOCUS, ""); }
         }
+    }
+}
+
+#[cfg(not(feature="study"))]
+fn save_bug_report(hwnd: H) {
+    use std::io::Write;
+    let Some(path) = win::pick_bug_report_destination(hwnd) else { return; };
+    let message = if let Some(text)=crate::diagnostics::bug_report() {
+        let write = || -> std::io::Result<()> {
+            let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        };
+        match write() {
+            Ok(()) => "Report saved. Attach the JSON file when reporting the bug. Nothing was sent.",
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists =>
+                "A file with that name already exists. Choose a new name.",
+            Err(_) => "Couldn't save the report. Try a different folder.",
+        }
+    } else {
+        "No readable diagnostics are available yet. Nothing was saved or sent."
+    };
+    unsafe {
+        let _=MessageBoxW(hwnd,wide(message).as_ptr(),wide("Nyades Pulse Bug Report").as_ptr(),0);
     }
 }
 

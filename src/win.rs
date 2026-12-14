@@ -424,6 +424,32 @@ struct OpenFileNameW {
 #[link(name = "comdlg32")]
 unsafe extern "system" {
     fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    #[cfg(not(feature="study"))]
+    fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+}
+
+#[cfg(not(feature="study"))]
+pub(crate) fn pick_bug_report_destination(owner: isize) -> Option<std::path::PathBuf> {
+    let title: Vec<u16> = "Save Pulse bug report (nothing will be sent)\0".encode_utf16().collect();
+    let filter: Vec<u16> = "JSON bug report\0*.json\0\0".encode_utf16().collect();
+    let ext: Vec<u16> = "json\0".encode_utf16().collect();
+    let mut buffer = vec![0u16; 4096];
+    for (out, ch) in buffer.iter_mut().zip("Nyades Pulse Bug Report.json".encode_utf16()) { *out = ch; }
+    let mut info: OpenFileNameW = unsafe { zeroed() };
+    info.struct_size = size_of::<OpenFileNameW>() as u32;
+    info.owner = owner;
+    info.title = title.as_ptr();
+    info.filter = filter.as_ptr();
+    info.filter_idx = 1;
+    info.def_ext = ext.as_ptr();
+    info.file = buffer.as_mut_ptr();
+    info.max_file = buffer.len() as u32;
+    info.flags = 0x0008_0000 | 0x0000_0800 | 0x0000_0008 | 0x0010_0000;
+    if unsafe { GetSaveFileNameW(&raw mut info) } == 0 { return None; }
+    let n=buffer.iter().position(|&x| x == 0)?;
+    use std::os::windows::ffi::OsStringExt;
+    let path=std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]));
+    path.is_absolute().then_some(path)
 }
 
 pub fn pick_file(owner: isize, title: &str, filters: &[(&str, &str)]) -> Option<String> {

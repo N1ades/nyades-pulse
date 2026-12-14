@@ -1,6 +1,6 @@
 //! Every field that reaches the application diagnostic writer is a closed enum.
 //! No free-form strings or Debug values from another module are accepted.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Deserialize)]
 pub(crate) enum Subsystem {
     App,
     Window,
@@ -28,7 +28,7 @@ pub(crate) enum Subsystem {
     AutoElbow,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Deserialize)]
 pub(crate) enum Operation {
     Startup,
     Shutdown,
@@ -89,7 +89,7 @@ pub(crate) enum Operation {
     ElbowRange,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Deserialize)]
 pub(crate) enum Outcome {
     Started,
     Ok,
