@@ -23,6 +23,9 @@ public:
     // Unknown authority must return the all-zero packet; fixtures do not ship in the DLL.
     virtual void listen(Hand) noexcept {}
     virtual void pause() noexcept {}
+    virtual auto requires_universe() const noexcept -> bool { return false; }
+    virtual auto active(const Lease&,Tick) noexcept -> bool { return true; }
+    virtual void arm_accepted(const Lease&,Tick) noexcept {}
     virtual auto poll() noexcept -> Packet = 0;
     virtual void retire() noexcept = 0;
     virtual void status(Status) noexcept = 0;
@@ -56,6 +59,7 @@ class Provider final : public vr::IServerTrackedDeviceProvider, public vr::ITrac
     Status state_label_{Status::Disabled};
     auto selected() const noexcept -> std::optional<Hand>;
     auto role_ready() const noexcept -> bool;
+    auto world_matches(Tick universe) const noexcept -> bool;
     auto sound_events() noexcept -> bool;
     void note(Event,Reason=Reason::None,const Frame* = nullptr) noexcept;
     void lose(Status) noexcept;

@@ -7,7 +7,13 @@
 #if defined(NYADES_ELBOW_QA_TRACE) || defined(NYADES_ELBOW_STABLE_HEALTH)
 #include "sidecar.hpp"
 #endif
-#if defined(NYADES_ELBOW_DIAGNOSTIC_POLICY_HEADER)
+#if defined(NYADES_ELBOW_POSE_POLICY_HEADER)
+#if defined(NYADES_ELBOW_DIAGNOSTIC_POLICY_HEADER) || defined(NYADES_ELBOW_V2_OFFLINE_FIXTURE)
+#error "No diagnostic or fixture authority in the enrolled upper-arm writer"
+#endif
+#include "pose_feed.hpp"
+#include NYADES_ELBOW_POSE_POLICY_HEADER
+#elif defined(NYADES_ELBOW_DIAGNOSTIC_POLICY_HEADER)
 #include "diagnostic_feed.hpp"
 #include NYADES_ELBOW_DIAGNOSTIC_POLICY_HEADER
 #endif
@@ -61,14 +67,23 @@ extern "C" __declspec(dllexport) auto HmdDriverFactory(const char* version,int* 
         return nullptr;
     }
     trace.record({clock.now(),0,0,0,Event::Factory,Reason::None,{}});
-#if defined(NYADES_ELBOW_DIAGNOSTIC_POLICY_HEADER)
+#if defined(NYADES_ELBOW_POSE_POLICY_HEADER)
+    // Not defined by the build scripts. A future release must enroll an approved
+    // signed image, public key and qualified mount/output-space profile.
+    static posev2::PoseFeed source{nyades_elbow_upper_arm_policy()};
+    constexpr Limits limits{50*ms,50*ms,220*ms,180*ms,2*ms};
+#elif defined(NYADES_ELBOW_DIAGNOSTIC_POLICY_HEADER)
     // Only a reviewed release policy may create the endpoint. It must bind the
     // producer binary identity as well as the enrolled public ECDSA key.
     static diag::DiagnosticFeed source{nyades_elbow_diagnostic_policy(),&trace};
 #else
     static NoQualifiedProducer source;
 #endif
+#if defined(NYADES_ELBOW_POSE_POLICY_HEADER)
+    static Provider provider{source,clock,limits,&trace,lifecycle};
+#else
     static Provider provider{source,clock,Limits{},&trace,lifecycle};
+#endif
     if(err) *err=vr::VRInitError_None;
     return static_cast<vr::IServerTrackedDeviceProvider*>(&provider);
 }

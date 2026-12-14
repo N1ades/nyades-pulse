@@ -131,6 +131,16 @@ auto Provider::role_ready() const noexcept -> bool {
     std::snprintf(key,sizeof(key),"/devices/nyades_pulse_elbow/%s",serial(*side_));
     return setting(*settings_,"trackers",key,assigned) && std::strcmp(assigned,role(*side_))==0;
 }
+auto Provider::world_matches(Tick universe) const noexcept -> bool {
+    if(!universe)return !feed_.requires_universe();
+    if(!props_)return false;
+    vr::CVRPropertyHelpers properties{props_};
+    const auto hmd=properties.TrackedDeviceToPropertyContainer(vr::k_unTrackedDeviceIndex_Hmd);
+    if(!hmd)return false;
+    auto error=vr::TrackedProp_UnknownProperty;
+    const auto current=properties.GetUint64Property(hmd,vr::Prop_CurrentUniverseId_Uint64,&error);
+    return error==vr::TrackedProp_Success && current==universe;
+}
 auto Provider::ready_to_sample() const noexcept -> bool {
     return host_ && !host_->IsExiting() && added_ && enabled_ && !standby_ && valid(index_);
 }
@@ -243,20 +253,37 @@ void Provider::RunFrame() noexcept {
     if (e.lease.hand!=*side_ || !e.exclusive_role || e.claim!=Claim::VerifiedHardware || !e.independent_origin || !e.mapped_time) {
         lose(Status::NeedsQualifiedPose); invalid(!seen_live_); return;
     }
-    if (packet.explicit_start && !armed_) armed_=gate_.begin(e,now);
+    if(!world_matches(e.lease.universe) || !feed_.active(e.lease,now)) {
+        feed_.pause(); lose(Status::Lost); invalid(false); return;
+    }
+    const auto accept_at=clock_.now();
+    if (packet.explicit_start && !armed_) {
+        armed_=gate_.begin(e,accept_at);
+        if(armed_)feed_.arm_accepted(e.lease,accept_at);
+    }
     if (!armed_) {
         report(Status::AwaitingStart); invalid(!seen_live_); return;
     }
-    if (packet.next && !gate_.offer(*packet.next,e,now)) {
+    if (packet.next && !gate_.offer(*packet.next,e,accept_at)) {
         note(Event::PoseRejected,reason(gate_.failure()),&*packet.next);
         lose(Status::Lost); invalid(false); return;
     }
     const auto submit_at=clock_.now();
     if (const auto next=gate_.next(e,submit_at)) {
+        if(!world_matches(next->lease.universe) || !feed_.active(next->lease,clock_.now())) {
+            feed_.pause(); lose(Status::Lost); invalid(false); return;
+        }
+        const auto call_at=clock_.now();
+        if(!gate_.view(call_at)){
+            note(Event::PoseRejected,Reason::Time,&*next);
+            lose(Status::Lost); invalid(false); return;
+        }
         origin_=next->lease.origin_epoch;
-        note(Event::PoseAccepted,Reason::Valid,&*next);
-        submit(pose(*next,submit_at));
-        if (valid(index_) && live_) report(Status::CalibrateInGame);
+        submit(pose(*next,call_at));
+        if(valid(index_) && live_){
+            note(Event::PoseAccepted,Reason::Valid,&*next);
+            report(Status::CalibrateInGame);
+        }
     } else if (!gate_.armed()) {
         note(Event::PoseRejected,reason(gate_.failure()),packet.next?&*packet.next:nullptr);
         lose(Status::Lost); invalid(false);
@@ -320,7 +347,14 @@ auto Provider::GetPose() noexcept -> vr::DriverPose_t {
     const std::lock_guard lock{state_};
     if (host_ && enabled_ && valid(index_) && !standby_) {
         const auto now=clock_.now();
-        if (const auto f=gate_.view(now)) return pose(*f,now);
+        if (const auto f=gate_.view(now)) {
+            if(!f->lease.universe)return pose(*f,now); // No v1 release feed can produce a frame.
+            if(world_matches(f->lease.universe) && role_ready() && !host_->IsExiting() &&
+               feed_.active(f->lease,clock_.now())){
+                const auto call_at=clock_.now();
+                if(gate_.view(call_at))return pose(*f,call_at);
+            }
+        }
         return invalid_pose(!seen_live_);
     }
     return invalid_pose(false);

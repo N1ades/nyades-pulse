@@ -14,7 +14,7 @@ enum class Reference { Unknown, Wrist, Joint, UpperArmTracker };
 // These fields come from the trusted process/session, not an anonymous frame.
 struct Lease {
     Hand hand{};
-    Tick channel{}, generation{}, watch_session{}, watch_stream{}, optical_epoch{}, origin_epoch{}, mount_profile{};
+    Tick channel{}, generation{}, watch_session{}, watch_stream{}, optical_epoch{}, origin_epoch{}, mount_profile{}, universe{};
     auto operator==(const Lease&) const -> bool = default;
 };
 struct Evidence {
