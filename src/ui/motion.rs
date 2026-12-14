@@ -3,6 +3,8 @@
 use super::*;
 use crate::watch::acc_api::{Phase, Request, View};
 use Font::{Regular as R, Semibold as B};
+mod axis_scale;
+use axis_scale::{AXIS_SPAN, axis_label, axis_offset};
 
 const BUTTON: Rect = Rect::new(720., 139., 178., 42.);
 
@@ -249,18 +251,9 @@ impl UiState {
             );
         }
 
-        // Signed values on a shared power-of-two display scale. Neither
-        // physical units nor a hardware sample frequency are inferred.
+        // Raw counts stay exact even when the fixed-width graph clips.
         let axes = v.axes.filter(|_| current && v.phase == Phase::Live);
-        let span = axes
-            .map_or(1, |a| {
-                a.into_iter()
-                    .map(i16::unsigned_abs)
-                    .max()
-                    .unwrap_or(1)
-                    .max(1) as u32
-            })
-            .next_power_of_two();
+        let span = AXIS_SPAN;
         cv.surface(Rect::new(32., 227., 896., 258.), p.panel, p.line);
         #[cfg(all(feature="vr-dashboard",not(feature="study")))]
         let show_example = cfg!(dashboard_native) && axes.is_none() && !v.active()
@@ -307,12 +300,12 @@ impl UiState {
             cv.rounded(Rect::new(121., y - 5., 560., 10.), 5., p.edge, 52);
             let mut value = "—".to_owned();
             if let Some(raw) = axes {
-                let offset = 280. * f32::from(raw[i]) / span as f32;
+                let offset = axis_offset(raw[i]);
                 if offset.abs() > 1. {
                     cv.line(401., y, 401. + offset, y, 5., color);
                 }
                 cv.dot(401. + offset, y, 6., color);
-                value = raw[i].to_string();
+                value = axis_label(raw[i]);
             }
             cv.text_clip(
                 B,
@@ -322,6 +315,9 @@ impl UiState {
                 &value,
                 true,
             );
+        }
+        if axes.is_some_and(|a| a.iter().any(|v| v.unsigned_abs() > AXIS_SPAN as u16)) {
+            cv.text(R, 12., 56., 468., p.muted, "* Bar clipped; raw value unchanged.");
         }
         }
         cv.surface(Rect::new(32., 503., 896., 94.), p.panel, p.line);
