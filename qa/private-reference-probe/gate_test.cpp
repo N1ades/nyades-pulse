@@ -15,12 +15,12 @@ int main() {
     const auto mapped=Rigid{{4.,0.,1.},{0.,0.,1.,0.}};
     const auto ref=digest(4);
     for(const auto hand:{Hand::Left,Hand::Right}) {
-        const Id id{hand,1,13,16,19,ref};
+        const Id id{hand,1,13,16,19,ref,digest(121)};
         const Tick t=1000*ms;
         Gate g{hand,ref,mapped};
         auto f=sample(id,t+8*ms);
         C(!g.offer(f,t+20*ms));
-        C(!g.arm({Id{hand,1,13,16,19,digest(3)},t},t+ms));
+        C(!g.arm({Id{hand,1,13,16,19,digest(3),digest(121)},t},t+ms));
         C(g.arm({id,t},t+ms));
         C(!g.view(t+8*ms));
         C(g.offer(f,t+20*ms));
@@ -33,13 +33,13 @@ int main() {
         C(g.view(f.start+50*ms-1)); C(!g.view(f.start+50*ms));
         C(!g.offer(f,t+21*ms)); C(!g.view(t+21*ms));
         g.stop(); C(!g.arm({id,t+30*ms},t+31*ms)); // consumed generation
-        const Id next{hand,2,13,16,19,ref};
+        const Id next{hand,2,13,16,19,ref,digest(121)};
         C(g.arm({next,t+50*ms},t+51*ms));
         auto old=sample(next,t+48*ms);
         C(!g.offer(old,t+55*ms));
         C(!g.view(t+55*ms));
         for(unsigned i=3;i<22;++i) {
-            const Id fresh{hand,i,13,16,19,ref};
+            const Id fresh{hand,i,13,16,19,ref,digest(121)};
             const auto time=t+100*ms*i;
             C(g.arm({fresh,time},time));
             auto bad=sample(fresh,time+ms);
@@ -55,6 +55,15 @@ int main() {
             C(!g.offer(bad,time+12*ms));
             C(!g.view(time+12*ms));
         }
+        auto no_binding=id;
+        no_binding.capture_binding.fill(0);
+        Gate binding{hand,ref,mapped};
+        C(!binding.arm({no_binding,t},t));
+        C(binding.arm({id,t},t));
+        auto swapped=sample(id,t+8*ms);
+        swapped.id.capture_binding[0]^=1;
+        C(!binding.offer(swapped,t+20*ms));
+        C(!binding.view(t+20*ms));
         Gate no_map{hand,ref,{}};
         C(!no_map.arm({id,t},t));
         Gate no_ref{hand,{},mapped};

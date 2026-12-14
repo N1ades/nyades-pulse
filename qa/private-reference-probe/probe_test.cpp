@@ -171,7 +171,8 @@ void fence_test() {
         Provider p{f,side,ref,world,test_qpc,closed};
         CHECK(p.Init(&h)==vr::VRInitError_None);
         p.RunFrame(); CHECK(h.attempts==1 && h.valid==0);
-        const Id id{side,33,h.universe,41,21,ref};
+        Digest binding{};binding.fill(121);
+        const Id id{side,33,h.universe,41,21,ref,binding};
         f.input.arm=Arm{id,test_qpc()};p.RunFrame();CHECK(f.acked && h.valid==0);
         const auto t=test_qpc();f.input.next=Captured{id,2,t,t,t,{.22,1.12,-.28},{0.,0.,.6,.8},{0.,1.60,0.}};
         struct Mutation{Host* h;DirectFeed* f;unsigned operation;};
@@ -218,11 +219,12 @@ int main() {
         h.permission=true; game_closed=false;pump(p,3);CHECK(h.attempts==0);
         game_closed=true;pump(p,3);CHECK(h.attempts==1 && h.valid==0 && h.settings_writes==0);
         CHECK(std::strcmp(h.tracked_name,serial(side))==0);
-        for(unsigned route=0;route<9;++route) {
+        for(unsigned route=0;route<10;++route) {
             Handle pipe{connect(channel,p)};CHECK(pipe);
             wire::Challenge challenge{};CHECK(io(pipe.value,challenge,p,false));
             CHECK(challenge[2]=='H' && challenge[5]==static_cast<std::uint8_t>(side));
-            Id id{side,test_qpc(),h.universe,41,21,reference};
+            Digest binding{};binding.fill(121);
+            Id id{side,test_qpc(),h.universe,41,21,reference,binding};
             if(route==1)id.reference[0]=255;
             auto arm=wire::command(challenge,id,wire::Kind::Arm,1,test_qpc());
             CHECK((route==0?bad:good).sign(arm) && io(pipe.value,arm,p,true));
@@ -242,8 +244,9 @@ int main() {
                 const Captured f{id,2+j,captured,captured,t,{x,1.12,-.28},{0.,0.,.6,.8},{0.,1.60,0.}};
                 auto raw=wire::command(challenge,id,wire::Kind::PhysicalUpperArmProbe,f.sequence,t,f);
                 if(route==4)raw[7]=3; // invalid old multiplexed gameplay scope
+                if(route==9)raw[216]^=1; // signed origin context roll while same device and lease
                 CHECK(good.sign(raw));
-                if(route==5)raw[224]^=1; // changed signature
+                if(route==5)raw[256]^=1; // changed signature
                 if(route==6){h.during_universe=[](void*){game_closed=false;};}
                 if(route==7){h.role="TrackerRole_LeftElbow";}
                 if(route==8){h.evt=vr::VREvent_StandingZeroPoseReset;}
@@ -254,7 +257,8 @@ int main() {
                     CHECK(h.valid==v+j+1 && h.last.poseIsValid); ++updates;
                     wire::Receipt receipt{};
                     CHECK(io(pipe.value,receipt,p,false));
-                    CHECK(receipt[2]=='U' && receipt[3]=='2' && wire::num(receipt,40)==f.sequence && wire::num(receipt,48)==f.start);
+                    CHECK(receipt[2]=='U' && receipt[3]=='3' && wire::num(receipt,40)==f.sequence && wire::num(receipt,48)==f.start);
+                    CHECK(std::equal(id.capture_binding.begin(),id.capture_binding.end(),receipt.begin()+144));
                     const auto applied=wire::num(receipt,56);
                     CHECK(applied>=f.start && applied-f.start<50*ms);
                     CHECK(wire::num(receipt,64)==id.universe && wire::num(receipt,72)==id.origin && wire::num(receipt,136)==id.generation);

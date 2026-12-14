@@ -43,7 +43,7 @@ inline auto is_trial_map(const Rigid& m) noexcept -> bool {return norm(m.t)<=10.
 struct Id {
     Hand side{};
     Tick generation{}, universe{}, optical_generation{}, origin{};
-    Digest reference{};
+    Digest reference{},capture_binding{};
     auto operator==(const Id&) const ->bool =default;
 };
 struct Arm {Id id;Tick requested;};
@@ -69,7 +69,7 @@ public:
     auto arm(const Arm& a,Tick now) noexcept -> bool {
         if(id_ || !valid_side(side_) || !present(reference_) || a.id.side!=side_ ||
            a.id.reference!=reference_ || !a.id.generation || a.id.generation<=generation_ ||
-           !a.id.universe || !a.id.optical_generation || !a.id.origin ||
+           !a.id.universe || !a.id.optical_generation || !a.id.origin || !present(a.id.capture_binding) ||
            !relative_now(now,a.requested,100*ms) || !is_trial_map(map_))return false;
         id_=a.id; accepted_=now; generation_=a.id.generation;return true;
     }

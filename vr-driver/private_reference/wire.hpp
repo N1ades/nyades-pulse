@@ -8,9 +8,9 @@ using elbow::diag::PublicKey;
 using SecretKey=std::array<Byte,104>;
 using Challenge=std::array<Byte,40>;
 using Ack=std::array<Byte,64>;
-using Receipt=std::array<Byte,144>;
-using Bytes=std::array<Byte,288>;
-inline constexpr std::size_t body=224, signature=64;
+using Receipt=std::array<Byte,176>;
+using Bytes=std::array<Byte,320>;
+inline constexpr std::size_t body=256, signature=64;
 enum class Kind:Byte {Arm=1, PhysicalUpperArmProbe=2, Stop=3};
 struct Message { Kind kind; Arm arm; std::optional<Captured> next; };
 inline auto num(std::span<const Byte> b,std::size_t o) noexcept -> Tick {

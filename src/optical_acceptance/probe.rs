@@ -68,10 +68,10 @@ impl Key {
         (unsafe{BCryptExportKey(self.key,ptr::null_mut(),wide(which).as_ptr(),out.as_mut_ptr(),out.len() as u32,&raw mut n,0)==0})
             && n as usize==out.len()
     }
-    fn sign(&self,bytes:&mut[u8;288])->Option<()>{
-        let digest=crate::crypto::sha256(bytes.get(..224)?).ok()?;
+    fn sign(&self,bytes:&mut[u8;320])->Option<()>{
+        let digest=crate::crypto::sha256(bytes.get(..256)?).ok()?;
         let mut actual=0;
-        (unsafe{BCryptSignHash(self.key,ptr::null_mut(),digest.as_ptr(),32,bytes.as_mut_ptr().add(224),64,&raw mut actual,0)}==0
+        (unsafe{BCryptSignHash(self.key,ptr::null_mut(),digest.as_ptr(),32,bytes.as_mut_ptr().add(256),64,&raw mut actual,0)}==0
             && actual==64).then_some(())
     }
 }
@@ -178,6 +178,13 @@ pub(super) fn prepare(req:&Request,base:&Path)->Option<serde_json::Value>{
 
 pub(crate) struct Credential {trial:[u8;16], owner:u32, reference:[u8;32],key:Key}
 impl Credential{
+    pub(crate) fn reference_identity(&self)->[u8;32]{self.reference}
+    pub(crate) fn capture_binding(&self,side_:Side,run:&[u8;16],basis:&[u8;32],universe:u64)->Option<[u8;32]>{
+        let mut b=b"nyades-optical-geometry-capture/v3\0".to_vec();
+        b.extend(run);b.extend(basis);b.extend(universe.to_le_bytes());b.push(side(side_));
+        b.extend(self.reference);
+        crate::crypto::sha256(&b).ok()
+    }
     pub(crate) fn load(req:&Request,path:&Path)->Option<Self>{
         if path.file_name()?.to_str()? != "private-reference.credential" || !normal(path,true){return None;}
         let f=OpenOptions::new().read(true).share_mode(1).custom_flags(0x20_0000).open(path).ok()?;
@@ -205,6 +212,7 @@ pub(crate) struct Submitted {
     universe:String,
     origin_generation:String,
     arm_generation:String,
+    capture_binding_sha256:String,
     phase:&'static str,
     virtual_serial:&'static str,
     writer_pose_6dof:Pose6,
@@ -221,25 +229,26 @@ pub(crate) struct Client<'a> {
     optical:u64,
     generation:u64,
     origin:u64,
+    binding:[u8;32],
     side:u8,
 }
 impl<'a> Client<'a>{
-    pub(crate) fn open(id:&'a Credential,pid:u32,s:Side,frame:&Frame,guard:&impl Fn()->bool)->Option<Self>{
-        if !frame.virtual_present || !guard(){return None;}
+    pub(crate) fn open(id:&'a Credential,pid:u32,s:Side,frame:&Frame,binding:[u8;32],guard:&impl Fn()->bool)->Option<Self>{
+        if !frame.virtual_present || binding==[0;32] || !guard(){return None;}
         let pipe=Pipe::open_reference_probe(&pipe_name(id.owner,&id.trial))?;
         if pipe.server_pid()?!=pid || !guard(){return None;}
         let challenge=pipe.read::<40>(200)?;
         let row=side(s);
-        if challenge[..8]!=[b'N',b'Y',b'H',b'2',2,row,1,0] || challenge[8..].iter().all(|n|*n==0){return None;}
+        if challenge[..8]!=[b'N',b'Y',b'H',b'3',3,row,1,0] || challenge[8..].iter().all(|n|*n==0){return None;}
         let cfg=Qpc::get()?;
         let generation=cfg.now()?;
         let mut c=Self{pipe,id,pid,cfg,challenge,accepted:0,seq:0,universe:frame.universe,
-            optical:generation,origin:generation,side:row,generation};
+            optical:generation,origin:generation,binding,side:row,generation};
         c.send(1,None,guard)?;
         let ack=c.pipe.read::<64>(180)?;
         let t=number(&ack,48)?;
         let now=cfg.now()?;
-        if !guard() || c.pipe.server_pid()?!=pid || ack[..8]!=[b'N',b'Y',b'K',b'2',2,row,1,0] ||
+        if !guard() || c.pipe.server_pid()?!=pid || ack[..8]!=[b'N',b'Y',b'K',b'3',3,row,1,0] ||
            ack[8..40]!=challenge[8..] || number(&ack,40)?!=generation ||
            number(&ack,56)?!=frame.universe || t<generation || now.checked_sub(t)?>=100*NS_MS{return None;}
         c.accepted=t;Some(c)
@@ -247,8 +256,9 @@ impl<'a> Client<'a>{
     pub(crate) fn send(&mut self,kind:u8,f:Option<&Frame>,guard:&impl Fn()->bool)->Option<(u64,Option<Submitted>)>{
         if self.pipe.server_pid()?!=self.pid || !guard(){return None;}
         let emitted=self.cfg.now()?;
-        let mut b=[0u8;288];
-        b[..8].copy_from_slice(&[b'N',b'Y',b'R',b'2',2,kind,self.side,1]);
+        let mut b=[0u8;320];
+        b[..8].copy_from_slice(&[b'N',b'Y',b'R',b'3',3,kind,self.side,1]);
+        b[216..248].copy_from_slice(&self.binding);
         b[8..40].copy_from_slice(&self.challenge[8..]);
         put(&mut b,40,self.generation);put(&mut b,48,self.universe);put(&mut b,56,self.optical);put(&mut b,64,self.origin);
         b[72..104].copy_from_slice(&self.id.reference);
@@ -273,9 +283,10 @@ impl<'a> Client<'a>{
         if now.checked_sub(emitted)?>=100*NS_MS ||
           stamp.is_some_and(|s|now.checked_sub(s).is_none_or(|a|a>=50*NS_MS)) || !self.pipe.write(&b,20){return None;}
         let submission=if let Some(source)=stamp {
-            let r=self.pipe.read::<144>(80)?;
+            let r=self.pipe.read::<176>(80)?;
             let submitted=number(&r,56)?;
-            if r[..8]!=[b'N',b'Y',b'U',b'2',2,self.side,1,0] || r[8..40]!=self.challenge[8..] ||
+            if r[..8]!=[b'N',b'Y',b'U',b'3',3,self.side,1,0] || r[8..40]!=self.challenge[8..] ||
+               r[144..176]!=self.binding ||
                number(&r,40)?!=seq || number(&r,48)?!=source || number(&r,64)?!=self.universe ||
                number(&r,72)?!=self.origin || number(&r,136)?!=self.generation ||
                submitted<emitted || submitted.checked_sub(source)?>=50*NS_MS ||
@@ -290,6 +301,7 @@ impl<'a> Client<'a>{
                (q.iter().map(|n|n*n).sum::<f64>()-1.).abs()>1e-5{return None;}
             Some(Submitted{sequence:seq.to_string(),read_started_qpc_ns:source.to_string(),submitted_qpc_ns:submitted.to_string(),
               universe:self.universe.to_string(),origin_generation:self.origin.to_string(),arm_generation:self.generation.to_string(),
+              capture_binding_sha256:hex(&self.binding),
               phase:"steamvr_only_geometry_probe",virtual_serial:if self.side==1{Side::Left}else{Side::Right}.virtual_serial(),
               writer_pose_6dof:Pose6{position_m:p,rotation_xyzw:q}})
         }else{None};

@@ -1639,8 +1639,9 @@ mod win {
         if run==[0;16]{return Err("CaptureIdUnavailable");}
         let basis:Vec<_>=initial.basis_identity.iter().flat_map(|x|x.to_le_bytes()).collect();
         let basis=crate::crypto::sha256(&basis).map_err(|_|"OriginFingerprintUnavailable")?;
+        let binding=ticket.capture_binding(request.side,&run,&basis,initial.universe).ok_or("OriginFingerprintUnavailable")?;
         let peer=||runtime() && probe_module(&server,dll);
-        let mut client=Client::open(&ticket,server.1,request.side,&initial,&peer).ok_or("PrivateProbeNotArmed")?;
+        let mut client=Client::open(&ticket,server.1,request.side,&initial,binding,&peer).ok_or("PrivateProbeNotArmed")?;
         let mut raw=Vec::new();
         let mut sends=0u32;
         let mut echoes=0u32;
@@ -1672,10 +1673,13 @@ mod win {
             std::thread::sleep(Duration::from_millis(20));
         }
         if !runtime(){return Err("OriginOrRuntimeChanged");}
-        let mut result=json!({"schema":"nyades-private-optical-reference-capture/v2",
+        let mut result=json!({"schema":"nyades-private-optical-reference-capture/v3",
           "status":"PhysicalProbeEndedUnpaired","stop_sent":true,"withdrawal_observed":withdrawn,
           "capture_run":crate::optical_acceptance::probe::hex(&run),
           "standing_basis_sha256":crate::optical_acceptance::probe::hex(&basis),
+          "capture_binding_sha256":crate::optical_acceptance::probe::hex(&binding),
+          "physical_reference_sha256":crate::optical_acceptance::probe::hex(&ticket.reference_identity()),
+          "side":if request.side.is_left(){"left"}else{"right"},
           "virtual_serial":request.side.virtual_serial(),"universe":initial.universe.to_string(),
           "phase":"steamvr_only_geometry_probe","source":"real_optical_reference_only","qualified":false,
           "ready_for_game":false,"calibrate_fbt":false,"d3_opened":false,"loaded_openvr":true,"sent":sends,

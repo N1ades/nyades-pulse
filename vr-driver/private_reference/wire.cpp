@@ -1,7 +1,7 @@
 #include "wire.hpp"
 namespace nyades::reference::wire {
 namespace {
-constexpr std::array<Byte,5> protocol{'N','Y','R','2',2};
+constexpr std::array<Byte,5> protocol{'N','Y','R','3',3};
 constexpr Tick command_age=100*ms;
 }
 Key::Key() noexcept {if(BCryptOpenAlgorithmProvider(&alg_,BCRYPT_ECDSA_P256_ALGORITHM,nullptr,0)!=0)alg_=nullptr;}
@@ -46,6 +46,7 @@ auto command(const Challenge& challenge,const Id& id,Kind kind,Tick seq,Tick emi
     put(b,40,id.generation);put(b,48,id.universe);put(b,56,id.optical_generation);put(b,64,id.origin);
     std::copy(id.reference.begin(),id.reference.end(),b.begin()+72);
     put(b,104,seq);put(b,112,emitted);
+    std::copy(id.capture_binding.begin(),id.capture_binding.end(),b.begin()+216);
     if(c && kind==Kind::PhysicalUpperArmProbe && c->id==id && c->sequence==seq && c->published==emitted){
         put(b,120,c->start);put(b,128,c->end);put(b,136,c->ref);put(b,160,c->q);put(b,192,c->head);
     }
@@ -56,7 +57,7 @@ void Verifier::retire() noexcept { id_.reset();challenge_.fill(0);first_=previou
 auto Verifier::begin(Tick now) noexcept ->std::optional<Challenge> {
     retire();
     if(!ready() || !now)return {};
-    Challenge next{'N','Y','H','2',2,static_cast<Byte>(side_),1,0};
+    Challenge next{'N','Y','H','3',3,static_cast<Byte>(side_),1,0};
     if(BCryptGenRandom(nullptr,next.data()+8,32,BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0 ||
        std::all_of(next.begin()+8,next.end(),[](auto n){return n==0;}))return {};
     first_=now;challenge_=next;return next;
@@ -67,11 +68,13 @@ auto Verifier::accept(const Bytes& b,Tick now) noexcept ->std::optional<Message>
        b[6]!=static_cast<Byte>(side_) || b[7]!=1 ||
        !std::equal(challenge_.begin()+8,challenge_.end(),b.begin()+8) ||
        !std::equal(reference_.begin(),reference_.end(),b.begin()+72) ||
-       !std::all_of(b.begin()+216,b.begin()+body,[](auto x){return x==0;}))return fail();
+       !std::all_of(b.begin()+248,b.begin()+body,[](auto x){return x==0;}))return fail();
     const auto k=static_cast<Kind>(b[5]);
-    const Id id{side_,num(b,40),num(b,48),num(b,56),num(b,64),reference_};
+    Digest binding{};
+    std::copy_n(b.begin()+216,binding.size(),binding.begin());
+    const Id id{side_,num(b,40),num(b,48),num(b,56),num(b,64),reference_,binding};
     const auto seq=num(b,104),emitted=num(b,112);
-    if(!id.generation || !id.universe || !id.optical_generation || !id.origin ||
+    if(!id.generation || !id.universe || !id.optical_generation || !id.origin || !present(binding) ||
        emitted<first_ || emitted<=previous_ || !relative_now(now,emitted,command_age) ||
        sequence_==UINT64_MAX || seq!=sequence_+1)return fail();
     std::optional<Captured> frame;
@@ -101,7 +104,7 @@ auto Verifier::accept(const Bytes& b,Tick now) noexcept ->std::optional<Message>
 auto Verifier::acknowledge(const Id& id,Tick at) noexcept ->std::optional<Ack> {
     if(!id_ || *id_!=id || accepted_ || sequence_!=1 || !relative_now(at,previous_,command_age))return {};
     accepted_=at;
-    Ack b{'N','Y','K','2',2,static_cast<Byte>(side_),1,0};
+    Ack b{'N','Y','K','3',3,static_cast<Byte>(side_),1,0};
     std::copy(challenge_.begin()+8,challenge_.end(),b.begin()+8);
     put(b,40,id.generation);put(b,48,at);put(b,56,id.universe);return b;
 }
@@ -109,10 +112,11 @@ auto Verifier::receipt(const Submission& r) const noexcept ->std::optional<Recei
     if(!id_ || *id_!=r.id || !accepted_ || sequence_<2 || r.pose.sequence!=sequence_ ||
        r.pose.captured!=query_ || !relative_now(r.at,r.pose.captured,max_age) ||
        r.at<previous_ || !unit(r.pose.q) || !(norm(r.pose.writer)<35.))return {};
-    Receipt b{'N','Y','U','2',2,static_cast<Byte>(side_),1,0};
+    Receipt b{'N','Y','U','3',3,static_cast<Byte>(side_),1,0};
     std::copy(challenge_.begin()+8,challenge_.end(),b.begin()+8);
     put(b,40,r.pose.sequence);put(b,48,r.pose.captured);put(b,56,r.at);put(b,64,r.id.universe);
     put(b,72,r.id.origin);put(b,80,r.pose.writer);put(b,104,r.pose.q);put(b,136,r.id.generation);
+    std::copy(r.id.capture_binding.begin(),r.id.capture_binding.end(),b.begin()+144);
     return b;
 }
 }
