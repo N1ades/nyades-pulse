@@ -782,6 +782,16 @@ impl Auto {
         let shown = self.shown;
         let over = shown.rect().is_some_and(|r| r.contains(i.mx, i.my));
         let current = self.preview_control(snap);
+        #[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+        if i.clicked && START.contains(i.mx, i.my) && current == PreviewControl::Disabled {
+            use crate::diagnostics::forensics::{StartGate, preview_gate};
+            let state = if self.left.is_none() { StartGate::NoSide }
+                else if self.blocks() { StartGate::Busy }
+                else if self.variant == Variant::Torso { StartGate::NoWaist }
+                else if snap.watch.link.contact_target().is_err() { StartGate::NoWatch }
+                else { StartGate::SensorsUnavailable };
+            preview_gate(state, self.left, self.variant as u8);
+        }
         if shown != current {
             self.press_control = None;
             return;

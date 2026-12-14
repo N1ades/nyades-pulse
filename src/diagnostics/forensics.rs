@@ -50,6 +50,14 @@ mod capture {
             "dashboard_feature":cfg!(feature="vr-dashboard"),"motion_capture":true}).to_string());
     }
 
+    #[derive(Debug)]
+    pub(crate) enum StartGate { NoSide, Busy, NoWaist, NoWatch, SensorsUnavailable }
+
+    pub(crate) fn preview_gate(state: StartGate, left: Option<bool>, variant: u8) {
+        super::super::enqueue_replay(json!({"schema":1,"kind":"preview_start_denied",
+            "left":left,"variant":variant,"cause":format!("{state:?}")}).to_string());
+    }
+
     pub(crate) fn preview_stop(why: &'static str, left: Option<bool>) {
         let cause = match why {
             "Preview left the foreground. Start again to resume." => "foreground_lost",
