@@ -27,7 +27,13 @@ pub(crate) fn from_live(frame:&Frame,now:Instant)->Option<Midpoint>{
     let d3=d.d3_at?;
     let model=frame.hybrid?;
     let oldest=frame.oldest()?.min(d3).min(pose.at);
-    if frame.status!=SceneStatus::Identified ||
+    // Permit a bounded proxy estimate as well as an identified one. The
+    // temporal fit reports no point when separated hypotheses remain possible.
+    let supported=frame.status==SceneStatus::Identified ||
+        (frame.status==SceneStatus::Range &&
+         matches!(d.views[2].state,crate::elbow::temporal::ViewState::Constrained) &&
+         d.views[2].spread_m.is_some_and(|s|s.is_finite() && (0. ..=0.15).contains(&s)));
+    if !supported ||
        !fresh(now,pose.at,50) || !fresh(now,d3,180) || !fresh(now,oldest,180) || d.epoch!=pose.epoch {
         return None;
     }
@@ -39,6 +45,28 @@ pub(crate) fn from_live(frame:&Frame,now:Instant)->Option<Midpoint>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn actual_estimator_adapter_refuses_loss_and_tracks_changed_solution(){
+        use crate::{elbow::{Preview,temporal::{Diagnostic,View, ViewState}},vr_source::Pose};
+        let now=Instant::now();
+        let pose=Pose{at:now,head:[0.,1.6,0.],hand:[0.2,1.2,-0.4],
+           right:[1.,0.,0.],up:[0.,1.,0.],forward:[0.,0.,-1.],epoch:4};
+        let view=View{state:ViewState::Constrained,point:Some([0.,1.2,-0.2]),shoulder:None,
+            choices:Default::default(),n:0,spread_m:Some(0.03),oldest:Some(now)};
+        let prev=Preview{shoulder:[0.,1.4,0.],hand:pose.hand,right:pose.right,
+            estimate:[0.,1.2,-0.2],hypotheses:None,accepted:3,tilt:None};
+        let mut f=Frame{baseline:None,torso:None,hybrid:Some(prev),status:SceneStatus::Identified,
+            diagnostic:Diagnostic{side:true,epoch:4,pose:Some(pose),waist:None,d3_at:Some(now),views:[view;3]}};
+        let a=from_live(&f,now);
+        f.diagnostic.views[2].point=Some([0.1,1.2,-0.1]);
+        let b=from_live(&f,now);
+        assert!(a.zip(b).is_some_and(|(x,y)| (x.point[0]-0.10).abs()<1e-8 && (y.point[0]-0.15).abs()<1e-8));
+        f.status=SceneStatus::Range;
+        assert!(from_live(&f,now).is_some());
+        f.diagnostic.views[2].spread_m=Some(0.25);
+        assert!(from_live(&f,now).is_none());
+        f.status=SceneStatus::Identified;assert!(from_live(&f,now+Duration::from_millis(50)).is_none());
+        f.diagnostic.d3_at=None;assert!(from_live(&f,now).is_none());
+    }
     #[test] fn exact_midpoint_and_endpoint_guard(){
         let t=Instant::now();
         let a=geometry([0.,1.2,-0.2],[0.2,1.2,-0.4],t,7);
