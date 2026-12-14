@@ -19,7 +19,11 @@ fn closed<T: DeserializeOwned>(v: &Value, k: &str) -> Option<T> {
 fn num(v: &Value, k: &str) -> Option<u64> { v.get(k)?.as_u64() }
 fn version(v: &Value, k: &str) -> Option<String> {
     let ver = v.get(k)?.as_str()?;
-    let (main, tail) = ver.split_once("-rc.").map_or((ver, None), |(a,b)| (a,Some(b)));
+    let stable_driver=if k == "driver" { ver.strip_suffix("-health") } else { None };
+    let (main, tail) = stable_driver.map_or_else(
+        || ver.split_once("-rc.").map_or((ver, None), |(a,b)| (a,Some(b))),
+        |main| (main, None),
+    );
     let digits = |s: &str| !s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit());
     if main.split('.').count() != 3 || !main.split('.').all(digits) || !tail.is_none_or(digits) { return None; }
     Some(ver.to_owned())
@@ -150,7 +154,7 @@ fn report_reads_stable_app_and_driver_but_never_qa_replay() {
     std::fs::write(dir.join("pulse.log"),row.repeat(LAST+1)).unwrap();
     std::fs::write(dir.join("vr-replay.jsonl"),"{\"raw_axes\":[777,888,999]}\n").unwrap();
     std::fs::write(health.join("elbow-driver-current.jsonl"), concat!(
-        "{\"schema\":\"nyades-elbow-health/v1\",\"driver\":\"0.1.0\",\"protocol\":1}\n",
+        "{\"schema\":\"nyades-elbow-health/v1\",\"driver\":\"0.1.0-health\",\"protocol\":1}\n",
         "{\"event\":\"register\",\"reason\":\"host_rejected\",\"elapsed_ms\":2,\"side\":\"left\",\"authentication_secret\":\"MUST_NOT_EXPORT\"}\n",
         "{\"event\":\"pose_accepted\",\"reason\":\"valid\",\"elapsed_ms\":3,\"side\":\"left\"}\n",
     )).unwrap();
@@ -159,6 +163,7 @@ fn report_reads_stable_app_and_driver_but_never_qa_replay() {
     assert_eq!(value["app_events"].as_array().unwrap().len(), LAST);
     assert_eq!(value["older_events_omitted"], true);
     assert_eq!(value["driver_runs"][0]["events"][0]["reason"], "host_rejected");
+    assert_eq!(value["driver_runs"][0]["driver_version"], "0.1.0-health");
     assert_eq!(value["driver_runs"][0]["events"].as_array().unwrap().len(), 1);
     for marker in ["RAW_PANIC_TEXT","raw_axes","MUST_NOT_EXPORT","pose_accepted"] {
         assert!(!report.contains(marker));
