@@ -17,6 +17,8 @@ mod pulse_intervals;
 mod motion;
 #[cfg(all(feature="arm-calibration",not(feature="study")))]
 mod arm_screen;
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+mod auto_elbow;
 mod call_test;
 mod studio_sync;
 #[cfg(all(test, feature = "study"))]
@@ -113,6 +115,8 @@ pub enum UiAction {
     None,
     #[cfg(all(feature="arm-calibration",not(feature="study")))]
     CalibrateArm(u64),
+    #[cfg(all(feature="arm-calibration",not(feature="study")))]
+    PreviewArm(u64),
     DragWindow,
     Minimize,
     Hide,

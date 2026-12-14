@@ -506,30 +506,80 @@ pub(crate) fn emit(event: Event) {
     }
 }
 
+#[cfg(all(test, feature = "arm-calibration", not(feature = "study")))]
+thread_local! {
+    static SIM_PORT: std::cell::RefCell<Option<Port>> = const { std::cell::RefCell::new(None) };
+}
+/// Exercise the production typed event serialization, dedupe and disk sink
+/// under the synthetic profile only. No global worker or app profile lookup.
+#[cfg(all(test, feature = "arm-calibration", not(feature = "study")))]
+pub(crate) fn with_auto_log(f: impl FnOnce()) -> PathBuf {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            SIM_PORT.with(|v| v.borrow_mut().take());
+        }
+    }
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join("arm-fixtures");
+    assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), root.as_os_str());
+    let dir = root.join(format!("auto-proof-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (tx, rx) = mpsc::sync_channel(QUEUE);
+    let stats = std::sync::Arc::new(Stats::default());
+    SIM_PORT.with(|v| {
+        assert!(
+            v.borrow_mut()
+                .replace(Port {
+                    tx,
+                    stats: stats.clone(),
+                    start: Instant::now()
+                })
+                .is_none()
+        )
+    });
+    let reset = Clear;
+    f();
+    drop(reset);
+    run(rx, &stats, Sink::new(dir.clone(), MAX_FILE), vec![]);
+    assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
+    dir.join(FILE)
+}
 /// Nonblocking application event. Enum debug names, never a formatted error string.
 pub(crate) fn record(sub: Subsystem, op: Operation, outcome: Outcome) {
+    #[cfg(all(test, feature = "arm-calibration", not(feature = "study")))]
+    SIM_PORT.with(|v| {
+        if let Some(p) = v.borrow().as_ref() {
+            record_at(p, sub, op, outcome)
+        }
+    });
     if let Some(p) = port() {
-        let level = match outcome.level() {
-            "ERROR" => "ERROR",
-            "WARN" => "WARN",
-            "TRACE" => "TRACE",
-            "DEBUG" => "DEBUG",
-            _ => "INFO",
-        };
-        let item = Application {
-            subsystem: sub,
-            operation: op,
-            outcome,
-            level,
-            elapsed_ms: ms(p.start.elapsed()),
-        };
-        queue(
-            &p.tx,
-            &p.stats,
-            Item::Application(item),
-            matches!(level, "ERROR" | "WARN"),
-        );
+        record_at(p, sub, op, outcome)
     }
+}
+fn record_at(p: &Port, sub: Subsystem, op: Operation, outcome: Outcome) {
+    let level = match outcome.level() {
+        "ERROR" => "ERROR",
+        "WARN" => "WARN",
+        "TRACE" => "TRACE",
+        "DEBUG" => "DEBUG",
+        _ => "INFO",
+    };
+    let item = Application {
+        subsystem: sub,
+        operation: op,
+        outcome,
+        level,
+        elapsed_ms: ms(p.start.elapsed()),
+    };
+    queue(
+        &p.tx,
+        &p.stats,
+        Item::Application(item),
+        matches!(level, "ERROR" | "WARN"),
+    );
 }
 
 /// Best-effort normal-exit drain. Never call this from sensor/Stop dispatch.

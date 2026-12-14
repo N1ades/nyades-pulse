@@ -1,0 +1,334 @@
+//! Windows renderer → control hit tests → real preview reducer → paired fixture.
+//! No calls to Runtime, OpenVR, watch, app profile or network.
+use super::*;
+use crate::{
+    elbow::tests::{path, rows},
+    vr_source::{Fault, Pose},
+    watch::arm_api::fixture::{self, Feed},
+};
+fn vr(f: &Surface, value: Result<Pose, Fault>) {
+    f.ui.motion.auto.sim.as_ref().unwrap().push(value);
+}
+fn tick(f: &mut Surface, now: Instant) -> UiAction {
+    f.frame_at(-5., -5., false, false, now)
+}
+fn enter(scale: f32) -> Result<Surface, String> {
+    let mut f = setup(scale)?;
+    let _ = f.local(580., 625.);
+    assert!(f.ui.motion.auto.open);
+    assert!(!f.ui.motion.wizard.open);
+    let _ = f.local(824., 153.);
+    assert!(!f.ui.motion.auto.dirty(), "must choose the hand first");
+    let _ = f.local(648., 153.);
+    let a = f.local(824., 153.);
+    assert!(matches!(a, UiAction::None));
+    assert!(f.ui.authorize_auto(true));
+    assert!(f.ui.motion.auto.dirty());
+    Ok(f)
+}
+fn agree(f: &mut Surface, t: Instant) -> Feed {
+    let (mut p, _) = path(0);
+    p.at = t;
+    vr(f, Ok(p));
+    assert!(matches!(tick(f, t), UiAction::PreviewArm(77)));
+    let (r, feed) = fixture::start(77);
+    f.ui.connect_auto(77, t, |key| {
+        assert_eq!(key, 77);
+        Ok(r)
+    });
+    // One checkout per deliberate request; a duplicate cannot start a second reader.
+    f.ui.connect_auto(77, t, |_| panic!("duplicate reader"));
+    feed
+}
+fn move_at(f: &mut Surface, feed: &Feed, t: Instant, i: u64) {
+    let (mut p, g) = path(i);
+    p.at = t;
+    vr(f, Ok(p));
+    feed.push(rows(t, i, g, if i % 7 == 0 { 80 } else { 0 }));
+    assert!(matches!(tick(f, t), UiAction::None));
+}
+#[test]
+fn starts_optical_first_waits_for_selected_hand_and_both_sensor_confirmations() -> Result<(), String>
+{
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut f = enter(scale)?;
+        let t = Instant::now();
+        for fault in [Fault::Missing, Fault::Starting, Fault::Head, Fault::Hand] {
+            vr(&f, Err(fault));
+            assert!(matches!(tick(&mut f, t), UiAction::None));
+            assert!(f.ui.motion.auto.frame.is_none());
+            assert!(f.ui.motion.auto.dirty());
+        }
+        let feed = agree(&mut f, t);
+        move_at(&mut f, &feed, t, 0);
+        let v = f.ui.motion.auto.frame.unwrap();
+        assert!(v.hypotheses.is_none());
+        assert!(!feed.cancelled());
+        let _ = f.local(824., 153.);
+        assert!(feed.cancelled());
+        assert!(f.ui.motion.auto.frame.is_none());
+        feed.finish(true);
+        assert!(matches!(tick(&mut f, t), UiAction::None));
+        assert!(!f.ui.motion.auto.dirty());
+        assert_eq!(f.ui.motion.auto.status(), "Both sensors stopped");
+    }
+    Ok(())
+}
+#[test]
+fn natural_motion_produces_two_branches_not_a_virtual_tracker_then_loss_withdraws()
+-> Result<(), String> {
+    let mut f = enter(1.)?;
+    let t = Instant::now();
+    let feed = agree(&mut f, t);
+    for i in 0..49 {
+        let at = t + Duration::from_millis(i * 203 / 2);
+        move_at(&mut f, &feed, at, i);
+    }
+    let b = f.ui.motion.auto.frame.unwrap().hypotheses.unwrap();
+    let (a, c) = b.branches(0.5);
+    assert_ne!(a, c);
+    vr(&f, Err(Fault::Hand));
+    let lost = t + Duration::from_secs(5);
+    let _ = tick(&mut f, lost);
+    assert!(f.ui.motion.auto.frame.is_none() && feed.cancelled());
+    feed.missed_stop(false);
+    let _ = tick(&mut f, lost);
+    assert_eq!(f.ui.motion.auto.status(), "Stop not verified");
+    let _ = f.local(824., 153.);
+    assert!(!f.ui.motion.auto.dirty());
+    let w = f.snap.watch.link.connected_mut().unwrap();
+    w.layout_session += 1;
+    w.motion_link += 1;
+    let _ = tick(&mut f, lost);
+    assert!(!f.ui.motion.auto.dirty());
+    assert!(f.ui.motion.auto.frame.is_none());
+    assert_ne!(f.ui.motion.auto.status(), "Stop not verified");
+    Ok(())
+}
+#[test]
+fn stale_epoch_or_blur_retires_authority_even_if_a_pose_returns() -> Result<(), String> {
+    for case in 0..8 {
+        let mut f = enter(1.)?;
+        let t = Instant::now();
+        let feed = agree(&mut f, t);
+        move_at(&mut f, &feed, t, 0);
+        let mut at = t + Duration::from_millis(8);
+        let mut p = path(1).0;
+        match case {
+            0 => f.ui.window_blur(),
+            1 => vr(&f, Err(Fault::Changed)),
+            2 => vr(&f, Err(Fault::Missing)),
+            3 => at = t + Duration::from_millis(105),
+            4 => {
+                at = t + Duration::from_millis(285);
+                p.at = at;
+                vr(&f, Ok(p));
+            }
+            5 => {
+                p.epoch += 1;
+                p.at = at;
+                vr(&f, Ok(p));
+            }
+            6 => {
+                f.snap.watch.link.connected_mut().unwrap().layout_session += 1;
+            }
+            _ => {
+                let _ = f.ui.on_key(Key::Escape, None);
+            }
+        }
+        let _ = tick(&mut f, at);
+        assert!(
+            feed.cancelled() && f.ui.motion.auto.frame.is_none(),
+            "case {case}"
+        );
+        p.at = at;
+        vr(&f, Ok(p));
+        feed.finish(true);
+        assert!(matches!(tick(&mut f, at), UiAction::None));
+        assert!(!f.ui.motion.auto.dirty());
+    }
+    Ok(())
+}
+#[test]
+fn disabled_while_offline_no_click_through_after_connection() -> Result<(), String> {
+    let mut f = setup(1.)?;
+    let _ = f.local(580., 625.);
+    let _ = f.local(648., 153.);
+    let connected = std::mem::take(&mut f.snap.watch.link);
+    let _ = f.frame(RAIL + 824., 153., true, false);
+    f.snap.watch.link = connected;
+    let _ = f.frame(RAIL + 824., 153., false, true);
+    assert!(!f.ui.motion.auto.dirty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "Synthetic wire replay and event file require an isolated LOCALAPPDATA"]
+fn auto_elbow_wire_replay_and_event_proof() {
+    let path = crate::diagnostics::with_auto_log(|| {
+        for late in [false, true] {
+            let mut f = enter(1.).unwrap();
+            let start = Instant::now();
+            let update = |f: &mut Surface, at: Instant| {
+                let mut pose = path(42).0;
+                pose.at = at;
+                vr(f, Ok(pose));
+                tick(f, at)
+            };
+            vr(&f, Err(Fault::Missing));
+            assert!(matches!(tick(&mut f, start), UiAction::None));
+            assert!(matches!(update(&mut f, start), UiAction::PreviewArm(77)));
+            let (mut replay, r) = crate::watch::AutoReplay::begin(77, start);
+            f.ui.connect_auto(77, start, |_| Ok(r));
+            let t = start + Duration::from_millis(450);
+            replay.enable(t);
+            let _ = update(&mut f, t);
+            assert!(
+                f.ui.motion.auto.frame.is_none(),
+                "one Start ACK cannot grant a pose"
+            );
+            replay.second_ack(t);
+            for i in 0..35 {
+                let now = t + Duration::from_millis(i * 203 / 2);
+                replay.batch(now, i, if i == 34 { 9 } else { 10 });
+                assert!(matches!(update(&mut f, now), UiAction::None));
+                let v =
+                    f.ui.motion
+                        .auto
+                        .frame
+                        .expect("entire 10..9 packets are accepted");
+                assert!(v.hypotheses.is_none());
+            }
+            let t = t + Duration::from_millis(17 * 203 + 1);
+            let _ = f.frame_at(RAIL + 824., 153., true, false, t);
+            let _ = f.frame_at(RAIL + 824., 153., false, true, t);
+            assert!(f.ui.motion.auto.frame.is_none());
+            replay.disable(t);
+            let _ = tick(&mut f, t);
+            assert_eq!(
+                f.ui.motion.auto.status(),
+                "Stopping both sensors",
+                "one Stop ACK and late Start"
+            );
+            replay.acknowledge(t);
+            let _ = tick(&mut f, t);
+            assert_eq!(
+                f.ui.motion.auto.status(),
+                "Stopping both sensors",
+                "still in quiet tail"
+            );
+            let done = t + Duration::from_millis(450);
+            replay.quiet(done, late);
+            let _ = tick(&mut f, done);
+            assert_eq!(
+                f.ui.motion.auto.status(),
+                if late {
+                    "Stop not verified"
+                } else {
+                    "Both sensors stopped"
+                }
+            );
+            assert!(!f.ui.motion.auto.dirty() && f.ui.motion.auto.frame.is_none());
+        }
+    });
+    let text = std::fs::read_to_string(path).unwrap();
+    for (op, out) in [
+        ("SteamVR", "Unavailable"),
+        ("SteamVR", "Ok"),
+        ("WatchStream", "Pending"),
+        ("IkPreview", "Ok"),
+        ("Stop", "Acknowledged"),
+        ("Stop", "Unverified"),
+    ] {
+        assert!(
+            text.contains(&format!(
+                r#""subsystem":"AutoElbow","operation":"{op}","outcome":"{out}""#
+            )),
+            "expected {op}/{out}: {text}"
+        );
+    }
+    for line in text.lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(v.as_object().unwrap().keys().all(|k| matches!(
+            k.as_str(),
+            "schema"
+                | "version"
+                | "utc_unix_ms"
+                | "elapsed_ms"
+                | "subsystem"
+                | "operation"
+                | "outcome"
+                | "level"
+        )));
+    }
+    assert_eq!(
+        crate::watch::SIM_WATCH_SPAWNS.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    eprintln!(
+        "Windows entry → VR mailbox → two real engine Start ACKs → 34 x 10 + 1 x 9 → two Stop ACKs → quiet vs late data; real_watch_worker=0, OpenVR loader excluded at compile time."
+    );
+}
+#[test]
+fn segment_reset_reacquires_but_no_pose_survives_a_silent_gap() -> Result<(), String> {
+    let mut f = enter(1.)?;
+    let t = Instant::now();
+    let feed = agree(&mut f, t);
+    move_at(&mut f, &feed, t, 0);
+    for i in [1u64, 2, 3] {
+        let at = t + Duration::from_millis(i * 203 / 2);
+        let (mut p, g) = path(i);
+        p.at = at;
+        vr(&f, Ok(p));
+        let mut batch = rows(at, i, g, 0);
+        if i != 2 {
+            batch[5].acc[1] = i16::MIN;
+        }
+        feed.push(batch);
+        let _ = tick(&mut f, at);
+        assert_eq!(f.ui.motion.auto.frame.is_some(), i == 2);
+        assert!(!feed.cancelled());
+    }
+    let at = t + Duration::from_millis(610);
+    let mut p = path(4).0;
+    p.at = at;
+    vr(&f, Ok(p));
+    let _ = tick(&mut f, at);
+    assert!(f.ui.motion.auto.frame.is_none() && feed.cancelled());
+    Ok(())
+}
+#[test]
+fn stop_before_attach_and_pending_role_loss_never_dispatch_to_d3() -> Result<(), String> {
+    for lost_before in [true, false] {
+        let mut f = enter(1.)?;
+        let t = Instant::now();
+        let mut p = path(0).0;
+        p.at = t;
+        vr(&f, Ok(p));
+        assert!(matches!(tick(&mut f, t), UiAction::PreviewArm(77)));
+        if lost_before {
+            f.ui.window_blur();
+        } else {
+            vr(&f, Err(Fault::Changed));
+        }
+        f.ui.connect_auto(77, t, |_| panic!("lost authorization"));
+        assert!(!f.ui.motion.auto.dirty());
+    }
+    Ok(())
+}
+
+#[test]
+fn start_loses_focus_before_dispatch_no_loader_and_no_stream() -> Result<(), String> {
+    let mut f = setup(1.)?;
+    let _ = f.local(580., 625.);
+    let _ = f.local(648., 153.);
+    let _ = f.local(824., 153.);
+    assert!(
+        f.ui.motion.auto.sim.is_none(),
+        "must not open loader inside draw"
+    );
+    f.ui.authorize_auto(false);
+    assert!(!f.ui.motion.auto.dirty());
+    assert!(f.ui.motion.auto.sim.is_none());
+    Ok(())
+}

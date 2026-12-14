@@ -756,4 +756,4 @@ impl Engine {
 }
 #[cfg(test)]
 #[path = "arm_tests.rs"]
-mod tests;
+pub(crate) mod tests;

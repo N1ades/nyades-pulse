@@ -110,3 +110,6 @@ fn disabled_while_busy_without_capability_or_unverified_stop() -> Result<(), Str
 #[cfg(feature="arm-calibration")]
 #[path="calibration.rs"]
 mod calibration;
+#[cfg(feature="arm-calibration")]
+#[path="auto_elbow.rs"]
+mod auto_elbow;

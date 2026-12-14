@@ -552,6 +552,11 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         cv.accessibility=surface.constraints;
         #[cfg(feature="rust-glass-ui")] { cv.rg_fallback=!surface.material_ready(); }
         let settle_key=ui.settle_key();
+        #[cfg(all(feature="arm-calibration",not(feature="study")))]
+        if ui.page==crate::ui::Page::Motion && (!surface.focused() || surface.minimized()) {
+            ui.window_blur();
+            inp.pressed=false;inp.clicked=false;inp.down=false;
+        }
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
         #[cfg(not(feature="study"))]
         if was_call && ui.overlay!=crate::ui::Overlay::CallTest {rt.cancel_call();}
@@ -591,6 +596,11 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
             ui.set_err(message);
             surface.dirty=true;
             continue;
+        }
+        #[cfg(all(feature="arm-calibration",not(feature="study")))]
+        if !ui.authorize_auto(surface.focused() && !surface.minimized() && surface.size()==(pw,ph)) {
+            surface.dirty=true;
+            if matches!(act, UiAction::None | UiAction::PreviewArm(_)) {continue;}
         }
         if handle_ui_action(act, hwnd, &mut ui, rt) {
             return Ok(());
@@ -732,6 +742,8 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
                 ui.attach_arm(session,rt.start_arm(session));
             }
         },
+        #[cfg(all(feature="arm-calibration",not(feature="study")))]
+        UiAction::PreviewArm(session) => ui.connect_auto(session, Instant::now(), |s|rt.start_arm(s)),
         UiAction::TestTouch(zone, session) => match rt.test_touch(zone, session) {
             Ok(()) => ui.set_info(if cfg!(feature="study"){"Simulated alert only. Nothing sent to a watch."}else{"Test requested. Waiting for the Watch D3 reply."}),
             Err(reason) => ui.set_err(reason),

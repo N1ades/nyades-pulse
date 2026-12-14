@@ -15,7 +15,7 @@ const NAMES: [&str; 11] = [
     "Notifications",
     "Health & alarms",
     "Audio & apps",
-    "Accelerometer",
+    if cfg!(all(feature="arm-calibration",not(feature="study"))) { "Motion & elbow" } else { "Accelerometer" },
     "Screen Studio",
     "Watch faces",
 ];
@@ -28,7 +28,7 @@ const TITLES: [&str; 11] = [
     "Notifications",
     "Health & alarms",
     "Audio & apps",
-    "Accelerometer",
+    if cfg!(all(feature="arm-calibration",not(feature="study"))) { "Motion & elbow" } else { "Accelerometer" },
     "Screen Studio",
     "Watch faces",
 ];

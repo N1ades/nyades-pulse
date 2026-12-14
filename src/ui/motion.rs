@@ -10,6 +10,8 @@ const BUTTON: Rect = Rect::new(720., 139., 178., 42.);
 pub(crate) struct Panel {
     #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
     pub(crate) wizard: super::arm_screen::Wizard,
+    #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+    pub(crate) auto: super::auto_elbow::Auto,
     request: Option<Request>,
     press: Option<u64>,
     lost: bool,
@@ -30,6 +32,8 @@ impl Panel {
         #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
         self.wizard.fresh_connection(snap);
         #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        self.auto.sync(snap);
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
         self.wizard
             .sync_viewer(snap, self.request.as_ref().is_none_or(Request::done));
         let Some(r) = &self.request else {
@@ -48,6 +52,8 @@ impl Panel {
     pub(super) fn cancel(&mut self) {
         #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
         self.wizard.cancel();
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        self.auto.cancel();
         if let Some(req) = &self.request {
             req.cancel();
         }
@@ -55,7 +61,7 @@ impl Panel {
     }
     pub(crate) fn dirty(&self) -> bool {
         #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        if self.wizard.dirty() {
+        if self.wizard.dirty() || self.auto.dirty() {
             return true;
         }
         self.request.as_ref().is_some_and(Request::done)
@@ -175,12 +181,24 @@ impl UiState {
         inp: InputState,
     ) -> UiAction {
         #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        if self.motion.auto.open {
+            return self.page_auto_elbow(cv, p, snap, inp);
+        }
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
         if self.motion.wizard.open {
             return self.page_calibration(cv, p, snap, inp);
         }
         let w = snap.watch.link.connected();
         let v = w.map_or(View::default(), |w| w.motion);
         let target = snap.watch.link.contact_target();
+        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
+        let target = target.and_then(|w| {
+            if self.motion.auto.blocks() {
+                Err("Check D3 sensor status before starting.")
+            } else {
+                Ok(w)
+            }
+        });
         let can_start = target
             .ok()
             .filter(|_| v.can_start() && self.motion.request.is_none())
@@ -318,30 +336,45 @@ impl UiState {
             && v.phase == Phase::Live
             && current
         {
-            "Wrist calibration stops this viewer first. Start calibration is a separate step."
+            "Stop the viewer first for Auto Elbow."
         } else if matches!(v.phase, Phase::Unverified | Phase::Blocked) || self.motion.lost {
             "Check the watch and reconnect before starting another sensor stream."
         } else {
-            "Leaving this page or switching apps requests Stop. Motion is not saved or sent to VRChat."
+            "Leaving this page or switching apps stops the preview."
         };
         #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
         {
             cv.text_clip(
                 R,
                 14.,
-                Rect::new(32., 608., 652., 32.),
+                Rect::new(32., 608., 448., 32.),
                 p.muted,
                 hint,
                 false,
             );
-            self.motion.wizard.entry(
+            let busy = self.motion.request.is_some()
+                || self.motion.wizard.dirty()
+                || self.motion.wizard.switching()
+                || v.active();
+            self.motion.auto.entry(
                 cv,
                 p,
                 inp,
-                self.focus.focused(super::arm_screen::OPEN),
-                snap,
-                self.motion.request.as_ref(),
+                self.focus.focused(super::auto_elbow::OPEN),
+                busy,
             );
+            if self.motion.auto.blocks() {
+                liquid::muted_button(cv, p, super::arm_screen::OPEN, "Wrist calibration");
+            } else {
+                self.motion.wizard.entry(
+                    cv,
+                    p,
+                    inp,
+                    self.focus.focused(super::arm_screen::OPEN),
+                    snap,
+                    self.motion.request.as_ref(),
+                );
+            }
         }
         #[cfg(not(all(feature = "arm-calibration", not(feature = "study"))))]
         cv.text(R, 14., 36., 617., p.muted, hint);

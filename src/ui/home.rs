@@ -214,7 +214,7 @@ impl UiState {
         let (label, next) = match self.page {
             Page::Output => ("VRChat output", None),
             Page::History => ("History", None),
-            Page::Motion => ("Accelerometer", None),
+            Page::Motion => (if cfg!(all(feature="arm-calibration",not(feature="study"))) { "Motion & elbow" } else { "Accelerometer" }, None),
             Page::Device => ("Watch connection", None),
             Page::Alerts => ("Alerts & notifications", None),
             Page::Health => ("Health & alarms", None),

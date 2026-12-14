@@ -22,6 +22,10 @@ mod studio;
 mod theme;
 #[cfg(all(feature="arm-calibration",not(feature="study")))]
 mod arm;
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+mod elbow;
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+mod vr_source;
 mod ui;
 mod wear_layout;
 #[cfg_attr(feature="study",path="watch/api.rs")]mod watch;

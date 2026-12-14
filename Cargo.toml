@@ -1,6 +1,6 @@
 [package]
 name = "nyades-pulse"
-version = "0.3.0-rc.26"
+version = "0.3.0-rc.27"
 edition = "2024"
 publish = false
 
@@ -9,7 +9,7 @@ default=["rust-glass-ui"]
 study=[]
 # Local-only input for a future, explicitly started consumer. No UI or network output.
 arm-source=[]
-# Foreground calibration assistant. No transmitter in application builds.
+# Foreground motion UI: calibration and local Auto Elbow preview. No pose transmitter.
 arm-calibration=["arm-source"]
 appearance-proof=["rust-glass-study","windows/Win32_Graphics_Direct2D","windows/Win32_Graphics_Direct2D_Common"]
 rust-glass-ui=["dep:rust-glass"]

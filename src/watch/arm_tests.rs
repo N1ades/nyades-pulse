@@ -728,3 +728,64 @@ fn arm_stop_boundary_quiet_read_is_clean() {
     assert_eq!(v.phase, ArmPhase::Stopped);
     assert!(v.stop_detail.closed && v.clean_stop && !e.blocked);
 }
+
+/// Test-only physical-wire replay. Drives catalogue, both guarded writes,
+/// reversed ACK order, complete dynamic-slot packets and the quiet tail through
+/// the actual subscription engine. Does not instantiate a transport.
+#[cfg(feature = "arm-calibration")]
+pub(crate) struct AutoReplay(Engine);
+#[cfg(feature = "arm-calibration")]
+impl AutoReplay {
+    pub(crate) fn begin(s: u64, t: Instant) -> (Self, ArmRequest) {
+        let r = ArmRequest::new(s);
+        let mut e = Engine::default();
+        assert!(e.begin(r.submit(), 20000, t));
+        assert_eq!(command(&mut e, t), super::super::SYNC);
+        e.sent(true, t);
+        for (slot, kind) in [(7, 1), (32, 4), (43, 5), (71, 3), (90, 6), (91, 8)] {
+            e.input(2, &descriptor(slot, kind), t);
+        }
+        (Self(e), r)
+    }
+    pub(crate) fn enable(&mut self, now: Instant) {
+        expect_op(&mut self.0, now, 0, true);
+        expect_op(&mut self.0, now, 1, true);
+        self.0.input(2, &status(20001, 200), now);
+    }
+    pub(crate) fn second_ack(&mut self, now: Instant) {
+        self.0.input(2, &status(20000, 200), now);
+    }
+    pub(crate) fn batch(&mut self, now: Instant, i: u64, n: usize) {
+        let base = 1000 + i * 203 / 2;
+        for slot in [32, 71] {
+            let mut p = frame(slot, base + u64::from(slot == 71 && i % 5 == 1), n);
+            let xyz: [i16; 3] = if slot == 71 {
+                [2, 1024, 3]
+            } else {
+                [13, -5, 9]
+            };
+            for axes in p[17..].chunks_exact_mut(6) {
+                for (value, lane) in xyz.iter().zip(axes.chunks_exact_mut(2)) {
+                    lane.copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            self.0.input(1, &p, now);
+        }
+    }
+    pub(crate) fn disable(&mut self, t: Instant) {
+        close(&mut self.0, t);
+        self.0.input(2, &status(20001, 200), t);
+        self.0.input(2, &status(20003, 200), t);
+    }
+    pub(crate) fn acknowledge(&mut self, t: Instant) {
+        self.0.input(2, &status(20002, 200), t);
+        assert!(self.0.active());
+    }
+    pub(crate) fn quiet(&mut self, t: Instant, late: bool) {
+        if late {
+            self.0.input(1, &frame(71, 5000, 10), t);
+        }
+        self.0.end_read(t, true, false);
+        assert!(!self.0.active());
+    }
+}
