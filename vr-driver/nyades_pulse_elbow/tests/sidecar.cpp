@@ -1,10 +1,12 @@
 #include "../sidecar.hpp"
+#include "../diagnostic_wire.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <filesystem>
 #include <iterator>
 using namespace nyades::elbow;
+using nyades::elbow::diag::qpc_now;
 static unsigned assertions{};
 #define CHECK(x) do { ++assertions; if(!(x)) {std::fprintf(stderr,"FAIL line %d: %s (%lu)\n",__LINE__,#x,GetLastError()); std::exit(2);} } while(false)
 
@@ -25,15 +27,15 @@ int wmain(int argc,wchar_t**argv) {
     Sidecar sidecar{trace,folder.native()};
     if(argc==3){
         CHECK(std::wcscmp(argv[2],L"abrupt")==0);
-        trace.record({1,42,0,0,Event::Factory,Reason::None,{}});
-        trace.record({100,43,0,0,Event::Register,Reason::HostRejected,Hand::Left});
+        trace.record({qpc_now(),42,0,0,Event::Factory,Reason::None,{}});
+        trace.record({qpc_now(),43,0,0,Event::Register,Reason::HostRejected,Hand::Left});
         sidecar.start();
         CHECK(until([&]{return read(current).find("host_rejected")!=std::string::npos;}));
         ExitProcess(42); // This fixture deliberately skips C++ destructors, like a crash.
     }
     CHECK(approved_runtime_sidecar_directory().empty()); // Never bind this test to user profile.
-    trace.record({1,11,0,0,Event::Factory,Reason::WrongInterface,{}});
-    trace.record({2,12,0,0,Event::DriverInit,Reason::InitFailed,{}});
+    trace.record({qpc_now(),11,0,0,Event::Factory,Reason::WrongInterface,{}});
+    trace.record({qpc_now(),12,0,0,Event::DriverInit,Reason::InitFailed,{}});
     CHECK(sidecar.startup_failure()); // Factory/Init failed; no tracked device index exists.
     const auto old=read(current);
     CHECK(old.find("init_failed")!=old.npos && old.find("wrong_interface")!=old.npos);
@@ -56,7 +58,7 @@ int wmain(int argc,wchar_t**argv) {
 
     Trace next{true};
     Sidecar restarted{next,folder.native()};
-    next.record({3,58,0,0,Event::Factory,Reason::None,{}});
+    next.record({qpc_now(),58,0,0,Event::Factory,Reason::None,{}});
     restarted.start();
     CHECK(until([&]{
        const auto content=read(current);
@@ -64,16 +66,22 @@ int wmain(int argc,wchar_t**argv) {
     }));
     CHECK(read(previous)==old);
     {Trace unrelated{true}; Sidecar competing{unrelated,folder.native()};
-      unrelated.record({4,666,0,0,Event::Factory,Reason::None,{}});
+      unrelated.record({qpc_now(),666,0,0,Event::Factory,Reason::None,{}});
       CHECK(!competing.startup_failure());
       CHECK(read(current).find("\"seq\":\"666\"")==std::string::npos);}
     CHECK(!std::filesystem::exists(folder/temporary_sidecar));
-    for(Tick i=1;i<=2000;++i) next.record({300*ms*i,i,0,0,Event::Pipe,Reason::InvalidSignatureOrFrame,{}});
+    for(Tick i=1;i<=2000;++i) next.record({qpc_now(),i,0,0,Event::PoseRejected,Reason::InvalidSignatureOrFrame,{}});
     CHECK(until([&]{const auto s=read(current);return s.find("\"seq\":\"2000\"")!=s.npos;}));
     restarted.stop();
     const auto final=read(current);
     CHECK(final.size()<=32768 && !final.empty() && final.back()=='\n');
     CHECK(final.find("\"seq\":\"58\"")!=final.npos && final.find("\"seq\":\"2000\"")!=final.npos);
     CHECK(read(previous)==old);
+    next.start(); // Same instance and same process, new provider lifetime.
+    next.record({qpc_now(),59,0,0,Event::DriverInit,Reason::None,{}});
+    restarted.start();
+    CHECK(until([&]{return read(current).find("\"seq\":\"59\"")!=std::string::npos;}));
+    restarted.stop();
+    CHECK(read(previous)==final); // A later Init cannot destroy just-ended run.
     std::printf("PASS bounded startup + crash-surviving sidecar: %u assertions, isolated directory only\n",assertions);
 }

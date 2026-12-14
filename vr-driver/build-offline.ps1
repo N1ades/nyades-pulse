@@ -79,7 +79,7 @@ try {
         Run $cl ($flags+@('/Fo:peer-test.obj','/Fe:peer-test.exe',"$drv\tests\signed_peer.cpp",'signed_peer.obj','bcrypt.lib','wintrust.lib','crypt32.lib')+$link)
         Run $cl ($flags+@("/external:I$clientHeaders",'/Fo:trace-reader.obj','/Fe:trace-reader.exe',"$PSScriptRoot\client\read_trace_test.cpp")+$link)
         if(!$StableBaseline) {
-            Run $cl ($flags+@('/Fo:sidecar-test.obj','/Fe:sidecar-test.exe',"$drv\tests\sidecar.cpp",'sidecar.obj','trace.obj','bcrypt.lib','shell32.lib','ole32.lib','uuid.lib')+$link)
+            Run $cl ($flags+@('/Fo:sidecar-test.obj','/Fe:sidecar-test.exe',"$drv\tests\sidecar.cpp",'sidecar.obj','trace.obj','diagnostic_wire.obj','bcrypt.lib','shell32.lib','ole32.lib','uuid.lib')+$link)
         }
         if($RustProof) {
             Run $cl ($flags+@('/Fo:cross-test.obj','/Fe:cross-test.exe',"$drv\tests\diagnostic_cross.cpp",'diagnostic_pipe.obj','diagnostic_wire.obj','trace.obj','bcrypt.lib','advapi32.lib')+$link)

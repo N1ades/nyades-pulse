@@ -16,7 +16,7 @@ class Sidecar final : public TraceLifecycle {
     const std::wstring directory_;
     HANDLE wake_{};
     std::thread worker_;
-    bool rotated_{};
+    std::array<char,33> rotated_run_{};
     std::array<char,32768> last_{};
     void run() noexcept;
     auto save(HANDLE held_lease=nullptr) noexcept -> bool;

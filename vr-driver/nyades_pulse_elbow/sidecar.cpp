@@ -83,6 +83,16 @@ auto Sidecar::save(HANDLE held_lease) noexcept -> bool {
         trace_.dump(snapshot.data(),static_cast<std::uint32_t>(snapshot.size()));
         const auto count=std::strlen(snapshot.data());
         if(!count || !std::strstr(snapshot.data(),"\"enabled\":true")) return false;
+        constexpr auto key=std::string_view{"\"provider_run\":\""};
+        const auto text=std::string_view(snapshot.data(),count);
+        const auto begin=text.find(key);
+        if(begin==text.npos || begin+key.size()+32>=text.size() || text[begin+key.size()+32]!='"') return false;
+        std::array<char,33> run{};
+        for(std::size_t i=0;i<32;++i) {
+            const auto c=text[begin+key.size()+i];
+            if(!((c>='0'&&c<='9')||(c>='a'&&c<='f'))) return false;
+            run[i]=c;
+        }
         if(std::strcmp(snapshot.data(),last_.data())==0) return true;
         Handle dir{CreateFileW(directory_.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,
                                nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr)};
@@ -94,16 +104,19 @@ auto Sidecar::save(HANDLE held_lease) noexcept -> bool {
         Handle lease{held_lease?nullptr:CreateFileW(lock.c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,0,nullptr,OPEN_ALWAYS,
                                   FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_DELETE_ON_CLOSE,nullptr)};
         if(!held_lease && !lease) return false;
-        if(!rotated_) {
+        if(rotated_run_!=run) {
             if(old && !MoveFileExW(current.c_str(),prev.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return false;
-            rotated_=true;
+            rotated_run_=run;
         }
-        Handle file{CreateFileW(pending.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,
+        Handle file{CreateFileW(pending.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_ALWAYS,
                                 FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH,nullptr)};
         if(!file) return false;
         BY_HANDLE_FILE_INFORMATION info{};
         if(!GetFileInformationByHandle(file.value,&info) ||
-           (info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))) return false;
+           (info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)) || info.nNumberOfLinks!=1) return false;
+        // Never truncate an existing path before verifying the open handle.
+        LARGE_INTEGER zero{};
+        if(!SetFilePointerEx(file.value,zero,nullptr,FILE_BEGIN) || !SetEndOfFile(file.value)) return false;
         DWORD done{};
         if(!WriteFile(file.value,snapshot.data(),static_cast<DWORD>(count),&done,nullptr)
            || done!=count || !FlushFileBuffers(file.value)) return false;
