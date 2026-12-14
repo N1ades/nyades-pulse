@@ -130,6 +130,26 @@ impl Pipe {
         {
             return None;
         }
+        Self::open_named_local(name)
+    }
+
+    /// The standalone QA binary may address only its distinct ephemeral
+    /// v2 namespace. Neither this helper nor the fixture can open v2 Local.
+    #[allow(dead_code)]
+    pub(crate) fn open_pose_ephemeral(name: &str) -> Option<Self> {
+        let token = name.strip_prefix(r"\\.\pipe\Nyades.Pulse.Elbow.Pose.v2.Ephemeral.")?;
+        if token.is_empty()
+            || token.len() > 64
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        Self::open_named_local(name)
+    }
+
+    fn open_named_local(name: &str) -> Option<Self> {
         let h = owned(unsafe {
             CreateFileW(
                 wide(name).as_ptr(),

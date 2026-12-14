@@ -17,6 +17,8 @@ vr-dashboard=["arm-calibration"]
 vr-diagnostic-capture=["arm-calibration"]
 # Off by default. Local, signed, privacy-minimal diagnostic state only.
 elbow-diagnostic-transport=["arm-calibration"]
+# Compiles the dormant v2 encoder; no trust/enrollment or runtime switch.
+elbow-pose-transport=["arm-calibration"]
 appearance-proof=["rust-glass-study","windows/Win32_Graphics_Direct2D","windows/Win32_Graphics_Direct2D_Common"]
 rust-glass-ui=["dep:rust-glass"]
 rust-glass-study=["study","rust-glass-ui"]

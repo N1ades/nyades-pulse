@@ -98,7 +98,10 @@ impl Ephemeral {
         }
         Some(out)
     }
-    pub(super) fn sign(&self, bytes: &[u8; 80]) -> Option<[u8; 64]> {
+    pub(super) fn sign<const N: usize>(&self, bytes: &[u8; N]) -> Option<[u8; 64]> {
+        if !matches!(N, 80 | 256) {
+            return None;
+        }
         let hash = crate::crypto::sha256(bytes).ok()?;
         let mut sig = [0; 64];
         let mut written = 0;

@@ -26,6 +26,8 @@ mod arm;
 mod elbow;
 #[cfg(all(windows,target_arch="x86_64",feature="elbow-diagnostic-transport",not(feature="study")))]
 mod elbow_diagnostic;
+#[cfg(all(windows,target_arch="x86_64",feature="elbow-pose-transport",not(feature="study")))]
+mod elbow_pose;
 #[cfg(all(windows,feature="vr-diagnostic-capture",not(any(test,feature="study"))))]
 mod vr_diagnostic_proof;
 #[cfg(all(feature="arm-calibration",not(feature="study")))]
