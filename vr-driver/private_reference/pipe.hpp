@@ -16,7 +16,9 @@ struct LocalPolicy {
     Closed game_closed{};
 };
 class LocalFeed final:public Feed {
-    struct Active {Arm arm;Tick updated{},accepted{};bool offered{};std::optional<Captured> next;};
+    struct Active {
+        Arm arm;Tick updated{},accepted{};bool offered{};std::optional<Captured> next;std::optional<Submission> submission;
+    };
     LocalPolicy policy_;
     std::mutex m_;
     std::condition_variable changed_;
@@ -38,6 +40,7 @@ public:
     void suspend() noexcept override;
     auto poll() noexcept ->Packet override;
     void accept(const Id&,Tick) noexcept override;
+    void submitted(const Submission&) noexcept override;
     auto active(const Id&,Tick) noexcept ->bool override;
     auto version() const noexcept ->std::uint64_t override{return authority_.load(std::memory_order_acquire);}
 };

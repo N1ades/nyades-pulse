@@ -146,7 +146,12 @@ void Provider::RunFrame() noexcept {
     if(published_!=p->sequence){
         published_=p->sequence;status_=State::TrialProbeOnly;glowing_=ever_valid_=true;connected_=true;
         const auto native=pose(*p,now);
+        const auto id=*id_;
         host_->TrackedDevicePoseUpdated(index_,native,sizeof(native));
+        // A reentrant host callback may already have torn down this frame.
+        // This is a submission witness, not acknowledgement by SteamVR or a game.
+        if(id_ && *id_==id && published_==p->sequence && glowing_ && feed_.version()==token_)
+            feed_.submitted(Submission{id,*p,now});
     }
 }
 auto Provider::Activate(vr::TrackedDeviceIndex_t index) noexcept ->vr::EVRInitError {

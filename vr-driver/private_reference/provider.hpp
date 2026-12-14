@@ -20,6 +20,7 @@ public:
     virtual void suspend() noexcept=0;
     virtual auto poll() noexcept ->Packet=0;
     virtual void accept(const Id&,Tick) noexcept=0;
+    virtual void submitted(const Submission&) noexcept{}
     virtual auto active(const Id&,Tick) noexcept ->bool=0;
     virtual auto version() const noexcept ->std::uint64_t=0;
 protected:

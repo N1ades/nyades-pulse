@@ -55,6 +55,7 @@ struct Captured {
     V head{};
 };
 struct ProbePose { Tick sequence{},captured{}; V writer{}; Q q{}; };
+struct Submission {Id id; ProbePose pose; Tick at;};
 class Gate {
     Hand side_;
     Digest reference_;

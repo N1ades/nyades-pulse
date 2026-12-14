@@ -1,5 +1,5 @@
 //! Private per-user enrollment and wire source. Never part of normal Pulse.
-use super::{Frame, Request, Side};
+use super::{Frame, Pose6, Request, Side};
 #[path = "../elbow_diagnostic/windows.rs"]
 mod win;
 use self::win::{Pipe, Qpc};
@@ -197,6 +197,18 @@ impl Credential{
     }
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct Submitted {
+    sequence:String,
+    read_started_qpc_ns:String,
+    submitted_qpc_ns:String,
+    universe:String,
+    origin_generation:String,
+    arm_generation:String,
+    phase:&'static str,
+    virtual_serial:&'static str,
+    writer_pose_6dof:Pose6,
+}
 pub(crate) struct Client<'a> {
     pipe:Pipe,
     id:&'a Credential,
@@ -218,7 +230,7 @@ impl<'a> Client<'a>{
         if pipe.server_pid()?!=pid || !guard(){return None;}
         let challenge=pipe.read::<40>(200)?;
         let row=side(s);
-        if challenge[..8]!=[b'N',b'Y',b'H',b'1',1,row,1,0] || challenge[8..].iter().all(|n|*n==0){return None;}
+        if challenge[..8]!=[b'N',b'Y',b'H',b'2',2,row,1,0] || challenge[8..].iter().all(|n|*n==0){return None;}
         let cfg=Qpc::get()?;
         let generation=cfg.now()?;
         let mut c=Self{pipe,id,pid,cfg,challenge,accepted:0,seq:0,universe:frame.universe,
@@ -227,16 +239,16 @@ impl<'a> Client<'a>{
         let ack=c.pipe.read::<64>(180)?;
         let t=number(&ack,48)?;
         let now=cfg.now()?;
-        if !guard() || c.pipe.server_pid()?!=pid || ack[..8]!=[b'N',b'Y',b'K',b'1',1,row,1,0] ||
+        if !guard() || c.pipe.server_pid()?!=pid || ack[..8]!=[b'N',b'Y',b'K',b'2',2,row,1,0] ||
            ack[8..40]!=challenge[8..] || number(&ack,40)?!=generation ||
            number(&ack,56)?!=frame.universe || t<generation || now.checked_sub(t)?>=100*NS_MS{return None;}
         c.accepted=t;Some(c)
     }
-    pub(crate) fn send(&mut self,kind:u8,f:Option<&Frame>,guard:&impl Fn()->bool)->Option<u64>{
+    pub(crate) fn send(&mut self,kind:u8,f:Option<&Frame>,guard:&impl Fn()->bool)->Option<(u64,Option<Submitted>)>{
         if self.pipe.server_pid()?!=self.pid || !guard(){return None;}
         let emitted=self.cfg.now()?;
         let mut b=[0u8;288];
-        b[..8].copy_from_slice(&[b'N',b'Y',b'R',b'1',1,kind,self.side,1]);
+        b[..8].copy_from_slice(&[b'N',b'Y',b'R',b'2',2,kind,self.side,1]);
         b[8..40].copy_from_slice(&self.challenge[8..]);
         put(&mut b,40,self.generation);put(&mut b,48,self.universe);put(&mut b,56,self.optical);put(&mut b,64,self.origin);
         b[72..104].copy_from_slice(&self.id.reference);
@@ -260,6 +272,27 @@ impl<'a> Client<'a>{
         let now=self.cfg.now()?;
         if now.checked_sub(emitted)?>=100*NS_MS ||
           stamp.is_some_and(|s|now.checked_sub(s).is_none_or(|a|a>=50*NS_MS)) || !self.pipe.write(&b,20){return None;}
-        self.seq=seq;Some(seq)
+        let submission=if let Some(source)=stamp {
+            let r=self.pipe.read::<144>(80)?;
+            let submitted=number(&r,56)?;
+            if r[..8]!=[b'N',b'Y',b'U',b'2',2,self.side,1,0] || r[8..40]!=self.challenge[8..] ||
+               number(&r,40)?!=seq || number(&r,48)?!=source || number(&r,64)?!=self.universe ||
+               number(&r,72)?!=self.origin || number(&r,136)?!=self.generation ||
+               submitted<emitted || submitted.checked_sub(source)?>=50*NS_MS ||
+               self.cfg.now()?.checked_sub(submitted)?>=100*NS_MS ||
+               !guard() || self.pipe.server_pid()?!=self.pid {return None;}
+            let mut p=[0f64;3];let mut q=[0f64;4];
+            for (i,d) in p.iter_mut().chain(&mut q).enumerate(){
+                *d=f64::from_bits(number(&r,80+i*8)?);
+                if !d.is_finite(){return None;}
+            }
+            if p.iter().map(|n|n*n).sum::<f64>()>=35.*35. ||
+               (q.iter().map(|n|n*n).sum::<f64>()-1.).abs()>1e-5{return None;}
+            Some(Submitted{sequence:seq.to_string(),read_started_qpc_ns:source.to_string(),submitted_qpc_ns:submitted.to_string(),
+              universe:self.universe.to_string(),origin_generation:self.origin.to_string(),arm_generation:self.generation.to_string(),
+              phase:"steamvr_only_geometry_probe",virtual_serial:if self.side==1{Side::Left}else{Side::Right}.virtual_serial(),
+              writer_pose_6dof:Pose6{position_m:p,rotation_xyzw:q}})
+        }else{None};
+        self.seq=seq;Some((seq,submission))
     }
 }

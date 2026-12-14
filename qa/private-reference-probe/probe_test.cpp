@@ -252,6 +252,14 @@ int main() {
                     const auto deadline=test_qpc()+35*ms;
                     while(h.valid<v+j+1 && test_qpc()<deadline)pump(p);
                     CHECK(h.valid==v+j+1 && h.last.poseIsValid); ++updates;
+                    wire::Receipt receipt{};
+                    CHECK(io(pipe.value,receipt,p,false));
+                    CHECK(receipt[2]=='U' && receipt[3]=='2' && wire::num(receipt,40)==f.sequence && wire::num(receipt,48)==f.start);
+                    const auto applied=wire::num(receipt,56);
+                    CHECK(applied>=f.start && applied-f.start<50*ms);
+                    CHECK(wire::num(receipt,64)==id.universe && wire::num(receipt,72)==id.origin && wire::num(receipt,136)==id.generation);
+                    CHECK(std::abs(wire::read<3>(receipt,80)[0]-(-.1-x))<1e-10);
+                    CHECK(std::abs(wire::read<4>(receipt,104)[2]-.8)<1e-10);
                     CHECK(std::abs(h.last.vecPosition[0]-(-.1-x))<1e-10);
                     CHECK(std::abs(h.last.vecPosition[1]-1.28)<1e-10);
                     CHECK(std::abs(h.last.vecPosition[2]+.08)<1e-10);
@@ -260,7 +268,10 @@ int main() {
                     char status[128]{};p.DebugRequest("",status,sizeof(status));
                     CHECK(std::string_view{status}=="PhysicalGeometryProbeOnly; ReadyForGame=false; D3=false");
                     pump(p,1);
-                }else{pump(p,25);CHECK(h.valid==v);}
+                }else{
+                    wire::Receipt rejected{};CHECK(!io(pipe.value,rejected,p,false));
+                    pump(p,6);CHECK(h.valid==v);
+                }
             }
             if(route==2){
                 p.EnterStandby();

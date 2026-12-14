@@ -8,6 +8,7 @@ using elbow::diag::PublicKey;
 using SecretKey=std::array<Byte,104>;
 using Challenge=std::array<Byte,40>;
 using Ack=std::array<Byte,64>;
+using Receipt=std::array<Byte,144>;
 using Bytes=std::array<Byte,288>;
 inline constexpr std::size_t body=224, signature=64;
 enum class Kind:Byte {Arm=1, PhysicalUpperArmProbe=2, Stop=3};
@@ -58,6 +59,7 @@ public:
     auto begin(Tick now) noexcept ->std::optional<Challenge>;
     auto accept(const Bytes&,Tick now) noexcept ->std::optional<Message>;
     auto acknowledge(const Id&,Tick at) noexcept ->std::optional<Ack>;
+    auto receipt(const Submission&) const noexcept ->std::optional<Receipt>;
     void retire() noexcept;
 };
 }

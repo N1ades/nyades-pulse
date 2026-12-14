@@ -70,6 +70,12 @@ void LocalFeed::accept(const Id& id,Tick at) noexcept {
         active_->accepted=at;changed_.notify_one();
     }
 }
+void LocalFeed::submitted(const Submission& r) noexcept {
+    const std::lock_guard lock{m_};
+    if(alive(r.at) && active_->arm.id==r.id && active_->accepted && !active_->submission){
+        active_->submission=r;changed_.notify_one();
+    }
+}
 void LocalFeed::disconnect(std::uint64_t selected) noexcept {
     const std::lock_guard lock{m_};
     if(selected==selection_ && active_)revoke();
@@ -107,7 +113,7 @@ void LocalFeed::work() noexcept {
                         const auto& id=arm->arm.id;
                         if(listening_ && selected==selection_ && !active_ && id.generation>consumed_generation_ && version()<UINT64_MAX-1){
                             consumed_generation_=id.generation;
-                            active_=Active{arm->arm,arm->arm.requested,0,false,{}};
+                            active_=Active{arm->arm,arm->arm.requested,0,false,{},{}};
                             authority_.store(version()+1,std::memory_order_release);
                             const auto done=[this,selected]{return quitting_ || selection_!=selected || !active_ || active_->accepted;};
                             if(changed_.wait_for(lock,std::chrono::milliseconds(80),done) &&
@@ -119,10 +125,20 @@ void LocalFeed::work() noexcept {
                         while(perform(pipe.value,wake_,Operation::Read,raw,90) && peer()){
                             const auto m=verifier.accept(raw,qpc_now());
                             if(!m || m->kind!=wire::Kind::PhysicalUpperArmProbe || !m->next)break;
-                            const std::lock_guard lock{m_};
-                            if(!listening_ || selection_!=selected || !active_ || !active_->accepted ||
-                               active_->arm.id!=m->arm.id || active_->updated>=m->arm.requested)break;
-                            active_->next=m->next;active_->updated=m->arm.requested;
+                            std::optional<wire::Receipt> receipt;
+                            {
+                                std::unique_lock lock{m_};
+                                if(!listening_ || selection_!=selected || !active_ || !active_->accepted ||
+                                   active_->arm.id!=m->arm.id || active_->updated>=m->arm.requested)break;
+                                active_->next=m->next;active_->updated=m->arm.requested;
+                                const auto done=[this,selected]{return quitting_ || selection_!=selected ||
+                                    !active_ || active_->submission;};
+                                if(changed_.wait_for(lock,std::chrono::milliseconds(48),done) && !quitting_ &&
+                                   selection_==selected && active_ && active_->submission &&
+                                   active_->submission->pose.sequence==m->next->sequence)
+                                   receipt=verifier.receipt(*std::exchange(active_->submission,std::nullopt));
+                            }
+                            if(!receipt || !peer() || !perform(pipe.value,wake_,Operation::Write,*receipt,25))break;
                         }
                     }
                 }

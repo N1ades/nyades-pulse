@@ -1621,7 +1621,24 @@ mod win {
             if !f.virtual_present{return Err("OwnedVirtualTrackerNotVisible");}
             Ok(f)
         };
-        let initial=snapshot()?;
+        // No lease exists during warmup. Discard startup events/read failures;
+        // never retry an armed session after a loss or automatic restart.
+        let mut start=None;
+        let mut why="OwnedVirtualTrackerNotVisible";
+        for _ in 0..16 {
+            if !runtime(){return Err("OriginOrRuntimeChanged");}
+            match snapshot(){
+                Ok(f)=>{start=Some(f);break;}
+                Err(e)=>why=e,
+            }
+            std::thread::sleep(Duration::from_millis(32));
+        }
+        let initial=start.ok_or(why)?;
+        let mut run=[0u8;16];
+        crate::crypto::random_bytes(&mut run).map_err(|_|"CaptureIdUnavailable")?;
+        if run==[0;16]{return Err("CaptureIdUnavailable");}
+        let basis:Vec<_>=initial.basis_identity.iter().flat_map(|x|x.to_le_bytes()).collect();
+        let basis=crate::crypto::sha256(&basis).map_err(|_|"OriginFingerprintUnavailable")?;
         let peer=||runtime() && probe_module(&server,dll);
         let mut client=Client::open(&ticket,server.1,request.side,&initial,&peer).ok_or("PrivateProbeNotArmed")?;
         let mut raw=Vec::new();
@@ -1635,10 +1652,12 @@ mod win {
             if frame.universe!=initial.universe || frame.basis_identity!=initial.basis_identity ||
                frame.read_started_qpc_ns<=after{return Err("OriginOrClockChanged");}
             after=frame.read_finished_qpc_ns;
-            let seq=client.send(2,Some(&frame),&peer).ok_or("ProbeChannelExpiredOrRevoked")?;
+            let (seq,submission)=client.send(2,Some(&frame),&peer).ok_or("ProbeChannelExpiredOrRevoked")?;
+            let submission=submission.ok_or("NativeSubmissionNotWitnessed")?;
             sends+=1;
             echoes+=u32::from(frame.virtual_echo.is_some());
-            if request.local_motion {raw.push(json!({"sent_sequence":seq.to_string(),"standalone_read_not_matched":frame}));}
+            if request.local_motion {raw.push(json!({"sent_sequence":seq.to_string(),
+                "standalone_read_not_matched":frame,"applied":submission}));}
             std::thread::sleep(Duration::from_millis(12));
         }
         let stopped=client.send(3,None,&peer).is_some();
@@ -1653,9 +1672,15 @@ mod win {
             std::thread::sleep(Duration::from_millis(20));
         }
         if !runtime(){return Err("OriginOrRuntimeChanged");}
-        let mut result=json!({"status":"PhysicalProbeEndedUnpaired","stop_sent":true,"withdrawal_observed":withdrawn,"source":"real_optical_reference_only","qualified":false,
+        let mut result=json!({"schema":"nyades-private-optical-reference-capture/v2",
+          "status":"PhysicalProbeEndedUnpaired","stop_sent":true,"withdrawal_observed":withdrawn,
+          "capture_run":crate::optical_acceptance::probe::hex(&run),
+          "standing_basis_sha256":crate::optical_acceptance::probe::hex(&basis),
+          "virtual_serial":request.side.virtual_serial(),"universe":initial.universe.to_string(),
+          "phase":"steamvr_only_geometry_probe","source":"real_optical_reference_only","qualified":false,
           "ready_for_game":false,"calibrate_fbt":false,"d3_opened":false,"loaded_openvr":true,"sent":sends,
           "own_echo_observed_unpaired":echoes,"requested_prediction_s":0.0,"source_hardware_qpc_ns":null,
+          "applied_means_driver_submitted_not_steamvr_or_game_acknowledged":true,
           "driver_sha256":crate::optical_acceptance::probe::hex(&actual),"local_motion_included":request.local_motion});
         if request.local_motion{result["local_motion"]=json!(raw);}
         Ok(result)

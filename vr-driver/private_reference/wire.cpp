@@ -1,7 +1,7 @@
 #include "wire.hpp"
 namespace nyades::reference::wire {
 namespace {
-constexpr std::array<Byte,5> protocol{'N','Y','R','1',1};
+constexpr std::array<Byte,5> protocol{'N','Y','R','2',2};
 constexpr Tick command_age=100*ms;
 }
 Key::Key() noexcept {if(BCryptOpenAlgorithmProvider(&alg_,BCRYPT_ECDSA_P256_ALGORITHM,nullptr,0)!=0)alg_=nullptr;}
@@ -56,7 +56,7 @@ void Verifier::retire() noexcept { id_.reset();challenge_.fill(0);first_=previou
 auto Verifier::begin(Tick now) noexcept ->std::optional<Challenge> {
     retire();
     if(!ready() || !now)return {};
-    Challenge next{'N','Y','H','1',1,static_cast<Byte>(side_),1,0};
+    Challenge next{'N','Y','H','2',2,static_cast<Byte>(side_),1,0};
     if(BCryptGenRandom(nullptr,next.data()+8,32,BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0 ||
        std::all_of(next.begin()+8,next.end(),[](auto n){return n==0;}))return {};
     first_=now;challenge_=next;return next;
@@ -101,8 +101,18 @@ auto Verifier::accept(const Bytes& b,Tick now) noexcept ->std::optional<Message>
 auto Verifier::acknowledge(const Id& id,Tick at) noexcept ->std::optional<Ack> {
     if(!id_ || *id_!=id || accepted_ || sequence_!=1 || !relative_now(at,previous_,command_age))return {};
     accepted_=at;
-    Ack b{'N','Y','K','1',1,static_cast<Byte>(side_),1,0};
+    Ack b{'N','Y','K','2',2,static_cast<Byte>(side_),1,0};
     std::copy(challenge_.begin()+8,challenge_.end(),b.begin()+8);
     put(b,40,id.generation);put(b,48,at);put(b,56,id.universe);return b;
+}
+auto Verifier::receipt(const Submission& r) const noexcept ->std::optional<Receipt>{
+    if(!id_ || *id_!=r.id || !accepted_ || sequence_<2 || r.pose.sequence!=sequence_ ||
+       r.pose.captured!=query_ || !relative_now(r.at,r.pose.captured,max_age) ||
+       r.at<previous_ || !unit(r.pose.q) || !(norm(r.pose.writer)<35.))return {};
+    Receipt b{'N','Y','U','2',2,static_cast<Byte>(side_),1,0};
+    std::copy(challenge_.begin()+8,challenge_.end(),b.begin()+8);
+    put(b,40,r.pose.sequence);put(b,48,r.pose.captured);put(b,56,r.at);put(b,64,r.id.universe);
+    put(b,72,r.id.origin);put(b,80,r.pose.writer);put(b,104,r.pose.q);put(b,136,r.id.generation);
+    return b;
 }
 }
