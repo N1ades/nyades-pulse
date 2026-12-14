@@ -88,7 +88,11 @@ fn watch_mark(cv: &mut Canvas, p: Paint, x: f32, y: f32) {
 
 impl UiState {
     pub(super) fn go(&mut self, page: Page) {
+        if page!=Page::Motion {self.cancel_motion();}
+        if self.page==Page::History && page!=Page::History {self.history.leave();}
+        if self.page==Page::Pulse && page!=Page::Pulse {self.timeline.leave();self.interval.leave();}
         self.page = page;
+        self.custom_picker = None;
         self.rail_folded=shell::expand(page,self.rail_folded);
         self.overlay = Overlay::None;
         self.confirm = None;
@@ -123,8 +127,6 @@ impl UiState {
         }
         if self.page == Page::Contacts {
             cv.controls[4..].sort_by_key(|r| *r != touch::SIM && *r != touch::TEST);
-        } else if self.page == Page::Rules {
-            cv.controls[4..].sort_by_key(|r| if r.y > 520. && r.x >= 300. { 0 } else { 1 });
         }
     }
 
@@ -210,8 +212,9 @@ impl UiState {
         snap: &AppSnapshot,
     ) {
         let (label, next) = match self.page {
-            Page::Rules => ("VRChat output & chatbox", Some(Page::Output)),
-            Page::Output => ("Back to OSC rules", Some(Page::Rules)),
+            Page::Output => ("VRChat output", None),
+            Page::History => ("History", None),
+            Page::Motion => (if cfg!(all(feature="arm-calibration",not(feature="study"))) { "Motion & elbow" } else { "Accelerometer" }, None),
             Page::Device => ("Watch connection", None),
             Page::Alerts => ("Alerts & notifications", None),
             Page::Health => ("Health & alarms", None),
@@ -227,7 +230,7 @@ impl UiState {
             0x171719
         };
         if let Some(page) = next {
-            if !self.expanded && matches!(self.page,Page::Contacts|Page::Rules){
+            if !self.expanded && self.page==Page::Contacts{
                 let link=if self.page==Page::Contacts{Rect::new(649.,77.,171.,32.)}else{Rect::new(529.,77.,227.,32.)};
                 if text_action(cv,p,link,label,inp){
                     self.commit_edit();
@@ -276,12 +279,32 @@ impl UiState {
         inp: InputState,
     ) -> UiAction {
         let mid = w.x + w.w / 2.;
-        if self.expanded && snap.hr.live && snap.watch.link.connected().is_some() && snap.hr.bpm > 0
+        // The switch belongs to the PC subscription. It must also be reachable
+        // before the first connection and before the first reading.
+        let control = if self.expanded {
+            Rect::new(704., 78., 224., 38.)
+        } else {
+            Rect::new(472., 124., 224., 38.)
+        };
+        let enabled = self.settings.watch.live_hr;
+        if self.expanded {
+            if let Some(action)=self.interval_toolbar(cv,p,snap,inp,control){return action;}
+        } else if self.live_switch(cv,p,snap,inp,control) {
+            self.settings.watch.live_hr = !enabled;
+            self.pin_index = None;
+            self.read_index = None;
+            self.inspected.clear();
+            return UiAction::None;
+        }
+        if self.archive_plot(snap) {return self.history_plot(cv,p,snap,inp);}
+        let wrist_pause = enabled && snap.watch.link.connected().is_some_and(|w| w.live_wrist_paused);
+        let live = enabled && !wrist_pause && snap.hr.live && snap.hr.bpm > 0;
+        if self.expanded && live && snap.watch.link.connected().is_some()
         {
             return self.overview(cv, p, snap, inp);
         }
         if !p.solid && !self.expanded {
-            if snap.hr.live && snap.watch.link.connected().is_some() && snap.hr.bpm > 0 {
+            if live && snap.watch.link.connected().is_some() {
                 cv.protect(Rect::new(57., 124., 853., 472.));
             } else {
                 let half = if self.connection.phase.busy()
@@ -378,7 +401,51 @@ impl UiState {
         let Some(cw) = snap.watch.link.connected() else {
             return UiAction::None;
         };
-        if !snap.hr.live || snap.hr.bpm == 0 {
+        if wrist_pause {
+            let (headline, body) = super::pulse_intervals::pause_copy(cw);
+            watch_mark(cv, p, mid, 264.);
+            center(cv, Font::Semibold, 31., 357., title, headline);
+            center(cv, Font::Regular, 16., 406., detail, body);
+            let area = Rect::new(mid - 135., 446., 270., 44.);
+            if cw.live_hr_needs_reconnect && matches!(cw.transfer, TransferState::Idle) {
+                if draw_btn(cv, p, area, "Reconnect", true, false, inp) {
+                    return UiAction::Watch(WatchCmd::Connect);
+                }
+                return UiAction::None;
+            }
+            return self.resume_button(cv,p,snap,inp,area);
+        }
+        if !enabled {
+            watch_mark(cv, p, mid, 264.);
+            use crate::watch::LiveHrRelease;
+            let busy = !matches!(cw.transfer, TransferState::Idle);
+            let reconnect = match cw.live_hr_release {
+                LiveHrRelease::Stopping | LiveHrRelease::Acknowledged => false,
+                LiveHrRelease::Unverified => true,
+                LiveHrRelease::Idle => cw.live_hr_needs_reconnect,
+            };
+            let detail_text = match cw.live_hr_release {
+                LiveHrRelease::Stopping => "Asking the watch to end Pulse's live stream.",
+                LiveHrRelease::Acknowledged => "The watch acknowledged the stop request. Other features can still use the sensor.",
+                _ if reconnect && busy => "Stream status unknown. You can reconnect after the transfer.",
+                _ if reconnect => "Stream status unknown. You can reconnect without requesting live HR.",
+                _ if cw.bg_hr_active => "Waiting to end Pulse's live stream.",
+                _ => "Pulse won't request live readings. Other watch features can still use the sensor.",
+            };
+            center(cv, Font::Semibold, 31., 357., title, "Live HR is off on this PC");
+            center(cv, Font::Regular, 16., 406., detail, detail_text);
+            if reconnect && !busy {
+                if draw_btn(cv, p, Rect::new(mid - 135., 446., 270., 44.),
+                            "Reconnect without live HR", true, false, inp) {
+                    return UiAction::Watch(WatchCmd::Connect);
+                }
+            } else if text_action(cv, p, Rect::new(mid - 104., 446., 208., 43.),
+                                  "View watch details", inp) {
+                self.go(Page::Device);
+            }
+            return UiAction::None;
+        }
+        if !live {
             watch_mark(cv, p, mid, 264.);
             center(
                 cv,
@@ -401,7 +468,11 @@ impl UiState {
                 if cfg!(feature = "study") {
                     "No sample yet. Change the demo state in the sidebar to show readings."
                 } else {
-                    "Waiting for a heart rate reading."
+                    if snap.hr.age_seconds.is_some() {
+                        "No recent reading. Waiting for new data from your watch."
+                    } else {
+                        "Waiting for a heart rate reading."
+                    }
                 },
             );
             if text_action(
@@ -416,6 +487,9 @@ impl UiState {
             return UiAction::None;
         }
         let x = 72.;
+        if let Some(age) = snap.hr.age_seconds {
+            cv.text(Font::Regular, 13., 298., 133., p.muted, &format!("Received {age}s ago"));
+        }
         let subtitle = cw.battery.map_or_else(
             || "Watch D3".to_owned(),
             |b| format!("Watch D3   ·   {b}% battery"),
@@ -493,52 +567,10 @@ impl UiState {
         snap: &AppSnapshot,
         inp: InputState,
     ) -> UiAction {
-        cv.rounded(w, 24., p.panel, 255);
-        cv.text(
-            Font::Semibold,
-            27.,
-            w.x + 20.,
-            w.y + 22.,
-            p.fg,
-            if self.expanded {
-                "Heart rate channels"
-            } else {
-                "VRChat output & chatbox"
-            },
-        );
-        cv.text(
-            Font::Regular,
-            15.,
-            w.x + 20.,
-            w.y + 66.,
-            p.muted,
-            if cfg!(feature = "study") {
-                "Preview the built-in formats. This simulation sends no UDP data."
-            } else {
-                "These channels run separately from your custom OSC rules."
-            },
-        );
-        cv.fill(Rect::new(w.x + 20., w.y + 112., w.w - 40., 1.), p.line, 255);
-        let act = self.draw_pulse_osc(cv, p, Rect::new(w.x, w.y + 126., w.w, 193.), snap, inp);
-        cv.fill(Rect::new(w.x + 20., w.y + 346., w.w - 40., 1.), p.line, 255);
-        cv.text(Font::Semibold, 18., w.x + 20., w.y + 376., p.fg, "Routing");
-        cv.text(
-            Font::Regular,
-            15.,
-            w.x + 20.,
-            w.y + 414.,
-            p.muted,
-            "Auto checks the active avatar for matching parameters. All sends every selected pack.",
-        );
-        cv.text(
-            Font::Regular,
-            15.,
-            w.x + 20.,
-            w.y + 444.,
-            p.muted,
-            "Use OSC rules to map a single signal to a specific address.",
-        );
-        act
+        let top=if self.expanded{76.}else{w.y};
+        let act=self.draw_pulse_osc(cv,p,Rect::new(34.,top,916.,160.),snap,inp);
+        let list=self.custom_output(cv,p,Rect::new(34.,top+173.,916.,410.),inp);
+        if matches!(act,UiAction::None){list}else{act}
     }
 
     pub(super) fn device(
@@ -694,7 +726,7 @@ impl UiState {
     }
 
     pub(super) fn tools(&mut self, cv: &mut Canvas, p: Paint, inp: InputState) -> UiAction {
-        let menu = Rect::new(486., 72., 328., 486.);
+        let menu = Rect::new(486., 72., 328., 529.);
         if inp.clicked && !menu.contains(inp.mx, inp.my) {
             self.overlay = Overlay::None;
             return UiAction::None;
@@ -719,6 +751,7 @@ impl UiState {
             (Page::Faces, "Watch faces"),
             (Page::Media, "Audio & apps"),
             (Page::Output, "VRChat output & chatbox"),
+            (Page::History, "History"),
         ]
         .into_iter()
         .enumerate()
@@ -753,14 +786,14 @@ impl UiState {
             }
         }
         cv.fill(
-            Rect::new(x + 12., menu.y + 322., width - 24., 1.),
+            Rect::new(x + 12., menu.y + 365., width - 24., 1.),
             p.line,
             255,
         );
         if liquid::toggle(
             cv,
             p,
-            Rect::new(x + 12., menu.y + 331., width - 24., 42.),
+            Rect::new(x + 12., menu.y + 374., width - 24., 42.),
             if cfg!(feature = "study") {
                 "Simulate startup"
             } else {
@@ -792,7 +825,7 @@ impl UiState {
         .into_iter()
         .enumerate()
         {
-            let item = Rect::new(x, menu.y + 381. + 45. * i as f32, width, 42.);
+            let item = Rect::new(x, menu.y + 424. + 45. * i as f32, width, 42.);
             cv.register(item);
             let hover = item.contains(inp.mx, inp.my);
             if hover {

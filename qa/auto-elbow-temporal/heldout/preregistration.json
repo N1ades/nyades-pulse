@@ -1,0 +1,39 @@
+{
+  "record": 19632046,
+  "official_xlsx_md5": "d80c177353a662831f417f48a78b582b",
+  "rule": "first two subject IDs >=2 with zero RFA and LFA dropout on both ordered trials",
+  "trials": [
+    "Weight_Shift_1",
+    "Squat_Jump_1"
+  ],
+  "subjects": [
+    {
+      "id": "S02",
+      "zip_expected_bytes": 1849459401,
+      "dropout_RFA_LFA": {
+        "Weight_Shift_1": [
+          0,
+          0
+        ],
+        "Squat_Jump_1": [
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "id": "S03",
+      "zip_expected_bytes": 1903158226,
+      "dropout_RFA_LFA": {
+        "Weight_Shift_1": [
+          0,
+          0
+        ],
+        "Squat_Jump_1": [
+          0,
+          0
+        ]
+      }
+    }
+  ]
+}

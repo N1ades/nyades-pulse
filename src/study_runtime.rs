@@ -34,7 +34,7 @@ impl Runtime {
     pub fn reset_stats(&self) {
         self.guard().reset_stats();
     }
-    pub fn test_touch(&self, zone: usize) -> Result<(), String> {
+    pub fn test_touch(&self, zone: usize, _session: u64) -> Result<(), String> {
         self.guard().test_touch(zone)
     }
 }

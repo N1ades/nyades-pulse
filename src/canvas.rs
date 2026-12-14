@@ -10,6 +10,8 @@ pub enum Font {
     Regular = 0,
     Semibold = 1,
     Brand = 2,
+    // 3 and 4 are reserved glyph-cache keys for symbols and CJK fallback.
+    Thin = 5, Mono, Serif, Condensed, Slanted, Typewriter,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -70,7 +72,7 @@ pub struct Canvas {
     pub controls: Vec<Rect>,
     #[cfg(feature="rust-glass-study")] pub(crate) audit_labels:bool,
     #[cfg(feature="rust-glass-study")] pub(crate) audit_text: Vec<(Rect,u32,String)>,
-    fonts: [FontRef<'static>; 4],
+    fonts: [FontRef<'static>; 11],
     fallback: Option<FontVec>,
     glyphs: HashMap<(usize, u32, GlyphId), Glyph>,
 }
@@ -100,7 +102,14 @@ fn system_font(weight: usize) -> &'static [u8] {
     static REG:OnceLock<Vec<u8>>=OnceLock::new();
     static SEMI:OnceLock<Vec<u8>>=OnceLock::new();
     static BRAND:OnceLock<Vec<u8>>=OnceLock::new();
+    static SAMPLES:[OnceLock<Vec<u8>>;6]=[const{OnceLock::new()};6];
     let (slot, files)=match weight {
+        5=>(&SAMPLES[0],["segoeuil.ttf","seguisl.ttf","segoeui.ttf"]),
+        6=>(&SAMPLES[1],["consola.ttf","lucon.ttf","cour.ttf"]),
+        7=>(&SAMPLES[2],["georgia.ttf","times.ttf","cambria.ttc"]),
+        8=>(&SAMPLES[3],["impact.ttf","ariblk.ttf","tahomabd.ttf"]),
+        9=>(&SAMPLES[4],["ariali.ttf","segoeuii.ttf","timesi.ttf"]),
+        10=>(&SAMPLES[5],["courbd.ttf","cour.ttf","consolab.ttf"]),
         2=>(&BRAND,["segoeuib.ttf","seguisb.ttf","arialbd.ttf"]),
         1=>(&SEMI,["seguisb.ttf","segoeuib.ttf","arialbd.ttf"]),
         _=>(&REG,["segoeui.ttf","arial.ttf","tahoma.ttf"]),
@@ -139,6 +148,13 @@ impl Canvas {
                 load(system_font(1)).or_else(|_|load(system_font(0)))?,
                 load(system_font(2)).or_else(|_|load(system_font(0)))?,
                 load(FONT_SYMBOLS)?,
+                load(system_font(0))?, // glyph-cache slot 4 is reserved for fallback
+                load(system_font(5)).or_else(|_|load(system_font(0)))?,
+                load(system_font(6)).or_else(|_|load(system_font(0)))?,
+                load(system_font(7)).or_else(|_|load(system_font(0)))?,
+                load(system_font(8)).or_else(|_|load(system_font(0)))?,
+                load(system_font(9)).or_else(|_|load(system_font(0)))?,
+                load(system_font(10)).or_else(|_|load(system_font(0)))?,
             ],
             fallback: load_system_fallback(),
             glyphs: HashMap::new(),
@@ -364,6 +380,11 @@ impl Canvas {
         }
         self.blit_plane(r,src_w,src_h,bgra);
     }
+    pub(crate) fn pixel_span(&self,r:Rect)->(u32,u32){
+        let w=self.sx(r.x+self.origin+r.w)-self.sx(r.x+self.origin);
+        let h=self.sx(r.y+r.h)-self.sx(r.y);
+        (w.max(1)as u32,h.max(1)as u32)
+    }
     pub(crate) fn blit_plane(&mut self,r:Rect,src_w:u32,src_h:u32,bgra:&[u8]){
         if r.w <= 0.0 || r.h <= 0.0 || src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize) * (src_h as usize) * 4 {
             return;
@@ -460,6 +481,15 @@ impl Canvas {
         } else { font }
     }
     pub fn measure(&self, font: Font, px: f32, text: &str) -> f32 {
+        self.run_span(font, px, text, f32::INFINITY, false).1
+    }
+
+    /// Byte count on a UTF-8 boundary. Measure only the visible edge of a long draft.
+    pub(crate) fn fitting_bytes(&self, font: Font, px: f32, text: &str, width: f32, tail: bool) -> usize {
+        self.run_span(font, px, text, width, tail).0
+    }
+
+    fn run_span(&self, font: Font, px: f32, text: &str, width: f32, tail: bool) -> (usize, f32) {
         let font=self.typeface(font,px);
         let spx = px * self.scale;
         let f_main = self.fonts.get(font as usize).unwrap_or(&self.fonts[0]);
@@ -468,9 +498,11 @@ impl Canvas {
         let symbols = f_sym.as_scaled(em(f_sym, spx));
         let fallback = self.fallback.as_ref().map(|f| f.as_scaled(em(f, spx)));
         let mut cursor = 0.0f32;
-        for ch in text.chars() {
+        let mut bytes = 0;
+        let mut chars = text.chars();
+        while let Some(ch) = if tail { chars.next_back() } else { chars.next() } {
             let gid = primary.glyph_id(ch);
-            cursor += if gid.0 != 0 {
+            let adv = if gid.0 != 0 {
                 primary.h_advance(gid)
             } else {
                 let sg = symbols.glyph_id(ch);
@@ -484,8 +516,11 @@ impl Canvas {
                     primary.h_advance(primary.glyph_id(' '))
                 }
             };
+            if (cursor + adv) / self.scale > width { break; }
+            cursor += adv;
+            bytes += ch.len_utf8();
         }
-        cursor / self.scale
+        (bytes, cursor / self.scale)
     }
 
     pub fn text(&mut self, font: Font, px: f32, x: f32, y: f32, rgb: u32, text: &str) {
@@ -559,18 +594,20 @@ impl Canvas {
     }
 
     pub fn text_clip(&mut self, font: Font, px: f32, r: Rect, rgb: u32, text: &str, center: bool) {
-        let mut shown = text.to_owned();
         let max_w = (r.w - 10.0).max(8.0);
-        if self.measure(font, px, &shown) > max_w {
-            while shown.chars().count() > 1 && self.measure(font, px, &format!("{shown}…")) > max_w {
-                shown.pop();
-            }
-            shown.push('…');
-        }
-        let tw = self.measure(font, px, &shown);
+        let (bytes, measured) = self.run_span(font, px, text, max_w, false);
+        let shortened;
+        let (shown, tw) = if bytes < text.len() {
+            let room = max_w - self.measure(font, px, "…");
+            let n = self.fitting_bytes(font, px, text, room, false);
+            shortened = format!("{}…", text.get(..n).unwrap_or_default());
+            (shortened.as_str(), self.measure(font, px, &shortened))
+        } else {
+            (text, measured)
+        };
         let x = if center { r.x + ((r.w - tw) * 0.5).max(4.0) } else { r.x };
         let y = r.y + (r.h - px) * 0.5 - 1.0;
-        self.text(font, px, x, y, rgb, &shown);
+        self.text(font, px, x, y, rgb, shown);
     }
 
     #[cfg(feature="study")]
@@ -614,10 +651,26 @@ impl Canvas {
 }
 
 fn rasterize_glyph<F: ab_glyph::Font>(fref: &F, use_gid: GlyphId, spx: f32) -> Glyph {
+    let mut extents = (f32::NEG_INFINITY, f32::INFINITY);
+    rasterize_visible(fref, use_gid, spx, f32::NEG_INFINITY, f32::INFINITY, &mut extents)
+}
+
+fn rasterize_visible<F: ab_glyph::Font>(
+    fref: &F, use_gid: GlyphId, spx: f32, left: f32, right: f32, extents: &mut (f32, f32),
+) -> Glyph {
+    if extents.1 <= left || extents.0 >= right {
+        return Glyph { left: 0, top: 0, w: 0, alpha: Vec::new() };
+    }
     let face = fref.as_scaled(em(fref, spx));
     let glyph = use_gid.with_scale_and_position(face.scale(), point(0.0, 0.0));
     if let Some(og) = fref.outline_glyph(glyph) {
         let bb = og.px_bounds();
+        *extents = (bb.min.x, bb.max.x);
+        // Ink can extend beyond the advance. Cull the actual outline, not the
+        // text metrics, so edge glyphs and shadows keep their original pixels.
+        if bb.max.x <= left || bb.min.x >= right {
+            return Glyph { left: 0, top: 0, w: 0, alpha: Vec::new() };
+        }
         let gw = (bb.width().ceil() as usize).max(1);
         let gh = (bb.height().ceil() as usize).max(1);
         let mut alpha = vec![0u8; gw * gh];
@@ -628,6 +681,7 @@ fn rasterize_glyph<F: ab_glyph::Font>(fref: &F, use_gid: GlyphId, spx: f32) -> G
         });
         Glyph { left: bb.min.x.floor() as i32, top: bb.min.y.floor() as i32, w: gw, alpha }
     } else {
+        *extents = (f32::INFINITY, f32::NEG_INFINITY);
         Glyph { left: 0, top: 0, w: 0, alpha: Vec::new() }
     }
 }
@@ -687,11 +741,10 @@ pub fn draw_text_onto_bgra(
     let fb_font = cached_fallback_font();
     let fb_scaled = fb_font.map(|f| f.as_scaled(em(f, px)));
 
-    let mut total_w = 0.0f32;
-    let mut plan: Vec<(u8, GlyphId, f32)> = Vec::with_capacity(text.len());
-    for ch in text.chars() {
+    // Center the full string without allocating an additional per-byte glyph list.
+    let plan = text.chars().map(|ch| {
         let gid = primary.glyph_id(ch);
-        let (kind, use_gid, adv) = if gid.0 != 0 {
+        if gid.0 != 0 {
             (0u8, gid, primary.h_advance(gid))
         } else {
             let sg = symbols.glyph_id(ch);
@@ -706,10 +759,9 @@ pub fn draw_text_onto_bgra(
                 let sp = primary.glyph_id(' ');
                 (0, sp, primary.h_advance(sp))
             }
-        };
-        total_w += adv;
-        plan.push((kind, use_gid, adv));
-    }
+        }
+    });
+    let total_w = plan.clone().fold(0.0f32, |width, (_, _, advance)| width + advance);
 
     let start_x = center_x - total_w * 0.5;
     let baseline = (center_y + f32::midpoint(primary.ascent(), primary.descent())).round() as i32;
@@ -720,23 +772,29 @@ pub fn draw_text_onto_bgra(
         [(0, 0, 0, 0), (0, 0, rgb, 255)]
     };
 
+    // Cache horizontal extents only, not a bitmap per character. These bounds
+    // are valid at this size and are shared by the shadow and foreground passes.
+    let mut extents = HashMap::new();
     for (ox, oy, col, max_a) in passes {
         if max_a == 0 {
             continue;
         }
         let (sr, sg, sb) = (((col >> 16) & 0xFF) as u8, ((col >> 8) & 0xFF) as u8, (col & 0xFF) as u8);
         let mut cx = start_x;
-        for &(kind, gid, adv) in &plan {
+        for (kind, gid, adv) in plan.clone() {
+            let left = -cx.round() - ox as f32;
+            let right = left + w as f32;
+            let bb = extents.entry((kind, gid)).or_insert((f32::NEG_INFINITY, f32::INFINITY));
             let g = match kind {
-                1 => rasterize_glyph(&f_sym, gid, px),
+                1 => rasterize_visible(&f_sym, gid, px, left, right, bb),
                 2 => {
                     if let Some(fb) = fb_font {
-                        rasterize_glyph(fb, gid, px)
+                        rasterize_visible(fb, gid, px, left, right, bb)
                     } else {
-                        rasterize_glyph(&f_main, gid, px)
+                        rasterize_visible(&f_main, gid, px, left, right, bb)
                     }
                 }
-                _ => rasterize_glyph(&f_main, gid, px),
+                _ => rasterize_visible(&f_main, gid, px, left, right, bb),
             };
             if let Some(gh) = g.alpha.len().checked_div(g.w) {
                 let gx0 = cx.round() as i32 + g.left + ox;
@@ -797,4 +855,32 @@ pub fn blend_bgra_over(dst: &mut [u8], sb: u8, sg: u8, sr: u8, sa: u8) {
     *dg = ((u32::from(sg) * sa32 * 255 + u32::from(*dg) * da * inv) / denom).min(255) as u8;
     *dr = ((u32::from(sr) * sa32 * 255 + u32::from(*dr) * da * inv) / denom).min(255) as u8;
     *da_ref = out_a.min(255) as u8;
+}
+
+#[cfg(all(test, feature = "study"))]
+#[test]
+fn numeric_limits_centered_text_keeps_visible_glyphs_and_shadows() {
+    // All layers are synthetic. Fingerprints let us compare a before/after
+    // pair on the same fonts without hard-coding an OS-specific pixel hash.
+    let mut row = vec![0u8; 408 * 100 * 4];
+    let long = "Workshop ".repeat(512);
+    for &(font, px, x, shadow, line) in &[
+        (false, 14., 204., false, "Studio 07:25"),
+        (true, 23., 0., true, "Left + \u{2605}"),
+        (false, 32., 408., true, "\u{041c}\u{0430}\u{0439} + Right"),
+        (false, 42., 203.5, true, long.as_str()),
+    ] {
+        row.fill(0);
+        let start = std::time::Instant::now();
+        draw_text_onto_bgra(&mut row,408,100,font,px,x,50.,0xff8540,shadow,line);
+        let elapsed = start.elapsed();
+        assert!(row.chunks_exact(4).any(|p| p[3] != 0));
+        if shadow {
+            assert!(row.chunks_exact(4).any(|p| p[3] != 0 && p[2] == 0));
+        }
+        let fingerprint = row.iter().fold(0xcbf29ce484222325u64, |v,&n| {
+            (v ^ u64::from(n)).wrapping_mul(0x100000001b3)
+        });
+        eprintln!("{} chars, {fingerprint:016x}, {elapsed:?}",line.chars().count());
+    }
 }

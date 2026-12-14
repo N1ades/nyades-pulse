@@ -5,32 +5,34 @@ use super::*;
 use Font::{Regular as R, Semibold as B};
 
 pub(super) const PLOT: Rect = Rect::new(3., 198., 888., 280.);
-const NAV_Y: [f32; 10] = [105., 141., 177., 213., 294., 330., 366., 402., 483., 519.];
-const NAMES: [&str; 10] = [
+const NAV_Y: [f32; 11] = [105.,141.,177.,213.,294.,330.,366.,402.,438.,519.,555.];
+const NAMES: [&str; 11] = [
     "Pulse",
     "Touch alerts",
-    "OSC rules",
     "VRChat output",
+    "History",
     "Connection",
     "Notifications",
     "Health & alarms",
     "Audio & apps",
+    if cfg!(all(feature="arm-calibration",not(feature="study"))) { "Motion & elbow" } else { "Accelerometer" },
     "Screen Studio",
     "Watch faces",
 ];
-const TITLES: [&str; 10] = [
+const TITLES: [&str; 11] = [
     "Heart rate",
     "Touch alerts",
-    "OSC rules",
     "VRChat",
+    "History",
     "Your watch",
     "Notifications",
     "Health & alarms",
     "Audio & apps",
+    if cfg!(all(feature="arm-calibration",not(feature="study"))) { "Motion & elbow" } else { "Accelerometer" },
     "Screen Studio",
     "Watch faces",
 ];
-const HINTS: [&str; 10] = [
+const HINTS: [&str; 11] = [
     "",
     "",
     "",
@@ -39,6 +41,9 @@ const HINTS: [&str; 10] = [
     "Messages, weather and controls for your PC.",
     "Your activity, heart rate monitoring and alarms.",
     "Manage music, applications, PC audio and your Huawei ID.",
+    if cfg!(all(feature="vr-dashboard",not(feature="study"))) {
+        "Preview your elbow or explore a 3D example. Nothing is sent to the game."
+    } else { "Read motion from the watch while this page is in focus." },
     "Design a photo or video background and set its layout.",
     "Organize gallery slots and installed watch faces.",
 ];
@@ -49,13 +54,13 @@ fn index(page: Page) -> usize {
     PAGES.iter().position(|v| *v == page).unwrap_or(0)
 }
 fn group(i: usize) -> usize {
-    (i / 4).min(2)
+    if i<4 {0} else if i<9 {1} else {2}
 }
 fn inset(idx: usize, fold: u8) -> f32 {
-    144. * ((fold & ((1u8 << idx) - 1)).count_ones() as f32)
+    (if idx>=1 && fold&1!=0 {144.} else {0.}) + (if idx>=2 && fold&2!=0 {180.}else{0.})
 }
 fn heading(i: usize, fold: u8) -> Rect {
-    Rect::new(left(14.), 56. + 189. * i as f32 - inset(i, fold), 212., 28.)
+    Rect::new(left(14.), [56.,245.,470.][i] - inset(i, fold), 212., 28.)
 }
 pub(super) fn expand(page: Page, fold: u8) -> u8 {
     fold & !(1 << group(index(page)))
@@ -243,9 +248,6 @@ impl UiState {
             if self.page == Page::Contacts && (*r == touch::SIM || *r == touch::TEST) {
                 return 1;
             }
-            if self.page == Page::Rules && *r == rules_view::TEST {
-                return 1;
-            }
             2
         };
         cv.controls.sort_by_key(priority);
@@ -280,7 +282,13 @@ impl UiState {
         let (wpx, hpx) = cv.size();
         let scale = wpx as f32 / OUTER_W;
         let mut act = UiAction::None;
-        let live = page == Page::Pulse
+        // A state snapshot can precede the tracker reset by one frame.
+        // Never paint stale samples over the pause message or hit targets.
+        let show_live_plot = page == Page::Pulse
+            && !self.interval.open && !self.archive_plot(snap)
+            && self.settings.watch.live_hr
+            && !snap.watch.link.connected().is_some_and(|w| w.live_wrist_paused);
+        let live = show_live_plot
             && self.overlay == Overlay::None
             && snap.hr.live
             && snap.watch.link.connected().is_some()
@@ -392,7 +400,7 @@ impl UiState {
             0.,
             inp.my,
             inp.mx + RAIL,
-            if page == Page::Pulse
+            if show_live_plot
                 && snap.hr.live
                 && snap.watch.link.connected().is_some()
                 && snap.hr.history.len() > 1
@@ -400,8 +408,6 @@ impl UiState {
                 1.
             } else if page == Page::Contacts {
                 2.
-            } else if page == Page::Rules {
-                3.
             } else {
                 0.
             },
@@ -413,24 +419,12 @@ impl UiState {
             cv.glass[18] = if p.solid {1.}else{0.};
             cv.rg_blocked = self.overlay != Overlay::None;
             cv.rg_down = inp.down && !cv.rg_blocked;
-            cv.glass[22] = if page == Page::Rules && self.editor.selected < 8 {
-                rules_view::ROW_TOP + self.editor.selected as f32 * rules_view::ROW_STEP
-            } else {
-                0.
-            };
+            cv.glass[22] = 0.;
         }
-        underlay(cv, p, snap, page == Page::Pulse);
+        underlay(cv, p, snap, show_live_plot);
         // A matte selection is intentionally subordinate to the commit action.
         // The narrow accent pip below survives a fully transparent background.
         let row_ink=theme::blend(p.panel,p.fg,if theme::is_dark(p.bg){0.135}else{0.095});
-        if page == Page::Rules && self.editor.selected < 8 {
-            let y = rules_view::ROW_TOP + self.editor.selected as f32 * rules_view::ROW_STEP;
-            if cfg!(feature = "rust-glass-ui") {
-                cv.rounded(Rect::new(24., y, 252., 36.), 9., row_ink, 255);
-            } else {
-                cv.rounded(Rect::new(-16., y, 292., 36.), 18., row_ink, 255);
-            }
-        }
         std::mem::swap(&mut cv.content, &mut cv.pixels);
         cv.pixels.resize(wpx * hpx, 0);
         cv.pixels.fill(0);
@@ -471,7 +465,7 @@ impl UiState {
         for (k, target) in PAGES.iter().copied().enumerate() {
             let g = group(k);
             let visible = folded & (1 << g) == 0;
-            if k % 4 == 0 {
+            if matches!(k,0|4|9) {
                 let h = heading(g, folded);
                 cv.register(h);
                 let hover = h.contains(inp.mx, inp.my);
@@ -540,9 +534,7 @@ impl UiState {
                 ink,
                 NAMES[k],
             );
-            if (target == Page::Contacts && self.settings.contact.active)
-                || (target == Page::Rules && self.settings.rules.live)
-            {
+            if target == Page::Contacts && self.settings.contact.active {
                 cv.dot(left(209.), center, 3.0, p.ok);
             }
             if hover && inp.clicked && target != page {
@@ -553,7 +545,15 @@ impl UiState {
             }
         }
         let status = if snap.watch.link.connected().is_some() {
-            if snap.hr.live {
+            if let Some(status)=self.interval.sidebar(snap){
+                status
+            } else if snap.watch.link.connected().is_some_and(|w| w.off_wrist) {
+                "Off wrist"
+            } else if !self.settings.watch.live_hr {
+                "Live HR off"
+            } else if snap.watch.link.connected().is_some_and(|w| w.live_wrist_paused) {
+                "Live paused"
+            } else if snap.hr.live {
                 "Connected"
             } else {
                 "No reading"
@@ -660,7 +660,6 @@ impl UiState {
                 },
                 Page::Device,
             )),
-            Page::Rules => Some(("VRChat packs & chatbox  ›", Page::Output)),
             _ => None,
         } {
             if label(cv, Rect::new(430., 17., 216., 36.), p, text, inp) {
@@ -742,6 +741,9 @@ impl UiState {
         // Keep the chart's medical signal red, but do not use its more
         // saturated color for small type on a translucent background.
         cv.text(B, 20., unit, 125., theme::blend(signal(p),ink,0.76), "BPM");
+        if let Some(age) = hr.age_seconds {
+            cv.text(R, 13., 300., 127., subtle, &format!("Received {age}s ago"));
+        }
         let count = hr.history.len();
         if count > 1 {
             let (low, step) = sy(&hr.history);
@@ -806,6 +808,14 @@ impl UiState {
             );
         }
         cv.fill(Rect::new(left, 538., 892., 1.), ink, 29);
+        self.live_summary(cv,p,snap)
+    }
+
+    pub(super) fn live_summary(&self,cv:&mut Canvas,p:Paint,snap:&AppSnapshot)->UiAction {
+        let hr=&snap.hr;
+        let ink=theme_ink(p.bg);
+        let subtle=p.muted;
+        let left=36.;
         let range = if hr.min_bpm > 0 {
             format!("{}–{}", hr.min_bpm, hr.max_bpm)
         } else {
@@ -1221,7 +1231,7 @@ mod tests {
         render(&mut u, &mut cv, 1., &snap, neutral());
         let tap = InputState {
             mx: left(194.),
-            my: 259.,
+            my: heading(1, 0).y + 14.,
             ..neutral()
         };
         render(
@@ -1247,13 +1257,16 @@ mod tests {
         );
         render(&mut u, &mut cv, 1., &snap, neutral());
         assert_eq!(u.page, Page::Pulse);
-        assert!(u.focus.hit(left(100.), 398.).is_none());
-        for _ in 0..4 {
+        assert_eq!(u.rail_folded, 0b010);
+        assert!(u.focus.hit(left(100.), 434.).is_none());
+        assert_eq!(u.focus.hit(left(100.), NAV_Y[9]-180.),Some(item(9,0b010)));
+        for _ in 0..index(Page::Device) {
             u.on_key(Key::NextPage, None);
         }
         render(&mut u, &mut cv, 1., &snap, neutral());
         assert_eq!(u.page, Page::Device);
-        assert_eq!(u.nav_target(), NAV_Y[4]);
+        assert_eq!(u.nav_target(), NAV_Y[index(Page::Device)]);
+        assert_eq!(u.rail_folded, 0);
     }
     #[test]
     fn inspector_and_global_watch_controls_are_independent() {
@@ -1292,57 +1305,13 @@ mod tests {
                 assert!(u.settings.contact.zones.iter().all(|z| !z.enabled));
                 tap(&mut u, 650., 292.);
                 assert!(u.touch_demo.is_some());
-                assert!(matches!(tap(&mut u,855.,292.),UiAction::TestTouch(k) if k==i));
+                assert!(matches!(tap(&mut u,855.,292.),UiAction::TestTouch(k,_) if k==i));
             }
             tap(&mut u, 924., 402.);
             assert!(u.settings.contact.active);
             u.begin_edit(EditField::ContactPort, "bad");
             tap(&mut u, 924., 402.);
             assert!(!u.settings.contact.active);
-            assert!(u.active_edit.is_some());
-        }
-    }
-    #[test]
-    fn expanded_editor_draft_preview_and_stop_are_separate() {
-        let snap = crate::study::Study::new(Default::default()).snapshot();
-        let mut cv = Canvas::new().unwrap();
-        for scale in [1., 1.25, 1.5] {
-            let mut u = UiState::new(Default::default(), false);
-            u.page = Page::Rules;
-            u.settings.contact.zones[0].enabled = true;
-            render(&mut u, &mut cv, scale, &snap, neutral());
-            let mut tap = |u: &mut UiState, x: f32, y: f32| {
-                let p = InputState {
-                    mx: x,
-                    my: y,
-                    ..neutral()
-                };
-                render(
-                    u,
-                    &mut cv,
-                    scale,
-                    &snap,
-                    InputState {
-                        pressed: true,
-                        down: true,
-                        ..p
-                    },
-                );
-                render(u, &mut cv, scale, &snap, InputState { clicked: true, ..p })
-            };
-            tap(&mut u, 920., 112.);
-            tap(&mut u, 849., 502.);
-            assert!(
-                matches!(u.notice,Notice::Info(ref s)if s.contains("true")&&s.contains("false"))
-            );
-            assert!(u.settings.rules.rows.is_empty() && !u.settings.rules.live);
-            assert!(matches!(tap(&mut u, 892., 623.), UiAction::Save));
-            assert!(u.settings.rules.rows[0].enabled && !u.settings.rules.live);
-            tap(&mut u, 248., 104.);
-            assert!(u.settings.rules.live);
-            u.begin_edit(EditField::RulePort, "0");
-            tap(&mut u, 248., 104.);
-            assert!(!u.settings.rules.live);
             assert!(u.active_edit.is_some());
         }
     }
@@ -1384,29 +1353,18 @@ mod tests {
         assert_eq!(u.page, Page::Device);
     }
     #[test]
-    fn the_touch_map_has_no_list_selection_and_rule_ink_stays_in_its_row() {
+    fn the_touch_map_has_no_list_selection() {
         let snap = crate::study::Study::new(Default::default()).snapshot();
         let mut cv = Canvas::new().unwrap();
-        for (page, y) in [(Page::Contacts, 130), (Page::Rules, 232)] {
+        let (page,y)=(Page::Contacts,130);
+        {
             let mut u = UiState::new(Default::default(), false);
             u.page = page;
             render(&mut u, &mut cv, 1., &snap, neutral());
             let col = |x: usize, y: usize| cv.content[y * 1220 + x] & 0xffffff;
             let surface = Paint::from(u.settings.theme);
-            // The rule row is quiet; only the primary action uses tint.
-            // Keep checking both boundaries and the absence of an avatar bar.
-            let expected = theme::blend(surface.panel,surface.fg,0.135);
-            assert_ne!(expected, surface.bg);
-            assert_ne!(expected, surface.accent);
-            assert_eq!(
-                col(229, y),
-                if page == Page::Contacts || cfg!(feature = "rust-glass-ui") {
-                    surface.bg
-                } else {
-                    expected
-                }
-            );
-            assert_eq!(col(278, y), if page == Page::Contacts {surface.bg} else {expected});
+            assert_eq!(col(229,y),surface.bg);
+            assert_eq!(col(278,y),surface.bg);
             assert_eq!(col(278, y + 35), surface.bg);
             assert_eq!(col(229, y + 35), surface.bg);
         }

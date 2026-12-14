@@ -226,14 +226,33 @@ pub fn serialize_sliced(sid: u8, cid: u8, body: &[u8], slice_size: usize) -> Vec
 pub struct PacketParser {
     buf: Vec<u8>,
     slices: Vec<u8>,
+    // A discarded frame is not an empty read. The observer retains no bytes.
+    #[cfg(feature="arm-source")]
+    discarded: bool,
 }
 
 impl PacketParser {
+    #[cfg(feature="arm-source")]
+    pub(crate) fn take_discard(&mut self) -> bool {
+        std::mem::take(&mut self.discarded)
+    }
+
+    fn note_discard(&mut self) {
+        #[cfg(feature="arm-source")]
+        { self.discarded = true; }
+    }
+
+    #[cfg(feature="arm-source")]
+    pub(crate) fn at_message_boundary(&self) -> bool {
+        self.buf.is_empty() && self.slices.is_empty()
+    }
+
     pub fn feed(&mut self, data: &[u8]) -> Vec<Packet> {
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
         while !self.buf.is_empty() {
             if self.buf.first() != Some(&0x5A) {
+                self.note_discard();
                 if let Some(pos) = self.buf.iter().position(|&b| b == 0x5A) {
                     self.buf.drain(..pos);
                 } else {
@@ -247,6 +266,7 @@ impl PacketParser {
             };
             let exp = (usize::from(b1) << 8) | usize::from(b2);
             if exp == 0 || exp > 0x7FFF {
+                self.note_discard();
                 self.buf.clear();
                 self.slices.clear();
                 break;
@@ -265,9 +285,11 @@ impl PacketParser {
                 frame.get(..3 + exp),
                 frame.get(3 + extra..3 + exp),
             ) else {
+                self.note_discard();
                 continue;
             };
             if exp < extra || u16::from_be_bytes([c0, c1]) != crc16_xmodem(head) {
+                self.note_discard();
                 self.slices.clear();
                 continue;
             }
@@ -284,6 +306,8 @@ impl PacketParser {
                 (payload.first(), payload.get(1), payload.get(2..))
             {
                 out.push(Packet::new(sid, cid, body));
+            } else {
+                self.note_discard();
             }
         }
         out
@@ -410,6 +434,13 @@ pub struct ProductInfo {
 }
 
 impl ProductInfo {
+    /// Exact 01/07 tag 0A values for D3. Riva-B10 is its observed firmware spelling;
+    /// do not derive other aliases or infer a model from a prefix.
+    pub fn is_d3_product(&self) -> bool {
+        ["RIV-B10", "RIV-B11", "RIV-B12", "Riva-B10"]
+            .iter().any(|id| self.model.trim().eq_ignore_ascii_case(id))
+    }
+
     pub fn parse(tlv: &Tlv) -> Self {
         Self {
             firmware: tlv.get_str(0x07),
@@ -560,12 +591,23 @@ pub fn parse_alarms(tlv: &Tlv) -> Vec<WatchAlarm> {
         .collect()
 }
 
-pub fn build_alarms_tlv(alarms: &[WatchAlarm]) -> Tlv {
+// Existing Pulse encoder budgets, counted in Unicode scalar values.
+pub(crate) const ALARM_LABEL_CHARS: usize = 24;
+pub(crate) const NOTIFICATION_TITLE_CHARS: usize = 60;
+pub(crate) const NOTIFICATION_BODY_CHARS: usize = 360;
+pub(crate) const WEATHER_CITY_CHARS: usize = 40;
+
+pub(crate) const ALARM_SLOTS:usize = 5;
+
+pub fn build_alarms_tlv(alarms: &[WatchAlarm]) -> Result<Tlv, String> {
+    if alarms.len()>ALARM_SLOTS || alarms.iter().any(|a| a.name.chars().count()>ALARM_LABEL_CHARS) {
+        return Err("Pulse cannot encode this entire alarm list. Edit it on your watch.".into());
+    }
     if alarms.is_empty() {
-        return Tlv::new().sub(0x81, &Tlv::new().sub(0x82, &Tlv::new().u8(0x03, 1)));
+        return Ok(Tlv::new().sub(0x81, &Tlv::new().sub(0x82, &Tlv::new().u8(0x03, 1))));
     }
     let mut outer = Tlv::new();
-    for (i, a) in alarms.iter().take(5).enumerate() {
+    for (i, a) in alarms.iter().enumerate() {
         let hm = (u16::from(a.hour.min(23)) << 8) | u16::from(a.minute.min(59));
         let mut e = Tlv::new()
             .u8(0x03, (i + 1) as u8)
@@ -573,12 +615,11 @@ pub fn build_alarms_tlv(alarms: &[WatchAlarm]) -> Tlv {
             .u16(0x05, hm)
             .u8(0x06, a.repeat);
         if !a.name.is_empty() {
-            let short: String = a.name.chars().take(24).collect();
-            e = e.str(0x07, &short);
+            e = e.str(0x07, &a.name);
         }
         outer = outer.sub(0x82, &e);
     }
-    Tlv::new().sub(0x81, &outer)
+    Ok(Tlv::new().sub(0x81, &outer))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -661,66 +702,27 @@ pub struct FitnessTotals {
     pub distance_m: u32,
 }
 
-pub fn parse_fitness_totals(tlv: &Tlv) -> FitnessTotals {
-    let mut tot = FitnessTotals::default();
+/// Each total is independent. A missing tag is not a zero.
+pub fn fitness_fields(tlv: &Tlv) -> [Option<u32>; 3] {
+    let mut totals: [Option<u32>; 3] = [None; 3];
     if let Some(outer) = tlv.get(0x81).and_then(Tlv::parse) {
         for (t, v) in outer.items {
-            if t == 0x83
-                && let Some(p) = Tlv::parse(&v)
-            {
-                tot.steps = tot.steps.saturating_add(p.get_u64(0x05).unwrap_or(0) as u32);
-                tot.calories = tot.calories.saturating_add(p.get_u64(0x06).unwrap_or(0) as u32);
-                tot.distance_m = tot.distance_m.saturating_add(p.get_u64(0x07).unwrap_or(0) as u32);
-            }
-        }
-    }
-    tot
-}
-
-pub fn parse_health_samples(tlv: &Tlv) -> (Option<u8>, Option<u8>) {
-    let (mut spo2, mut rhr) = (None, None);
-    let Some(outer) = tlv.get(0x81).and_then(Tlv::parse) else {
-        return (spo2, rhr);
-    };
-    for (t, v) in outer.items {
-        if t != 0x84 {
-            continue;
-        }
-        let Some(data) = Tlv::parse(&v).and_then(|e| e.get(0x06).map(<[u8]>::to_vec)) else {
-            continue;
-        };
-        let Some(&b1) = data.first() else {
-            continue;
-        };
-        let mut i = 1usize;
-        let b2 = if (b1 & 0x80) != 0 {
-            let Some(&x) = data.get(i) else { continue };
-            i += 1;
-            x
-        } else {
-            0
-        };
-        for shift in 0..7u8 {
-            if (b1 & (1 << shift)) != 0 {
-                i += if matches!(shift, 5 | 6) { 1 } else { 2 };
-            }
-        }
-        for shift in 0..8u8 {
-            if (b2 & (1 << shift)) != 0 {
-                let Some(&val) = data.get(i) else { break };
-                i += 1;
-                if shift == 0 && (70..=100).contains(&val) {
-                    spo2 = Some(val);
-                } else if shift == 1 && (35..=140).contains(&val) {
-                    rhr = Some(val);
+            if t == 0x83 && let Some(p) = Tlv::parse(&v) {
+                for (field, tag) in totals.iter_mut().zip([5, 6, 7]) {
+                    if let Some(value) = p.get_u64(tag).and_then(|n| u32::try_from(n).ok()) {
+                        *field = Some(field.unwrap_or_default().saturating_add(value));
+                    }
                 }
             }
         }
     }
-    (spo2, rhr)
+    totals
 }
 
-pub fn parse_hr_beats(tlv: &Tlv) -> Vec<(u16, u8)> {
+mod health;
+pub(crate) use health::{hr_reports, visit_health_samples};
+
+pub fn parse_hr_beats(tlv: &Tlv) -> Vec<(u16, Option<u8>)> {
     let Some(outer) = tlv.get(0x82).and_then(Tlv::parse) else {
         return Vec::new();
     };
@@ -729,20 +731,17 @@ pub fn parse_hr_beats(tlv: &Tlv) -> Vec<(u16, u8)> {
         .into_iter()
         .filter(|(t, _)| *t == 0x83)
         .filter_map(|(_, v)| Tlv::parse(&v))
-        .filter_map(|b| Some((b.get_u64(0x04)? as u16, b.get_u64(0x05).unwrap_or(0) as u8)))
+        .filter_map(|b| {
+            let rr = u16::try_from(b.get_u64(4)?).ok()?;
+            let quality = b.get_u64(5).and_then(|v| u8::try_from(v).ok());
+            Some((rr, quality))
+        })
         .collect()
 }
 
-/// Parses direct watch-filtered BPM packets pushed on `0x19/0x03` (`81 -> 82 -> tag 03`).
-pub fn parse_hr_bpm(tlv: &Tlv) -> Option<u16> {
-    let outer = tlv.get(0x81).and_then(Tlv::parse)?;
-    outer
-        .items
-        .into_iter()
-        .filter(|(t, _)| *t == 0x82)
-        .filter_map(|(_, v)| Tlv::parse(&v))
-        .filter_map(|b| b.get_u64(0x03).map(|n| n as u16))
-        .find(|&bpm| (30..=230).contains(&bpm))
+#[cfg(test)]
+pub fn hr_readings(tlv: &Tlv) -> Vec<u16> {
+    hr_reports(tlv).into_iter().map(|r| r.bpm).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -871,8 +870,8 @@ pub struct NotifSpec<'a> {
 
 /// Verified on Huawei Watch D3 (`7.0.0.109`) with `02/08 {01:1}` enabled.
 pub fn build_notification_spec(spec: &NotifSpec<'_>, unix_secs: u64, unix_ms: u64) -> Tlv {
-    let tc: String = spec.title.chars().take(60).collect();
-    let bc: String = spec.text.chars().take(360).collect();
+    let tc: String = spec.title.chars().take(NOTIFICATION_TITLE_CHARS).collect();
+    let bc: String = spec.text.chars().take(NOTIFICATION_BODY_CHARS).collect();
     let sub: String = spec.app_name.trim().chars().take(32).collect();
     let mut list = Tlv::new();
     for (tt, s) in [(3u8, tc.as_str()), (2u8, sub.as_str()), (1u8, bc.as_str())] {
@@ -1049,7 +1048,7 @@ pub struct LiveWeather {
 }
 
 pub fn build_weather_current_live(w: &LiveWeather, now: u32) -> Tlv {
-    let c: String = w.city.chars().take(40).collect();
+    let c: String = w.city.chars().take(WEATHER_CITY_CHARS).collect();
     Tlv::new()
         .sub(0x81, &Tlv::new().u8(0x02, w.icon).u16(0x03, (8u16 << 8) | 2))
         .sub(0x85, &Tlv::new().u8(0x06, w.low_c as u8).u8(0x07, w.high_c as u8))

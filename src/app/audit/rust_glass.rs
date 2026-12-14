@@ -83,7 +83,6 @@ pub(super) fn run() -> Result<(), String> {
     let pages = [
         (Page::Pulse, "pulse"),
         (Page::Contacts, "touch"),
-        (Page::Rules, "rules"),
         (Page::Output, "output"),
         (Page::Device, "device"),
         (Page::Alerts, "alerts"),
@@ -98,7 +97,7 @@ pub(super) fn run() -> Result<(), String> {
         for (page, name) in [
             (Page::Pulse, "pulse"),
             (Page::Contacts, "touch"),
-            (Page::Rules, "rules"),
+            (Page::Output, "output"),
         ] {
             for id in 0..=1 {
                 ui.page = page;
@@ -127,7 +126,7 @@ pub(super) fn run() -> Result<(), String> {
                     if id==0 && page==Page::Pulse {let _=writeln!(metrics,"{k} a{a}: {host}");}
                 }
                 ui.settings.theme.background_opacity=70;
-                if scale == 1.5 && matches!(page, Page::Contacts | Page::Rules) {
+                if scale == 1.5 && page == Page::Contacts {
                     let before = ui.settings.clone();
                     // Drive uninterrupted, independent gestures for each
                     // opacity. Rebuilding the branch between hover and press
@@ -351,7 +350,6 @@ pub(super) fn run() -> Result<(), String> {
         (Page::Pulse,Overlay::ThemeMenu,"appearance-a0"),
         (Page::Pulse,Overlay::Tools,"options-a0"),
         (Page::Pulse,Overlay::ColorPicker(3),"picker-a0"),
-        (Page::Rules,Overlay::RuleSource,"source-menu-a0"),
     ]{
         ui.page=page;
         ui.overlay=over;

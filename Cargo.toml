@@ -1,12 +1,18 @@
 [package]
 name = "nyades-pulse"
-version = "0.3.0-rc.5"
+version = "0.3.0-rc.32"
 edition = "2024"
 publish = false
 
 [features]
 default=["rust-glass-ui"]
 study=[]
+# Local-only input for a future, explicitly started consumer. No UI or network output.
+arm-source=[]
+# Foreground motion UI: calibration and local Auto Elbow preview. No pose transmitter.
+arm-calibration=["arm-source"]
+# Guarded read-only dashboard. Native archive is wired by the build wrapper.
+vr-dashboard=["arm-calibration"]
 appearance-proof=["rust-glass-study","windows/Win32_Graphics_Direct2D","windows/Win32_Graphics_Direct2D_Common"]
 rust-glass-ui=["dep:rust-glass"]
 rust-glass-study=["study","rust-glass-ui"]
@@ -28,6 +34,9 @@ strip = true
 opt-level = "z"
 
 [dependencies]
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+rusqlite = { version = "=0.34.0", features = ["bundled"] }
 rust-glass = { version = "=0.4.0", optional = true }
 windows-core = { version = "0.62.2", default-features = false }
 windows-collections = { version = "=0.3.2", default-features = false }

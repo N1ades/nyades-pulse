@@ -11,10 +11,6 @@ pub const PRESETS: [[u32; 4]; 6] = [
     [0x0d_1c16, 0x19_2e24, 0xe8_fff0, 0x89_dbac], // Forest
 ];
 
-pub const SECONDARY: [u32; 6] = [
-    0xff_9f5a, 0xd9_683f, 0xff_a873, 0x7f_d4ff, 0xff_a86b, 0xff_a86b,
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub index: u8,
@@ -89,21 +85,6 @@ impl Theme {
                 .get(usize::from(self.index))
                 .copied()
                 .unwrap_or(PRESETS[0])
-        }
-    }
-
-    pub fn secondary(self) -> u32 {
-        if self.index == 6 {
-            if is_dark(self.custom[1]) {
-                0xff_9f5a
-            } else {
-                0xd9_683f
-            }
-        } else {
-            SECONDARY
-                .get(usize::from(self.index))
-                .copied()
-                .unwrap_or(SECONDARY[0])
         }
     }
 

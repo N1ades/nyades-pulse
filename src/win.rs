@@ -194,6 +194,9 @@ pub struct RfcommStream {
 }
 
 impl RfcommStream {
+    #[cfg(test)]
+    pub(crate) fn isolated_wrist_fixture() -> Self { Self { sock: INVALID_SOCKET } }
+
     pub fn connect(mac: u64, gate: ConnectGate<'_>) -> Result<Self, String> {
         gate.check()?;
         unsafe {
@@ -230,6 +233,23 @@ impl RfcommStream {
             data = data.get(n..).unwrap_or(&[]);
         }
         Ok(())
+    }
+
+    // The stream is nonblocking. Zero here is WSAEWOULDBLOCK, not a
+    // successful zero-length write. The caller owns one absolute deadline.
+    pub(crate) fn try_call_write(&self,data:&[u8])->Result<usize,()> {
+        match transfer_count(unsafe {send(self.sock,data.as_ptr(),data.len().min(4096) as i32,0)}) {
+            Ok(0)=>Err(()), Ok(n)=>Ok(n), Err(10035)=>Ok(0), Err(_)=>Err(()),
+        }
+    }
+    pub(crate) fn call_writable(&self,budget:Duration)->Result<(),()> {
+        socket_ready(self.sock,true,budget).map(|_|()).map_err(|_|())
+    }
+    pub(crate) fn read_call(&self,buf:&mut[u8],budget:Duration)->Result<usize,()> {
+        if !socket_ready(self.sock,false,budget).map_err(|_|())? {return Ok(0);}
+        match transfer_count(unsafe {recv(self.sock,buf.as_mut_ptr(),buf.len() as i32,0)}) {
+            Ok(0)=>Err(()), Ok(n)=>Ok(n), Err(10035|WSAETIMEDOUT)=>Ok(0), Err(_)=>Err(()),
+        }
     }
 
     pub fn read_chunk(&self, buf: &mut [u8]) -> Result<usize, String> {
@@ -277,7 +297,7 @@ macro_rules! windows_result {
     }};
 }
 
-fn is_watch_d3(name: &str) -> bool {
+pub(crate) fn is_watch_d3(name: &str) -> bool {
     let normalized = name.to_ascii_lowercase();
     normalized.split_once("watch d3").is_some_and(|(vendor, rest)| {
         matches!(vendor.trim(),""|"huawei") && !rest.starts_with(|c: char| c.is_alphanumeric())
@@ -336,20 +356,21 @@ fn pair_error(status: DevicePairingResultStatus) -> String {
 /// pairing nor a reason to remove either bond. Only Windows obtains consent.
 pub fn ensure_os_paired(
     mac: u64, explicit: bool, gate: ConnectGate<'_>, on_windows_pair: impl FnOnce(),
-) -> Result<&'static str, String> {
+) -> Result<String, String> {
     let device = windows_result!(gate, BluetoothDevice::FromBluetoothAddressAsync(mac), 8);
     if device.BluetoothAddress().map_err(windows_error)? != mac {
         return Err("Windows pairing failed: the selected D3 is unavailable.".into());
     }
     let info = device.DeviceInformation().map_err(windows_error)?;
-    if !is_watch_d3(&info.Name().map_err(windows_error)?.to_string()) {
+    let paired_name = info.Name().map_err(windows_error)?.to_string();
+    if !is_watch_d3(&paired_name) {
         return Err("Windows pairing failed: select Watch D3 in Windows Bluetooth first.".into());
     }
     let pairing = info.Pairing().map_err(windows_error)?;
     let paired = pairing.IsPaired().map_err(windows_error)?;
     let can_pair = !paired && explicit && pairing.CanPair().map_err(windows_error)?;
     match bond_route(paired, can_pair, explicit) {
-        BondRoute::Reuse => return Ok("existing Classic pairing preserved"),
+        BondRoute::Reuse => return Ok(paired_name),
         BondRoute::NeedsUser => return Err("Windows pairing failed: D3 is not paired. Choose Pair watch.".into()),
         BondRoute::Unavailable => return Err("Windows pairing failed: add Watch D3 in Windows Bluetooth first.".into()),
         BondRoute::AskWindows => {}
@@ -366,7 +387,7 @@ pub fn ensure_os_paired(
     if status != DevicePairingResultStatus::Paired && status != DevicePairingResultStatus::AlreadyPaired {
         return Err(pair_error(status));
     }
-    Ok("Classic pairing confirmed by Windows")
+    Ok(paired_name)
 }
 
 // ---------------------------------------------------------------------------
@@ -736,54 +757,16 @@ fn run_ffmpeg(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Extracts up to 24 animated preview frames (8 FPS, max 3s, 240px wide BGRA) from any video or animated GIF.
-pub fn extract_animated_frames_bgra(path: &Path) -> Result<(u32, u32, Vec<Vec<u8>>), String> {
-    let tmp_png = std::env::temp_dir().join(format!("nyades_vprobe_{}.png", std::process::id()));
-    let probe_args = vec![
-        "-y".into(),
-        "-i".into(),
-        path.to_string_lossy().into_owned(),
-        "-frames:v".into(),
-        "1".into(),
-        "-vf".into(),
-        "scale=240:-2:flags=fast_bilinear".into(),
-        tmp_png.to_string_lossy().into_owned(),
-    ];
-    run_ffmpeg(&probe_args)?;
-    let (pw, ph, first) = load_image_bgra_source(&tmp_png)?;
-    let _ = fs::remove_file(&tmp_png);
-
-    let frame_bytes = (pw as usize).saturating_mul(ph as usize).saturating_mul(4);
-    if frame_bytes == 0 {
-        return Ok((pw, ph, vec![first]));
-    }
-    let vf = format!("fps=8,scale={pw}:{ph}:flags=fast_bilinear");
-    let raw_args = vec![
-        "-v".into(),
-        "error".into(),
-        "-i".into(),
-        path.to_string_lossy().into_owned(),
-        "-t".into(),
-        "3".into(),
-        "-vf".into(),
-        vf,
-        "-f".into(),
-        "rawvideo".into(),
-        "-pix_fmt".into(),
-        "bgra".into(),
-        "pipe:1".into(),
-    ];
-    let mut frames = Vec::new();
-    if let Ok(raw) = run_ffmpeg_output(&raw_args) {
-        for chunk in raw.chunks_exact(frame_bytes).take(24) {
-            frames.push(chunk.to_vec());
-        }
-    }
-    if frames.is_empty() {
-        frames.push(first);
-    }
-    Ok((pw, ph, frames))
+/// Shared spatial filter. Playback speed is a separate, optional temporal stage.
+pub(crate) fn studio_crop_filter(crop:CropSpec,etw:u32,eth:u32)->String{
+    let z = crop.zoom.clamp(1.0, 4.0);
+    let fx = f32::midpoint(crop.pan_x.clamp(-1.0, 1.0), 1.0);
+    let fy = f32::midpoint(crop.pan_y.clamp(-1.0, 1.0), 1.0);
+    format!(
+        "crop=w='max(2,trunc(min(iw,ih*{etw}/{eth})/{z:.4}/2)*2)':h='max(2,trunc(min(ih,iw*{eth}/{etw})/{z:.4}/2)*2)':x='trunc((iw-out_w)*{fx:.4}/2)*2':y='trunc((ih-out_h)*{fy:.4}/2)*2',scale={etw}:{eth}:flags=lanczos"
+    )
 }
+
 
 /// Transcodes any video/GIF into an exact Huawei Watch D3 `408×480` H.264 `.mp4` loop matching
 /// Huawei Health `17.0.10.300` `VideoEncoder.init` (`isSupportVideoPreprocessing` capability `261`):
@@ -797,14 +780,25 @@ pub fn transcode_watch_video(
     max_secs: u8,
     overlay_png: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
+    transcode_watch_video_at_speed(path,tw,th,crop,max_secs,overlay_png,100)
+}
+
+pub fn transcode_watch_video_at_speed(
+    path: &Path,
+    tw: u32,
+    th: u32,
+    crop: CropSpec,
+    max_secs: u8,
+    overlay_png: Option<&[u8]>,
+    speed_pct:u16,
+) -> Result<Vec<u8>, String> {
     let etw = (tw & !1).max(2);
     let eth = (th & !1).max(2);
-    let z = crop.zoom.clamp(1.0, 4.0);
-    let fx = f32::midpoint(crop.pan_x.clamp(-1.0, 1.0), 1.0);
-    let fy = f32::midpoint(crop.pan_y.clamp(-1.0, 1.0), 1.0);
-    let vf = format!(
-        "crop=w='max(2,trunc(min(iw,ih*{etw}/{eth})/{z:.4}/2)*2)':h='max(2,trunc(min(ih,iw*{eth}/{etw})/{z:.4}/2)*2)':x='trunc((iw-out_w)*{fx:.4}/2)*2':y='trunc((ih-out_h)*{fy:.4}/2)*2',scale={etw}:{eth}:flags=lanczos"
-    );
+    let base=studio_crop_filter(crop,etw,eth);
+    // Keep the entire old path, including ffmpeg's timestamps, for 1x and legacy presets.
+    let vf=if speed_pct==100 {base} else {
+        format!("{base},settb=AVTB,setpts=(PTS-STARTPTS)*100/{},fps=30",speed_pct.clamp(25,300))
+    };
     let pid = std::process::id();
     let tmp_mp4 = std::env::temp_dir().join(format!("nyades_watch_clip_{pid}.mp4"));
     let tmp_ov = std::env::temp_dir().join(format!("nyades_watch_ov_{pid}.png"));
@@ -2288,4 +2282,36 @@ mod pairing_backend_tests {
         assert!(pair_error(DevicePairingResultStatus::AuthenticationFailure).contains("(9)"));
         assert!(pair_error(DevicePairingResultStatus::TooManyConnections).contains("phone"));
     }
+}
+
+/// Accept a direct, fixed local disk only. Do not follow a mapped share or
+/// a SUBST alias while checking the profile path. No directory is opened here.
+pub(crate) fn is_local_profile_drive(letter: u8) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn QueryDosDeviceW(name: *const u16, output: *mut u16, size: u32) -> u32;
+    }
+    if !letter.is_ascii_alphabetic() {
+        return false;
+    }
+    let disk = [u16::from(letter.to_ascii_uppercase()), 58, 0];
+    let mut name = [0u16; 4096];
+    // SAFETY: disk is a terminated X: name. name is writable for exactly
+    // the supplied number of UTF-16 code units. The first mapping is current.
+    let len = unsafe { QueryDosDeviceW(disk.as_ptr(), name.as_mut_ptr(), name.len() as u32) };
+    if len == 0 || len as usize > name.len() {
+        return false;
+    }
+    let Some(end) = name[..len as usize].iter().position(|&n| n == 0) else {
+        return false;
+    };
+    let Ok(target) = String::from_utf16(&name[..end]) else {
+        return false;
+    };
+    let local = target.strip_prefix(r"\Device\HarddiskVolume")
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|n| n.is_ascii_digit()));
+    let root = [disk[0], 58, 92, 0];
+    // SAFETY: root is a NUL-terminated drive root, for example C:\.
+    local && unsafe { GetDriveTypeW(root.as_ptr()) } == 3 // DRIVE_FIXED
 }

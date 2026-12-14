@@ -3,6 +3,7 @@
 
 use crate::config::{OscFlags, Settings};
 use crate::contact::{ContactInput, ContactStatus};
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 use crate::osc::{OscDiscovery, OscEngine, Telemetry};
 use crate::watch::{self, WatchCmd, WatchControl, WatchEvent, WatchSnapshot};
 use std::collections::VecDeque;
@@ -64,7 +65,7 @@ impl HrTracker {
         self.live = true;
         self.bpm = bpm;
         self.last_beat = Some(Instant::now());
-        let alpha = 1.0 - (f32::from(smooth_pct) / 100.0).clamp(0.0, 0.85);
+        let alpha = 1.0 - (f32::from(smooth_pct) / 100.0).clamp(0.0, 0.99);
         self.smoothed = if self.smoothed <= 1.0 {
             f32::from(bpm)
         } else {
@@ -135,6 +136,7 @@ impl HrTracker {
 
     fn snapshot(&self, beat_pulse: bool) -> HrSnapshot {
         HrSnapshot {
+            age_seconds: self.last_beat.map(|t| t.elapsed().as_secs().min(40) as u32),
             live: self.live,
             bpm: self.bpm,
             smoothed_bpm: self.smoothed,
@@ -151,10 +153,11 @@ impl HrTracker {
 pub struct Runtime {
     settings: RwLock<Settings>,
     hr: Mutex<HrTracker>,
+    live_hr: Arc<watch::LiveHrGate>,
     watch_snap: Mutex<(WatchSnapshot, u64, String)>,
     app_snap: Mutex<AppSnapshot>,
     watch_ctrl: WatchControl,
-    sensor_epoch: AtomicU64,
+    history: crate::history::Recorder,
     stopping: AtomicBool,
     contact_epoch: Arc<AtomicU64>,
     receiver:Mutex<ContactInput>,
@@ -175,15 +178,18 @@ impl Runtime {
                     this.on_watch_event(ev);
                 }
             });
-            let watch_ctrl = watch::spawn(initial_flags, initial_city, emit);
+            let live_hr = Arc::new(watch::LiveHrGate::new(initial.watch.live_hr));
+            let history = crate::history::Recorder::start();
+            let watch_ctrl = watch::spawn(Arc::clone(&live_hr), initial_flags, initial_city, emit);
             let epoch=Arc::new(AtomicU64::new(0));
             Self {
                 settings: RwLock::new(initial),
                 hr,
+                live_hr,
                 watch_snap,
                 app_snap: Mutex::new(AppSnapshot::default()),
                 watch_ctrl,
-                sensor_epoch: AtomicU64::new(0),
+                history,
                 stopping: AtomicBool::new(false),
                 receiver:Mutex::new(ContactInput::with_epoch(Arc::clone(&epoch))),
                 feedback:Mutex::new(Feedback::default()),
@@ -192,9 +198,8 @@ impl Runtime {
         });
 
         let router=Arc::clone(&rt);
-        if thread::Builder::new().name("touch-rules".into()).spawn(move||router.router_loop()).is_err()
+        if thread::Builder::new().name("touch-input".into()).spawn(move||router.router_loop()).is_err()
             && let Ok(mut f)=rt.feedback.lock() {
-            f.diagnostics.problem=Some("Receiver unavailable. Restart Pulse.");
             f.status=ContactStatus::PortUnavailable;
         }
         let r2 = rt.clone();
@@ -210,22 +215,55 @@ impl Runtime {
                 if let Ok(mut g) = self.watch_snap.lock() {
                     let previous=g.0.link.connected();
                     let next=snap.link.connected();
-                    if previous.map(|w|(&w.mac_str,w.ready_for_contact_alert())) != next.map(|w|(&w.mac_str,w.ready_for_contact_alert()))
+                    if previous.map(|w| w.layout_session) != next.map(|w| w.layout_session) {
+                        self.live_hr.cancel_periodic();
+                    }
+                    if g.0.link.contact_target().ok().map(|w|(&w.mac_str,w.layout_session))
+                        != snap.link.contact_target().ok().map(|w|(&w.mac_str,w.layout_session))
                         && let Ok(mut input)=self.receiver.lock(){
                         input.invalidate_watch();
                     }
-                    if previous.map(|w|&w.mac_str)!=next.map(|w|&w.mac_str){
-                        self.sensor_epoch.fetch_add(1,Ordering::AcqRel);
+                    if previous.map(|w|&w.mac_str)!=next.map(|w|&w.mac_str)
+                        || next.is_some_and(|w| w.off_wrist || w.live_wrist_paused)
+                            && !previous.is_some_and(|w| w.off_wrist || w.live_wrist_paused) {
                         if let Ok(mut h)=self.hr.lock(){*h=HrTracker::default();}
                     }
                     g.0 = snap;
                 }
             }
-            WatchEvent::LiveBeat { bpm, rr_ms } => {
-                let smooth = self.settings.read().map_or(15, |s| s.osc.smooth_pct);
-                if let Ok(mut h) = self.hr.lock() {
-                    h.ingest(bpm, rr_ms, smooth);
+            WatchEvent::LiveBeat { bpm, intervals, ticket, readings } => {
+                // Both consumers use the same guard. An Off commit drains
+                // the admitted callback. Late reports cannot enter the DB.
+                if let Ok(cfg) = self.settings.read()
+                    && cfg.watch.live_hr && self.live_hr.accepts(ticket)
+                    && !self.stopping.load(Ordering::Acquire)
+                {
+                    self.history.record(readings);
+                    if let Some(bpm) = bpm && let Ok(mut h) = self.hr.lock() {
+                        if intervals.is_empty() {
+                            h.ingest(bpm, 0, cfg.osc.smooth_pct);
+                        } else {
+                            for rr in intervals { h.ingest(bpm, rr, cfg.osc.smooth_pct); }
+                        }
+                    }
                 }
+            }
+            WatchEvent::Periodic { serial, readings } => {
+                if let Ok(cfg) = self.settings.read() && !cfg.watch.live_hr
+                    && !self.stopping.load(Ordering::Acquire) {
+                    self.live_hr.admit_periodic(serial, || self.history.record(readings));
+                }
+            }
+            WatchEvent::WithoutRequest { epoch, readings } => {
+                if let Ok(cfg) = self.settings.read() && !cfg.watch.live_hr
+                    && self.live_hr.accepts_unrequested(Some(epoch))
+                    && !self.stopping.load(Ordering::Acquire) {
+                    // History only. Do not wake the tracker or forward via OSC.
+                    self.history.record(readings);
+                }
+            }
+            WatchEvent::Readings(readings) => {
+                if !self.stopping.load(Ordering::Acquire) { self.history.record(readings); }
             }
             WatchEvent::LiveWeather { city, temp_c, icon } => {
                 if let Ok(mut g) = self.settings.write() {
@@ -252,6 +290,12 @@ impl Runtime {
         let wcity = next.watch.weather_city.clone();
         let Ok(mut g) = self.settings.write() else { return };
         let changed_watch = g.watch.flags != wflags || g.watch.weather_city != wcity;
+        if g.watch.live_hr != next.watch.live_hr {
+            self.watch_ctrl.cancel_call(None);
+            self.live_hr.set(next.watch.live_hr);
+            if let Ok(mut h) = self.hr.lock() { *h = HrTracker::default(); }
+            if let Ok(mut snap) = self.app_snap.lock() { snap.hr = HrSnapshot::default(); }
+        }
         if g.contact != next.contact || g.osc.port != next.osc.port || g.osc.flags != next.osc.flags || g.osc.custom_routes != next.osc.custom_routes {
             self.contact_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -262,7 +306,53 @@ impl Runtime {
         }
     }
 
+    pub fn try_layout(&self, req:crate::studio::layout_auto::AutoRequest)->bool {
+        let queued = self.watch_ctrl.try_layout(req);
+        if !queued {
+            diagnose(Subsystem::Studio, Operation::AutoLayout, Outcome::Rejected);
+        }
+        queued
+    }
+
+    /// Deliberate user action only. This feature has no startup, timer,
+    /// preferences or network subscriber. Dropping the reader requests Stop.
+    #[cfg(all(feature="arm-source",not(feature="study")))]
+    pub(crate) fn start_arm(&self,session:u64)->Result<crate::watch::arm_api::ArmRequest,&'static str>{
+        if self.stopping.load(Ordering::Acquire) {return Err("Pulse is closing.");}
+        {
+            let g=self.watch_snap.lock().map_err(|_|"Watch state is unavailable.")?;
+            g.0.link.check_contact_session(session)?;
+            if !g.0.link.connected().is_some_and(|w|w.motion.can_start()) {
+                return Err("The sensors are unavailable or busy.");
+            }
+        }
+        self.watch_ctrl.start_arm(session)
+    }
+
     pub fn watch_cmd(&self, cmd: WatchCmd) {
+        match cmd {
+            WatchCmd::StartPeriodic { session, interval_secs } => {
+                if let Ok(cfg) = self.settings.read() && !cfg.watch.live_hr
+                    && !self.stopping.load(Ordering::Acquire)
+                    && let Ok(snapshot) = self.watch_snap.lock()
+                    && let Ok(watch) = snapshot.0.link.contact_target()
+                    && self.live_hr.request_periodic(watch, session, interval_secs) {
+                    return;
+                }
+                self.on_watch_event(WatchEvent::Notice(
+                    "Interval unavailable. Check the connection and turn off Live HR first.".into()
+                ));
+                return;
+            }
+            WatchCmd::StopPeriodic { session } => {
+                self.live_hr.stop_periodic(session);
+                return;
+            }
+            WatchCmd::PairWatch | WatchCmd::Connect | WatchCmd::Disconnect | WatchCmd::ForgetSession => {
+                self.live_hr.cancel_periodic();
+            }
+            _ => {}
+        }
         self.watch_ctrl.send(cmd);
     }
 
@@ -280,26 +370,58 @@ impl Runtime {
             snap.notice_seq=watch.1;
             snap.notice.clone_from(&watch.2);
         }
+        // A slow OSC discovery must not freeze the receipt age or keep a
+        // stale BPM on screen. Read the PC input independently of that loop.
+        if self.live_hr.ticket().is_none() || snap.watch.link.connected().is_none() {
+            snap.hr = HrSnapshot::default();
+        } else if let Ok(mut h) = self.hr.lock() {
+            h.check_stale();
+            snap.hr = h.snapshot(h.live && snap.hr.beat_pulse);
+        }
         snap
     }
 
     // Manual alerts enter the very same gate as live touches. Hold the settings
     // and watch snapshots through admission so a link transition invalidates any
     // queued delivery before the worker gets a chance to write it.
-    pub fn test_touch(&self, zone:usize)->Result<(), &'static str> {
+    pub fn call_queued(&self)->bool { self.watch_ctrl.call_queued() }
+    pub fn cancel_call(&self) { self.watch_ctrl.cancel_call(None); }
+    pub fn start_call(&self,session:u64)->Result<(), &'static str> {
         if self.stopping.load(Ordering::Acquire) {return Err("Pulse is closing.");}
         let cfg=self.settings.read().map_err(|_|"Settings unavailable.")?;
         let watch=self.watch_snap.lock().map_err(|_|"Watch state unavailable.")?;
-        let ready=watch.0.link.connected().is_some_and(watch::ConnectedWatch::ready_for_contact_alert);
+        watch.0.link.check_contact_session(session)?;
         let mut input=self.receiver.lock().map_err(|_|"Receiver unavailable.")?;
-        let event=input.manual_test(&cfg.contact,zone,Instant::now(),ready)?;
-        self.watch_ctrl.try_touch(event)
+        // Reserve the shared single-flight permit; it is never sent as a touch.
+        let permit=input.manual_test(&cfg.contact,0,Instant::now(),true)?;
+        self.watch_ctrl.try_call(permit,session,cfg.call)
+    }
+    pub fn stop_call(&self,session:u64)->Result<(), &'static str> {
+        if self.watch_ctrl.cancel_call(Some(session)) { return Ok(()); }
+        let watch=self.watch_snap.lock().map_err(|_|"Watch state unavailable.")?;
+        let Some(w)=watch.0.link.connected().filter(|w|session!=0&&w.layout_session==session)
+            else {return Err("Watch connection changed. Stop not confirmed.")};
+        if let Some(id)=w.call_id {
+            self.watch_ctrl.retry_call_stop(crate::call::timer::CallKey{session,id})?;
+        }
+        Ok(())
+    }
+    pub fn test_touch(&self, zone:usize, session:u64)->Result<(), &'static str> {
+        let admitted = (|| {
+            if self.stopping.load(Ordering::Acquire) {return Err("Pulse is closing.");}
+            let cfg=self.settings.read().map_err(|_|"Settings unavailable.")?;
+            let watch=self.watch_snap.lock().map_err(|_|"Watch state unavailable.")?;
+            watch.0.link.check_contact_session(session)?;
+            let mut input=self.receiver.lock().map_err(|_|"Receiver unavailable.")?;
+            let event=input.manual_test(&cfg.contact,zone,Instant::now(),true)?;
+            self.watch_ctrl.try_touch(event,session)
+        })();
+        diagnose(Subsystem::Touch, Operation::Test,
+            if admitted.is_ok() { Outcome::Pending } else { Outcome::Rejected });
+        admitted
     }
 
     fn router_loop(&self) {
-        use crate::rules::{Source,Program};
-        let mut program=Program::default();
-        let mut generation=self.sensor_epoch.load(Ordering::Acquire);
         while !self.stopping.load(Ordering::Acquire) {
             {
                 let Ok(cfg)=self.settings.read() else { break };
@@ -308,52 +430,23 @@ impl Runtime {
                 if self.stopping.load(Ordering::Acquire){ break; }
                 let now=Instant::now();
                 let link=watch.0.link.connected();
-                let ready=link.is_some_and(watch::ConnectedWatch::ready_for_contact_alert);
+                let ready=watch.0.link.contact_target().is_ok();
                 let mut error=None;
-                let status=input.route(&cfg,ready,now,&mut program,|event|{
-                    if let Err(reason)=self.watch_ctrl.try_touch(event){ error=Some(reason); }
+                let status=input.route(&cfg,ready,now,|event|{
+                    if let Some(current) = link {
+                        let admitted = self.watch_ctrl.try_touch(event, current.layout_session);
+                        diagnose(Subsystem::Touch, Operation::Send,
+                            if admitted.is_ok() { Outcome::Pending } else { Outcome::Rejected });
+                        error = admitted.err();
+                    }
                 });
-                let sensor_epoch=self.sensor_epoch.load(Ordering::Acquire);
-                if sensor_epoch!=generation {
-                    for source in Source::ALL {
-                        if !matches!(source,Source::Zone(_)|Source::Link){program.clear(Some(source));}
-                    }
-                    generation=sensor_epoch;
-                }
-                if program.stats.active>0 {
-                    let hr=self.hr.lock().ok();
-                    let active=hr.as_ref().filter(|h|h.live && h.last_beat.is_some_and(|t|
-                        now.saturating_duration_since(t)<Duration::from_secs(40)) && link.is_some());
-                    let beat=active.and_then(|h|h.last_beat).map(|t|
-                        f32::from(u8::from(now.saturating_duration_since(t)<Duration::from_millis(120))));
-                    let readings=[
-                        (Source::Link,Some(f32::from(u8::from(link.is_some())))),
-                        (Source::Bpm,active.map(|h|f32::from(h.bpm))),
-                        (Source::Average,active.map(|h|f32::from(h.avg()))),
-                        (Source::Hrv,active.and_then(|h| h.hrv_ms)),
-                        (Source::Beat,beat),
-                        (Source::Battery,link.and_then(|w|w.battery).map(f32::from)),
-                        (Source::Steps,link.map(|w|w.totals.steps as f32)),
-                        (Source::Calories,link.map(|w|w.totals.calories as f32)),
-                    ];
-                    drop(hr);
-                    // Clear absent sensors before any flush, never feed synthetic zeros.
-                    for (src,raw) in readings {
-                        if raw.is_none() { program.clear(Some(src)); }
-                    }
-                    for (src,raw) in readings {
-                        if let Some(value)=raw { program.sample(src,value,now); }
-                    }
-                    program.flush(now);
-                }
                 if let Ok(mut feedback)=self.feedback.lock() {
                     *feedback=Feedback {
                         status,
                         observed:input.observed,
                         cooldown_ms:input.cooldown_left(&cfg.contact,now),
-                        diagnostics:program.stats.clone(),
                     };
-                    if let Some(reason)=error { feedback.diagnostics.problem=Some(reason); }
+                    if error.is_some() {feedback.status=ContactStatus::WatchOffline;}
                 }
             }
             thread::sleep(Duration::from_millis(20));
@@ -365,8 +458,15 @@ impl Runtime {
         // Wait for in-flight admissions to finish before invalidating their epoch.
         let _guard=self.settings.write().ok();
         self.contact_epoch.fetch_add(1, Ordering::AcqRel);
+        self.live_hr.cancel_periodic();
         self.watch_ctrl.stop();
         drop(_guard);
+        let start=Instant::now();
+        while (self.call_queued() && start.elapsed()<Duration::from_millis(2400))
+            || (self.watch_ctrl.motion_pending() && start.elapsed()<Duration::from_secs(5)) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.history.shutdown();
         thread::sleep(Duration::from_millis(80));
     }
 
@@ -423,8 +523,8 @@ impl Runtime {
                 .connected()
                 .map_or((None, crate::proto::FitnessTotals::default()), |w| (w.battery, w.totals));
 
-            osc.tick(
-                &cfg.osc,
+            osc.tick_settings(
+                &cfg,
                 &disc,
                 Telemetry {
                     connected: hr_snap.live,
@@ -432,7 +532,8 @@ impl Runtime {
                     smoothed_bpm: hr_snap.smoothed_bpm,
                     avg_bpm: hr_snap.avg_bpm,
                     battery: bat,
-                    hrv_ms: hr_snap.hrv_ms,
+                    hrv_ms: hr_snap.hrv_ms.filter(|_|hr_snap.live),
+                    totals_valid: watch_snap.link.connected().is_some_and(|w| w.totals_valid),
                     steps: totals.steps,
                     calories: totals.calories,
                     beat_pulse: hr_snap.beat_pulse,
@@ -440,7 +541,6 @@ impl Runtime {
                 },
             );
 
-            drop(cfg);
             let snap = AppSnapshot {
                 hr: hr_snap,
                 watch: watch_snap,
@@ -456,6 +556,7 @@ impl Runtime {
             if let Ok(mut g) = self.app_snap.lock() {
                 *g = snap;
             }
+            drop(cfg);
             if tip != last_tip {
                 last_tip = tip;
                 on_tip();
@@ -463,4 +564,20 @@ impl Runtime {
             thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+#[test]
+fn live_hr_snapshot_distinguishes_waiting_recent_and_stale() {
+    let mut h = HrTracker::default();
+    assert_eq!(h.snapshot(false).age_seconds, None);
+    h.ingest(74, 0, 15);
+    let recent = h.snapshot(false);
+    assert!(recent.live && recent.bpm == 74 && recent.age_seconds.is_some());
+    h.last_beat = Instant::now().checked_sub(Duration::from_secs(41));
+    h.check_stale();
+    let stale = h.snapshot(false);
+    assert_eq!(stale.age_seconds, Some(40));
+    assert!(!stale.live && stale.bpm == 0 && stale.smoothed_bpm == 0.0);
+    h.ingest(86, 0, 15);
+    assert_eq!(h.snapshot(false).bpm, 86);
 }

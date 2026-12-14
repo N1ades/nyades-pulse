@@ -1,0 +1,23 @@
+{
+  "action_sets": [
+    {
+      "name": "/actions/pulse",
+      "usage": "single"
+    }
+  ],
+  "actions": [
+    {
+      "name": "/actions/pulse/in/wrist_left",
+      "type": "skeleton",
+      "skeleton": "/skeleton/hand/left",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/pulse/in/wrist_right",
+      "type": "skeleton",
+      "skeleton": "/skeleton/hand/right",
+      "requirement": "optional"
+    }
+  ],
+  "default_bindings": []
+}

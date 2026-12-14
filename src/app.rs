@@ -1,6 +1,7 @@
 //! Native Windows tray + HiDPI per-pixel-alpha surface.
 
 mod native;
+mod draft;
 mod frame;
 use crate::canvas::Canvas;
 use crate::config::{self, Settings};
@@ -278,6 +279,7 @@ fn style_frameless_dwm(hwnd: H, th: theme::Theme) {
     }
 }
 
+use crate::diagnostics::{Operation as DiagOp, Outcome as DiagResult, Subsystem as DiagSub, record as diag};
 pub fn run(background: bool) -> Result<(), String> {
     unsafe { let _ = SetProcessDpiAwarenessContext(-4); } // PerMonitorV2 BEFORE any window!
 
@@ -296,6 +298,17 @@ pub fn run(background: bool) -> Result<(), String> {
         return Ok(());
     }
 
+    diag(DiagSub::App, DiagOp::Startup, DiagResult::Started);
+    #[cfg(not(any(test, feature="study")))]
+    {
+        let original = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Fixed category only. A panic or process abort need not
+            // leave time for the writer; never wait in this hook.
+            diag(DiagSub::App, DiagOp::Panic, DiagResult::Failed);
+            original(info);
+        }));
+    }
     let inst = unsafe { GetModuleHandleW(std::ptr::null()) };
     let wc = WndClassW {
         style: 0, proc: tray_proc, cls_extra: 0, wnd_extra: 0,
@@ -338,6 +351,7 @@ pub fn run(background: bool) -> Result<(), String> {
         open_or_focus_window(&rt);
     }
 
+    diag(DiagSub::App, DiagOp::Startup, DiagResult::Ok);
     let mut msg: Msg = unsafe { zeroed() };
     let loop_result = loop {
         let status = unsafe { GetMessageW(&raw mut msg, 0, 0, 0) };
@@ -358,10 +372,17 @@ pub fn run(background: bool) -> Result<(), String> {
     unsafe { let _ = KillTimer(hwnd, TRAY_RETRY_TIMER); }
     let _ = set_tray_icon(hwnd, icon, NIM_DELETE, "");
     unsafe { let _ = DestroyWindow(hwnd); }
+    diag(DiagSub::App, DiagOp::Shutdown, DiagResult::Started);
+    #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+    crate::vr_dashboard::shutdown();
     rt.shutdown();
     // A tray quit may bypass the UI window. Only persist applied settings;
     // uncommitted editor drafts never reach Runtime.
     if let Err(e)=rt.settings().save() {log_error(&format!("Settings not saved on exit: {e}"));}
+    if loop_result.is_ok() {
+        diag(DiagSub::App, DiagOp::Shutdown, DiagResult::Complete);
+        let _ = crate::diagnostics::flush(std::time::Duration::from_millis(150));
+    }
     loop_result
 }
 
@@ -403,13 +424,18 @@ fn open_or_focus_window(rt: &Arc<Runtime>) {
     }
     let rt2 = rt.clone();
     if let Err(e) = thread::Builder::new().name("ui-window".into()).spawn(move || {
+        diag(DiagSub::Window, DiagOp::Open, DiagResult::Started);
         if let Err(e) = run_window(&rt2) {
+            diag(DiagSub::Window, DiagOp::Render, DiagResult::Failed);
             log_error(&e);
+        } else {
+            diag(DiagSub::Window, DiagOp::Shutdown, DiagResult::Complete);
         }
         WIN_HWND.store(0, Ordering::Relaxed);
         WIN_OPEN.store(false, Ordering::SeqCst);
     }) {
         WIN_OPEN.store(false, Ordering::SeqCst);
+        diag(DiagSub::Window, DiagOp::Open, DiagResult::Failed);
         log_error(&format!("Create UI thread: {e}"));
     }
 }
@@ -450,6 +476,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
     let mut surface=native::Surface::new(init_w,init_h,&area,false)?;
     let hwnd=surface.hwnd;
     WIN_HWND.store(hwnd,Ordering::Relaxed);
+    diag(DiagSub::Window, DiagOp::Open, DiagResult::Ok);
     let mut last_theme = ui.settings.theme;
     #[cfg(not(feature="study"))]
     let mut save_appearance = {
@@ -472,18 +499,44 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         if sm_ico != 0 { let _ = SendMessageW(hwnd, 0x0080, 0, sm_ico); }
     }
 
+    #[cfg(not(feature="study"))]
+    struct CancelOnClose<'a>(&'a Runtime);
+    #[cfg(not(feature="study"))]
+    impl Drop for CancelOnClose<'_>{
+        fn drop(&mut self){ self.0.cancel_call(); }
+    }
+    #[cfg(not(feature="study"))]
+    let _call_guard=CancelOnClose(rt);
     let mut frames=frame::Frames::default();
+    let mut draft=draft::Draft::new(&ui.studio);
     loop {
         let start=Instant::now();
         let before=ui.settings.clone();
         let (pw,ph)=surface.size();
         let scale=(pw as f32/LOGICAL_W).min(ph as f32/LOGICAL_H).max(0.5);
-        let Some((mut inp,key_act))=surface.poll(&mut ui,scale) else {break};
+        #[cfg(not(feature="study"))]
+        let was_call=ui.overlay==crate::ui::Overlay::CallTest;
+        let poll=surface.poll(&mut ui,scale);
+        if poll.is_none() || surface.minimized() || !surface.focused() || surface.size() != (pw,ph) { ui.cancel_motion(); }
+        #[cfg(not(feature="study"))]
+        {
+            if poll.is_none() || surface.minimized() || surface.size() != (pw,ph)
+                || (was_call && ui.overlay!=crate::ui::Overlay::CallTest) {rt.cancel_call();}
+            let pending=rt.call_queued();
+            surface.dirty|=pending!=ui.call_queued;
+            ui.call_queued=pending;
+        }
+        if let Err(message)=draft.tick(&ui.studio,Instant::now(),poll.as_ref().is_some_and(|(i,_)|i.down),poll.is_none(),crate::studio::save_draft) {
+            if poll.is_none() { return Err(message); }
+            ui.set_err(message);
+            surface.dirty=true;
+        }
+        let Some((mut inp,key_act))=poll else {break};
         inp.mx-=crate::ui::RAIL;
         if surface.minimized() || surface.size() != (pw,ph) {
             #[cfg(not(feature="study"))]
             save_appearance(&mut ui,false);
-            if surface.minimized() {surface.dirty=true;surface.wait(Duration::from_millis(160));}
+            if surface.minimized() {ui.cancel_layout();ui.studio_player.clear();surface.dirty=true;surface.wait(Duration::from_millis(160));}
             else {ui.window_blur();}
             continue;
         }
@@ -501,7 +554,14 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
         cv.accessibility=surface.constraints;
         #[cfg(feature="rust-glass-ui")] { cv.rg_fallback=!surface.material_ready(); }
         let settle_key=ui.settle_key();
+        #[cfg(all(feature="arm-calibration",not(feature="study")))]
+        if ui.page==crate::ui::Page::Motion && (!surface.focused() || surface.minimized()) {
+            ui.window_blur();
+            inp.pressed=false;inp.clicked=false;inp.down=false;
+        }
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
+        #[cfg(not(feature="study"))]
+        if was_call && ui.overlay!=crate::ui::Overlay::CallTest {rt.cancel_call();}
         // Escape is read before the worker snapshot. Don't turn a stale
         // cancellation into Disconnect if the D3 has just connected.
         let key_act=if matches!(key_act,UiAction::Watch(WatchCmd::Disconnect))
@@ -509,18 +569,43 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
             UiAction::None
         }else{key_act};
         let act = if matches!(ui_act, UiAction::None) { key_act } else { ui_act };
+        #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+        let act = if matches!(act, UiAction::Dashboard(true)) && (!surface.focused() || surface.minimized() || surface.size() != (pw,ph)) { UiAction::None } else { act };
 
         if inp.mx>=-crate::ui::RAIL&&inp.my>=0.&&inp.mx<LOGICAL_W&&inp.my<LOGICAL_H {surface.cursor(ui.hover_input,ui.hover_button);}
 
         if ui.settings != before {
             rt.update_settings(ui.settings.clone());
+            #[cfg(not(feature="study"))]
+            if ui.settings.call != before.call
+                && let Err(e)=config::save_pattern(ui.settings.call) {
+                ui.set_err(format!("Test pattern changed for this session only. Could not save: {e}"));
+            }
+            #[cfg(not(feature="study"))]
+            if ui.settings.watch.live_hr != before.watch.live_hr
+                && let Err(e) = config::save_live_hr(ui.settings.watch.live_hr)
+            {
+                ui.set_err(format!("Live HR changed for this session only. Could not save: {e}"));
+            }
             if ui.settings.theme != last_theme {
                 last_theme = ui.settings.theme;
                 style_frameless_dwm(hwnd, last_theme);
             }
         }
 
-        let follow=settle_key || inp.clicked || ui.settings!=before || !matches!(act, UiAction::None);
+        let follow=settle_key || inp.clicked || (ui.page==crate::ui::Page::Studio && inp.wheel!=0.) || ui.settings!=before || !matches!(act, UiAction::None);
+        if matches!(&act, UiAction::Quit | UiAction::Hide | UiAction::Minimize) { ui.cancel_motion(); }
+        if matches!(&act, UiAction::Quit | UiAction::Hide | UiAction::Minimize)
+            && let Err(message)=draft.tick(&ui.studio,Instant::now(),false,true,crate::studio::save_draft) {
+            ui.set_err(message);
+            surface.dirty=true;
+            continue;
+        }
+        #[cfg(all(feature="arm-calibration",not(feature="study")))]
+        if !ui.authorize_auto(surface.focused() && !surface.minimized() && surface.size()==(pw,ph)) {
+            surface.dirty=true;
+            if matches!(act, UiAction::None | UiAction::PreviewArm(_)) {continue;}
+        }
         if handle_ui_action(act, hwnd, &mut ui, rt) {
             return Ok(());
         }
@@ -537,7 +622,8 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
             surface.wait(Duration::from_millis(8).saturating_sub(start.elapsed()));
             continue;
         }
-        surface.wait(frame::Frames::wait_for(&ui).saturating_sub(start.elapsed()));
+        let wait=frame::Frames::wait_for(&ui);
+        surface.wait(if ui.page==crate::ui::Page::Studio {wait}else{wait.saturating_sub(start.elapsed())});
     }
     if let Err(e)=ui.settings.save(){log_error(&format!("Settings not saved on close: {e}"));}
     Ok(())
@@ -555,8 +641,7 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
         },
         UiAction::Hide => {
             if let Err(e)=ui.settings.save(){
-                if ui.settings.rules.invalid_file {log_error(&e);}
-                else {ui.set_err(format!("Save failed: {e}"));return false;}
+                ui.set_err(format!("Save failed: {e}"));return false;
             }
             return true;
         }
@@ -567,16 +652,6 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
             return true;
         }
         #[cfg(feature="study")]UiAction::StudyCycle=>{rt.cycle();}
-        #[cfg(feature="study")]UiAction::RepairRules=>{
-            ui.settings.rules.invalid_file=false;ui.settings.rules.live=false;
-            rt.update_settings(ui.settings.clone());ui.set_info("Simulated repair · output off · no files changed.");
-        }
-        #[cfg(not(feature="study"))]UiAction::RepairRules=>{
-            match ui.settings.repair_rules(){
-                Ok(())=>{rt.update_settings(ui.settings.clone());ui.set_ok("Original backed up in the data folder. Review remaining rules. Output is off.");},
-                Err(e)=>ui.set_err(format!("Backup or repair failed: {e}")),
-            }
-        }
         UiAction::Save => {
             match ui.settings.save() {
                 Ok(()) => ui.set_ok(if cfg!(feature="study"){"Simulation · settings kept for this session only."}else{"Settings saved."}),
@@ -651,10 +726,38 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
                 rt.watch_cmd(WatchCmd::InstallApp(p));
             }
         }
-        UiAction::TestTouch(zone) => match rt.test_touch(zone) {
+        #[cfg(not(feature="study"))]
+        UiAction::StartCall(session)=>{
+            if let Err(e)=rt.start_call(session) {
+                ui.call_queued=false;
+                ui.set_err(e);
+            }
+        },
+        #[cfg(not(feature="study"))]
+        UiAction::StopCall(session)=>if let Err(e)=rt.stop_call(session){ui.set_err(e);},
+        #[cfg(feature="study")]
+        UiAction::StartCall(_)|UiAction::StopCall(_)=>{
+            ui.call_queued=false;
+            ui.set_info("Simulation only. Nothing sent to a watch.");
+        },
+        #[cfg(all(feature="arm-calibration",not(feature="study")))]
+        UiAction::CalibrateArm(session) => {
+            if ui.arm_ready_for(session) {
+                ui.attach_arm(session,rt.start_arm(session));
+            }
+        },
+        #[cfg(all(feature="arm-calibration",not(feature="study")))]
+        UiAction::PreviewArm(ticket) => ui.connect_auto(ticket, Instant::now(), |s|rt.start_arm(s)),
+        #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+        UiAction::Dashboard(start) => if let Err(reason)=crate::vr_dashboard::request(start){ui.set_err(reason);},
+        UiAction::TestTouch(zone, session) => match rt.test_touch(zone, session) {
             Ok(()) => ui.set_info(if cfg!(feature="study"){"Simulated alert only. Nothing sent to a watch."}else{"Test requested. Waiting for the Watch D3 reply."}),
             Err(reason) => ui.set_err(reason),
         },
+        #[cfg(not(feature="study"))]
+        UiAction::Watch(WatchCmd::AutoLayout(request))=>{
+            if !rt.try_layout(request.clone()){ui.layout_auto.failed(&request);}
+        }
         UiAction::Watch(cmd) => rt.watch_cmd(cmd),
     }
     false

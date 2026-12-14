@@ -3,6 +3,11 @@
 //! Verify D3 setup before publishing a connected state. Never persist wire payloads.
 
 mod account;
+mod diagnostics;
+use diagnostics::{Op, Out, Sub, record};
+mod studio_sync;
+mod pulse_worker;
+use crate::history::{Batch, Metric, Source};
 use account::{AccountEdit,format_account_hint,persist_account_id};
 use crate::config::{self, WatchFlags};
 use crate::crypto::{self, aes_cbc_decrypt, aes_gcm_decrypt, aes_gcm_encrypt, hkdf_sha256, hmac_sha256, sha256};
@@ -26,7 +31,24 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod api;
+mod live;
+mod periodic;
+mod wrist;
+mod wrist_link;
+mod acc;
+#[cfg(all(test,feature="arm-calibration",not(feature="study")))]
+pub(crate) use acc::arm::tests::AutoReplay;
+#[cfg(all(test,feature="arm-calibration",not(feature="study")))]
+pub(crate) static SIM_WATCH_SPAWNS:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+mod acc_link;
+#[cfg(feature="arm-source")]
+pub(crate) mod arm_api;
+#[cfg(feature="arm-source")]
+mod arm_link;
+#[cfg(test)]
+mod wrist_integration;
 pub use api::*;
+pub(crate) use live::LiveHrGate;
 
 impl WatchSnapshot {
     /// Saving corrects the missing-ID prompt, but never starts a connection by itself.
@@ -52,28 +74,58 @@ impl Default for WatchSnapshot {
 #[derive(Clone, Debug)]
 pub enum WatchEvent {
     State(WatchSnapshot),
-    LiveBeat { bpm: u16, rr_ms: u16 },
+    LiveBeat { bpm: Option<u16>, intervals: Vec<u16>, ticket: u64, readings: Batch },
+    WithoutRequest { epoch: u64, readings: Batch },
+    Periodic { serial: u64, readings: Batch },
+    Readings(Batch),
     LiveWeather { city: String, temp_c: i8, icon: u8 },
     Notice(String),
 }
 
 pub struct WatchControl {
+    motion: std::sync::Mutex<Option<acc_api::Request>>,
     tx: mpsc::Sender<WatchCmd>,
     stop: Arc<AtomicBool>,
     cancel_transfer: Arc<AtomicBool>,
     cancel_connect: Arc<AtomicBool>,
     pair_pending: Arc<AtomicBool>,
+    pulse: pulse_worker::Admission,
 }
 
 impl WatchControl {
-    pub fn try_touch(&self, event:crate::contact::ContactDelivery)->Result<(), &'static str> {
-        self.tx.send(WatchCmd::VrchatTouch(event)).map_err(|_|"Watch service unavailable. Restart Pulse.")
+    pub fn try_touch(&self, event:crate::contact::ContactDelivery, session:u64)->Result<(), &'static str> {
+        self.tx.send(WatchCmd::VrchatTouch(event,session)).map_err(|_|"Watch service unavailable. Restart Pulse.")
+    }
+
+    // A single gate covers the standalone viewer and the paired reader.
+    // The worker still rechecks link ownership and current sensor support.
+    fn queue_sensor(&self,req:acc_api::Request,cmd:WatchCmd){
+        let Ok(mut gate)=self.motion.lock() else {req.finish();return};
+        if self.stop.load(Ordering::Acquire) || req.cancelled()
+            || gate.as_ref().is_some_and(|r|!r.done()) {
+            if gate.as_ref().is_none_or(|r|r.serial!=req.serial) { req.finish(); }
+            return;
+        }
+        *gate=Some(req.clone());
+        if self.tx.send(cmd).is_err(){req.finish();}
     }
 
     pub fn send(&self, cmd: WatchCmd) {
+        if let WatchCmd::StartMotion(ref req)=cmd {
+            return self.queue_sensor(req.clone(),cmd);
+        }
+        #[cfg(feature="arm-source")]
+        if let WatchCmd::StartArm(ref s)=cmd {
+            return self.queue_sensor(s.lease.clone(),cmd);
+        }
+        // Cancellation is out of band: the sole RFCOMM owner may currently
+        // be waiting for a pulse deadline. Never queue Stop behind a transfer.
+        self.pulse.cancel(None);
         if matches!(cmd, WatchCmd::Disconnect) {
             // The queue is serviced by the very worker that may be waiting on
             // Windows or a D3 reply. Signal cancellation before enqueueing.
+            #[cfg(feature="arm-source")]
+            if let Ok(gate)=self.motion.lock() && let Some(req)=gate.as_ref(){ req.cancel(); }
             self.cancel_connect.store(true, Ordering::Release);
         }
         if matches!(cmd, WatchCmd::CancelTransfer) {
@@ -85,17 +137,26 @@ impl WatchControl {
         if self.tx.send(cmd).is_err() && pairing {self.pair_pending.store(false,Ordering::Release);}
     }
 
+    pub fn motion_pending(&self) -> bool {
+        self.motion.lock().is_ok_and(|gate|gate.as_ref().is_some_and(|r|!r.done()))
+    }
+
     pub fn stop(&self) {
+        if let Ok(gate)=self.motion.lock() && let Some(req)=gate.as_ref(){ req.cancel(); }
+        self.pulse.cancel(None);
         self.cancel_transfer.store(true, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
     }
 }
 
 pub fn spawn(
+    live_hr: Arc<LiveHrGate>,
     initial_flags: WatchFlags,
     initial_city: String,
     emit: Arc<dyn Fn(WatchEvent) + Send + Sync>,
 ) -> WatchControl {
+    #[cfg(all(test,feature="arm-calibration",not(feature="study")))]
+    if cfg!(test) {SIM_WATCH_SPAWNS.fetch_add(1,Ordering::SeqCst);panic!("watch worker disabled in the simulator");}
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let cancel_transfer = Arc::new(AtomicBool::new(false));
@@ -107,8 +168,8 @@ pub fn spawn(
     let c2 = cancel_transfer.clone();
     let _ = thread::Builder::new()
         .name("watch-d3".into())
-        .spawn(move || worker_loop(&rx, &s2, &c2, &pair_cancel, &pending, initial_flags, initial_city, &emit));
-    WatchControl { tx, stop, cancel_transfer, cancel_connect, pair_pending }
+        .spawn(move || worker_loop(&rx, &s2, &c2, &pair_cancel, &pending, &live_hr, initial_flags, initial_city, &emit));
+    WatchControl { tx, stop, cancel_transfer, cancel_connect, pair_pending, pulse:Default::default(), motion:Default::default() }
 }
 
 // ---------------------------------------------------------------------------
@@ -195,6 +256,9 @@ fn unix_millis() -> u64 {
 // ---------------------------------------------------------------------------
 
 struct Ctx<'a> {
+    wrist: wrist::WristGate,
+    paused_ticket: Option<u64>,
+    live_hr: &'a LiveHrGate,
     snap: WatchSnapshot,
     flags: WatchFlags,
     weather_city: String,
@@ -242,10 +306,19 @@ enum HrStreamMode {
 }
 
 struct Session {
+    motion: acc::Motion,
+    #[cfg(feature="arm-source")]
+    arm: acc::arm::Engine,
+    motion_capable: bool,
+    #[cfg(test)]
+    motion_wire: Option<acc_link::tests::Wire>,
+    #[cfg(test)]
+    wrist_wire: Option<wrist_integration::Wire>,
     rfcomm: RfcommStream,
     parser: PacketParser,
     negotiating: bool,
     verified_info: ProductInfo,
+    authenticated_d3_endpoint: bool,
     inbox: VecDeque<Packet>,
     link: LinkInfo,
     key: Option<Vec<u8>>,
@@ -255,11 +328,18 @@ struct Session {
     notifications_ready:bool,
     notif_seq: u32,
     p2p_seq: u16,
-    active_call_id: u32,
+    call_timer: crate::call::timer::CallTimer,
+    call_ambiguous: bool,
     p2p_icon_inbox: VecDeque<Vec<u8>>,
     registered_pkgs: HashSet<String>,
     synced_icon_pkgs: HashSet<String>,
-    hr_mode: HrStreamMode,
+    hr_stream: live::Stream,
+    wrist_session: u64,
+    wrist_ticket: Option<wrist::Ticket>,
+    passive_epoch: Option<u64>,
+    periodic: periodic::Schedule,
+    periodic_supported: bool,
+    hr_ticket: Option<u64>,
     reset_link: bool,
     last_hr_open: Option<Instant>,
     last_hr_beat: Option<Instant>,
@@ -278,9 +358,18 @@ impl Session {
     fn new(rfcomm: RfcommStream, dev_id: &str, mac: u64, name: String) -> Self {
         Self {
             rfcomm,
+            #[cfg(test)]
+            motion_wire: None,
+            motion: acc::Motion::default(),
+            #[cfg(feature="arm-source")]
+            arm: Default::default(),
+            motion_capable: false,
+            #[cfg(test)]
+            wrist_wire: None,
             parser: PacketParser::default(),
             negotiating:true,
             verified_info:ProductInfo::default(),
+            authenticated_d3_endpoint:false,
             inbox: VecDeque::new(),
             link: LinkInfo { slice_size: 244, mtu: 20, auth_version: 1, support_type: 4, encrypt_method: 0 },
             key: None,
@@ -290,11 +379,18 @@ impl Session {
             notifications_ready:false,
             notif_seq: 100,
             p2p_seq: 1,
-            active_call_id: 0,
+            call_timer:Default::default(),
+            call_ambiguous:false,
             p2p_icon_inbox: VecDeque::new(),
             registered_pkgs: HashSet::new(),
             synced_icon_pkgs: HashSet::new(),
-            hr_mode: HrStreamMode::Off,
+            hr_stream: live::Stream::default(),
+            wrist_session: wrist_link::new_session(),
+            wrist_ticket: None,
+            passive_epoch: None,
+            periodic: periodic::Schedule::default(),
+            periodic_supported: false,
+            hr_ticket: None,
             reset_link: false,
             last_hr_open: None,
             last_hr_beat: None,
@@ -315,7 +411,15 @@ impl Session {
     }
 
     fn send_raw(&self, sid: u8, cid: u8, raw: &[u8], enc: bool, sliced: bool) -> Result<(), String> {
+        if self.motion.transport_lost {return Err("Motion channel closed.".into());}
         if !d3::may_send(sid,cid,enc) {return Err("This operation is not supported by Pulse.".into());}
+        if sid==48 && (!sliced || !self.motion_allowed() || !self.permit_sensor(raw)) {
+            return Err("Not the current motion command.".into());
+        }
+        #[cfg(test)]
+        if let Some(io)=&self.motion_wire {return io.write(sid,cid,raw,enc,sliced);}
+        #[cfg(test)]
+        if let Some(io) = &self.wrist_wire {return io.write(sid, cid, raw, enc);}
         let body = if enc {
             let k = self.key.as_deref().ok_or("Session not encrypted")?;
             proto::encrypt_body(raw, k, self.link.uses_gcm())?
@@ -327,6 +431,8 @@ impl Session {
         } else {
             vec![proto::serialize_unsliced(sid, cid, &body)]
         };
+        #[cfg(feature="arm-source")]
+        if sid==48 && self.arm.active(){ return self.write_arm_frames(&frames); }
         for f in frames {
             self.rfcomm.write_all(&f)?;
         }
@@ -338,27 +444,65 @@ impl Session {
     }
 
     fn wire_packets(&mut self) -> Result<Vec<Packet>, String> {
+        #[cfg(test)]
+        if let Some(io)=&mut self.motion_wire {return io.read();}
         let mut buf = [0u8; 4096];
         let n = self.rfcomm.read_chunk(&mut buf)?;
         Ok(if n==0{ Vec::new() }else{ self.parser.feed(buf.get(..n).unwrap_or_default()) })
     }
 
     fn pump(&mut self) -> Result<Vec<Packet>, String> {
-        let pkts=self.wire_packets()?;
-        let k=self.key.as_deref();
-        let gcm=self.link.uses_gcm();
-        Ok(pkts.into_iter().map(|p|proto::decrypt_packet(p,k,gcm)).collect())
+        if self.motion.transport_lost {return Err("Motion channel closed.".into());}
+        #[cfg(test)]
+        if let Some(io) = &mut self.wrist_wire {return io.read();}
+        let pkts=match self.wire_packets() {
+            Ok(packets)=>packets,
+            Err(e)=>{
+                #[cfg(feature="arm-source")]
+                self.arm_on_read_error();
+                return Err(e);
+            }
+        };
+        Ok(self.dispatch_received_at(pkts,Instant::now()))
+    }
+
+    fn dispatch_received_at(&mut self, pkts: Vec<Packet>, now: Instant) -> Vec<Packet> {
+        let mut other=Vec::with_capacity(pkts.len());
+        for packet in pkts {
+            if packet.sid==48 && matches!(packet.cid,1|2) {
+                self.motion_packet(packet,now);
+            } else {
+                other.push(proto::decrypt_packet(packet,self.key.as_deref(),self.link.uses_gcm()));
+            }
+        }
+        #[cfg(feature="arm-source")]
+        self.arm.end_read(now,self.parser.at_message_boundary(),self.parser.take_discard());
+        other
     }
 
     #[allow(clippy::too_many_arguments)]
     fn request(&mut self, sid: u8, cid: u8, tlv: &Tlv, enc: bool, sliced: bool, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
-        ctx.check_attempt()?;
-        self.send(sid, cid, tlv, enc, sliced)?;
-        self.wait_for(sid, cid, Some(tlv), timeout, ctx)
+        let event = diagnostics::read(sid, cid);
+        if let Some(event) = event { diagnostics::write(event, Out::Started); }
+        let sent = ctx.check_attempt().and_then(|_| self.send(sid, cid, tlv, enc, sliced));
+        if let Err(e) = sent {
+            if let Some(event) = event { diagnostics::write(event, diagnostics::failure(&e)); }
+            return Err(e);
+        }
+        let reply = self.wait_for(sid, cid, Some(tlv), timeout, ctx);
+        if let Some(event) = event { diagnostics::exchange(event, &reply, true); }
+        if self.wrist_ticket.is_some() && (sid, cid) != (0x19, 1) {
+            self.settle_wrist(ctx);
+        }
+        reply
     }
 
     fn request_ok(&mut self, sid: u8, cid: u8, tlv: &Tlv, sliced: bool, timeout: Duration, ctx: &mut Ctx<'_>) -> Result<Packet, String> {
-        let pkt = self.request(sid, cid, tlv, true, sliced, timeout, ctx)?;
+        let event = diagnostics::checked(sid, cid);
+        if let Some(event) = event { diagnostics::write(event, Out::Started); }
+        let reply = self.request(sid, cid, tlv, true, sliced, timeout, ctx);
+        if let Some(event) = event { diagnostics::exchange(event, &reply, false); }
+        let pkt = reply?;
         d3::check_d3_code(&pkt)?;
         Ok(pkt)
     }
@@ -386,8 +530,16 @@ impl Session {
                 return Ok(pkt);
             }
             let mut pkts = self.pump()?.into_iter();
+            // The same pump services HR, notifications and file transfers.
+            // Cancellation/Stop remains available while awaiting other replies.
+            self.drive_motion(ctx, false);
             while let Some(pkt) = pkts.next() {
                 if pkt.sid == sid && pkt.cid == cid {
+                    // A read can end with both the Start result and a report.
+                    // Establish ownership before routing subsequent packets.
+                    if (sid, cid) == (0x19, 0x01) && self.periodic.phase == PeriodicHr::Starting {
+                        self.periodic_start_reply(Some(&pkt), ctx);
+                    }
                     for rest in pkts {
                         self.on_unsolicited(rest, ctx);
                     }
@@ -422,31 +574,52 @@ impl Session {
             }
             // 1A/06 Account reset prompt -> NEVER confirm!
             (0x1A, 0x06) => ctx.notice("Safety: ignored watch account-reset prompt (1A/06)."),
+            (0x19, 0x03) if self.periodic.in_flight() => self.receive_periodic(&pkt, ctx),
+            // Archive a direct unsolicited reading only with immutable proof
+            // that this authenticated link began Off and never requested HR.
+            (0x19, 0x03) if self.authenticated_d3_endpoint && !self.negotiating && !self.reset_link
+                && ctx.live_hr.accepts_unrequested(self.passive_epoch) => {
+                if let Some(epoch) = self.passive_epoch
+                    && !pkt.is_encrypted() && d3::check_d3_code(&pkt).is_ok()
+                    && let Some(data) = pkt.tlv.as_ref() {
+                    let (readings, _) = Batch::reported(&self.mac_str, data, Source::WithoutRequest, None);
+                    if !readings.is_empty() { (ctx.emit)(WatchEvent::WithoutRequest { epoch, readings }); }
+                }
+            }
+            // A packet from an earlier request is not a new reading after pause.
+            (0x19, 0x03 | 0x05) if self.hr_ticket.is_none_or(|t| !ctx.live_hr.accepts(t)) => {
+                // An unsolicited report alone does not mean Pulse opened a
+                // stream on this link. Do not trap the user in a reconnect loop.
+                self.publish_live_state(ctx);
+            }
             // 19/03 Live Watch-Filtered BPM push (every ~5s; Watch D3 streams continuously without ACK)
             (0x19, 0x03) => {
-                if let Some(bpm) = pkt.tlv.as_ref().and_then(proto::parse_hr_bpm) {
-                    let now = Instant::now();
-                    self.last_hr_beat = Some(now);
-                    self.last_bpm_03 = Some((bpm, now));
-                    (ctx.emit)(WatchEvent::LiveBeat { bpm, rr_ms: 0 });
+                if let Some(ticket) = self.hr_ticket
+                    && !pkt.is_encrypted() && d3::check_d3_code(&pkt).is_ok()
+                    && let Some(data) = pkt.tlv.as_ref() {
+                    let (readings, bpm) = Batch::reported(&self.mac_str, data, Source::Direct, None);
+                    if let Some(bpm) = bpm {
+                        let now = Instant::now();
+                        self.last_hr_beat = Some(now);
+                        self.last_bpm_03 = Some((bpm, now));
+                    }
+                    if !readings.is_empty() {
+                        (ctx.emit)(WatchEvent::LiveBeat { bpm, intervals: Vec::new(), ticket, readings });
+                    }
                 }
             }
             // 19/05 Live Background Heart Rate + RR intervals (every ~4s)
             (0x19, 0x05) => {
-                if let Some(tlv) = &pkt.tlv {
+                if !pkt.is_encrypted() && d3::check_d3_code(&pkt).is_ok()
+                    && let Some(tlv) = &pkt.tlv {
                     self.on_hr_rri(tlv, ctx);
                 }
             }
-            // 02/* Watch notification / call action feedback (e.g. Reject/Mute pressed on watch)
-            (0x02, cid) => {
-                if matches!(cid, 0x02 | 0x03 | 0x05)
-                    && let Some(w) = ctx.snap.link.connected_mut()
-                    && w.call_id.is_some()
-                {
-                    w.call_id = None;
-                    ctx.push();
-                }
-            }
+            // Feedback alone doesn't identify our call or verify a Stop.
+            // While a pattern owns the channel the pulse driver also consumes
+            // these packets as cancellation, never as an ACK.
+            (0x02, 0x01) => self.call_ambiguous=true,
+            (0x02, _) => {}
             // 0B/01 Watch triggered Find My PC
             (0x0B, 0x01) => {
                 if ctx.flags.has(WatchFlags::FIND_PC)
@@ -478,6 +651,7 @@ impl Session {
             }
             // 34/01 Huawei P2P (BatteryEventMgr + NotificationAppIcon)
             (0x34, 0x01) => {
+                self.latch_wrist(&pkt, ctx);
                 if let Some(tlv) = &pkt.tlv {
                     let cmd_id = tlv.get_u64(0x01).unwrap_or(0);
                     if cmd_id == 2 {
@@ -492,17 +666,21 @@ impl Session {
                     let src = tlv.get_str(0x03);
                     let dst = tlv.get_str(0x04);
                     if let Some(data) = tlv.get(0x07)
-                        && src.contains("BatteryEventMgr")
+                        && src == "com.huawei.BatteryEventMgr"
+                        && self.authenticated_d3_endpoint && !self.negotiating && !self.reset_link
+                        && ctx.wrist.current(self.wrist_session) && !pkt.is_encrypted() && d3::check_d3_code(&pkt).is_ok()
                         && let Some(w) = ctx.snap.link.connected_mut()
                     {
+                        (ctx.emit)(WatchEvent::Readings(Batch::power(&self.mac_str, data)));
                         if let Some(pv) = proto::json_i64(data, "powerValue")
                             && (0..=100).contains(&pv)
                         {
                             w.battery = Some(pv as u8);
                         }
-                        let chg = proto::json_str(data, "chargingStatus").is_some_and(|s| s.eq_ignore_ascii_case("ON"));
-                        let on_w = proto::json_str(data, "wearingStatus").is_some_and(|s| s.eq_ignore_ascii_case("ON"));
-                        w.wear = if chg { WearState::Charging } else if on_w { WearState::OnWrist } else { WearState::OffWrist };
+                        if let Some(chg) = proto::json_str(data, "chargingStatus") {
+                            if chg == "ON" { w.wear = WearState::Charging; }
+                            else if chg == "OFF" { w.wear = wrist_link::position(ctx.wrist.position()); }
+                        }
                         ctx.push();
                     } else if src.contains("NotificationAppIcon") || dst.contains("NotificationAppIcon") {
                         if cmd_id == 2
@@ -524,11 +702,12 @@ impl Session {
     }
 
     fn on_hr_rri(&mut self, tlv: &Tlv, ctx: &mut Ctx<'_>) {
-        let mut valid: Vec<u16> = proto::parse_hr_beats(tlv)
-            .into_iter()
-            .filter_map(|(rr, sqi)| (sqi >= 50 && (350..=1500).contains(&rr)).then_some(rr))
-            .collect();
+        let Some(ticket) = self.hr_ticket else { return };
+        let (mut readings, mut valid) = Batch::intervals(&self.mac_str, &proto::parse_hr_beats(tlv));
         if valid.is_empty() {
+            if !readings.is_empty() {
+                (ctx.emit)(WatchEvent::LiveBeat { bpm: None, intervals: valid, ticket, readings });
+            }
             return;
         }
         self.last_hr_beat = Some(Instant::now());
@@ -539,9 +718,12 @@ impl Session {
             Some((b03, ts)) if ts.elapsed() <= Duration::from_secs(12) && b03.abs_diff(raw_bpm) > 15 => b03,
             _ => raw_bpm,
         };
-        for rr in valid {
-            (ctx.emit)(WatchEvent::LiveBeat { bpm, rr_ms: rr });
+        // One derived estimate per batch. Do not copy a cached 19/03
+        // fallback into the timeline as a second fresh measurement.
+        if bpm == raw_bpm {
+            readings.push(Metric::Bpm, i64::from(raw_bpm), Source::Calculated);
         }
+        (ctx.emit)(WatchEvent::LiveBeat { bpm: Some(bpm), intervals: valid, ticket, readings });
     }
 
     // -----------------------------------------------------------------------
@@ -730,7 +912,7 @@ impl Session {
         ctx.snap.link=LinkState::Connecting("Verifying Watch D3 and the saved Huawei ID.".into());
         ctx.push();
         let clock=proto::build_time_sync(unix_secs() as u32,win::local_tz_offset_secs());
-        self.verified_info=d3::post_auth(
+        (self.verified_info, self.periodic_supported, self.motion_capable)=d3::post_auth(
             |s,c,t| self.request(s,c,t,true,false,Duration::from_secs(6),ctx),
             ||account.unwrap_or_else(load_account_id),&clock,
         )?;
@@ -772,23 +954,42 @@ impl Session {
             .connected()
             .map(|c| c.last_win_notif.clone())
             .unwrap_or_default();
+        let prev_finding=ctx.snap.link.connected().is_some_and(|w|w.finding);
+        static FACE_SESSION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let mut w = ConnectedWatch {
+            motion: self.motion_snapshot(),
+            #[cfg(feature="arm-calibration")]
+            motion_link: if self.authenticated_d3_endpoint && !self.negotiating && self.key.is_some() && !self.reset_link { self.wrist_session } else { 0 },
+            finding:prev_finding,
+            layout_session:FACE_SESSION.fetch_add(1,Ordering::Relaxed),
             name: self.name.clone(),
             mac_str: self.mac_str.clone(),
+            contact_device:api::contact_gate::ContactDevice::authenticated(self.authenticated_d3_endpoint,&self.verified_info),
             cipher: if self.link.uses_gcm() { "AES-GCM" } else { "AES-CBC" },
             screen: (408, 480),
             last_win_notif: prev_win_notif,
+            bg_hr_active: self.hr_stream.mode() != HrStreamMode::Off,
+            live_hr_release: self.hr_stream.release,
+            periodic_supported: self.periodic_supported,
+            periodic_hr: self.periodic.phase,
+            periodic_secs: self.periodic.seconds(),
+            live_hr_needs_reconnect: self.hr_stream.release == LiveHrRelease::Unverified && ctx.live_hr.ticket().is_none(),
             ..ConnectedWatch::default()
         };
         if let Ok(p) = self.request(0x01, 0x08, &Tlv::new().empty(1), true, false, Duration::from_secs(4), ctx)
-            && let Some(b) = p.tlv.as_ref().and_then(|t| t.get_u64(1))
+            && !p.is_encrypted() && d3::check_d3_code(&p).is_ok()
+            && let Some(b) = p.tlv.as_ref().and_then(|t| t.get_u64(1)).filter(|n| *n <= 100)
         {
-            w.battery = Some(b.min(100) as u8);
+            w.battery = Some(b as u8);
+            let mut readings = Batch::new(&self.mac_str);
+            readings.push(Metric::Battery, b as i64, Source::Battery);
+            (ctx.emit)(WatchEvent::Readings(readings));
         }
         w.info = self.verified_info.clone();
         if !w.info.name.is_empty() && !w.info.name.starts_with("com.") {w.name.clone_from(&w.info.name);}
         if ctx.flags.has(WatchFlags::WIN_NOTIFS){let _=self.enable_notifications(ctx);}
 
+        self.snapshot_wrist(&mut w, ctx);
         ctx.snap.link = LinkState::Connected(Box::new(w));
         self.refresh_health(ctx);
         self.refresh_alarms(ctx);
@@ -806,22 +1007,35 @@ impl Session {
 
     fn refresh_health(&mut self, ctx: &mut Ctx<'_>) {
         if let Ok(p) = self.request(0x07, 0x03, &Tlv::new().empty(1), true, false, Duration::from_secs(4), ctx)
+            && !p.is_encrypted() && d3::check_d3_code(&p).is_ok()
             && let (Some(t), Some(w)) = (&p.tlv, ctx.snap.link.connected_mut())
         {
-            w.totals = proto::parse_fitness_totals(t);
+            w.totals_valid = t.get(0x81).and_then(Tlv::parse).is_some_and(|rows| {
+                rows.items.iter().any(|(id,data)| *id==0x83 && Tlv::parse(data).is_some_and(|row| row.get_u64(5).is_some() && row.get_u64(6).is_some()))
+            });
+            let (readings, [steps, calories, distance]) = Batch::totals(&self.mac_str, t);
+            if w.totals_valid {
+                w.totals = FitnessTotals {
+                    steps: steps.unwrap_or_default(), calories: calories.unwrap_or_default(),
+                    distance_m: distance.unwrap_or_default(),
+                };
+            }
+            (ctx.emit)(WatchEvent::Readings(readings));
         }
         let now = unix_secs() as u32;
         let cnt_req = Tlv::new().empty(0x81).u32(3, now.saturating_sub(86_400)).u32(4, now);
         if let Ok(p) = self.request(0x07, 0x0A, &cnt_req, true, false, Duration::from_secs(4), ctx)
             && let Some(cnt) = p.tlv.as_ref().and_then(|t| t.get(0x81)).and_then(Tlv::parse).and_then(|c| c.get_u64(2))
-            && cnt > 0
+            && cnt > 0 && cnt <= u64::from(u16::MAX) + 1
         {
             for idx in cnt.saturating_sub(3)..cnt {
                 let sreq = Tlv::new().sub(0x81, &Tlv::new().u16(2, idx as u16));
                 if let Ok(sp) = self.request(0x07, 0x0B, &sreq, true, false, Duration::from_secs(4), ctx)
+                    && !sp.is_encrypted() && d3::check_d3_code(&sp).is_ok()
                     && let (Some(st), Some(w)) = (&sp.tlv, ctx.snap.link.connected_mut())
                 {
-                    let (spo2, rhr) = proto::parse_health_samples(st);
+                    let (readings, (spo2, rhr)) = Batch::archive(&self.mac_str, idx as u16, st);
+                    (ctx.emit)(WatchEvent::Readings(readings));
                     if spo2.is_some() { w.spo2 = spo2; }
                     if rhr.is_some() { w.rest_hr = rhr; }
                 }
@@ -862,6 +1076,7 @@ impl Session {
     }
 
     fn refresh_gallery_state(&mut self, ctx: &mut Ctx<'_>) {
+        if let Some(w)=ctx.snap.link.connected_mut(){w.layout_rows.clear();}
         let mut rreq = Tlv::new();
         for t in [1u8, 2, 3, 4, 8, 9, 0x0A, 0x0B, 0x11, 0x12, 0x13] { rreq = rreq.empty(t); }
         if let Ok(p) = self.request(0x27, 0x08, &rreq, true, false, Duration::from_secs(5), ctx)
@@ -871,6 +1086,7 @@ impl Session {
             w.gallery_max = max_n;
             w.gallery_photos = photos;
             w.gallery_layout = proto::parse_gallery_layout(t);
+            studio_sync::observe(w,false,t);
         }
         let mut vreq = Tlv::new();
         for t in 1u8..=0x15 { vreq = vreq.empty(t); }
@@ -882,6 +1098,7 @@ impl Session {
             w.presets_visible = videos.iter().any(|v| !v.is_custom() && !v.hidden);
             w.gallery_videos = videos;
             w.video_layout = proto::parse_video_layout(t);
+            studio_sync::observe(w,true,t);
         }
     }
 
@@ -937,65 +1154,118 @@ impl Session {
     }
 
     fn close_hr_stream(&mut self, ctx: &mut Ctx<'_>) {
-        let cmd = match self.hr_mode {
-            HrStreamMode::Off => return,
-            HrStreamMode::SilentBpm => Tlv::new().u8(1, 2).u8(2, 2),
-            HrStreamMode::ActiveRri => Tlv::new().u8(1, 4),
-        };
-        let _ = self.request(0x19, 0x01, &cmd, true, false, Duration::from_secs(3), ctx);
-        self.hr_mode = HrStreamMode::Off;
+        let bpm = self.hr_stream.mode() == HrStreamMode::SilentBpm;
+        let Some(cmd) = self.hr_stream.begin_stop() else { return };
+        self.wrist_ticket = None;
+        self.hr_ticket = None;
+        self.last_hr_beat = None;
+        self.last_bpm_03 = None;
+        self.publish_live_state(ctx);
+        let owner = if self.periodic.phase == PeriodicHr::Stopping { Sub::Interval } else { Sub::LiveHr };
+        record(owner, Op::Stop, Out::Started);
+        let reply = self.request(0x19, 0x01, &cmd, true, false, Duration::from_secs(3), ctx);
+        self.hr_stream.stop_result(reply.as_ref().ok());
+        diagnostics::exchange((owner, Op::Stop), &reply, false);
+        if bpm && self.hr_stream.release == LiveHrRelease::Acknowledged {
+            self.periodic_supported = true;
+        }
         self.last_hr_open = None;
         self.last_hr_attempt = Some(Instant::now());
         self.hr_backoff = Duration::from_secs(3);
-        if let Some(w) = ctx.snap.link.connected_mut() {
-            w.bg_hr_active = false;
+        self.publish_live_state(ctx);
+    }
+
+    fn close_link(mut self) {
+        if let Some(cmd) = self.hr_stream.begin_stop() {
+            // On link close we only attempt a write, not a confirmed release.
+            let write = self.send(0x19, 0x01, &cmd, true, false);
+            let owner = if self.periodic.in_flight() { Sub::Interval } else { Sub::LiveHr };
+            record(owner, Op::Stop, diagnostics::result(&write, Out::Sent));
         }
-        ctx.push();
+        self.rfcomm.close_now();
+    }
+
+    fn publish_live_state(&self, ctx: &mut Ctx<'_>) {
+        let active = self.hr_stream.mode() != HrStreamMode::Off;
+        let release = self.hr_stream.release;
+        let reconnect = release == LiveHrRelease::Unverified
+            && (ctx.live_hr.ticket().is_none() || self.periodic.phase == PeriodicHr::Paused
+                || ctx.wrist.manual_live_resume());
+        let off_wrist = ctx.wrist.position() == Some(wrist::Position::Off);
+        let live_paused = ctx.wrist.manual_live_resume();
+        if let Some(w) = ctx.snap.link.connected_mut()
+            && (w.bg_hr_active != active || w.live_hr_needs_reconnect != reconnect
+                || w.off_wrist != off_wrist || w.live_wrist_paused != live_paused
+                || w.live_hr_release != release || w.periodic_hr != self.periodic.phase
+                || w.periodic_supported != self.periodic_supported || w.periodic_secs != self.periodic.seconds())
+        {
+            w.bg_hr_active = active;
+            w.off_wrist = off_wrist;
+            w.live_wrist_paused = live_paused;
+            w.wrist_epoch = ctx.wrist.interruption();
+            w.live_hr_release = release;
+            w.periodic_hr = self.periodic.phase;
+            w.periodic_secs = self.periodic.seconds();
+            w.periodic_supported = self.periodic_supported;
+            w.live_hr_needs_reconnect = reconnect;
+            ctx.push();
+        }
     }
 
     fn maintain_bg_hr(&mut self, ctx: &mut Ctx<'_>) {
-        // Default: official Huawei Health `openSilentHeartRateReport` (`19/01 {01: 1, 02: 2}`) -> passive `19/03` BPM every ~5s.
-        // Opt-in HRV Mode: `19/01 {01: 3}` -> raw RR intervals on `19/05` ("Measuring..." on Watch D3).
-        let want = if ctx.flags.has(WatchFlags::HRV_RRI) {
-            HrStreamMode::ActiveRri
-        } else {
-            HrStreamMode::SilentBpm
-        };
-        if self.hr_mode != HrStreamMode::Off && self.hr_mode != want {
-            self.close_hr_stream(ctx);
-            return;
+        if !self.authenticated_d3_endpoint || self.negotiating || self.reset_link { return; }
+        if self.service_periodic(ctx, false) { return; }
+        self.settle_wrist(ctx);
+        let ticket = self.live_request(ctx);
+        if self.hr_ticket != ticket {
+            self.hr_ticket = ticket;
+            self.last_bpm_03 = None;
+            self.last_hr_beat = None;
+            self.publish_live_state(ctx);
         }
-        // Respect cooldown after any open/close so Watch D3 never returns 0x186A4 (BUSY).
-        if self.last_hr_attempt.is_some_and(|t| t.elapsed() < self.hr_backoff) {
-            return;
-        }
+        let cooling = self.last_hr_attempt.is_some_and(|t| t.elapsed() < self.hr_backoff);
         let silent = self.last_hr_open.is_some_and(|t| t.elapsed() >= Duration::from_secs(45))
             && self.last_hr_beat.is_none_or(|t| t.elapsed() >= Duration::from_secs(45));
-        if self.hr_mode == HrStreamMode::Off || silent {
+        let want = match live::intent(ticket, ctx.flags, self.hr_stream.mode(), cooling, silent) {
+            live::Intent::Paused | live::Intent::Switch => return self.close_hr_stream(ctx),
+            live::Intent::Wait => return,
+            // A reply without a result can still precede valid reports.
+            // Keep the existing silence window. Do not treat reports as ownership.
+            live::Intent::Open(_) if self.last_hr_open.is_some() && !silent => return,
+            live::Intent::Open(want) => want,
+        };
+        let gate = ctx.live_hr;
+        let Some(permit) = ctx.wrist.permit(self.wrist_session, wrist::Purpose::Live) else {return};
+        let Some(result) = gate.open(ticket, want, |sid, cid, body| {
+            self.wrist_ticket = Some(permit);
+            self.passive_epoch = None;
             self.last_hr_attempt = Some(Instant::now());
-            let tlv = match want {
-                HrStreamMode::SilentBpm => Tlv::new().u8(1, 1).u8(2, 2),
-                HrStreamMode::ActiveRri => Tlv::new().u8(1, 3),
-                HrStreamMode::Off => return,
-            };
-            match self.request_ok(0x19, 0x01, &tlv, false, Duration::from_secs(4), ctx) {
-                Ok(_) => {
-                    self.hr_mode = want;
-                    self.last_hr_open = Some(Instant::now());
-                    self.hr_backoff = Duration::from_secs(15);
-                    if let Some(w) = ctx.snap.link.connected_mut() {
-                        w.bg_hr_active = true;
-                    }
-                    ctx.push();
-                }
-                Err(_) => {
-                    self.hr_backoff = Duration::from_secs(15);
-                }
-            }
+            record(Sub::LiveHr, Op::Start, Out::Started);
+            self.request_ok(sid, cid, body, false, Duration::from_secs(4), ctx)
+        }) else { return };
+        self.hr_stream.start_result(want, result.as_ref().ok());
+        diagnostics::exchange((Sub::LiveHr, Op::Start), &result, false);
+        if self.hr_stream.mode() == HrStreamMode::Off { self.wrist_ticket = None; }
+        if result.is_ok() {
+            self.last_hr_open = Some(Instant::now());
         }
+        self.hr_backoff = Duration::from_secs(15);
+        // Off may arrive while the start is in flight. Its ACK belongs only
+        // to this Session. Release it here before starting any other operation.
+        if gate.ticket().is_none() || self.wrist_revoked(ctx) {
+            self.hr_ticket = None;
+            self.last_bpm_03 = None;
+            self.last_hr_beat = None;
+            self.close_hr_stream(ctx);
+        }
+        self.publish_live_state(ctx);
     }
 
     fn push_media(&mut self, ctx: &mut Ctx<'_>, force: bool) {
+        // The Windows metadata query may synchronously join a WinRT task.
+        // Leave the control ACKs active but do not enter it during capture.
+        #[cfg(feature="arm-source")]
+        if self.arm.active(){ return; }
         if !ctx.flags.has(WatchFlags::MEDIA_BRIDGE) || (!force && self.last_media.elapsed() < Duration::from_secs(3)) {
             return;
         }
@@ -1038,7 +1308,9 @@ impl Session {
             unix_secs(),
             unix_millis(),
         );
-        let _ = self.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx)?;
+        if let Err(error)=self.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx) {
+            self.call_ambiguous=true; return Err(error);
+        }
         Ok(format!("Watch D3 replied to the {} notification. Check your watch.", style.label()))
     }
 
@@ -1055,7 +1327,9 @@ impl Session {
             text: toast.body.trim(),
         };
         let tlv = proto::build_notification_spec(&spec, unix_secs(), unix_millis());
-        let _ = self.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx)?;
+        if let Err(error)=self.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx){
+            self.call_ambiguous=true; return Err(error);
+        }
         Ok(())
     }
 
@@ -1070,6 +1344,8 @@ impl Session {
             if ctx.stop.load(Ordering::Relaxed) {
                 return None;
             }
+            #[cfg(feature="arm-source")]
+            if self.arm.active(){ self.drive_motion(ctx,false); }
             if let Some(msg) = self.p2p_icon_inbox.pop_front() {
                 return Some(msg);
             }
@@ -1102,6 +1378,10 @@ impl Session {
     }
 
     fn ensure_app_icon(&mut self, toast: &win::WinToast, ctx: &mut Ctx<'_>) {
+        // Keep ordinary notification bodies and their ACKs flowing, but
+        // defer optional icon extraction and P2P upload until a later toast.
+        #[cfg(feature="arm-source")]
+        if self.arm.active(){ return; }
         if !toast.allow_native_icon || self.synced_icon_pkgs.contains(&toast.pkg) {
             return;
         }
@@ -1246,7 +1526,7 @@ impl Session {
         ctx: &mut Ctx<'_>,
     ) -> Result<(), String> {
         ctx.cancel_transfer.store(false, Ordering::Relaxed);
-        let resume_hr = self.hr_mode == HrStreamMode::ActiveRri;
+        let resume_hr = self.hr_stream.mode() == HrStreamMode::ActiveRri;
         if resume_hr {
             self.close_hr_stream(ctx);
         }
@@ -1449,6 +1729,8 @@ impl Session {
         let end = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < end {
             if let Ok(pkts) = self.pump() {
+                #[cfg(feature="arm-source")]
+                if self.arm.active(){ self.drive_motion(ctx,false); }
                 for p in pkts {
                     self.on_unsolicited(p, ctx);
                 }
@@ -1460,7 +1742,7 @@ impl Session {
 
     fn push_studio_photo(&mut self, design: &ScreenDesign, ctx: &mut Ctx<'_>) -> Result<String, String> {
         ctx.cancel_transfer.store(false, Ordering::Relaxed);
-        let resume_hr = self.hr_mode == HrStreamMode::ActiveRri;
+        let resume_hr = self.hr_stream.mode() == HrStreamMode::ActiveRri;
         if resume_hr {
             self.close_hr_stream(ctx);
         }
@@ -1557,7 +1839,7 @@ impl Session {
         self.refresh_gallery_state(ctx);
         ctx.push();
         Ok(format!(
-            "Applied {} layout instantly (Style {} · {} · 4 corners synced)!",
+            "Sent {} layout · Style {} · {}. Check the watch to confirm.",
             if is_video { "Video" } else { "Photo" },
             norm.style,
             WatchFaceLayout::pos_name(norm.pos),
@@ -1607,7 +1889,7 @@ impl Session {
             return Err("Choose a video or GIF in Background tab first.".into());
         }
         ctx.cancel_transfer.store(false, Ordering::Relaxed);
-        let resume_hr = self.hr_mode == HrStreamMode::ActiveRri;
+        let resume_hr = self.hr_stream.mode() == HrStreamMode::ActiveRri;
         if resume_hr {
             self.close_hr_stream(ctx);
         }
@@ -1620,13 +1902,14 @@ impl Session {
         }
         ctx.push();
         let overlay = studio::render_video_overlay_png(design, sw, sh);
-        let mp4_bytes = win::transcode_watch_video(
+        let mp4_bytes = win::transcode_watch_video_at_speed(
             Path::new(&design.bg_path),
             u32::from(sw),
             u32::from(sh),
             design.crop,
             secs,
             overlay.as_deref(),
+            design.speed_pct,
         )
         .inspect_err(|_| {
             if let Some(w) = ctx.snap.link.connected_mut() { w.transfer = TransferState::Idle; }
@@ -1636,6 +1919,12 @@ impl Session {
         for t in 1u8..=0x15 { vreq = vreq.empty(t); }
         let vread = self.request(0x27, 0x0F, &vreq, true, false, Duration::from_secs(6), ctx)?;
         let (max_n, mut videos) = vread.tlv.as_ref().map_or((11, Vec::new()), proto::parse_gallery_videos);
+        let mp4_name = win::format_video_timestamp_mp4();
+        if videos.iter().any(|v| v.mp4==mp4_name) {
+            if let Some(w)=ctx.snap.link.connected_mut(){w.transfer=TransferState::Idle;}
+            ctx.push();
+            return Err("The new video ID is already in use. Try again in a moment.".into());
+        }
         while videos.len() >= usize::from(max_n) {
             if let Some(pos) = videos.iter().rposition(proto::GalleryVideo::is_custom) {
                 videos.remove(pos);
@@ -1657,10 +1946,9 @@ impl Session {
                 v.hidden = true;
             }
         }
-        let mp4_name = win::format_video_timestamp_mp4();
         videos.insert(0, proto::GalleryVideo {
             index: 1,
-            mp4: mp4_name,
+            mp4: mp4_name.clone(),
             kind: 2,
             png: String::new(),
             hidden: false,
@@ -1695,6 +1983,15 @@ impl Session {
         }
         self.refresh_faces(ctx);
         ctx.push();
+        if let Some(w)=ctx.snap.link.connected(){
+            let matches=w.gallery_videos.iter().filter(|v|v.kind==2&&v.mp4==mp4_name).count();
+            if studio::thumbs::confirmed(&mp4_name,&rname,matches) {
+                studio::thumbs::uploaded(&w.mac_str,&mp4_name,mp4_bytes);
+            }else{
+                // Failed verification (including remote rename) must not identify an old poster.
+                studio::thumbs::remove(&w.mac_str,&mp4_name);
+            }
+        }
         let total = ctx.snap.link.connected().map_or(1, |w| w.gallery_videos.len());
         Ok(format!("Video screen '{}' uploaded to slot #1 ({total}/{max_n}) & activated!", design.name))
     }
@@ -1718,6 +2015,7 @@ impl Session {
             }
         }
         let _ = self.request_ok(0x27, 0x10, &proto::build_video_save(&kept, &cur_layout), true, Duration::from_secs(8), ctx)?;
+        studio::thumbs::remove(&self.mac_str,mp4_name);
         self.drain_brief(350, ctx);
         self.refresh_gallery_state(ctx);
         ctx.push();
@@ -1847,23 +2145,44 @@ fn open_watch(
 ) -> Result<Session, String> {
     ctx.snap.link = LinkState::Connecting("Checking Windows Bluetooth for Watch D3.".into());
     ctx.push();
-    let (mac, name) = resolve_watch(store, gate)?;
-    win::ensure_os_paired(mac, explicit_pair, gate, || {
+    record(Sub::Bluetooth, Op::Resolve, Out::Started);
+    let watch = resolve_watch(store, gate);
+    record(Sub::Bluetooth, Op::Resolve, diagnostics::result(&watch, Out::Ok));
+    let (mac, name) = watch?;
+    record(Sub::Bluetooth, Op::CheckWindowsPairing, Out::Started);
+    let windows_bond = win::ensure_os_paired(mac, explicit_pair, gate, || {
         ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
         ctx.push();
-    })?;
+    });
+    record(Sub::Bluetooth, Op::CheckWindowsPairing, diagnostics::result(&windows_bond, Out::Ok));
+    windows_bond?;
     if !explicit_pair && store.get_token(&format_mac(mac)).is_none() {
         return Err(PAIR_REQUIRED.into());
     }
     gate.check()?;
     ctx.snap.link = LinkState::Connecting("Opening RFCOMM.".into());
     ctx.push();
-    let stream = RfcommStream::connect(mac, gate)?;
+    record(Sub::Bluetooth, Op::OpenChannel, Out::Started);
+    let stream = RfcommStream::connect(mac, gate);
+    record(Sub::Bluetooth, Op::OpenChannel, diagnostics::result(&stream, Out::Ok));
+    let stream = stream?;
     let mut sess = Session::new(stream, &store.device_id, mac, name);
     ctx.snap.link = LinkState::Connecting("Checking the saved Pulse connection.".into());
     ctx.push();
-    sess.handshake(store, explicit_pair, ctx)?;
+    record(Sub::Bluetooth, Op::Authenticate, Out::Started);
+    let verified = sess.handshake(store, explicit_pair, ctx);
+    record(Sub::Bluetooth, Op::Authenticate, diagnostics::result(&verified, Out::Ok));
+    verified?;
     gate.check()?;
+    // ensure_os_paired already verified Classic address, model family and bond.
+    // Re-use that evidence only after the encrypted handshake and account checks.
+    // A user-facing name is not a second transport authorization.
+    sess.authenticated_d3_endpoint=true;
+    if sess.motion_allowed() { sess.motion.supported(); }
+    sess.bind_wrist(ctx);
+    // A report on a fresh link that never requested a stream is not a
+    // report from a link that started live HR and then turned it off.
+    sess.passive_epoch = ctx.live_hr.off_generation();
     sess.refresh_all(ctx);
     gate.check()?;
     Ok(sess)
@@ -1878,12 +2197,16 @@ fn worker_loop(
     cancel_transfer: &AtomicBool,
     cancel_connect: &AtomicBool,
     pair_pending:&AtomicBool,
+    live_hr: &LiveHrGate,
     initial_flags: WatchFlags,
     initial_city: String,
     emit: &Arc<dyn Fn(WatchEvent) + Send + Sync>,
 ) {
     let mut store = load_session();
     let mut ctx = Ctx {
+        wrist: wrist::WristGate::default(),
+        paused_ticket: None,
+        live_hr,
         snap: WatchSnapshot::default(),
         flags: initial_flags,
         weather_city: initial_city,
@@ -1900,23 +2223,65 @@ fn worker_loop(
     // can start the radio until an explicit Connect or Pair watch action.
     let mut auto = crate::Launch::current().is_ok_and(|mode|mode.auto);
     let mut next_try = Instant::now();
+    let mut connecting = Op::Connect;
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(cmd) = rx.try_recv() {
+            #[cfg(feature="arm-source")]
+            if let WatchCmd::StartArm(submission)=cmd {
+                if let Some(s)=active.as_mut() { s.begin_arm(submission,&mut ctx); }
+                else { submission.lease.finish(); }
+                continue;
+            }
+            if let WatchCmd::StartMotion(req)=cmd {
+                if let Some(s)=active.as_mut() { s.begin_motion(req,&mut ctx); }
+                else {req.finish();}
+                continue;
+            }
+            // The full gallery transaction uses its own strict envelope
+            // reader. Finish the current sensor job before it takes the link.
+            #[cfg(feature="arm-source")]
+            if matches!(cmd, WatchCmd::AutoLayout(_)) && let Some(s)=active.as_mut() && s.arm.active(){
+                s.end_motion(&mut ctx);
+            }
+            if let Some(s)=active.as_mut() && s.sensor_active() {
+                if matches!(cmd, WatchCmd::Disconnect | WatchCmd::Connect | WatchCmd::ForgetSession
+                    | WatchCmd::PairWatch | WatchCmd::RefreshAll | WatchCmd::CallPulse(_)
+                    | WatchCmd::FindWatch(true) | WatchCmd::FetchLiveWeather(_)
+                    | WatchCmd::PushStudioPhoto(_) | WatchCmd::PushStudioVideo(_)
+                    | WatchCmd::InstallHwt { .. } | WatchCmd::UploadMusic(_) | WatchCmd::InstallApp(_)) {
+                    s.end_motion(&mut ctx);
+                } else {
+                    s.drive_motion(&mut ctx, false);
+                }
+            }
+            if let Some(s) = active.as_mut() { s.settle_wrist(&mut ctx); }
+            if let WatchCmd::ResumeLive { session, interruption } = cmd {
+                if let Some(s) = active.as_mut() {
+                    s.resume_live_from_ui(&mut ctx, session, interruption);
+                }
+                continue;
+            }
+            // Do not leave an interval request open across blocking operations.
+            if let Some(s) = active.as_mut() && s.periodic.in_flight() {
+                s.finish_periodic(&mut ctx);
+            }
             match cmd {
                 WatchCmd::SetWatchPrefs { flags, weather_city } => {
                     let prev_wn = ctx.flags.has(WatchFlags::WIN_NOTIFS);
                     ctx.flags = flags;
                     ctx.weather_city = weather_city;
                     if let Some(s) = active.as_mut() {
+                        // Do not replay notifications that arrived while mirroring was
+                        // disabled, even if a pending manual Stop defers permission and I/O.
+                        let changed = prev_wn != flags.has(WatchFlags::WIN_NOTIFS);
+                        if changed { s.notif_watcher.reset_watermark(); }
+                        if s.call_timer.active().is_some() {continue;}
                         s.maintain_bg_hr(&mut ctx);
                         s.push_media(&mut ctx, true);
-                        if prev_wn != flags.has(WatchFlags::WIN_NOTIFS) {
-                            s.notif_watcher.reset_watermark();
-                            if flags.has(WatchFlags::WIN_NOTIFS) {
-                                let _ = s.enable_notifications(&mut ctx);
-                                let _ = s.notif_watcher.poll();
-                            }
+                        if changed && flags.has(WatchFlags::WIN_NOTIFS) {
+                            let _ = s.enable_notifications(&mut ctx);
+                            let _ = s.notif_watcher.poll();
                         }
                     }
                 }
@@ -1939,7 +2304,9 @@ fn worker_loop(
                     candidate.tokens.retain(|(mac,_)|!mac.eq_ignore_ascii_case(&selected));
                     candidate.last_addr.clear();
                     candidate.last_name.clear();
-                    if save_session(&mut candidate).is_err(){
+                    let saved = save_session(&mut candidate);
+                    record(Sub::Bluetooth, Op::ForgetSession, diagnostics::result(&saved, Out::Ok));
+                    if saved.is_err(){
                         ctx.notice("Could not forget the Pulse session. The previous session was kept.");
                         continue;
                     }
@@ -1953,35 +2320,33 @@ fn worker_loop(
                 WatchCmd::Disconnect => {
                     auto = false;
                     ctx.cancel_connect.store(false, Ordering::Release);
-                    if let Some(s) = active.take() {
-                        match s.hr_mode {
-                            HrStreamMode::ActiveRri => { let _ = s.send(0x19, 0x01, &Tlv::new().u8(1, 4), true, false); }
-                            HrStreamMode::SilentBpm => { let _ = s.send(0x19, 0x01, &Tlv::new().u8(1, 2).u8(2, 2), true, false); }
-                            HrStreamMode::Off => {}
-                        }
-                        s.rfcomm.close_now();
-                    }
+                    if let Some(s) = active.take() { s.close_link(); }
+                    record(Sub::Bluetooth, Op::Disconnect, Out::Complete);
                     ctx.snap.link = LinkState::Disconnected("Disconnected. Choose Connect watch to retry.".into());
                     ctx.push();
                 }
                 WatchCmd::Connect => {
                     auto = true;
-                    if let Some(s) = active.take() { s.rfcomm.close_now(); }
+                    connecting = if let Some(s) = active.take() { s.close_link(); Op::Reconnect } else { Op::Connect };
                     next_try = Instant::now();
                 }
                 WatchCmd::PairWatch => {
                     auto = true;
                     if let Some(s) = active.take() { s.rfcomm.close_now(); }
+                    record(Sub::Bluetooth, Op::Pair, Out::Started);
                     match connect_watch(&mut store, true, &mut ctx) {
                         Ok(mut s) => {
+                            record(Sub::Bluetooth, Op::Pair, Out::Complete);
                             s.maintain_bg_hr(&mut ctx);
                             active = Some(s);
                             ctx.notice("Watch D3 paired and connected!");
                         }
                         Err(_) if ctx.cancel_connect.load(Ordering::Acquire) || stop.load(Ordering::Acquire) => {
+                            record(Sub::Bluetooth, Op::Pair, Out::Cancelled);
                             auto = false; // Disconnect publishes the final state; cancellation is not a failure.
                         }
                         Err(e) => {
+                            record(Sub::Bluetooth, Op::Pair, diagnostics::failure(&e));
                             ctx.snap.link = LinkState::Disconnected(format!("Pair failed: {e}"));
                             ctx.push();
                             ctx.notice(format!("Pair failed: {e}"));
@@ -1993,16 +2358,16 @@ fn worker_loop(
                 WatchCmd::CancelTransfer => {
                     ctx.cancel_transfer.store(false, Ordering::Relaxed);
                 }
-                WatchCmd::VrchatTouch(event) => {
+                WatchCmd::VrchatTouch(event,session) => {
                     if let Some(s) = active.as_mut()
                         && event.valid_at(Instant::now())
-                        && ctx.snap.link.connected().is_some_and(ConnectedWatch::ready_for_contact_alert)
+                        && ctx.snap.link.check_contact_session(session).is_ok()
                     {
                         if let Err(e)=s.enable_notifications(&mut ctx) {
                             ctx.notice(format!("Could not prepare watch alerts: {e}"));
                             continue;
                         }
-                        if !event.valid_at(Instant::now()){
+                        if !event.valid_at(Instant::now()) || ctx.snap.link.check_contact_session(session).is_err(){
                             ctx.notice("Alert expired while preparing notifications. Nothing sent. Try again.");
                             continue;
                         }
@@ -2014,19 +2379,32 @@ fn worker_loop(
                         ctx.notice("Test expired or Watch D3 unavailable. Nothing sent.");
                     }
                 }
+                WatchCmd::AutoLayout(ref req) if active.is_none()
+                    ||!ctx.snap.link.connected().is_some_and(|w|req.validate(w))=>{
+                    record(Sub::Studio, Op::AutoLayout, if active.is_none() { Out::Unavailable } else { Out::Rejected });
+                    continue;
+                },
                 other => {
+                    let event = diagnostics::command(&other);
                     if let Some(s) = active.as_mut() {
+                        if let Some((event, _)) = event { diagnostics::write(event, Out::Started); }
                         let res = dispatch_cmd(s, other, &mut ctx);
+                        if let Some((event, success)) = event {
+                            diagnostics::write(event, diagnostics::result(&res, success));
+                        }
                         ctx.notice(res.unwrap_or_else(|e| format!("Watch error: {e}")));
                         if s.reset_link {
                             if let Some(dead) = active.take() {
                                 dead.rfcomm.close_now();
                             }
-                            ctx.snap.link = LinkState::Connecting("Reconnecting Watch D3 after cancel…".into());
+                            connecting = Op::Reconnect;
+                            record(Sub::Bluetooth, Op::Disconnect, Out::Disconnected);
+                            ctx.snap.link = LinkState::Connecting("Reconnecting Watch D3 after channel reset…".into());
                             ctx.push();
                             next_try = Instant::now() + Duration::from_secs(2);
                         }
                     } else {
+                        if let Some((event, _)) = event { diagnostics::write(event, Out::Unavailable); }
                         ctx.notice("Connect Huawei Watch D3 first.");
                     }
                 }
@@ -2035,17 +2413,26 @@ fn worker_loop(
 
         if active.is_none() {
             if reconnect_due(auto,Instant::now(),next_try) {
+                record(Sub::Bluetooth, connecting, Out::Started);
                 match connect_watch(&mut store, false, &mut ctx) {
                     Ok(mut s) => {
+                        record(Sub::Bluetooth, connecting, Out::Complete);
                         s.maintain_bg_hr(&mut ctx);
                         active = Some(s);
-                        ctx.notice("Watch D3 verified. Waiting for heart rate.");
+                        ctx.notice(if ctx.live_hr.ticket().is_some() {
+                            "Watch D3 verified. Waiting for heart rate."
+                        } else {
+                            "Watch D3 connected. Live HR is off on this PC."
+                        });
                     }
                     Err(_) if ctx.cancel_connect.load(Ordering::Acquire) || stop.load(Ordering::Acquire) => {
+                        record(Sub::Bluetooth, connecting, Out::Cancelled);
                         auto = false; // Disconnect publishes the final state; cancellation is not a failure.
                     }
                     Err(e) => {
+                        record(Sub::Bluetooth, connecting, diagnostics::failure(&e));
                         auto = retry_transport(&e);
+                        if auto { connecting = Op::Reconnect; }
                         ctx.snap.link = LinkState::Disconnected(format!("Watch idle ({e})"));
                         ctx.push();
                         next_try = Instant::now() + Duration::from_secs(8);
@@ -2057,26 +2444,40 @@ fn worker_loop(
         }
 
         let err = if let Some(s) = active.as_mut() {
-            s.maintain_bg_hr(&mut ctx);
-            s.push_media(&mut ctx, false);
-            s.poll_win_notifs(&mut ctx);
-            if ctx.flags.has(WatchFlags::AUTO_WEATHER)
-                && !ctx.weather_city.trim().is_empty()
-                && s.last_auto_weather.is_none_or(|t| t.elapsed() >= Duration::from_mins(30))
-            {
-                s.last_auto_weather = Some(Instant::now());
-                let city = ctx.weather_city.clone();
-                if let Ok(msg) = s.fetch_and_push_live_weather(&city, &mut ctx) {
-                    ctx.notice(msg);
+            s.settle_wrist(&mut ctx);
+            s.drive_motion(&mut ctx, true);
+            let manual_stop = s.call_timer.active().is_some();
+            if !manual_stop || ctx.live_hr.ticket().is_none() {
+                s.maintain_bg_hr(&mut ctx);
+            }
+            // Only here, after the queue is empty, with the current
+            // authenticated, idle D3. Cleanup may always proceed.
+            let ready = !manual_stop && ctx.snap.link.contact_target().is_ok();
+            s.service_periodic(&mut ctx, ready);
+            if !manual_stop && !s.periodic.in_flight() {
+                s.push_media(&mut ctx, false);
+                s.poll_win_notifs(&mut ctx);
+                if !s.sensor_active() && ctx.flags.has(WatchFlags::AUTO_WEATHER)
+                    && !ctx.weather_city.trim().is_empty()
+                    && s.last_auto_weather.is_none_or(|t| t.elapsed() >= Duration::from_mins(30))
+                {
+                    s.last_auto_weather = Some(Instant::now());
+                    let city = ctx.weather_city.clone();
+                    if let Ok(msg) = s.fetch_and_push_live_weather(&city, &mut ctx) {
+                        ctx.notice(msg);
+                    }
+                }
+                if s.last_health.elapsed() >= Duration::from_secs(120) {
+                    s.refresh_health(&mut ctx);
+                    ctx.push();
                 }
             }
-            if s.last_health.elapsed() >= Duration::from_secs(120) {
-                s.refresh_health(&mut ctx);
-                ctx.push();
-            }
-            match s.pump() {
+            match if manual_stop {s.pump_while_waiting_for_stop()} else {s.pump()} {
                 Ok(pkts) => {
                     for p in pkts { s.on_unsolicited(p, &mut ctx); }
+                    s.drive_motion(&mut ctx, true);
+                    s.settle_wrist(&mut ctx);
+                    if s.periodic.in_flight() { s.service_periodic(&mut ctx, false); }
                     None
                 }
                 Err(e) => Some(e),
@@ -2086,6 +2487,9 @@ fn worker_loop(
         };
 
         if let Some(e) = err {
+            record(Sub::Bluetooth, Op::Disconnect, Out::Disconnected);
+            connecting = Op::Reconnect;
+            if let Some(s)=active.as_mut() { s.sensors_disconnected(); }
             active = None;
             ctx.snap.link = LinkState::Disconnected(format!("Reconnecting ({e})…"));
             ctx.push();
@@ -2093,18 +2497,18 @@ fn worker_loop(
         }
     }
 
-    if let Some(s) = active.take() {
-        match s.hr_mode {
-            HrStreamMode::ActiveRri => { let _ = s.send(0x19, 0x01, &Tlv::new().u8(1, 4), true, false); }
-            HrStreamMode::SilentBpm => { let _ = s.send(0x19, 0x01, &Tlv::new().u8(1, 2).u8(2, 2), true, false); }
-            HrStreamMode::Off => {}
-        }
-        s.rfcomm.close_now();
+    if let Some(mut s) = active.take() {
+        s.end_motion(&mut ctx);
+        s.close_link();
+        record(Sub::Bluetooth, Op::Disconnect, Out::Complete);
     }
 }
 
 #[allow(clippy::too_many_lines)]
 fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<String, String> {
+    if s.call_timer.active().is_some() && !pulse_worker::allowed_during_stop(&cmd) {
+        return Err("Stop not verified. Check your watch. If quiet, reconnect.".into())
+    }
     match cmd {
         WatchCmd::RefreshAll => {
             s.refresh_all(ctx);
@@ -2116,31 +2520,8 @@ fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<Str
             ctx.push();
             Ok(if start { "Ringing Watch D3… click Stop Ring to silence.".into() } else { "Stopped Watch D3 ring.".into() })
         }
-        WatchCmd::CallVibrate(start) => {
-            if start {
-                s.notif_seq = s.notif_seq.wrapping_add(1).max(1);
-                let id = s.notif_seq;
-                s.active_call_id = id;
-                let tlv = proto::build_call_state(id, 0x01, unix_secs(), unix_millis());
-                let _ = s.request_ok(0x02, 0x01, &tlv, true, Duration::from_secs(5), ctx)?;
-                if let Some(w) = ctx.snap.link.connected_mut() { w.call_id = Some(id); }
-                ctx.push();
-                Ok("Incoming call vibrate started — click Stop Call Vibrate to hang up.".into())
-            } else {
-                let id = if s.active_call_id != 0 { s.active_call_id } else { s.notif_seq };
-                let (us, ums) = (unix_secs(), unix_millis());
-                let offhook = proto::build_call_state(id, 0x0C, us, ums);
-                let _ = s.request_ok(0x02, 0x01, &offhook, true, Duration::from_secs(4), ctx);
-                let idle = proto::build_call_state(id, 0x0D, us, ums);
-                let _ = s.request_ok(0x02, 0x01, &idle, true, Duration::from_secs(4), ctx);
-                let del_tlv = proto::build_delete_notification(id);
-                let _ = s.send(0x02, 0x06, &del_tlv, true, false);
-                s.active_call_id = 0;
-                if let Some(w) = ctx.snap.link.connected_mut() { w.call_id = None; }
-                ctx.push();
-                Ok("Stopped call vibrate.".into())
-            }
-        }
+        WatchCmd::CallPulse(request) => s.call_pulse(request,ctx),
+        WatchCmd::RetryCallStop(key,token) => s.retry_call_stop(key,&token,ctx),
         WatchCmd::SyncTime => {
             s.sync_time(ctx)?;
             Ok("Watch D3 clock & timezone synced to PC.".into())
@@ -2183,7 +2564,11 @@ fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<Str
             Ok(format!("Loaded {n} alarm(s) from Watch D3."))
         }
         WatchCmd::SaveAlarms(list) => {
-            let _ = s.request_ok(0x08, 0x01, &proto::build_alarms_tlv(&list), false, Duration::from_secs(5), ctx)?;
+            if ctx.snap.link.connected().is_some_and(|w| w.alarms.len()>proto::ALARM_SLOTS) {
+                return Err("Pulse cannot replace a longer alarm list. Edit it on your watch.".into());
+            }
+            let payload=proto::build_alarms_tlv(&list)?;
+            let _ = s.request_ok(0x08, 0x01, &payload, false, Duration::from_secs(5), ctx)?;
             s.refresh_alarms(ctx);
             ctx.push();
             let n = ctx.snap.link.connected().map_or(0, |w| w.alarms.len());
@@ -2209,6 +2594,7 @@ fn dispatch_cmd(s: &mut Session, cmd: WatchCmd, ctx: &mut Ctx<'_>) -> Result<Str
         }
         WatchCmd::PushStudioPhoto(design) => s.push_studio_photo(&design, ctx),
         WatchCmd::PushStudioVideo(design) => s.push_studio_video(&design, ctx),
+        WatchCmd::AutoLayout(req) => s.auto_cosmetic(&req,ctx),
         WatchCmd::ApplyStudioLayout { is_video, layout } => s.apply_studio_layout(is_video, &layout, ctx),
         WatchCmd::DeleteGalleryPhoto(name) => s.delete_gallery_photo(&name, ctx),
         WatchCmd::ReorderGalleryPhoto { name, up } => s.reorder_gallery_photo(&name, up, ctx),
@@ -2303,7 +2689,7 @@ mod pairing_flow_tests {
     #[test]
     fn disconnect_reaches_a_blocked_worker_before_it_reads_its_queue() {
         let (tx,rx)=mpsc::channel();
-        let control=WatchControl { tx, stop:Arc::default(), cancel_transfer:Arc::default(), cancel_connect:Arc::default(), pair_pending:Arc::default() };
+        let control=WatchControl { motion:Default::default(), tx, stop:Arc::default(), cancel_transfer:Arc::default(), cancel_connect:Arc::default(), pair_pending:Arc::default(), pulse:Default::default() };
         control.send(WatchCmd::Disconnect);
         assert!(control.cancel_connect.load(Ordering::Acquire));
         assert!(matches!(rx.try_recv(),Ok(WatchCmd::Disconnect)));
@@ -2313,7 +2699,7 @@ mod pairing_flow_tests {
     #[test]
     fn rapid_repeat_and_closed_channel_do_not_leave_a_second_pair() {
         let (tx,rx)=mpsc::channel();
-        let control=WatchControl{tx,stop:Arc::default(),cancel_transfer:Arc::default(),cancel_connect:Arc::default(),pair_pending:Arc::default()};
+        let control=WatchControl{motion:Default::default(),tx,stop:Arc::default(),cancel_transfer:Arc::default(),cancel_connect:Arc::default(),pair_pending:Arc::default(),pulse:Default::default()};
         control.send(WatchCmd::PairWatch);
         control.send(WatchCmd::PairWatch);
         assert!(matches!(rx.try_recv(),Ok(WatchCmd::PairWatch)));

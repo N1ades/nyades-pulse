@@ -1,0 +1,476 @@
+{
+  "record": "https://doi.org/10.5281/zenodo.19632046",
+  "license": "CC BY 4.0",
+  "runner": "e8d0ea4c50ead8619368e5d3a144d02f283a7065a07c7c4b051f6d21b17a9c16",
+  "adapter": "6232462afa437732d574155d6ae514a9b67fe83d9f47478191fe28f94f6e9f9e",
+  "protocol": "46539b6191c5447c7a5248ff219a39c351de00a5246901358ba921988115e89d",
+  "trials": {
+    "S04_Weight_Shift_1": {
+      "sha256": "851878e4599ee86a63a62022f6d308c0a4026a14563a580b5993fcd013da88a9",
+      "metrics": {
+        "eligible": 14084,
+        "raw_cluster_31_33": {
+          "accepted": 3148,
+          "coverage_pct": 22.3516,
+          "gained": 0,
+          "lost": 0,
+          "all_cm": {
+            "median": 14.6135,
+            "p95": 35.9165,
+            "gt5": 3102
+          },
+          "common": 3148,
+          "paired_raw_cm": {
+            "median": 14.6135,
+            "p95": 35.9165,
+            "gt5": 3102
+          },
+          "paired_candidate_cm": {
+            "median": 14.6135,
+            "p95": 35.9165,
+            "gt5": 3102
+          }
+        },
+        "waist_cluster_31_33": {
+          "accepted": 1689,
+          "coverage_pct": 11.9923,
+          "gained": 65,
+          "lost": 1524,
+          "all_cm": {
+            "median": 26.1624,
+            "p95": 36.0798,
+            "gt5": 1689
+          },
+          "common": 1624,
+          "paired_raw_cm": {
+            "median": 28.9349,
+            "p95": 38.9218,
+            "gt5": 1589
+          },
+          "paired_candidate_cm": {
+            "median": 26.3329,
+            "p95": 36.191,
+            "gt5": 1624
+          }
+        },
+        "wrist_oracle_31_26": {
+          "accepted": 3563,
+          "coverage_pct": 25.2982,
+          "gained": 996,
+          "lost": 581,
+          "all_cm": {
+            "median": 14.5743,
+            "p95": 33.4087,
+            "gt5": 3553
+          },
+          "common": 2567,
+          "paired_raw_cm": {
+            "median": 22.7693,
+            "p95": 37.531,
+            "gt5": 2562
+          },
+          "paired_candidate_cm": {
+            "median": 21.4666,
+            "p95": 34.358,
+            "gt5": 2562
+          }
+        },
+        "wrist_control_31_33": {
+          "accepted": 12726,
+          "coverage_pct": 90.3579,
+          "gained": 10159,
+          "lost": 581,
+          "all_cm": {
+            "median": 18.6944,
+            "p95": 34.4549,
+            "gt5": 12726
+          },
+          "common": 2567,
+          "paired_raw_cm": {
+            "median": 22.7693,
+            "p95": 37.531,
+            "gt5": 2562
+          },
+          "paired_candidate_cm": {
+            "median": 29.0925,
+            "p95": 40.1269,
+            "gt5": 2567
+          }
+        }
+      }
+    },
+    "S04_Squat_Jump_1": {
+      "sha256": "b24a4a19323f558376594ca1c3435296228e774f7c104c0655602735e0dc3e53",
+      "metrics": {
+        "eligible": 14036,
+        "raw_cluster_31_33": {
+          "accepted": 7945,
+          "coverage_pct": 56.6044,
+          "gained": 0,
+          "lost": 0,
+          "all_cm": {
+            "median": 4.0211,
+            "p95": 32.7842,
+            "gt5": 3075
+          },
+          "common": 7945,
+          "paired_raw_cm": {
+            "median": 4.0211,
+            "p95": 32.7842,
+            "gt5": 3075
+          },
+          "paired_candidate_cm": {
+            "median": 4.0211,
+            "p95": 32.7842,
+            "gt5": 3075
+          }
+        },
+        "waist_cluster_31_33": {
+          "accepted": 7296,
+          "coverage_pct": 51.9806,
+          "gained": 0,
+          "lost": 649,
+          "all_cm": {
+            "median": 3.3146,
+            "p95": 31.1977,
+            "gt5": 2522
+          },
+          "common": 7296,
+          "paired_raw_cm": {
+            "median": 3.8159,
+            "p95": 33.3353,
+            "gt5": 2673
+          },
+          "paired_candidate_cm": {
+            "median": 3.3146,
+            "p95": 31.1977,
+            "gt5": 2522
+          }
+        },
+        "wrist_oracle_31_26": {
+          "accepted": 8598,
+          "coverage_pct": 61.2568,
+          "gained": 703,
+          "lost": 50,
+          "all_cm": {
+            "median": 5.7353,
+            "p95": 29.093,
+            "gt5": 5279
+          },
+          "common": 7895,
+          "paired_raw_cm": {
+            "median": 4.0219,
+            "p95": 32.8562,
+            "gt5": 3056
+          },
+          "paired_candidate_cm": {
+            "median": 5.5674,
+            "p95": 29.23,
+            "gt5": 4661
+          }
+        },
+        "wrist_control_31_33": {
+          "accepted": 14022,
+          "coverage_pct": 99.9003,
+          "gained": 6091,
+          "lost": 14,
+          "all_cm": {
+            "median": 12.9832,
+            "p95": 32.7452,
+            "gt5": 14022
+          },
+          "common": 7931,
+          "paired_raw_cm": {
+            "median": 4.0151,
+            "p95": 32.7898,
+            "gt5": 3061
+          },
+          "paired_candidate_cm": {
+            "median": 12.5082,
+            "p95": 35.8317,
+            "gt5": 7931
+          }
+        }
+      }
+    },
+    "S05_Weight_Shift_1": {
+      "sha256": "598ac4ad5dc2bfa78627c8582434151cb096c2b4c089046817d16c6d836d438a",
+      "metrics": {
+        "eligible": 14114,
+        "raw_cluster_31_33": {
+          "accepted": 385,
+          "coverage_pct": 2.7278,
+          "gained": 0,
+          "lost": 0,
+          "all_cm": {
+            "median": 32.041,
+            "p95": 41.5596,
+            "gt5": 385
+          },
+          "common": 385,
+          "paired_raw_cm": {
+            "median": 32.041,
+            "p95": 41.5596,
+            "gt5": 385
+          },
+          "paired_candidate_cm": {
+            "median": 32.041,
+            "p95": 41.5596,
+            "gt5": 385
+          }
+        },
+        "waist_cluster_31_33": {
+          "accepted": 340,
+          "coverage_pct": 2.409,
+          "gained": 0,
+          "lost": 45,
+          "all_cm": {
+            "median": 31.2266,
+            "p95": 40.1316,
+            "gt5": 340
+          },
+          "common": 340,
+          "paired_raw_cm": {
+            "median": 32.3971,
+            "p95": 41.9211,
+            "gt5": 340
+          },
+          "paired_candidate_cm": {
+            "median": 31.2266,
+            "p95": 40.1316,
+            "gt5": 340
+          }
+        },
+        "wrist_oracle_31_26": {
+          "accepted": 211,
+          "coverage_pct": 1.495,
+          "gained": 2,
+          "lost": 176,
+          "all_cm": {
+            "median": 24.6362,
+            "p95": 30.43,
+            "gt5": 211
+          },
+          "common": 209,
+          "paired_raw_cm": {
+            "median": 34.0516,
+            "p95": 42.7799,
+            "gt5": 209
+          },
+          "paired_candidate_cm": {
+            "median": 24.7814,
+            "p95": 30.4382,
+            "gt5": 209
+          }
+        },
+        "wrist_control_31_33": {
+          "accepted": 5342,
+          "coverage_pct": 37.8489,
+          "gained": 4957,
+          "lost": 0,
+          "all_cm": {
+            "median": 21.2565,
+            "p95": 29.3386,
+            "gt5": 5342
+          },
+          "common": 385,
+          "paired_raw_cm": {
+            "median": 32.041,
+            "p95": 41.5596,
+            "gt5": 385
+          },
+          "paired_candidate_cm": {
+            "median": 29.5921,
+            "p95": 37.3349,
+            "gt5": 385
+          }
+        }
+      }
+    },
+    "S05_Squat_Jump_1": {
+      "sha256": "85b2c6c09514dfb71114f23225e954052c670528f7a12f1f86ded0acd4bbeef5",
+      "metrics": {
+        "eligible": 14076,
+        "raw_cluster_31_33": {
+          "accepted": 4559,
+          "coverage_pct": 32.3885,
+          "gained": 0,
+          "lost": 0,
+          "all_cm": {
+            "median": 10.5381,
+            "p95": 28.926,
+            "gt5": 3625
+          },
+          "common": 4559,
+          "paired_raw_cm": {
+            "median": 10.5381,
+            "p95": 28.926,
+            "gt5": 3625
+          },
+          "paired_candidate_cm": {
+            "median": 10.5381,
+            "p95": 28.926,
+            "gt5": 3625
+          }
+        },
+        "waist_cluster_31_33": {
+          "accepted": 4224,
+          "coverage_pct": 30.0085,
+          "gained": 1,
+          "lost": 336,
+          "all_cm": {
+            "median": 9.129,
+            "p95": 28.0539,
+            "gt5": 3210
+          },
+          "common": 4223,
+          "paired_raw_cm": {
+            "median": 10.6787,
+            "p95": 29.1245,
+            "gt5": 3290
+          },
+          "paired_candidate_cm": {
+            "median": 9.1289,
+            "p95": 28.0525,
+            "gt5": 3209
+          }
+        },
+        "wrist_oracle_31_26": {
+          "accepted": 4478,
+          "coverage_pct": 31.813,
+          "gained": 31,
+          "lost": 112,
+          "all_cm": {
+            "median": 10.9375,
+            "p95": 22.9417,
+            "gt5": 3668
+          },
+          "common": 4447,
+          "paired_raw_cm": {
+            "median": 10.298,
+            "p95": 28.4341,
+            "gt5": 3513
+          },
+          "paired_candidate_cm": {
+            "median": 10.954,
+            "p95": 22.9654,
+            "gt5": 3637
+          }
+        },
+        "wrist_control_31_33": {
+          "accepted": 7267,
+          "coverage_pct": 51.6269,
+          "gained": 2708,
+          "lost": 0,
+          "all_cm": {
+            "median": 15.4796,
+            "p95": 29.0112,
+            "gt5": 7267
+          },
+          "common": 4559,
+          "paired_raw_cm": {
+            "median": 10.5381,
+            "p95": 28.926,
+            "gt5": 3625
+          },
+          "paired_candidate_cm": {
+            "median": 15.4658,
+            "p95": 30.2243,
+            "gt5": 4559
+          }
+        }
+      }
+    }
+  },
+  "aggregate": {
+    "eligible": 56310,
+    "raw_cluster_31_33": {
+      "accepted": 16037,
+      "coverage_pct": 28.4798,
+      "gained": 0,
+      "lost": 0,
+      "all_cm": {
+        "median": 7.8131,
+        "p95": 33.7219,
+        "gt5": 10187
+      },
+      "common": 16037,
+      "paired_raw_cm": {
+        "median": 7.8131,
+        "p95": 33.7219,
+        "gt5": 10187
+      },
+      "paired_candidate_cm": {
+        "median": 7.8131,
+        "p95": 33.7219,
+        "gt5": 10187
+      }
+    },
+    "waist_cluster_31_33": {
+      "accepted": 13549,
+      "coverage_pct": 24.0614,
+      "gained": 66,
+      "lost": 2554,
+      "all_cm": {
+        "median": 6.6578,
+        "p95": 32.4616,
+        "gt5": 7761
+      },
+      "common": 13483,
+      "paired_raw_cm": {
+        "median": 6.787,
+        "p95": 34.5389,
+        "gt5": 7892
+      },
+      "paired_candidate_cm": {
+        "median": 6.5919,
+        "p95": 32.4649,
+        "gt5": 7695
+      }
+    },
+    "wrist_oracle_31_26": {
+      "accepted": 16850,
+      "coverage_pct": 29.9236,
+      "gained": 1732,
+      "lost": 919,
+      "all_cm": {
+        "median": 8.7378,
+        "p95": 29.803,
+        "gt5": 12711
+      },
+      "common": 15118,
+      "paired_raw_cm": {
+        "median": 7.6703,
+        "p95": 33.8085,
+        "gt5": 9340
+      },
+      "paired_candidate_cm": {
+        "median": 8.2226,
+        "p95": 29.9168,
+        "gt5": 11069
+      }
+    },
+    "wrist_control_31_33": {
+      "accepted": 39357,
+      "coverage_pct": 69.8934,
+      "gained": 23915,
+      "lost": 595,
+      "all_cm": {
+        "median": 16.8301,
+        "p95": 31.942,
+        "gt5": 39357
+      },
+      "common": 15442,
+      "paired_raw_cm": {
+        "median": 7.8888,
+        "p95": 33.8701,
+        "gt5": 9633
+      },
+      "paired_candidate_cm": {
+        "median": 13.9856,
+        "p95": 36.1387,
+        "gt5": 15442
+      }
+    }
+  }
+}

@@ -1,6 +1,7 @@
 //! Local-only VRChat contact ingestion. The sink owns the already-connected Watch D3 session.
 #[cfg(test)]
 use std::net::SocketAddr;
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::{
     Arc,
@@ -62,9 +63,9 @@ pub struct ZoneRoute {
 pub struct ContactSettings {
     pub active: bool,
     pub port: u16,
-    pub cooldown_ms: u16,
+    pub cooldown_ms: u64,
     pub threshold_pct: u8,
-    pub hold_ms: u16,
+    pub hold_ms: u64,
     pub trigger: Trigger,
     pub zones: [ZoneRoute; BODY_ZONES.len()],
 }
@@ -114,8 +115,11 @@ impl ContactSettings {
     }
 }
 
+// A boolean packet needs four bytes for the type tag plus the address NUL.
+// Int and Float packets require one more four-byte word.
+pub(crate) const MAX_PATH_BYTES: usize = PACKET_MAX - 4 - 1;
 pub fn valid_address(path: &str) -> bool {
-    path.len() <= 140
+    path.len() <= MAX_PATH_BYTES
         && path.strip_prefix(PREFIX).is_some_and(|tail| {
             !tail.is_empty()
                 && tail.split('/').all(|part| {
@@ -204,7 +208,7 @@ impl Gate {
             return None;
         }
         let armed = self.armed.get_mut(zone)?;
-        let threshold = f32::from(cfg.threshold_pct.clamp(25, 90)) / 100.0;
+        let threshold = f32::from(cfg.threshold_pct) / 100.0;
         if level <= threshold * 0.5 {
             *armed = true;
             let due_touch = self.mature(zone, cfg, now);
@@ -213,7 +217,7 @@ impl Gate {
             if due_touch.is_some() {
                 return due_touch;
             }
-            if now.saturating_duration_since(start) >= Duration::from_millis(u64::from(cfg.hold_ms))
+            if now.saturating_duration_since(start) >= Duration::from_millis(cfg.hold_ms)
                 && cfg.trigger.accepts(false)
             {
                 return self.reserve(zone, "VRChat release", cfg, now).ok();
@@ -238,13 +242,13 @@ impl Gate {
         let fired = self.fired.get_mut(zone)?;
         if *fired
             || !cfg.trigger.accepts(true)
-            || now.saturating_duration_since(start) < Duration::from_millis(u64::from(cfg.hold_ms))
+            || now.saturating_duration_since(start) < Duration::from_millis(cfg.hold_ms)
         {
             return None;
         }
         // A suppressed event is consumed, never replayed after its cooldown.
         *fired = true;
-        let expires = start + Duration::from_millis(u64::from(cfg.hold_ms)) + TTL;
+        let expires = start.checked_add(Duration::from_millis(cfg.hold_ms))?.checked_add(TTL)?;
         if now > expires {
             return None;
         }
@@ -263,7 +267,7 @@ impl Gate {
         if zone >= BODY_ZONES.len() {
             return Err("Choose a touch zone first.");
         }
-        let cooldown = Duration::from_millis(u64::from(cfg.cooldown_ms.clamp(1000, 15_000)));
+        let cooldown = Duration::from_millis(cfg.cooldown_ms);
         if self
             .last
             .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
@@ -299,7 +303,7 @@ pub fn simulate(cfg: &ContactSettings, zone: usize) -> Option<&'static str> {
     }
     let mut gate = Gate::default();
     let now = Instant::now();
-    let end = now + Duration::from_millis(u64::from(cfg.hold_ms));
+    let end = now.checked_add(Duration::from_millis(cfg.hold_ms))?;
     let _ = gate.track(path, 0.0, &model, now);
     gate.track(path, 1.0, &model, now)
         .or_else(|| gate.mature(zone, &model, end))
@@ -390,6 +394,8 @@ pub struct ContactInput {
     sock: Option<UdpSocket>,
     cfg: Option<ContactSettings>,
     last_bind_attempt: Option<Instant>,
+    journal_bind: Option<bool>,
+    journal_receive_failed: bool,
     ready: bool,
     discard_pending: bool,
     gate: Gate,
@@ -468,11 +474,11 @@ impl ContactInput {
         self.discard_watch=self.sock.is_some();
     }
 
-    pub fn cooldown_left(&self, cfg: &ContactSettings, now: Instant) -> u16 {
+    pub fn cooldown_left(&self, cfg: &ContactSettings, now: Instant) -> u64 {
         let elapsed = self.gate.last.map_or(u128::MAX, |last| {
             now.saturating_duration_since(last).as_millis()
         });
-        u128::from(cfg.cooldown_ms).saturating_sub(elapsed) as u16
+        cfg.cooldown_ms.saturating_sub(u64::try_from(elapsed).unwrap_or(u64::MAX))
     }
 
     pub fn route(
@@ -480,17 +486,25 @@ impl ContactInput {
         cfg: &crate::config::Settings,
         ready: bool,
         now: Instant,
-        program: &mut crate::rules::Program,
         deliver: impl FnMut(ContactDelivery),
     ) -> ContactStatus {
-        program.configure_ingress(cfg,self.sock.is_some() && self.cfg.as_ref().is_some_and(|c|c.port==cfg.contact.port));
-        if self.echo_mask!=program.echo_mask {
+        // A looped-back packet from a built-in or custom output isn't a touch.
+        let mut mask=0u8;
+        if cfg.contact.active {
+            for (i,z) in cfg.contact.zones.iter().enumerate() {
+                if z.enabled && crate::osc::legacy_writes(&cfg.osc,&z.address){ mask |= 1<<i; }
+            }
+        }
+        if self.echo_mask!=mask {
             self.gate.reset();
-            self.echo_mask=program.echo_mask;
+            self.echo_mask=mask;
             self.discard_watch=self.sock.is_some();
         }
-        let conflict=cfg.contact.port==cfg.osc.port && (cfg.contact.active || program.reads_zones());
+        let conflict=cfg.contact.port==cfg.osc.port && cfg.contact.active;
         if self.blocked!=conflict {
+            if conflict {
+                diagnose(Subsystem::Touch, Operation::Bind, Outcome::Rejected);
+            }
             self.gate.reset();
             self.observed=None;
             self.blocked=conflict;
@@ -498,10 +512,9 @@ impl ContactInput {
         if conflict {
             self.sock=None;
             self.last_bind_attempt=None;
-            for z in 0..BODY_ZONES.len(){ program.clear(Some(crate::rules::Source::Zone(z))); }
             return ContactStatus::Conflict;
         }
-        let status=self.receive(&cfg.contact,ready,now,program,deliver);
+        let status=self.receive(&cfg.contact,ready,now,deliver);
         if self.echo_mask!=0 && matches!(status,ContactStatus::Listening|ContactStatus::WatchOffline){ ContactStatus::Echo }
         else {status}
     }
@@ -518,7 +531,6 @@ impl ContactInput {
             cfg,
             ready,
             now,
-            &mut crate::rules::Program::default(),
             deliver,
         )
     }
@@ -528,20 +540,15 @@ impl ContactInput {
         cfg: &ContactSettings,
         ready: bool,
         now: Instant,
-        program: &mut crate::rules::Program,
         mut deliver: impl FnMut(ContactDelivery),
     ) -> ContactStatus {
-        if self.prepare(cfg, ready, now) {
-            program.clear(None);
-        }
-        let for_rules = program.reads_zones();
+        self.prepare(cfg, ready, now);
         let enabled = cfg.zones.iter().any(|z| z.enabled);
-        if (!cfg.active && !for_rules) || !enabled {
+        if !cfg.active || !enabled {
             self.sock = None;
             self.last_bind_attempt = None;
             self.discard_pending = false;
             self.discard_watch = false;
-            program.drained();
             return if cfg.active {
                 ContactStatus::NoZones
             } else {
@@ -557,6 +564,15 @@ impl ContactInput {
             self.sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, cfg.port))
                 .ok()
                 .filter(|s| s.set_nonblocking(true).is_ok());
+            let bound = self.sock.is_some();
+            let previous = self.journal_bind.replace(bound);
+            if previous != Some(bound) {
+                diagnose(Subsystem::Touch, Operation::Bind, match (bound, previous) {
+                    (true, Some(false)) => Outcome::Recovered,
+                    (true, _) => Outcome::Ok,
+                    (false, _) => Outcome::Unavailable,
+                });
+            }
         }
         let Some(sock) = &self.sock else {
             return ContactStatus::PortUnavailable;
@@ -565,14 +581,24 @@ impl ContactInput {
 
         for _ in 0..64 {
             let (n, peer) = match sock.recv_from(&mut buf) {
-                Ok(value) => value,
+                Ok(value) => {
+                    if std::mem::take(&mut self.journal_receive_failed) {
+                        diagnose(Subsystem::Touch, Operation::Receive, Outcome::Recovered);
+                    }
+                    value
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     self.discard_pending = false;
                     self.discard_watch = false;
-                    program.drained();
                     break;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    if !self.journal_receive_failed {
+                        diagnose(Subsystem::Touch, Operation::Receive, Outcome::Failed);
+                        self.journal_receive_failed = true;
+                    }
+                    break;
+                }
             };
             if self.discard_pending || !peer.ip().is_loopback() || n > PACKET_MAX {
                 continue;
@@ -591,7 +617,6 @@ impl ContactInput {
                     Packet::AvatarChange => {
                         self.gate.reset();
                         self.observed = None;
-                        program.clear(None);
                     }
                     Packet::Touch(path, value) => {
                         let Some(i) = cfg
@@ -605,9 +630,6 @@ impl ContactInput {
                             continue;
                         }
                         self.observed = Some((i, value, now));
-                        if for_rules {
-                            program.sample(crate::rules::Source::Zone(i), value, now);
-                        }
                         if ready
                             && cfg.active
                             && !self.discard_watch
@@ -651,6 +673,20 @@ mod tests {
         out.extend(payload);
         out
     }
+    #[test]
+    fn numeric_limits_full_receiver_paths_fit_actual_osc_messages() {
+        for (tag, payload) in [(",T", &[][..]), (",i", &[0,0,0,1][..]), (",f", &[63,128,0,0][..])] {
+            let path = format!("{PREFIX}{}", "x".repeat(MAX_PATH_BYTES - PREFIX.len() - payload.len()));
+            let bytes = osc(&path, tag, payload);
+            assert_eq!(bytes.len(), PACKET_MAX);
+            let mut out = Vec::new();
+            let mut limit = MESSAGE_MAX;
+            assert_eq!(decode(&bytes, 0, &mut limit, &mut out), Some(()));
+            assert_eq!(out, vec![Packet::Touch(&path, 1.)]);
+            assert!(osc(&(path + "X"), tag, payload).len() > PACKET_MAX);
+        }
+    }
+
     fn sample_packets() -> (Vec<u8>, Vec<u8>) {
         let cfg = ContactSettings::default();
         let route = &cfg.zones[0].address;
@@ -702,83 +738,26 @@ mod tests {
     }
 
     #[test]
-    fn touch_to_osc_requires_no_watch_and_does_not_queue_an_alert() -> std::io::Result<()> {
-        use crate::rules::{Program, Rule};
-        let mut cfg = crate::config::Settings::default();
-        cfg.contact = configured(0);
-        cfg.contact.active = false;
-        let output = UdpSocket::bind("127.0.0.1:0")?;
-        output.set_nonblocking(true)?;
-        cfg.rules.live = true;
-        cfg.rules.port = output.local_addr()?.port();
-        cfg.rules.rows.push(Rule {
-            enabled: true,
-            address: "/lamp".into(),
-            ..Rule::example(0)
-        });
-        let mut program = Program::default();
-        let mut input = ContactInput::default();
-        let now = Instant::now();
-        let mut alerts = 0;
-        input.route(&cfg, false, now, &mut program, |_| alerts += 1);
-        let dest = input
-            .bound_addr()
-            .ok_or(std::io::Error::other("no receiver"))?;
-        let tx = UdpSocket::bind("127.0.0.1:0")?;
-        let (off, on) = sample_packets();
-        for p in [&off, &on, &on] {
-            tx.send_to(p, dest)?;
-        }
-        input.route(&cfg, false, now, &mut program, |_| alerts += 1);
-        let mut data = [0u8; 32];
-        let n = output.recv(&mut data)?;
-        assert_eq!(&data[..n], b"/lamp\0\0\0,T\0\0");
-        assert!(output.recv(&mut data).is_err());
-        assert_eq!(alerts, 0);
-        tx.send_to(&off, dest)?;
-        input.route(&cfg, false, now, &mut program, |_| alerts += 1);
-        tx.send_to(&osc("/avatar/change", ",s", b"avtr_001\0\0\0\0"), dest)?;
-        input.route(&cfg, false, now, &mut program, |_| alerts += 1);
-        program.flush(now + Duration::from_secs(5));
-        assert!(output.recv(&mut data).is_err());
-        cfg.rules.live = false;
-        input.route(&cfg, true, now, &mut program, |_| alerts += 1);
+    fn dormant_rules_never_bind_or_steal_a_touch() -> std::io::Result<()> {
+        let mut cfg=crate::config::Settings::parse("rules_live=1\nrule_port=9001\nrule=1|z0|both|0.65|b|state|1|250|/lamp\n");
+        cfg.contact=configured(0);
+        cfg.contact.active=false;
+        let mut input=ContactInput::default();
+        let now=Instant::now();
+        assert_eq!(input.route(&cfg,true,now,|_|panic!("disabled")),ContactStatus::Disabled);
         assert!(input.bound_addr().is_none());
-        assert_eq!(alerts, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn unrelated_change_while_release_is_in_the_socket_is_not_dropped() ->std::io::Result<()> {
-        for case in 0..4 {
-            use crate::rules::{Rule,Program};
-            let mut cfg=crate::config::Settings::default();
-            cfg.contact=configured(0);
-            let output=UdpSocket::bind("127.0.0.1:0")?;
-            cfg.rules.live=true;
-            cfg.rules.port=output.local_addr()?.port();
-            cfg.rules.rows.push(Rule{enabled:true,..Rule::example(0)});
-            let mut program=Program::default();
-            let mut input=ContactInput::default();
-            let t=Instant::now();
-            input.route(&cfg,false,t,&mut program,|_|{});
-            let dest=input.bound_addr().ok_or(std::io::Error::other("no receiver"))?;
-            let tx=UdpSocket::bind("127.0.0.1:0")?;
-            let (off,on)=sample_packets();
-            tx.send_to(&off,dest)?;
-            tx.send_to(&on,dest)?;
-            input.route(&cfg,false,t,&mut program,|_|{});
-            tx.send_to(&off,dest)?;
-            match case {
-                0=>cfg.contact.cooldown_ms=6000,
-                1=>cfg.contact.zones[7].enabled=true,
-                2=>cfg.contact.active=false,
-                _=>cfg.rules.rows.push(Rule{enabled:true,..Rule::example(1)}),
-            }
-            input.route(&cfg,false,t+Duration::from_millis(20),&mut program,|_|{});
-            program.flush(t+Duration::from_millis(251));
-            assert_eq!(program.stats.sent,2,"{case}");
-        }
+        cfg.contact.active=true;
+        let mut count=0;
+        assert_eq!(input.route(&cfg,true,now,|_|count+=1),ContactStatus::Listening);
+        let dest=input.bound_addr().ok_or(std::io::Error::other("missing fixture receiver"))?;
+        let tx=UdpSocket::bind("127.0.0.1:0")?;
+        let (off,on)=sample_packets();
+        for p in [&off,&on,&on]{tx.send_to(p,dest)?;}
+        input.route(&cfg,true,now,|_|count+=1);
+        assert_eq!(count,1);
+        cfg.contact.active=false;
+        input.route(&cfg,true,now,|_|panic!("disabled"));
+        assert!(input.bound_addr().is_none());
         Ok(())
     }
 
@@ -788,15 +767,14 @@ mod tests {
         cfg.contact=configured(0);
         cfg.osc.port=9000;
         cfg.contact.zones[0].address="/avatar/parameters/VRCOSC/Heartrate/Beat".into();
-        let mut program=crate::rules::Program::default();
         let mut input=ContactInput::default();
         let now=Instant::now();
         let mut alerts=0;
-        input.route(&cfg,true,now,&mut program,|_|alerts+=1);
+        input.route(&cfg,true,now,|_|alerts+=1);
         if let Some(dest)=input.bound_addr() {
             let tx=UdpSocket::bind("127.0.0.1:0")?;
             for ty in [",F",",T"] {tx.send_to(&osc(&cfg.contact.zones[0].address,ty,&[]),dest)?;}
-            input.route(&cfg,true,now,&mut program,|_|alerts+=1);
+            input.route(&cfg,true,now,|_|alerts+=1);
         }
         assert_eq!(alerts,0);
         Ok(())
@@ -944,6 +922,30 @@ mod tests {
         assert!(!sent[0].valid_at(now));
         assert!(rx.bound_addr().is_none());
         Ok(())
+    }
+
+    #[test]
+    fn zero_cooldown_does_not_repeat_or_overlap() {
+        let mut cfg=crate::config::Settings::parse("contact_cooldown_ms=0\ncontact_hold_ms=0\ncontact_threshold_pct=0\n").contact;
+        cfg.zones[0].enabled=true;
+        let t=Instant::now();
+        let mut gate=Gate::default();
+        let p=&cfg.zones[0].address;
+        assert!(gate.track(p,0.,&cfg,t).is_none());
+        let first=gate.track(p,0.01,&cfg,t).expect("positive edge at threshold 0");
+        assert!(gate.reserve(0,"test",&cfg,t).is_err());
+        drop(first);
+        assert!(gate.track(p,1.,&cfg,t).is_none());
+        assert!(gate.track(p,0.,&cfg,t).is_none());
+        assert!(gate.track(p,1.,&cfg,t).is_some());
+        assert!(gate.mature(0,&cfg,t+Duration::from_secs(99999)).is_none());
+        cfg=crate::config::Settings::parse("contact_cooldown_ms=18446744073709551615\ncontact_hold_ms=18446744073709551615\n").contact;
+        assert_eq!(cfg.cooldown_ms,u64::MAX);
+        let mut input=ContactInput::default();
+        input.gate.last=Some(t);
+        assert_eq!(input.cooldown_left(&cfg,t+Duration::from_millis(100)),u64::MAX-100);
+        assert!(input.gate.reserve(0,"test",&cfg,t+Duration::from_secs(86400)).is_err());
+        let _=simulate(&cfg,0); // A long hold cannot overflow Instant.
     }
 
     #[test]

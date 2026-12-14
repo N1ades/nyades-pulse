@@ -1,6 +1,11 @@
 //! Native profiler, confined to a cloaked, no-activate pair of test HWNDs.
 //! No runtime, D3 access, desktop readback or OS input injection.
 use super::*;
+#[cfg(all(feature="rust-glass-ui",not(feature="study")))] mod studio_fixture;
+#[cfg(all(feature="rust-glass-ui",not(feature="study")))] mod touch_fixture;
+#[cfg(all(feature="rust-glass-ui",feature="arm-calibration",not(feature="study")))] mod arm_fixture;
+#[cfg(all(feature="rust-glass-ui",feature="arm-calibration",not(feature="study")))] mod auto_fixture;
+#[cfg(all(feature="rust-glass-ui",not(feature="study")))] mod history_fixture;
 use crate::{runtime::AppSnapshot, ui::Page};
 use std::fmt::Write as _;
 #[link(name = "kernel32")]

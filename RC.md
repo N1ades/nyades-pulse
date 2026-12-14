@@ -1,88 +1,76 @@
-# Nyades Pulse · 0.3.0-rc.2 (Windows x64)
+# Nyades Pulse · 0.3.0-rc.8 (Windows x64)
 
-## Pulse
+Extract the ZIP. If Pulse is running, choose Options > Quit Pulse.
+Launch Nyades Pulse.exe. To start without reconnecting, use --manual-connect.
+This build reuses the saved Windows pairing and Pulse settings on this PC.
 
-**Pulse** shows the next useful action. If Windows reports a Bluetooth
-authentication problem, **Check connection** opens the reason and the watch
-controls, without deleting credentials or changing pairing. A connected
-watch shows real readings when available. **Tools** holds Watch connection,
-Alerts, Health, Screen Studio, Faces, Audio & apps, startup and Quit.
-Under **OSC**, use **VRChat output & chatbox** for existing channel packs,
-normalization, smoothing, OSCQuery and the destination.
+Touch alerts
+1. Click a zone button on the avatar. Choose Back to edit the back receiver.
+   Left and right always refer to the avatar.
+2. Check the VRChat Contact Receiver address and turn on Enable zone.
+   A check mark identifies each enabled receiver.
+3. Match Input port to the local OSC output port in VRChat.
+4. To receive notifications, turn on Watch alerts, choose when to notify
+   and click Save.
 
-## Touch
+Simulate touch stays on this PC. Send D3 test requests one notification even
+with the zones and Watch alerts off. It needs the current authorized session,
+not a particular spelling of the watch name. It waits during a transfer or a
+pending alert. The watch decides whether to vibrate. Cooldown and Min. hold
+accept nonnegative whole milliseconds. Cooldown 0 removes the extra delay;
+a held contact does not repeat.
 
-Enable OSC in VRChat. In **Touch**, match Input port with the avatar app's
-OSC output (normally 9001). Select a zone, paste the exact Contact Receiver
-address, then enable that zone. A receiver must already exist on the avatar.
-Only input from this PC is accepted.
+VRChat output
+VRCOSC, Nyades, Classic, Digits and Chatbox are fixed entries with independent
+switches. A new profile starts with these enabled. Existing saved choices win.
+Chatbox can show your data to other users. Turn it off before connecting if
+you do not want that. Changes apply live; select Save to keep them.
+Use Add parameter with a name or /avatar/parameters/... path, choose a signal,
+then switch that row on. Each address can have one active source. Auto filters
+by known avatar parameters. Stored rules from older builds do not run.
 
-* **Simulate touch** runs a local release–contact–release example. It never
-  uses the watch or sends UDP, even with alerts enabled.
-* **Send D3 test** sends one real notification to a connected, idle Watch D3.
-  This is an explicit test, not a way to control the motor or its strength.
-  A device reply does not guarantee a vibration. Check the watch's notification,
-  wrist detection and Do Not Disturb settings.
-* **Watch alerts** enables automatic notifications separately. Choose touch,
-  release or both; threshold 25–90%, minimum hold 0–2000 ms and shared cooldown
-  1000–15000 ms. A release must drop below half the threshold to re-arm.
-  A hold never repeats. A blocked event is not played back later.
-  Keep minimum hold at zero for a one-frame OnEnter receiver.
+Appearance
+New profiles use Custom: #000500 background, #2C2C2C panel, white text and tint,
+Hue +10 degrees, Background opacity 9%, Background blur 69%.
+Reset appearance restores this look. Undo reverses it before the next
+edit or closing Appearance. Existing saved settings take priority.
+Appearance saves automatically on release, after a brief pause while
+dragging, or as soon as you confirm a change with the keyboard. No need
+to close Pulse. This does not save other edits or apply watch settings.
+0% opacity removes all fills. Blur still softens the windows behind Pulse.
+Set blur to 0% as well to see the background unfiltered. Very bright or
+busy backgrounds can make text hard to read at low opacity.
+At 100% opacity, in solid mode or without compositor support, blur pauses.
+Windows accessibility settings override the display, not your saved values.
+Use Tab, the arrow keys, Home and End to adjust a focused slider.
 
-## OSC rules
+Live heart rate
+Use Pulse > Live HR from watch to control readings on the PC. This is
+separate from Continuous HR, the daily monitoring setting on the watch.
+Turning live readings off clears the PC data. If a subscription is already
+active, use Reconnect without live HR to start a new session without it.
 
-Choose a source, condition, threshold, output address and type. Each rule has
-its own switch and cooldown (50–60000 ms). The shared destination is always
-127.0.0.1. The default output port is 9000. It must differ from the input.
-No scripts, discovery, wildcards or outgoing commands in this editor.
-Existing Pulse output packs remain independent.
+Screen Studio
+Pulse starts with an empty design and Scrim edges. There is no built-in text.
+You can add your own text under Layers. Changes go to one local draft. Saving
+the draft never sends a file to your watch.
+Install a current FFmpeg with libx264 on PATH for video / GIF preview and upload.
+The preview follows timestamps as decoded by FFmpeg. For GIF, the standard
+decoder treats delays shorter than 20 ms as 100 ms. If a render falls behind,
+the player skips late frames. The editor repeats the selected portion.
+Video speed (0.25x to 3x) affects playback and export; the selected duration
+is a maximum. Output stays silent H.264 at 30 fps. Short sources are not padded.
+The stage shows media independent of the window fill. Clock digits are local
+samples of D3 font slots 1-8. The watch draws its own time and widget values.
+Clock and widget backings are part of the background: use Push to change or
+reposition them. Sync alone never transfers or replaces a background.
+Auto sync only runs after a cosmetic edit on a verified active watch face.
+Use Choose slot to select a custom row. Widgets are shared on
+that face. Esc cancels pending edits. Turn off Auto sync to edit offline.
+Sync all requires confirmation and can change all layouts, the wrist switch
+and the active face. Only a matching watch readback is called verified.
+Video thumbnails come from confirmed local uploads. Up to 24 are cached
+for 30 days under %LOCALAPPDATA%\NyadesPulse\StudioThumbnails. You can
+delete this folder with Pulse closed. Unknown slots show No preview.
 
-1. Choose a zone and enable it in Touch. Watch alerts may stay off.
-2. Use **Test locally** to check converted sample values, not UDP or timing.
-3. Switch **Enabled** on, then **Add rule** / **Apply**. The saved version,
-   not the draft, continues running while editing.
-4. Switch **Output on** to start all enabled, valid rules. Start a zone below
-   its threshold. **Output off** stops new packets immediately; it cannot clear
-   state already received by another app.
-
-Examples (receiver addresses must differ from outputs):
-
-* Head → Both edges, 0.65 → /avatar/parameters/HeadPat, Bool, Above / below.
-  Sends true on contact and false below the threshold.
-* Left hand → Rising, 0.65 → /avatar/parameters/Style, Int, Fixed 2.
-  Sends 2 once per eligible edge, not a reset.
-* Right hand → Any change → /avatar/parameters/Glow, Float, Source value.
-  A Proximity receiver yields 0…1. After arming, this includes values below
-  the threshold. Follow outputs coalesce through cooldown and the global
-  limit of 32 rule packets per rolling second.
-* HR update is a new watch data packet, not an individual heartbeat.
-
-## Appearance and operation
-
-Appearance adjusts the accent by −180°…+180° and can reset it without losing
-custom swatches. Background opacity applies only to the window backdrop.
-Reduce transparency switches to opaque surfaces. Reduce motion removes the
-moving selection and pressure effect. Use Tab / Shift+Tab for focus, Enter
-or Space to activate, arrows for sliders, Ctrl+A / Ctrl+V to replace text,
-Ctrl+Tab to change page, Esc to cancel, close a popover or hide to the tray.
-
-This is a Windows adaptation. The system supplies Desktop Acrylic behind
-premultiplied GDI content when supported. Background opacity applies to
-open areas; type receives extra protection at low opacity. Windows can
-suppress effects when inactive. Unsupported presentation falls back to
-opaque. Pulse reads no private desktop pixels.
-
-## Verification and rollback
-
-Run `cargo test --locked --offline`, then `cargo build --release --locked --offline`.
-The release executable's `--audit` entry writes synthetic BMP fixtures under
-target/audit, without the production runtime, personal settings or physical
-notifications. It checks a hidden redirected surface and two GDI
-AlphaBlend compositions of the same pixels. These are not desktop captures.
-The physical watch motor and live VRChat avatar are not verified by fixtures.
-
-Keep the pre-update executable and settings.ini together as a private rollback
-copy. Exit Pulse normally from the tray before replacing either. Use the same
-application path and preserve the original startup shortcut. To roll back, exit
-the new app and restore the old EXE and INI from that copy. Never replace
-watch-pairing data or the whole app profile.
+Third-party notices are in licenses/. File checksums are in SHA256SUMS.txt.

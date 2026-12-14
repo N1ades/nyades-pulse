@@ -35,18 +35,73 @@ pub enum TransferState {
     },
 }
 
+/// Quick choices in seconds. Other positive durations are allowed.
+pub const PERIODIC_INTERVALS: [u64; 4] = [60, 300, 900, 3600];
+
+/// Use the actual monotonic timer's range, not a sensor limit or a UI preset.
+pub fn valid_interval(seconds: u64) -> bool {
+    seconds != 0 && std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(seconds)).is_some()
+}
+
+/// A schedule belongs to one open session. It is never restored on reconnect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeriodicHr {
+    #[default]
+    Off,
+    Starting,
+    Waiting,
+    Stopping,
+    Sleeping,
+    Paused,
+}
+
+/// Status of Pulse's reporting request, not the physical optical sensor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LiveHrRelease {
+    #[default]
+    Idle,
+    Stopping,
+    Acknowledged,
+    Unverified,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectedWatch {
+    pub motion: acc_api::View,
+    /// Process-local transport generation. A gallery refresh is not a reconnect.
+    #[cfg(feature="arm-calibration")]
+    pub(crate) motion_link:u64,
+    /// Local generation, never a persistent hardware identifier.
+    pub layout_session:u64,
+    pub layout_reply:Option<crate::studio::layout_auto::AutoReply>,
+    pub layout_rows:Vec<(bool,String,WatchFaceLayout)>,
     pub name: String,
     pub mac_str: String,
+    /// Evidence from the authorized session; never a persisted device identity.
+    pub(crate) contact_device: contact_gate::ContactDevice,
     pub info: ProductInfo,
     pub cipher: &'static str,
     pub battery: Option<u8>,
     pub wear: WearState,
+    /// Explicit report on this connection, not a missing value or charging.
+    pub off_wrist: bool,
+    /// Selection preserved; do not silently reopen after a removal.
+    pub live_wrist_paused: bool,
+    pub wrist_epoch: u64,
     pub bg_hr_active: bool,
+    pub live_hr_release: LiveHrRelease,
+    pub periodic_hr: PeriodicHr,
+    pub periodic_secs: u64,
+    pub periodic_supported: bool,
+    /// An existing stream has not been confirmed closed. Never reconnect silently.
+    pub live_hr_needs_reconnect: bool,
     pub finding: bool,
     pub call_id: Option<u32>,
+    pub call_status: &'static str,
+    pub(crate) call_trace: crate::call::session_trace::Trace,
     pub totals: FitnessTotals,
+    pub totals_valid: bool,
     pub spo2: Option<u8>,
     pub rest_hr: Option<u8>,
     pub screen: (u16, u16),
@@ -69,20 +124,10 @@ pub struct ConnectedWatch {
     pub apps: Vec<WatchApp>,
 }
 
-impl ConnectedWatch {
-    pub fn ready_for_contact_alert(&self) -> bool {
-        matches!(self.transfer, TransferState::Idle)
-            && (matches!(
-                self.info.model.trim().to_ascii_uppercase().as_str(),
-                "RIV-B10" | "RIV-B11" | "RIV-B12"
-            ) || self
-                .info
-                .name
-                .trim()
-                .eq_ignore_ascii_case("HUAWEI WATCH D3")
-                || self.name.trim().eq_ignore_ascii_case("HUAWEI WATCH D3"))
-    }
-}
+#[path = "acc_api.rs"]
+pub mod acc_api;
+#[path = "contact_gate.rs"]
+pub(crate) mod contact_gate;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkState {
@@ -168,6 +213,12 @@ pub struct WatchSnapshot {
 
 #[derive(Clone, Debug)]
 pub enum WatchCmd {
+    StartMotion(acc_api::Request),
+    #[cfg(all(feature="arm-source", not(feature="study")))]
+    StartArm(crate::watch::arm_api::Submission),
+    ResumeLive { session: u64, interruption: u64 },
+    StartPeriodic { session: u64, interval_secs: u64 },
+    StopPeriodic { session: u64 },
     Connect,
     Disconnect,
     PairWatch,
@@ -177,7 +228,10 @@ pub enum WatchCmd {
         weather_city: String,
     },
     FindWatch(bool),
-    CallVibrate(bool),
+    #[cfg(not(feature="study"))]
+    CallPulse(super::pulse_worker::Request),
+    #[cfg(not(feature="study"))]
+    RetryCallStop(crate::call::timer::CallKey,std::sync::Arc<std::sync::atomic::AtomicBool>),
     SyncTime,
     SetLanguage {
         locale: String,
@@ -188,7 +242,7 @@ pub enum WatchCmd {
         title: String,
         text: String,
     },
-    VrchatTouch(crate::contact::ContactDelivery),
+    VrchatTouch(crate::contact::ContactDelivery, u64),
     PushWeather {
         city: String,
         temp_c: i8,
@@ -216,6 +270,8 @@ pub enum WatchCmd {
     },
     PushStudioPhoto(Box<ScreenDesign>),
     PushStudioVideo(Box<ScreenDesign>),
+    #[cfg(not(feature="study"))]
+    AutoLayout(crate::studio::layout_auto::AutoRequest),
     ApplyStudioLayout {
         is_video: bool,
         layout: Box<WatchFaceLayout>,

@@ -8,8 +8,21 @@ mod home;
 mod shell;
 mod connection;
 mod account;
+mod input_fields;
 mod touch;
-mod rules_view;
+mod custom_output;
+mod history_view;
+mod timeline;
+mod pulse_intervals;
+mod motion;
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+mod arm_screen;
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+mod auto_elbow;
+mod call_test;
+mod studio_sync;
+#[cfg(all(test, feature = "study"))]
+mod studio_ranges;
 use crate::canvas::{Canvas, Font, Rect};
 use crate::config::{OscFlags, RouteMode, Settings, WATCH_LOCALES, WatchFlags};
 use crate::contact::{BODY_ZONES, ContactStatus};
@@ -25,20 +38,21 @@ pub const LOGICAL_W:f32=980.;
 pub const RAIL:f32=240.;
 pub const OUTER_W:f32=LOGICAL_W+RAIL;
 pub const LOGICAL_H: f32 = 700.0;
-const PAGES:[Page;10]=[Page::Pulse,Page::Contacts,Page::Rules,Page::Output,Page::Device,Page::Alerts,Page::Health,Page::Media,Page::Studio,Page::Faces];
+const PAGES:[Page;11]=[Page::Pulse,Page::Contacts,Page::Output,Page::History,Page::Device,Page::Alerts,Page::Health,Page::Media,Page::Motion,Page::Studio,Page::Faces];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Pulse,
     Contacts,
-    Rules,
     Device,
     Output,
+    History,
     Alerts,
     Health,
     Studio,
     Faces,
     Media,
+    Motion,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,14 +69,12 @@ pub enum EditField {
     OscDest,
     ContactPort,
     ContactCooldown,
+    CallOn, CallGap, CallCount, IntervalNumber,
     ContactThreshold,
     ContactHold,
     ContactAddress(usize),
-    RuleAddress,
-    RulePort,
-    RuleCooldown,
-    RuleThreshold,
-    RuleLiteral,
+    CustomOsc(usize),
+    NormMax,
     ChatboxTpl,
     NotifTitle,
     NotifBody,
@@ -71,7 +83,6 @@ pub enum EditField {
     AlarmLabel,
     AccountId,
     CustomHex,
-    ScreenName,
     ClockHex,
     StudioText,
 }
@@ -80,7 +91,7 @@ impl EditField {
     fn strict(self)->bool {
         matches!(self,Self::AccountId|Self::ContactAddress(_)|Self::ContactPort|Self::ContactCooldown
             |Self::ContactThreshold|Self::ContactHold|Self::OscDest|Self::CustomHex|Self::ClockHex
-            |Self::RuleAddress|Self::RulePort|Self::RuleCooldown|Self::RuleThreshold|Self::RuleLiteral)
+            |Self::CustomOsc(_)|Self::NormMax|Self::CallOn|Self::CallGap|Self::CallCount|Self::IntervalNumber)
     }
 }
 
@@ -89,8 +100,8 @@ pub enum Overlay {
     None,
     ThemeMenu,
     Tools,
-    RuleSource,
     ColorPicker(usize),
+    CallTest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,9 +110,27 @@ pub enum FaceTab {
     Video,
 }
 
+/// Single-use checkout issued by a particular foreground preview. A watch
+/// session ID alone cannot distinguish two visits to the same mode.
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PreviewGrant {
+    pub(crate) session: u64,
+    link: u64,
+    generation: u64,
+    optical: u64,
+    left: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum UiAction {
     None,
+    #[cfg(all(feature="arm-calibration",not(feature="study")))]
+    CalibrateArm(u64),
+    #[cfg(all(feature="arm-calibration",not(feature="study")))]
+    PreviewArm(PreviewGrant),
+    #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+    Dashboard(bool),
     DragWindow,
     Minimize,
     Hide,
@@ -118,8 +147,9 @@ pub enum UiAction {
     PickMusic,
     PickApp,
     Watch(WatchCmd),
-    TestTouch(usize),
-    RepairRules,
+    TestTouch(usize,u64),
+    StartCall(u64),
+    StopCall(u64),
     #[cfg(feature="study")]StudyCycle,
 }
 
@@ -164,7 +194,6 @@ struct Paint {
     muted: u32,
     accent: u32,
     on_accent: u32,
-    secondary: u32,
     line: u32,
     edge: u32,
     ok: u32,
@@ -190,7 +219,6 @@ impl From<theme::Theme> for Paint {
             muted:read(theme::blend(panel,fg,if t.background_opacity<42 {0.945}
                 else if dark {0.752}else{0.737})),
             accent,on_accent:theme::ink(accent),
-            secondary:read(t.secondary()),
             line:theme::blend(panel,fg,if dark{0.108}else{0.111}),
             edge:theme::blend(panel,fg,0.34),
             ok:read(if dark {0x69e1ac}else{0x086742}),
@@ -233,9 +261,12 @@ pub struct UiState {
     lens_pos:f32,
     touch_zone:usize,
     touch_map:touch::BodyMap,
-    test_capture:Option<(usize,String)>,
+    test_capture:Option<(usize,String,u64)>,
+    pub(crate) call_queued: bool,
+    call_press: Option<u64>,
     touch_demo:Option<String>,
-    editor:rules_view::Editor,
+    custom_page:usize,
+    custom_picker:Option<usize>,
     pub notice: Notice,
     pub last_notice_seq: u64,
     pub confirm: Option<(String, Instant)>,
@@ -251,16 +282,24 @@ pub struct UiState {
     pub alarms_dirty: bool,
     pub selected_face: usize,
     pub face_tab: FaceTab,
-    pub presets: Vec<ScreenDesign>,
-    pub preset_idx: usize,
+    pub(crate) history:history_view::HistoryView,
+    pub(crate) timeline:timeline::Timeline,
+    interval:pulse_intervals::Panel,
+    pub(crate) motion:motion::Panel,
+    pub(crate) thumbs:studio::thumbs::Thumbnails,
+    slot_target:Option<(u64,bool,String)>,
+    layout_scope:Option<u64>,
+    pub(crate) layout_auto:studio::layout_auto::LayoutAuto,
     pub studio: ScreenDesign,
     pub studio_tab: StudioTab,
     wear: crate::wear_layout::Design,
     pub studio_corner: usize, // 0=TL, 1=TR, 2=BL, 3=BR
-    pub studio_media_src: (String, u32, u32, Vec<Vec<u8>>),
+    pub studio_media_src: (String, u32, u32, Vec<u8>),
+    pub studio_player: studio::preview::Player,
+    studio_matte: (u64,Vec<u8>),
     pub studio_sticker_src: (String, u32, u32, Vec<u8>),
     pub studio_preview: (u64, usize, Vec<u8>),
-    pub anim_start: Instant,
+
     pub hwt_path: String,
     pub hwt_preview: (String, Option<HwtPreview>),
     pub account_draft: String,
@@ -294,6 +333,7 @@ impl UiState {
     }
 
     pub fn set_studio_video(&mut self, path: String) {
+        self.studio_player.clear();
         self.studio.mode = ScreenMode::Video;
         self.studio.bg_kind = BgKind::Video;
         self.studio.bg_path = path;
@@ -314,6 +354,12 @@ impl UiState {
         self.studio.bg_color_a.hash(&mut h);
         self.studio.bg_color_b.hash(&mut h);
         self.studio.bg_dim.hash(&mut h);
+        self.studio.clock_back.hash(&mut h);
+        self.studio.widgets_back.hash(&mut h);
+        self.studio.layout.style.hash(&mut h);
+        self.studio.layout.size.hash(&mut h);
+        self.studio.layout.pos.hash(&mut h);
+        for w in self.studio.layout.widgets { w.key().hash(&mut h); }
         self.studio.crop.zoom.to_bits().hash(&mut h);
         self.studio.crop.pan_x.to_bits().hash(&mut h);
         self.studio.crop.pan_y.to_bits().hash(&mut h);
@@ -333,29 +379,16 @@ impl UiState {
         h.finish().max(1)
     }
 
-    fn ensure_studio_preview(&mut self, now: Instant) {
-        if matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video) && !self.studio.bg_path.is_empty() {
-            if self.studio_media_src.0 != self.studio.bg_path || self.studio_media_src.3.is_empty() {
-                let is_anim = self.studio.bg_kind == BgKind::Video
-                    || std::path::Path::new(&self.studio.bg_path)
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-                let loaded = if is_anim {
-                    crate::win::extract_animated_frames_bgra(std::path::Path::new(&self.studio.bg_path))
-                } else {
-                    crate::win::load_image_bgra_source(std::path::Path::new(&self.studio.bg_path))
-                        .map(|(w, h, b)| (w, h, vec![b]))
-                };
-                let (sw, sh, frames) = loaded.unwrap_or_else(|_| (408, 480, vec![crate::win::generate_nyades_bgra(408, 480)]));
-                self.studio_media_src = (self.studio.bg_path.clone(), sw, sh, frames);
-                self.studio_preview.0 = 0;
-                self.anim_start = now;
+    pub(crate) fn ensure_studio_preview(&mut self, now: Instant, w:u32,h:u32) {
+        self.studio_player.tick(&self.studio,now);
+        if self.studio.bg_kind==BgKind::Image&&!self.studio.bg_path.is_empty(){
+            if self.studio_media_src.0!=self.studio.bg_path {
+                let (sw,sh,data)=crate::win::load_image_bgra_source(std::path::Path::new(&self.studio.bg_path)).unwrap_or_default();
+                self.studio_media_src=(self.studio.bg_path.clone(),sw,sh,data);
             }
-        } else if !self.studio_media_src.0.is_empty() {
-            self.studio_media_src = (String::new(), 0, 0, Vec::new());
-        }
+        }else{self.studio_media_src=Default::default();}
 
-        if !self.studio.sticker.path.is_empty() {
+        if self.studio.sticker.visible() {
             if self.studio_sticker_src.0 != self.studio.sticker.path {
                 let (sw, sh, raw) = crate::win::load_image_bgra_source(std::path::Path::new(&self.studio.sticker.path))
                     .unwrap_or_else(|_| (0, 0, Vec::new()));
@@ -366,21 +399,30 @@ impl UiState {
             self.studio_sticker_src = (String::new(), 0, 0, Vec::new());
         }
 
-        let fcnt = self.studio_media_src.3.len().max(1);
-        let fidx = if matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video) && fcnt > 1 {
-            ((now.saturating_duration_since(self.anim_start).as_millis() / 125) as usize) % fcnt
-        } else {
-            0
+        let hash=self.studio_render_hash();
+        let fidx=self.studio_player.serial;
+        let key=hash^(u64::from(w)<<32)^u64::from(h);
+        if self.studio_preview.0==key&&self.studio_preview.1==fidx&&!self.studio_preview.2.is_empty(){return}
+        let sticker=(!self.studio_sticker_src.3.is_empty())
+            .then_some((self.studio_sticker_src.1,self.studio_sticker_src.2,self.studio_sticker_src.3.as_slice()));
+        let mut pixels=if let Some(source)=self.studio_player.current.as_deref(){
+            source.clone()
+        }else if self.studio.bg_kind==BgKind::Video {
+            vec![0u8;408*480*4]
+        }else{
+            let media=(!self.studio_media_src.3.is_empty())
+                .then_some((self.studio_media_src.1,self.studio_media_src.2,self.studio_media_src.3.as_slice()));
+            studio::render_background_bgra(&self.studio,media,408,480)
         };
-        let hash = self.studio_render_hash();
-        if self.studio_preview.0 == hash && self.studio_preview.1 == fidx && !self.studio_preview.2.is_empty() {
-            return;
+        if self.studio.has_overlay(){
+            if self.studio_matte.0!=hash||self.studio_matte.1.is_empty(){
+                self.studio_matte=(hash,studio::render_overlay_bgra(&self.studio,sticker,408,480));
+            }
+            for (dst,s) in pixels.chunks_exact_mut(4).zip(self.studio_matte.1.chunks_exact(4)){
+                if s[3]>0{crate::canvas::blend_bgra_over(dst,s[0],s[1],s[2],s[3]);}
+            }
         }
-        let media = self.studio_media_src.3.get(fidx).map(|b| (self.studio_media_src.1, self.studio_media_src.2, b.as_slice()));
-        let sticker = (!self.studio_sticker_src.3.is_empty())
-            .then_some((self.studio_sticker_src.1, self.studio_sticker_src.2, self.studio_sticker_src.3.as_slice()));
-        let bgra = studio::render_screen_bgra(&self.studio, media, sticker, 238, 280);
-        self.studio_preview = (hash, fidx, bgra);
+        self.studio_preview=(key,fidx,studio::preview::fit(&pixels,w,h));
     }
 
     fn ensure_hwt_preview(&mut self) {
@@ -396,8 +438,7 @@ impl UiState {
     }
 
     pub fn new(settings: Settings, startup: bool) -> Self {
-        let presets = studio::load_presets();
-        let studio = presets.first().cloned().unwrap_or_default();
+        let studio = studio::load_draft();
         Self {
             page: Page::Pulse,
             settings,
@@ -417,8 +458,10 @@ impl UiState {
             touch_zone:0,
             touch_map:Default::default(),
             test_capture:None,
+            call_queued:false, call_press:None,
             touch_demo:None,
-            editor:Default::default(),
+            custom_page:0,
+            custom_picker:None,
             notice: Notice::Idle,
             last_notice_seq: 0,
             confirm: None,
@@ -432,8 +475,9 @@ impl UiState {
             alarms_dirty: false,
             selected_face: 0,
             face_tab: FaceTab::Photo,
-            presets,
-            preset_idx: 0,
+            interval:Default::default(),
+            motion:Default::default(),
+            history:Default::default(),timeline:Default::default(),thumbs:Default::default(),slot_target:None,layout_scope:None,layout_auto:Default::default(),
             studio,
             studio_tab: StudioTab::Bg,
             wear: crate::wear_layout::Design::default(),
@@ -441,7 +485,7 @@ impl UiState {
             studio_media_src: (String::new(), 0, 0, Vec::new()),
             studio_sticker_src: (String::new(), 0, 0, Vec::new()),
             studio_preview: (0, 0, Vec::new()),
-            anim_start: Instant::now(),
+            studio_player: Default::default(), studio_matte:Default::default(),
             hwt_path: String::new(),
             hwt_preview: (String::new(), None),
             account_draft: String::new(),
@@ -455,6 +499,8 @@ impl UiState {
     }
 
     pub fn sync(&mut self, snap: &AppSnapshot) {
+        self.interval.sync(snap);
+        self.motion.sync(snap);
         if snap.notice_seq != self.last_notice_seq && !snap.notice.is_empty() {
             self.last_notice_seq = snap.notice_seq;
             self.notice = if snap.notice.contains("error") || snap.notice.contains("failed") {
@@ -477,40 +523,8 @@ impl UiState {
     }
 
     pub fn on_char(&mut self, ch: char) {
-        let Some(field) = self.active_edit else { return };
-        if ch.is_control() {
-            return;
-        }
-        if std::mem::take(&mut self.focus.selected){self.edit_buf.clear();}
-        // Keep the entire attempted value. Silently dropping letters or a sixth
-        // digit turns an invalid port or path into a *different*, valid target.
-        if field.strict() {
-            if self.edit_buf.len()<256 {self.edit_buf.push(ch);}
-            else {self.set_err("Input is too long. Use Ctrl+A to replace it.");}
-            return;
-        }
-        let ok = match field {
-            EditField::CustomHex | EditField::ClockHex => ch.is_ascii_hexdigit() || (ch == '#' && self.edit_buf.is_empty()),
-            EditField::OscDest => ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '-'),
-            EditField::ContactPort | EditField::ContactCooldown | EditField::ContactThreshold => ch.is_ascii_digit(),
-            EditField::ContactAddress(_) => ch.is_ascii(),
-            EditField::AlarmTime => ch.is_ascii_digit() || ch == ':',
-            _ => true,
-        };
-        let max_len = match field {
-            EditField::CustomHex | EditField::ClockHex => 7,
-            EditField::AlarmTime => 5,
-            EditField::AlarmLabel | EditField::ScreenName => 24,
-            EditField::StudioText => 32,
-            EditField::NotifTitle | EditField::WeatherCity => 40,
-            EditField::OscDest => 48,
-            EditField::ContactPort | EditField::ContactCooldown => 5,
-            EditField::ContactThreshold => 2,
-            _ => 140,
-        };
-        if ok && self.edit_buf.chars().count() < max_len {
-            let c = if matches!(field, EditField::CustomHex | EditField::ClockHex) { ch.to_ascii_uppercase() } else { ch };
-            self.edit_buf.push(c);
+        if self.active_edit.is_some() && !ch.is_control() {
+            self.insert_edit(ch.encode_utf8(&mut [0; 4]));
         }
     }
 
@@ -524,6 +538,10 @@ impl UiState {
         }
         match key {
             Key::Escape => {
+                if self.overlay==Overlay::CallTest {
+                    self.close_call_sheet();
+                    return UiAction::None;
+                }
                 if self.active_edit.is_some() {
                     self.active_edit = None;
                     self.focus.edit_rect=None;
@@ -532,6 +550,22 @@ impl UiState {
                 } else if self.overlay != Overlay::None {
                     self.focus.cancel();
                     self.overlay = Overlay::None;
+                } else if self.page==Page::Motion {
+                    #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+                    if self.motion.auto.exit_example(){self.focus.cancel();return UiAction::None;}
+                    #[cfg(all(feature="arm-calibration",not(feature="study")))]
+                    self.motion.wizard.note_stop("You pressed Esc.");
+                    self.cancel_motion();
+                } else if self.page==Page::History && std::mem::take(&mut self.history.picker){
+                    self.focus.cancel();
+                } else if self.page==Page::Output && self.custom_picker.take().is_some(){
+                    self.focus.cancel();
+                } else if self.page==Page::Studio&&self.layout_auto.next_due().is_some(){
+                    self.cancel_layout();
+                } else if self.page==Page::Pulse && self.interval.open{
+                    self.interval.leave();self.focus.cancel();
+                } else if self.page==Page::Pulse && self.timeline.unpin(){
+                    self.focus.cancel();
                 } else if self.page==Page::Pulse && self.pin_index.take().is_some(){
                     self.read_index=None;
                 } else if self.confirm.as_ref().is_some_and(|(key,_)|key==account::CLEAR){
@@ -552,18 +586,11 @@ impl UiState {
             Key::Paste if self.active_edit.is_some() => {
                 if let Some(txt)=clip {
                     let txt=if self.active_edit==Some(EditField::AccountId){txt.trim()}else{txt};
-                    if txt.chars().count()>140 || txt.chars().any(char::is_control) {
+                    if txt.chars().any(char::is_control) {
                         if self.active_edit==Some(EditField::AccountId){self.account_draft.clear();self.edit_buf.clear();self.focus.selected=true;}
-                        self.set_err("Paste one line, up to 140 characters.");
-                    } else if let Some(field)=self.active_edit {
-                        let proposed=if self.focus.selected {txt.to_owned()}else{format!("{}{txt}",self.edit_buf)};
-                        if field.strict() {
-                            if proposed.len()>256 {self.set_err("Too long. Use Ctrl+A to replace this field."); return UiAction::None;}
-                            self.edit_buf=proposed;
-                            self.focus.selected=false;
-                        } else {
-                            for ch in txt.chars(){self.on_char(ch);}
-                        }
+                        self.set_err("Paste one line without control characters.");
+                    } else {
+                        self.insert_edit(txt);
                     }
                 }
             }
@@ -613,13 +640,34 @@ impl UiState {
         self.focus.hit(input.mx,input.my).map(|r| (r.x.round() as i32,r.y.round() as i32))
     }
     pub(crate) fn animating(&self)->bool {
+        #[cfg(all(feature="vr-dashboard",not(feature="study")))]
+        if self.page==Page::Motion && self.overlay==Overlay::None && self.motion.auto.example_playing(){return true;}
         let target=self.nav_target();
         let ripple=self.page==Page::Contacts && self.overlay==Overlay::None && self.touch_map.ripple.is_some();
         let nav=!self.focus.by_keyboard && self.lens_pos>=0. && (self.lens_pos-target).abs()>0.002;
         !self.settings.theme.reduce_motion && (ripple || nav)
     }
     pub(crate) fn settle_key(&self)->bool { self.focus.activate }
+    fn open_call_sheet(&mut self) {
+        self.focus.cancel();
+        self.call_press=None;
+        self.notice=Notice::Idle;
+        self.overlay=Overlay::CallTest;
+    }
+    fn close_call_sheet(&mut self) {
+        self.focus.cancel();
+        self.call_press=None;
+        self.active_edit=None;
+        self.edit_buf.clear();
+        self.overlay=Overlay::None;
+    }
+    pub(crate) fn cancel_motion(&mut self){self.motion.cancel();}
     pub fn window_blur(&mut self){
+        #[cfg(all(feature="arm-calibration",not(feature="study")))]
+        self.motion.wizard.note_stop("The window changed or lost focus.");
+        self.cancel_motion();
+        self.interval.press=None;
+        if self.overlay==Overlay::CallTest { self.close_call_sheet(); }
         self.focus.blur();
         self.test_capture=None;
         self.drag_slider=None;
@@ -629,8 +677,19 @@ impl UiState {
 
     fn edit_error(&self,field:EditField,value:&str)->Option<&'static str>{
         let val=value.trim();
-        if field.strict() && value.len()>140 {return Some("Use at most 140 characters.");}
+        if field.encoded_chars().is_some_and(|max| field.encoder_input(value).chars().nth(max).is_some()) {
+            return Some("This exceeds the Pulse encoder limit shown in the field. Shorten it or press Esc.");
+        }
+        if field == EditField::AlarmTime && input_fields::alarm_time(val).is_none() {
+            return Some("Use 24-hour time, for example 08:05 or 23:59.");
+        }
         match field {
+            EditField::IntervalNumber if self.interval.parse(val).is_none()=>Some("Use a positive whole number that fits the timer."),
+            EditField::CallOn if !matches!(val.parse::<u32>(),Ok(1..)) =>Some("Enter a positive duration in whole milliseconds."),
+            EditField::CallGap if val.parse::<u32>().is_err() =>Some("Use whole milliseconds, 0 or more. Check for overflow."),
+            EditField::CallCount if !matches!(val.parse::<u32>(),Ok(1..=crate::call::timer::MAX_REPEATS)) =>
+                Some("Enter 1 to 65,536 pulses. Each needs its own 16-bit call ID."),
+            EditField::NormMax if !matches!(val.parse::<u16>(),Ok(1..)) =>Some("Use a positive BPM value (1 to 65535)."),
             EditField::AccountId if !val.is_empty() && (!(6..=32).contains(&val.len()) || !val.bytes().all(|b|b.is_ascii_digit()))=>
                 Some("Use 6 to 32 digits for the Huawei ID. Esc cancels."),
             EditField::CustomHex|EditField::ClockHex=>{
@@ -638,27 +697,28 @@ impl UiState {
                 if code.len()==6 && code.as_bytes().iter().all(u8::is_ascii_hexdigit){None}
                 else {Some("Use six hex digits, for example #6DDBDA. Esc cancels.")}
             },
-            EditField::RuleAddress|EditField::RulePort|EditField::RuleLiteral|EditField::RuleCooldown|EditField::RuleThreshold=>
-                self.rule_error(field,val),
+            EditField::CustomOsc(i)=>self.custom_error(i,value),
             EditField::ContactPort=>match val.parse::<u16>() {
-                Ok(n @ 1..) if n!=self.settings.osc.port && (n!=self.settings.rules.port || !self.settings.rules.live)=>None,
+                Ok(n @ 1..) if n!=self.settings.osc.port=>None,
                 Ok(1..)=>Some("Use a different port for touch input and OSC output."),
                 _=>Some("Enter a port from 1 to 65535."),
             },
-            EditField::ContactCooldown if !matches!(val.parse::<u16>(),Ok(1000..=15000))=>Some("Use a watch cooldown of 1000 to 15000 ms."),
-            EditField::ContactHold if !matches!(val.parse::<u16>(),Ok(0..=2000))=>Some("Use a minimum hold from 0 to 2000 ms."),
-            EditField::ContactThreshold if !matches!(val.parse::<u8>(),Ok(25..=90))=>Some("Use a touch threshold of 25 to 90%."),
+            EditField::ContactCooldown | EditField::ContactHold if val.parse::<u64>().is_err()=>
+                Some("Enter whole milliseconds, 0 or more. Check for overflow."),
+            EditField::ContactThreshold if !matches!(val.parse::<u8>(),Ok(0..=100))=>Some("Enter a percentage from 0 to 100."),
             EditField::ContactAddress(i)=>{
                 let mut cfg=self.settings.contact.clone();
+                if val.len() > crate::contact::MAX_PATH_BYTES {
+                    return Some("This path cannot fit the 2048-byte OSC input buffer.");
+                }
                 if !cfg.set_address(i,val) {Some("Use a unique, exact /avatar/parameters/... address. Esc cancels.")}
                 else if crate::osc::legacy_writes(&self.settings.osc,val) {Some("A Pulse pack writes this path. Use a different receiver.")}
-                else if self.settings.rules.rows.iter().any(|r|r.enabled && r.address==val) {Some("This is an OSC rule output. Use another receiver.")}
                 else {None}
             },
             EditField::OscDest=>{
                 let Some((host,port))=val.rsplit_once(':') else {return Some("Enter host:port, for example 127.0.0.1:9000.")};
-                if host.is_empty() || host.len()>48 || !host.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-'))
-                    || !matches!(port.parse::<u16>(),Ok(1..)) { Some("Enter host:port, for example 127.0.0.1:9000.") }
+                if !input_fields::host(host) {Some("Use IPv4 or a DNS host (63 per label, 253 total before a final dot).")}
+                else if !matches!(port.parse::<u16>(),Ok(1..)) { Some("Use a UDP port from 1 to 65535.") }
                 else if port.parse::<u16>().ok()==Some(self.settings.contact.port){Some("Use an OSC output port different from touch input.")}
                 else {None}
             },
@@ -682,6 +742,10 @@ impl UiState {
         }
         if matches!(self.notice,Notice::Err(_)){self.notice=Notice::Idle;}
         match field {
+            EditField::IntervalNumber => if let Ok(v)=val.parse(){self.interval.value=v;self.interval.press=None;self.notice=Notice::Idle;},
+            EditField::CallOn => if let Ok(v)=val.parse(){self.settings.call.on_ms=v;self.notice=Notice::Idle;},
+            EditField::CallGap => if let Ok(v)=val.parse(){self.settings.call.gap_ms=v;self.notice=Notice::Idle;},
+            EditField::CallCount => if let Ok(v)=val.parse(){self.settings.call.repeats=v;self.notice=Notice::Idle;},
             EditField::OscDest => {
                 if let Some((h, p)) = val.trim().rsplit_once(':')
                     && let Ok(port) = p.parse::<u16>()
@@ -691,21 +755,15 @@ impl UiState {
                     self.settings.osc.port = port;
                 }
             }
-            EditField::RuleAddress|EditField::RulePort|EditField::RuleLiteral|EditField::RuleCooldown|EditField::RuleThreshold=>
-                self.edit_rule_field(field,val),
+            EditField::CustomOsc(i)=>self.custom_edit(i,&val),
+            EditField::NormMax => if let Ok(n @ 1..)=val.parse(){ self.settings.osc.norm_max=n; },
             EditField::ContactPort => match val.parse::<u16>() {
                 Ok(port @ 1..) => self.settings.contact.port = port,
                 _ => self.set_err("Enter an OSC port from 1 to 65535."),
             },
-            EditField::ContactCooldown => match val.parse::<u16>() {
-                Ok(ms @ 1000..=15000) => self.settings.contact.cooldown_ms = ms,
-                _ => self.set_err("Enter a cooldown from 1000 to 15000 ms."),
-            },
-            EditField::ContactHold => if let Ok(ms @ 0..=2000)=val.parse(){self.settings.contact.hold_ms=ms;},
-            EditField::ContactThreshold => match val.parse::<u8>() {
-                Ok(pct @ 25..=90) => self.settings.contact.threshold_pct = pct,
-                _ => self.set_err("Enter a contact threshold from 25 to 90%."),
-            },
+            EditField::ContactCooldown => if let Ok(ms)=val.parse(){self.settings.contact.cooldown_ms=ms;},
+            EditField::ContactHold => if let Ok(ms)=val.parse(){self.settings.contact.hold_ms=ms;},
+            EditField::ContactThreshold => if let Ok(pct @ 0..=100)=val.parse(){self.settings.contact.threshold_pct=pct;},
             EditField::ContactAddress(i) => {
                 if !self.settings.contact.set_address(i, val.trim()) {
                     self.set_err("Use a unique, exact /avatar/parameters/... address.");
@@ -727,10 +785,13 @@ impl UiState {
                     self.settings.theme.index = 6;
                 }
             }
-            EditField::ScreenName if !val.trim().is_empty() => val.trim().clone_into(&mut self.studio.name),
             EditField::ClockHex => {
                 if let Ok(c) = u32::from_str_radix(val.trim().trim_start_matches('#'), 16) {
+                    let previous=self.studio.layout.clone();
                     self.studio.set_clock_rgb(c & 0x00FF_FFFF);
+                    if self.page==Page::Studio&&self.studio_tab==StudioTab::Clock{
+                        self.layout_auto.edit(&previous,&self.studio.layout,Instant::now());
+                    }
                 }
             }
             EditField::StudioText => {
@@ -757,16 +818,17 @@ impl UiState {
 
     pub fn render_and_update(&mut self, cv: &mut Canvas, snap: &AppSnapshot, inp: InputState) -> UiAction {
         self.observe_connection(&snap.watch.link);
+        self.observe_layout_scope(snap.watch.link.connected());
         let owner=(self.page,self.overlay);
+        if self.page!=Page::Studio||self.studio_tab==StudioTab::Wear { self.studio_player.clear(); }
         if self.overlay != Overlay::ThemeMenu { self.appearance_undo = None; }
         cv.controls.clear();
         let mut inp=self.focus.start(inp);
         if inp.clicked && self.active_edit.is_some() && self.focus.edit_rect.is_none_or(|r|!r.contains(inp.mx,inp.my)) {
             self.commit_edit();
             // An invalid draft must never prevent stopping an active route.
-            let stop=self.overlay==Overlay::None && (
-                (self.page==Page::Rules && self.settings.rules.live && rules_view::LIVE.contains(inp.mx,inp.my))
-                || (self.page==Page::Contacts && self.settings.contact.active && touch::ALERT_SWITCH.contains(inp.mx,inp.my)));
+            let stop=(self.overlay==Overlay::None && self.page==Page::Contacts && self.settings.contact.active && touch::ALERT_SWITCH.contains(inp.mx,inp.my))
+                || (self.overlay==Overlay::CallTest && call_test::cancel_hit(inp));
             if self.active_edit.is_some()&&!stop{inp.clicked=false;}
         }
         let p = Paint::from(self.settings.theme);
@@ -790,6 +852,7 @@ impl UiState {
         }
         self.hover_input = false;
         let blocked = self.overlay != Overlay::None;
+        if blocked || self.page!=Page::Motion {self.cancel_motion();}
         if blocked { self.confirm=None; self.test_capture=None; }
         let main_inp = InputState {
             clicked: inp.clicked && !blocked,
@@ -801,10 +864,11 @@ impl UiState {
         let mut act = UiAction::None;
 
         self.expanded=cv.origin>0.;
+        if self.expanded && self.page==Page::Pulse { self.timeline.update(inp.now); }
         let (header_act,theme_anchor)=if self.expanded{
             self.workspace(cv,p,w,snap,main_inp)
         }else{
-            if !p.solid {cv.backdrop(p.bg,p.panel,p.accent,self.settings.theme.background_opacity,matches!(self.page,Page::Contacts|Page::Rules));}
+            if !p.solid {cv.backdrop(p.bg,p.panel,p.accent,self.settings.theme.background_opacity,self.page==Page::Contacts);}
             let h=self.draw_header(cv,p,w,snap,main_inp);
             self.draw_tabs(cv,p,home::navigation(w),snap,main_inp);
             h
@@ -813,15 +877,16 @@ impl UiState {
 
         // ── 3. Full-Width Open Workspace (1-level flat cards on bg, ZERO boxes-in-boxes) ──
         let work = Rect::new(16.0, 114.0, w - 32.0, (h - 114.0 - 44.0).max(200.0));
-        if !self.expanded && matches!(self.page,Page::Contacts|Page::Rules){
+        if !self.expanded && self.page==Page::Contacts{
             cv.rounded(Rect::new(16.,71.,948.,585.),18.,p.bg,255);
         }
         let work_act = match self.page {
             Page::Pulse => self.page_pulse(cv, p, work, snap, main_inp),
             Page::Device => self.device(cv,p,work,snap,main_inp),
             Page::Output => self.output(cv,p,work,snap,main_inp),
+            Page::History => self.history.render(cv,p,main_inp,self.expanded),
+            Page::Motion => self.page_motion(cv,p,snap,main_inp),
             Page::Contacts => self.page_contacts(cv, p, work, snap, main_inp),
-            Page::Rules => self.page_rules(cv, p, work, snap, main_inp),
             Page::Alerts => self.page_alerts(cv, p, work, snap, main_inp),
             Page::Health => self.page_health(cv, p, work, snap, main_inp),
             Page::Studio => self.page_studio(cv, p, work, snap, main_inp),
@@ -832,7 +897,7 @@ impl UiState {
             act = work_act;
         }
 
-        if !self.expanded||self.page==Page::Output{self.page_context(cv,p,main_inp,snap);}
+        if !self.expanded{self.page_context(cv,p,main_inp,snap);}
         // Commit active text input when clicking outside any text box
         if owner==(self.page,self.overlay) && main_inp.clicked && !self.hover_input && self.active_edit.is_some() {
             self.commit_edit();
@@ -863,60 +928,57 @@ impl UiState {
         if self.overlay != Overlay::None {
             cv.controls.clear();
             let modal=InputState{clicked:blocked&&inp.clicked, ..inp};
-            if self.overlay==Overlay::Tools {act=self.tools(cv,p,modal);}
+            if self.overlay==Overlay::CallTest {act=self.call_test(cv,p,snap,modal);}
+            else if self.overlay==Overlay::Tools {act=self.tools(cv,p,modal);}
             else {self.draw_overlay(cv, p, theme_anchor,modal);}
         }
         self.hover_button=cv.controls.iter().any(|r|r.contains(inp.mx,inp.my));
         self.focus.end(cv,p,owner!=(self.page,self.overlay));
+        if self.page!=Page::Studio||self.studio_tab==StudioTab::Wear{
+            self.studio_player.clear();
+            self.cancel_layout();
+        }else if self.overlay!=Overlay::None||!matches!(act,UiAction::None){
+            self.cancel_layout();
+        }else{
+            #[cfg(not(feature="study"))]
+            if let Some(request)=self.layout_auto.poll(inp.now){
+                act=UiAction::Watch(WatchCmd::AutoLayout(request));
+            }
+        }
         act
     }
 
     // -----------------------------------------------------------------------
-    // Legacy channels remain reachable via OSC and Tools.
-        fn draw_pulse_osc(&mut self, cv: &mut Canvas, p: Paint, r: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+    // The settings header and the parameter list share one OSC engine.
+    fn draw_pulse_osc(&mut self, cv: &mut Canvas, p: Paint, r: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
         let lw = 550.0;
         let osc_r = Rect::new(r.x, r.y, lw, r.h);
         cv.surface(osc_r, p.panel, p.line);
-        cv.text(Font::Semibold, 14.0, osc_r.x + 18.0, osc_r.y + 14.0, p.fg, "VRChat OSC output");
-
-        let pw = (osc_r.w - 36.0 - 40.0) / 5.0;
-        for (i, (lbl, bit)) in [
-            ("VRCOSC", OscFlags::VRCOSC),
-            ("Nyades", OscFlags::NYADES),
-            ("Classic", OscFlags::CLASSIC),
-            ("Digits", OscFlags::DIGITS),
-            ("Chatbox", OscFlags::CHATBOX),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if liquid::selection(cv, p, Rect::new(osc_r.x + 18.0 + (i as f32) * (pw + 10.0), osc_r.y + 42.0, pw, 36.0), lbl, self.settings.osc.flags.has(bit), inp) {
-                self.settings.osc.flags.toggle(bit);
-            }
-        }
-
+        cv.text(Font::Semibold, 14.0, osc_r.x + 18., osc_r.y + 13., p.fg, "OSC destination");
+        cv.text(Font::Regular,12.5,osc_r.x+153.,osc_r.y+14.,p.muted,
+            if cfg!(feature="study") {"No UDP in simulation."}
+            else if self.settings.osc.mode==RouteMode::Auto {"Auto filters outputs when avatar parameters are known."}
+            else {"All sends every enabled output."});
         let dest = format!("{}:{}", self.settings.osc.host, self.settings.osc.port);
-        self.input(cv, p, EditField::OscDest, Rect::new(osc_r.x + 18.0, osc_r.y + 90.0, 174.0, 36.0), &dest, "127.0.0.1:9000", inp);
+        self.input(cv, p, EditField::OscDest, Rect::new(osc_r.x + 18., osc_r.y + 39., 174., 36.), &dest, "127.0.0.1:9000", inp);
         let q_on = self.settings.osc.flags.has(OscFlags::OSCQUERY);
-        if liquid::selection(cv, p, Rect::new(osc_r.x + 202.0, osc_r.y + 90.0, 130.0, 36.0), if q_on { "OSCQuery · On" } else { "OSCQuery · Off" }, q_on, inp) {
+        if liquid::selection(cv, p, Rect::new(osc_r.x + 202., osc_r.y + 39., 130., 36.), if q_on { "OSCQuery · On" } else { "OSCQuery · Off" }, q_on, inp) {
             self.settings.osc.flags.toggle(OscFlags::OSCQUERY);
         }
         let is_auto = self.settings.osc.mode == RouteMode::Auto;
-        if draw_btn(cv, p, Rect::new(osc_r.x + 342.0, osc_r.y + 90.0, 106.0, 36.0), if is_auto { "Mode · Auto" } else { "Mode · All" }, false, false, inp) {
+        if draw_btn(cv, p, Rect::new(osc_r.x + 342., osc_r.y + 39., 106., 36.), if is_auto { "Mode · Auto" } else { "Mode · All" }, false, false, inp) {
             self.settings.osc.mode = if is_auto { RouteMode::All } else { RouteMode::Auto };
         }
-        if draw_btn(cv, p, Rect::new(osc_r.x + 458.0, osc_r.y + 90.0, osc_r.w - 476.0, 36.0), "Save", true, false, inp) {
+        if draw_btn(cv, p, Rect::new(osc_r.x + 458., osc_r.y + 39., osc_r.w - 476., 36.), "Save", true, false, inp) {
             self.commit_edit();
-            return UiAction::Save;
+            if self.active_edit.is_none(){return UiAction::Save;}
         }
 
-        let half = (osc_r.w - 46.0) * 0.5;
-        let mut nm = f32::from(self.settings.osc.norm_max);
-        if self.slider(cv, p, "norm", Rect::new(osc_r.x + 18.0, osc_r.y + 140.0, half, 36.0), "Norm max", &format!("{} BPM", self.settings.osc.norm_max), &mut nm, 120.0, 260.0, inp) {
-            self.settings.osc.norm_max = nm.round() as u16;
-        }
+        let nm=self.settings.osc.norm_max.to_string();
+        cv.text(Font::Regular,13.,osc_r.x+18.,osc_r.y+105.,p.fg,"Norm max · BPM");
+        self.input(cv,p,EditField::NormMax,Rect::new(osc_r.x+128.,osc_r.y+95.,90.,36.),&nm,"BPM",inp);
         let mut sm = f32::from(self.settings.osc.smooth_pct);
-        if self.slider(cv, p, "smooth", Rect::new(osc_r.x + 28.0 + half, osc_r.y + 140.0, half, 36.0), "Smoothing", &format!("{}%", self.settings.osc.smooth_pct), &mut sm, 0.0, 85.0, inp) {
+        if self.slider(cv, p, "smooth", Rect::new(osc_r.x + 242., osc_r.y + 95., 290., 36.), "Smoothing", &format!("{}%", self.settings.osc.smooth_pct), &mut sm, 0., 99., inp) {
             self.settings.osc.smooth_pct = sm.round() as u8;
         }
 
@@ -924,7 +986,7 @@ impl UiState {
         let st_r = Rect::new(osc_r.x + osc_r.w + 14.0, r.y, r.w - lw - 14.0, r.h);
         cv.surface(st_r, p.panel, p.line);
         let active_n = snap.channels.iter().filter(|c| c.active).count();
-        cv.text(Font::Semibold, 14.0, st_r.x + 18.0, st_r.y + 14.0, p.fg, if cfg!(feature="study"){"Chatbox preview"}else{"Live stream and chatbox"});
+        cv.text(Font::Semibold, 13., st_r.x + 16., st_r.y + 14., p.fg, if self.settings.osc.flags.has(OscFlags::CHATBOX){"Chatbox · visible to others"}else{"Chatbox · Off"});
         let rate_s = if cfg!(feature="study"){format!("{active_n} channels · UDP off")}else{format!("{active_n} ch · {:.1} pkt/s", snap.pkt_per_sec)};
         let rtw = cv.measure(Font::Regular, 12.0, &rate_s);
         cv.text(Font::Regular, 12.0, st_r.x + st_r.w - rtw - 18.0, st_r.y + 14.0, if snap.vrchat_running { p.ok } else { p.muted }, &rate_s);
@@ -937,17 +999,9 @@ impl UiState {
         } else {
             "0.000".into()
         };
-        let vrc_st = if cfg!(feature="study"){"Simulation only"}else if snap.legacy_error {"Check the OSC host or port"}else if snap.vrchat_running { "VRChat Live" } else { "Standby (UDP)" };
-        let mode_s = if is_auto { "Auto (OSCQuery)" } else { "Broadcast All" };
-        for (i, (k, v)) in [("VRChat", vrc_st), ("HRPercent", norm.as_str()), ("Routing", mode_s)].into_iter().enumerate() {
-            let ry = st_r.y + 90.0 + (i as f32) * 32.0;
-            if i > 0 {
-                cv.fill(Rect::new(st_r.x + 18.0, ry - 4.0, st_r.w - 36.0, 1.0), p.line, 150);
-            }
-            cv.text_clip(Font::Regular, 12.5, Rect::new(st_r.x + 18.0, ry, 92.0, 24.0), p.muted, k, false);
-            let col = if i==0 && snap.legacy_error{p.err}else if i == 0 && snap.vrchat_running { p.ok } else { p.fg };
-            cv.text_clip(Font::Semibold, 13.0, Rect::new(st_r.x + 114.0, ry, st_r.w - 132.0, 24.0), col, v, false);
-        }
+        let vrc_st = if cfg!(feature="study"){"Simulation only"}else if snap.legacy_error {"Check destination"}else if snap.vrchat_running { "VRChat open" } else { "VRChat not detected" };
+        cv.text_clip(Font::Regular,13.,Rect::new(st_r.x+18.,st_r.y+82.,st_r.w-36.,24.),if snap.legacy_error{p.err}else{p.muted},vrc_st,false);
+        cv.text(Font::Regular,13.,st_r.x+18.,st_r.y+116.,p.muted,&format!("Normalized HR  ·  {norm}"));
 
         UiAction::None
     }
@@ -1022,6 +1076,7 @@ impl UiState {
 
         if draw_btn(cv, p, Rect::new(c2.x + 18.0, c2.y + 228.0, c2.w - 36.0, 42.0), "Send notification to watch", true, false, inp) {
             self.commit_edit();
+            if self.active_edit.is_some() { return UiAction::None; }
             if self.notif_body.trim().is_empty() {
                 self.set_err("Type a notification message first.");
             } else {
@@ -1031,17 +1086,26 @@ impl UiState {
             }
         }
         cv.text_clip(Font::Regular, 12.0, Rect::new(c2.x + 18.0, c2.y + 284.0, c2.w - 36.0, 22.0), p.muted, "Choose an icon above. SMS shows a full banner.", false);
-        let calling = cw.is_some_and(|c| c.call_id.is_some());
+        let calling=cw.is_some_and(|c|c.call_id.is_some());
+        // Keep emergency Stop a single action; the detail sheet never
+        // sends a second Stop or any new test just by opening.
+        let width=if calling{c2.w-158.}else{c2.w-36.};
+        if calling && draw_btn(cv,p,Rect::new(c2.x+c2.w-130.,c2.y+312.,112.,36.),"Details",false,false,inp){
+            self.open_call_sheet();
+            return UiAction::None;
+        }
         if draw_btn(
             cv,
             p,
-            Rect::new(c2.x + 18.0, c2.y + 312.0, c2.w - 36.0, 36.0),
+            Rect::new(c2.x + 18.0, c2.y + 312.0, width, 36.0),
             if calling { "Stop call vibration" } else { "Test call vibration" },
             calling,
             calling,
             inp,
         ) {
-            return UiAction::Watch(WatchCmd::CallVibrate(!calling));
+            if let Some(w)=cw.filter(|w|w.call_id.is_some()) { return UiAction::StopCall(w.layout_session); }
+            self.open_call_sheet();
+            return UiAction::None;
         }
 
         // Right Top: Live Open-Meteo Weather & 8-Day Forecast (+ Manual Override)
@@ -1056,11 +1120,12 @@ impl UiState {
         self.input(cv, p, EditField::WeatherCity, Rect::new(c3.x + 18.0, c3.y + 44.0, c3.w - 36.0, 36.0), &wc, "City (Москва, Moscow, Tokyo…)", inp);
         if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 90.0, c3.w - 36.0, 38.0), "Send live weather to watch", false, false, inp) {
             self.commit_edit();
+            if self.active_edit.is_some() { return UiAction::None; }
             return UiAction::Watch(WatchCmd::FetchLiveWeather(self.settings.watch.weather_city.clone()));
         }
         cv.fill(Rect::new(c3.x + 18.0, c3.y + 138.0, c3.w - 36.0, 1.0), p.line, 160);
         let mut wt = f32::from(self.settings.watch.weather_temp_c);
-        if self.slider(cv, p, "wtemp", Rect::new(c3.x + 18.0, c3.y + 148.0, c3.w - 168.0, 34.0), "Manual", &format!("{}°C", self.settings.watch.weather_temp_c), &mut wt, -35.0, 45.0, inp) {
+        if self.slider(cv, p, "wtemp", Rect::new(c3.x + 18.0, c3.y + 148.0, c3.w - 168.0, 34.0), "Manual", &format!("{}°C", self.settings.watch.weather_temp_c), &mut wt, -40.0, 50.0, inp) {
             self.settings.watch.weather_temp_c = wt.round() as i8;
         }
         if draw_btn(cv, p, Rect::new(c3.x + c3.w - 142.0, c3.y + 148.0, 124.0, 34.0), self.settings.watch.weather_cond.label(), false, false, inp) {
@@ -1068,6 +1133,7 @@ impl UiState {
         }
         if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 190.0, c3.w - 36.0, 34.0), "Send manual weather", false, false, inp) {
             self.commit_edit();
+            if self.active_edit.is_some() { return UiAction::None; }
             return UiAction::Watch(WatchCmd::PushWeather {
                 city: self.settings.watch.weather_city.clone(),
                 temp_c: self.settings.watch.weather_temp_c,
@@ -1167,7 +1233,7 @@ impl UiState {
 
         let sensor_rows = [
             ("HRV Mode (Watch UI)", "RR intervals · shows \"Measuring…\" on watch", WatchFlags::HRV_RRI),
-            ("Continuous HR", "Optical heart rate throughout the day", WatchFlags::AUTO_HR),
+            ("Continuous HR", "Daily monitoring on the watch, not live HR", WatchFlags::AUTO_HR),
             ("TruSleep", "Track sleep stages and breathing quality", WatchFlags::TRUSLEEP),
             ("Auto SpO2", "Measure blood oxygen periodically", WatchFlags::AUTO_SPO2),
         ];
@@ -1202,8 +1268,8 @@ impl UiState {
             self.settings.watch.low_hr_bpm = lov.round() as u8;
         }
         let mut goal = self.settings.watch.step_goal as f32;
-        if self.slider(cv, p, "goal", Rect::new(c1.x + 18.0, c1.y + 332.0, c1.w - 36.0, 34.0), "Daily step goal", &format!("{} steps", self.settings.watch.step_goal), &mut goal, 1000.0, 30_000.0, inp) {
-            self.settings.watch.step_goal = ((goal / 500.0).round() as u32) * 500;
+        if self.slider(cv, p, "goal", Rect::new(c1.x + 18.0, c1.y + 332.0, c1.w - 36.0, 34.0), "Daily step goal", &format!("{} steps", self.settings.watch.step_goal), &mut goal, 1000.0, 50_000.0, inp) {
+            self.settings.watch.step_goal = goal.round() as u32;
         }
 
         if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + c1.h - 54.0, c1.w - 36.0, 40.0), "Apply Sensor Settings to Watch D3", true, false, inp) {
@@ -1222,6 +1288,11 @@ impl UiState {
         if draw_btn(cv, p, Rect::new(c2.x + c2.w - 208.0, c2.y + 9.0, 86.0, 28.0), "Refresh", false, false, inp) {
             self.alarms_dirty = false;
             return UiAction::Watch(WatchCmd::RefreshAlarms);
+        }
+        if self.alarms_local.len()>crate::proto::ALARM_SLOTS || cw.is_some_and(|c| c.alarms.len()>crate::proto::ALARM_SLOTS) {
+            cv.text(Font::Regular, 13., c2.x+18.,c2.y+62.,p.fg,"Pulse can edit five alarms. Your longer list is safe.");
+            cv.text(Font::Regular, 13., c2.x+18.,c2.y+86.,p.muted,"Edit it on your watch, then select Refresh.");
+            return UiAction::None;
         }
         if draw_btn(cv, p, Rect::new(c2.x + c2.w - 114.0, c2.y + 9.0, 96.0, 28.0), "Save Alarms", self.alarms_dirty, false, inp) {
             // The worker is asynchronous. A stale snapshot cannot acknowledge a write.
@@ -1267,8 +1338,12 @@ impl UiState {
         }
         if draw_btn(cv, p, Rect::new(c2.x + c2.w - 100.0, ay, 82.0, 38.0), "+ Add", false, false, inp) {
             self.commit_edit();
-            if self.alarms_local.len() < 5 {
-                let (h, m) = parse_hm(&self.alarm_time);
+            if self.active_edit.is_some() { return UiAction::None; }
+            if self.alarms_local.len() < crate::proto::ALARM_SLOTS {
+                let Some((h, m)) = input_fields::alarm_time(&self.alarm_time) else {
+                    self.set_err("Enter a valid time before adding an alarm.");
+                    return UiAction::None;
+                };
                 self.alarms_local.push(WatchAlarm {
                     index: (self.alarms_local.len() + 1) as u8,
                     enabled: true,
@@ -1279,6 +1354,8 @@ impl UiState {
                 });
                 self.alarms_dirty = true;
                 self.set_info("Alarm added · click Save Alarms to sync to Watch D3.");
+            } else {
+                self.set_err("Pulse can encode five alarms. Remove one before adding another.");
             }
         }
 
@@ -1289,129 +1366,33 @@ impl UiState {
     // Page 4: Screen Studio — Custom Watch D3 Screen Constructor
     // -----------------------------------------------------------------------
 
-    fn studio_preset_bar(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) {
-        let count = self.presets.len().max(1);
-        if draw_btn(cv, p, Rect::new(r.x, r.y, 26.0, r.h), "<", false, false, inp) {
-            self.commit_edit();
-            self.preset_idx = (self.preset_idx + count - 1) % count;
-            if let Some(d) = self.presets.get(self.preset_idx).cloned() {
-                self.studio = d;
-                self.studio_preview.0 = 0;
-            }
-        }
-        let name_val = self.studio.name.clone();
-        self.input(cv, p, EditField::ScreenName, Rect::new(r.x + 30.0, r.y, 142.0, r.h), &name_val, "Screen name", inp);
-        if draw_btn(cv, p, Rect::new(r.x + 176.0, r.y, 26.0, r.h), ">", false, false, inp) {
-            self.commit_edit();
-            self.preset_idx = (self.preset_idx + 1) % count;
-            if let Some(d) = self.presets.get(self.preset_idx).cloned() {
-                self.studio = d;
-                self.studio_preview.0 = 0;
-            }
-        }
-        if draw_btn(cv, p, Rect::new(r.x + 208.0, r.y, 52.0, r.h), "Save", false, false, inp) {
-            self.commit_edit();
-            if self.studio.name.trim().is_empty() {
-                self.studio.name = format!("Screen #{}", self.preset_idx + 1);
-            }
-            if let Some(slot) = self.presets.get_mut(self.preset_idx) {
-                *slot = self.studio.clone();
-            } else {
-                self.presets.push(self.studio.clone());
-                self.preset_idx = self.presets.len().saturating_sub(1);
-            }
-            if let Err(e) = studio::save_presets(&self.presets) {
-                self.set_err(format!("Preset save failed: {e}"));
-            } else {
-                self.set_ok(format!("Saved preset '{}'.", self.studio.name));
-            }
-        }
-        if draw_btn(cv, p, Rect::new(r.x + 264.0, r.y, 26.0, r.h), "+", false, false, inp) {
-            self.commit_edit();
-            let mut copy = self.studio.clone();
-            copy.name = format!("Custom #{}", self.presets.len() + 1);
-            self.presets.push(copy.clone());
-            self.preset_idx = self.presets.len().saturating_sub(1);
-            self.studio = copy;
-            let _ = studio::save_presets(&self.presets);
-            self.set_ok(format!("Created preset '{}'.", self.studio.name));
-        }
-        let can_del = self.presets.len() > 1;
-        if draw_btn(cv, p, Rect::new(r.x + 294.0, r.y, 26.0, r.h), "×", false, can_del, inp) && can_del {
-            self.commit_edit();
-            if self.preset_idx < self.presets.len() {
-                self.presets.remove(self.preset_idx);
-            }
-            self.preset_idx = self.preset_idx.min(self.presets.len().saturating_sub(1));
-            if let Some(d) = self.presets.get(self.preset_idx).cloned() {
-                self.studio = d;
-                self.studio_preview.0 = 0;
-            }
-            let _ = studio::save_presets(&self.presets);
-            self.set_info("Removed screen preset.");
-        }
-    }
-
     fn draw_studio_clock_and_corners(&mut self, cv: &mut Canvas, p: Paint, prev_r: Rect, inp: InputState) -> bool {
         let lay = self.studio.layout.normalized();
         let clk_col = self.studio.clock_rgb();
-        let font = match lay.font {
-            3 | 4 | 6 | 7 => Font::Brand,
-            _ => Font::Semibold,
+        let font = clock_sample(lay.font);
+        let ([x,y,w,h],size)=studio::clock_box(&self.studio);
+        let (x,y)=(prev_r.x+x,prev_r.y+y);
+        // Only this preview contains digits and sample sensor data. The background
+        // overlay never bakes a false time, activity count or heart rate.
+        let mut sample=|s:f32,rect:Rect,text:&str|{
+            let fit=s.min(s*(rect.w-11.)/cv.measure(font,s,text).max(1.));
+            cv.text_clip(font,fit,rect,clk_col,text,true);
         };
-        let sz = match lay.size {
-            1 => 30.0,
-            2 => 38.0,
-            _ => 46.0,
-        };
-
-        // A live watch sample is drawn once, as is ordinary interface text.
-        let draw_clock = |cv: &mut Canvas, f: Font, s: f32, r: Rect, txt: &str| {
-            cv.text_clip(f, s, r, clk_col, txt, true);
-        };
-
         match lay.style {
-            1 | 8 | 9 => {
-                let x = if lay.pos == 4 { prev_r.x + prev_r.w - 86.0 } else { prev_r.x + 12.0 };
-                let cy = prev_r.y + prev_r.h * 0.5;
-                let step = sz * 0.96;
-                draw_clock(cv, font, sz, Rect::new(x, cy - step, 74.0, step), "08");
-                draw_clock(cv, font, sz, Rect::new(x, cy + 2.0, 74.0, step), "00");
+            1|8|9|4=>{
+                let gap:f32=if lay.style==4{-2.}else{2.};
+                let half=(h-gap.max(0.0))*0.5;
+                let px=if lay.style==4{size*0.88}else{size};
+                sample(px,Rect::new(x,y,w,half),"08");
+                sample(px,Rect::new(x,y+half+gap,w,half),"00");
             }
-            3 | 4 => {
-                let w_box = 112.0;
-                let h_box = if lay.style == 4 { sz * 1.75 } else { sz + 8.0 };
-                let x = if matches!(lay.pos, 7 | 9) { prev_r.x + prev_r.w - w_box - 10.0 } else { prev_r.x + 10.0 };
-                let y = if matches!(lay.pos, 8 | 9) { prev_r.y + prev_r.h - h_box - 38.0 } else { prev_r.y + 38.0 };
-                if lay.style == 4 {
-                    let half = h_box * 0.5;
-                    draw_clock(cv, font, sz * 0.88, Rect::new(x, y, w_box, half), "08");
-                    draw_clock(cv, font, sz * 0.88, Rect::new(x, y + half - 2.0, w_box, half), "00");
-                } else {
-                    draw_clock(cv, font, sz * 0.84, Rect::new(x, y, w_box, h_box), "08:00");
-                }
-            }
-            _ => {
-                let h_box = sz + 10.0;
-                let y = if lay.pos == 2 { prev_r.y + prev_r.h - h_box - 42.0 } else { prev_r.y + 42.0 };
-                let txt = match lay.style {
-                    5 => "08 : 00",
-                    10 => "08·00",
-                    _ => "08:00",
-                };
-                draw_clock(cv, font, sz, Rect::new(prev_r.x + 8.0, y, prev_r.w - 16.0, h_box), txt);
+            _=>{
+                let text=match lay.style{5=>"08 : 00",10=>"08·00",_=>"08:00"};
+                sample(if lay.style==3{size*0.84}else{size},Rect::new(x,y,w,h),text);
             }
         }
-
-        // 4 clickable Watch D3 corner complication zones (TL, TR, BL, BR)
-        let cw = 96.0;
-        let ch = 26.0;
-        let corners = [
-            (Rect::new(prev_r.x + 8.0, prev_r.y + 8.0, cw, ch), "TL"),
-            (Rect::new(prev_r.x + prev_r.w - cw - 8.0, prev_r.y + 8.0, cw, ch), "TR"),
-            (Rect::new(prev_r.x + 8.0, prev_r.y + prev_r.h - ch - 8.0, cw, ch), "BL"),
-            (Rect::new(prev_r.x + prev_r.w - cw - 8.0, prev_r.y + prev_r.h - ch - 8.0, cw, ch), "BR"),
-        ];
+        let corners=studio::CORNERS.into_iter().zip(["TL","TR","BL","BR"])
+            .map(|([x,y,w,h],label)|(Rect::new(prev_r.x+x,prev_r.y+y,w,h),label)).collect::<Vec<_>>();
         let mut hit_corner = false;
         for (i, &(cr, tag)) in corners.iter().enumerate() {
             let hov = cr.contains(inp.mx, inp.my);
@@ -1430,7 +1411,7 @@ impl UiState {
                 cv.border(cr, p.accent);
             }
             if !txt.is_empty() {
-                let sample=if cv.glass[4]<0.55 && !p.solid {p.fg}else{0xF5_F7FA};
+                let sample=0xF5_F7FA;
                 cv.text_clip(Font::Semibold, 12.5, cr, sample, txt, true);
             } else if active || hov || self.studio_tab == StudioTab::Widgets {
                 cv.text_clip(Font::Semibold, 10.5, cr, p.muted, &format!("+ {tag}"), true);
@@ -1467,19 +1448,24 @@ impl UiState {
             }
         }
 
-        // Preset selector + rename + save/new/delete
-        self.studio_preset_bar(cv, p, Rect::new(c1.x + 18.0, c1.y + 50.0, c1.w - 36.0, 28.0), inp);
+        let media_help=match self.studio.mode{
+            ScreenMode::Video=>"Needs video push · background and effects",
+            ScreenMode::Photo=>"Needs photo push · background and effects",
+        };
+        cv.text_clip(Font::Regular,12.5,Rect::new(c1.x+10.,c1.y+49.,c1.w-20.,26.),p.muted,media_help,true);
 
         // Centered 238×280 (exact 408:480) Watch D3 WYSIWYG stage + subtle side crown accent
         let prev_r = Rect::new(c1.x + (c1.w - 238.0) * 0.5, c1.y + 88.0, 238.0, 280.0);
-        self.ensure_studio_preview(inp.now);
-        cv.blit_bgra(prev_r, 238, 280, &self.studio_preview.2);
+        let (pw,ph)=cv.pixel_span(prev_r);
+        self.ensure_studio_preview(inp.now,pw,ph);
+        // Media is content, never a tintable window surface.
+        cv.blit_plane(prev_r, pw, ph, &self.studio_preview.2);
         let hit_corner = self.draw_studio_clock_and_corners(cv, p, prev_r, inp);
 
         // Interactive crop pan & scroll zoom for Photo/Video backgrounds
         if !hit_corner && matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video) {
-            if prev_r.contains(inp.mx, inp.my) && inp.wheel.abs() > 0.1 {
-                self.studio.crop.zoom = (self.studio.crop.zoom + inp.wheel * 0.15).clamp(1.0, 3.0);
+            if prev_r.contains(inp.mx, inp.my) && inp.wheel.is_finite() && inp.wheel.abs() > 0.1 {
+                self.studio.crop.zoom = (self.studio.crop.zoom + inp.wheel * 0.15).clamp(1.0, studio::MAX_CROP_ZOOM);
             }
             if inp.pressed && prev_r.contains(inp.mx, inp.my) && self.drag_slider.is_none() {
                 self.drag_crop = Some((inp.mx, inp.my, self.studio.crop.pan_x, self.studio.crop.pan_y));
@@ -1498,7 +1484,11 @@ impl UiState {
         cv.fill(Rect::new(prev_r.x + prev_r.w + 1.0, prev_r.y + 72.0, 4.0, 40.0), p.edge, 255);
         cv.fill(Rect::new(prev_r.x + prev_r.w + 1.0, prev_r.y + 170.0, 3.0, 28.0), p.line, 255);
 
-        let hint = if matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video) {
+        let hint = if self.studio_player.failed {
+            "Preview unavailable · Check file and FFmpeg"
+        } else if self.studio.bg_kind==BgKind::Video&&!self.studio.bg_path.is_empty()&&!self.studio_player.ready(){
+            "Preparing preview…"
+        } else if matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video) {
             "408×480 · Drag/scroll crop · Click corners for widgets"
         } else {
             "408×480 live preview · Click any corner to assign widget"
@@ -1538,47 +1528,26 @@ impl UiState {
             }
         }
 
-        // Instant <1s layout sync + Load from Watch
-        let qy = c1.y + 452.0;
-        let qw = (c1.w - 44.0) * 0.5;
-        if draw_btn(cv, p, Rect::new(c1.x + 18.0, qy, qw, 34.0), "Apply Layout (<1s)", false, false, inp) {
-            self.commit_edit();
-            return UiAction::Watch(WatchCmd::ApplyStudioLayout {
-                is_video: self.studio.mode == ScreenMode::Video,
-                layout: Box::new(self.studio.layout.normalized()),
-            });
-        }
-        if draw_btn(cv, p, Rect::new(c1.x + 26.0 + qw, qy, qw, 34.0), "Load from Watch", false, false, inp) {
-            if let Some(w) = cw {
-                self.studio.layout = match self.studio.mode {
-                    ScreenMode::Photo => w.gallery_layout.normalized(),
-                    ScreenMode::Video => w.video_layout.normalized(),
-                };
-                self.set_ok("Loaded active clock & 4-widget layout from Watch D3.");
-            } else {
-                self.set_err("Connect Watch D3 first to load its live layout.");
-            }
-        }
+        let action=self.sync_row(cv,p,c1,cw,inp);
+        if !matches!(action,UiAction::None){return action;}
 
-        // Slot summary + quick jump to Faces manager
+        // Auto sync names an actual custom slot. Counts are never interpreted as an index.
         let sy = c1.y + 494.0;
         let slot_txt = match self.studio.mode {
             ScreenMode::Photo => {
                 let n = cw.map_or(0, |c| c.gallery_photos.len());
-                let m = cw.map_or(20, |c| c.gallery_max.max(1));
+                let m = Self::slot_capacity(cw.map(|c|c.gallery_max));
                 format!("Photo {n}/{m} · {}", WatchFaceLayout::style_name(self.studio.layout.style))
             }
             ScreenMode::Video => {
                 let n = cw.map_or(0, |c| c.gallery_videos.iter().filter(|v| v.is_custom()).count());
-                let m = cw.map_or(11, |c| c.video_max.max(1));
+                let m = Self::slot_capacity(cw.map(|c|c.video_max));
                 format!("Video {n}/{m} · {}", WatchFaceLayout::style_name(self.studio.layout.style))
             }
         };
-        cv.text_clip(Font::Regular, 12.5, Rect::new(c1.x + 18.0, sy, c1.w - 148.0, 32.0), p.muted, &slot_txt, false);
-        if draw_btn(cv, p, Rect::new(c1.x + c1.w - 122.0, sy, 104.0, 32.0), "Manage Slots", false, false, inp) {
-            self.face_tab = if self.studio.mode == ScreenMode::Video { FaceTab::Video } else { FaceTab::Photo };
-            self.page = Page::Faces;
-        }
+        let slot_txt=if let Some(n)=self.target_number(cw){format!("Slot #{} · {}",n+1,WatchFaceLayout::style_name(self.studio.layout.style))}
+            else if self.slot_target.is_some(){"Target changed · Select slot".to_owned()}else{slot_txt};
+        cv.text_clip(Font::Regular, 12.5, Rect::new(c1.x + 18., sy, c1.w - 126., 32.), p.muted, &slot_txt, false);
 
         UiAction::None
     }
@@ -1621,7 +1590,7 @@ impl UiState {
             }
             cv.text(Font::Semibold, 13.0, r.x, r.y + 324.0, p.fg, "Dim the background for a clearer clock");
             let mut dim = f32::from(self.studio.bg_dim);
-            if self.slider(cv, p, "st_dim", Rect::new(r.x, r.y + 346.0, r.w, 32.0), "Backdrop dim", &format!("{}%", dim.round() as u8), &mut dim, 0.0, 85.0, inp) {
+            if self.slider(cv, p, "st_dim", Rect::new(r.x, r.y + 346.0, r.w, 32.0), "Backdrop dim", &format!("{}%", dim.round() as u8), &mut dim, 0.0, 100.0, inp) {
                 self.studio.bg_dim = dim.round() as u8;
             }
             cv.text_clip(Font::Regular, 12.5, Rect::new(r.x, r.y + 394.0, r.w, 24.0), p.muted, "Renders at native 408×480 · Combine with HUD frames, text & stickers in Layers.", false);
@@ -1638,7 +1607,7 @@ impl UiState {
                 self.studio.crop = CropSpec::default();
             }
             let mut z = self.studio.crop.zoom;
-            if self.slider(cv, p, "st_zoom", Rect::new(r.x, r.y + 136.0, r.w, 32.0), "Zoom (or scroll preview)", &format!("{z:.2}×"), &mut z, 1.0, 3.0, inp) {
+            if self.slider(cv, p, "st_zoom", Rect::new(r.x, r.y + 136.0, r.w, 32.0), "Crop zoom 1–4× (or scroll preview)", &format!("{z:.2}×"), &mut z, 1.0, studio::MAX_CROP_ZOOM, inp) {
                 self.studio.crop.zoom = z;
             }
             let mut px = self.studio.crop.pan_x;
@@ -1650,19 +1619,28 @@ impl UiState {
                 self.studio.crop.pan_y = py;
             }
             let mut dim = f32::from(self.studio.bg_dim);
-            if self.slider(cv, p, "st_dim2", Rect::new(r.x, r.y + 262.0, r.w, 32.0), "Darken scrim", &format!("{}%", dim.round() as u8), &mut dim, 0.0, 85.0, inp) {
+            if self.slider(cv, p, "st_dim2", Rect::new(r.x, r.y + 262.0, r.w, 32.0), "Darken background", &format!("{}%", dim.round() as u8), &mut dim, 0.0, 100.0, inp) {
                 self.studio.bg_dim = dim.round() as u8;
             }
             if self.studio.mode == ScreenMode::Video {
-                cv.text(Font::Semibold, 13.0, r.x, r.y + 312.0, p.fg, "Video duration · 30 fps H.264");
-                let dw = (r.w - 24.0) * 0.25;
-                for (i, &secs) in [3u8, 4, 6, 8].iter().enumerate() {
-                    let dr = Rect::new(r.x + (i as f32) * (dw + 8.0), r.y + 334.0, dw, 32.0);
-                    if liquid::selection(cv, p, dr, &format!("{secs} sec"), self.studio.clip_secs == secs, inp) {
+                cv.text(Font::Semibold,13.,r.x,r.y+307.,p.fg,"Export limit · H.264 at 30 fps");
+                let count = studio::VIDEO_CAPS.len() as f32;
+                let gap = 6.;
+                let dw = (r.w - gap * (count - 1.)) / count;
+                for (i, secs) in studio::VIDEO_CAPS.enumerate() {
+                    let dr = Rect::new(r.x + (i as f32) * (dw + gap), r.y + 334.0, dw, 32.0);
+                    if liquid::selection(cv, p, dr, &format!("{secs} s"), self.studio.clip_secs == secs, inp) {
                         self.studio.clip_secs = secs;
                     }
                 }
-                cv.text_clip(Font::Regular, 12.5, Rect::new(r.x, r.y + 382.0, r.w, 24.0), p.muted, "HUD frames, custom text & PNG stickers bake directly onto your Watch D3 video.", false);
+                let mut rate=f32::from(self.studio.speed_pct);
+                if self.slider(cv,p,"clip_speed",Rect::new(r.x,r.y+378.,r.w-104.,34.),"Playback speed",&format!("{:.2}×",rate/100.),&mut rate,25.,300.,inp){
+                    self.studio.speed_pct=rate.round()as u16;
+                }
+                if draw_btn(cv,p,Rect::new(r.x+r.w-96.,r.y+378.,96.,34.),"Reset 1×",false,false,inp){
+                    self.studio.speed_pct=100;
+                }
+                cv.text_clip(Font::Regular,12.5,Rect::new(r.x,r.y+421.,r.w,22.),p.muted,"Speed affects preview and upload. Short clips stop at the end of the source.",false);
             } else {
                 cv.text_clip(Font::Regular, 12.5, Rect::new(r.x, r.y + 316.0, r.w, 24.0), p.muted, "Drag on watch preview to frame · Switch to Video Screen for animated MP4/GIF.", false);
             }
@@ -1684,26 +1662,30 @@ impl UiState {
             }
         }
 
-        cv.text(Font::Semibold, 13.0, r.x, r.y + 106.0, p.fg, "Watch font");
-        let fw = (r.w - 42.0) / 8.0;
+        cv.text(Font::Semibold,13.,r.x,r.y+99.,p.fg,&format!("Watch font {}  ·  Samples only. D3 renders its own digits.",self.studio.layout.font));
+        let fw=(r.w-42.)/8.;
         for f in 1u8..=8 {
-            let fr = Rect::new(r.x + f32::from(f - 1) * (fw + 6.0), r.y + 128.0, fw, 30.0);
-            if liquid::selection(cv, p, fr, &format!("Font {f}"), self.studio.layout.font == f, inp) {
-                self.studio.layout.font = f;
-            }
+            let fr=Rect::new(r.x+f32::from(f-1)*(fw+6.),r.y+119.,fw,34.);
+            let active=self.studio.layout.font==f;
+            let over=fr.contains(inp.mx,inp.my);
+            cv.register(fr);
+            cv.rounded(fr,8.,if active{theme::blend(p.raised,p.accent,0.22)}else if over{theme::blend(p.raised,p.fg,0.08)}else{p.raised},255);
+            cv.text_clip(clock_sample(f),17.,fr,p.fg,"08:42",true);
+            if active{cv.ring(fr,8.,1.5,p.accent);}
+            if over&&inp.clicked{self.studio.layout.font=f;}
         }
 
         let left_w = 236.0;
         let right_x = r.x + left_w + 18.0;
         let right_w = r.w - left_w - 18.0;
-        cv.text(Font::Semibold, 13.0, r.x, r.y + 174.0, p.fg, "Clock size");
-        cv.text(Font::Semibold, 13.0, right_x, r.y + 174.0, p.fg, "Position");
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 161.0, p.fg, "Clock size");
+        cv.text(Font::Semibold, 13.0, right_x, r.y + 161.0, p.fg, "Position");
 
         let valid_sizes = WatchFaceLayout::valid_sizes(self.studio.layout.style);
         let sz_w = (left_w - 8.0 * (valid_sizes.len().saturating_sub(1) as f32)) / (valid_sizes.len().max(1) as f32);
         for (i, &sz) in valid_sizes.iter().enumerate() {
             let lbl = match sz { 1 => "Small", 2 => "Medium", _ => "Large" };
-            let sr = Rect::new(r.x + (i as f32) * (sz_w + 8.0), r.y + 196.0, sz_w, 32.0);
+            let sr = Rect::new(r.x + (i as f32) * (sz_w + 8.0), r.y + 180.0, sz_w, 32.0);
             if liquid::selection(cv, p, sr, lbl, self.studio.layout.size == sz, inp) {
                 self.studio.layout.size = sz;
             }
@@ -1712,30 +1694,59 @@ impl UiState {
         let valid_pos = WatchFaceLayout::valid_positions(self.studio.layout.style);
         let pos_w = (right_w - 8.0 * (valid_pos.len().saturating_sub(1) as f32)) / (valid_pos.len().max(1) as f32);
         for (i, &pos) in valid_pos.iter().enumerate() {
-            let pr = Rect::new(right_x + (i as f32) * (pos_w + 8.0), r.y + 196.0, pos_w, 32.0);
+            let pr = Rect::new(right_x + (i as f32) * (pos_w + 8.0), r.y + 180.0, pos_w, 32.0);
             if liquid::selection(cv, p, pr, WatchFaceLayout::pos_name(pos), self.studio.layout.pos == pos, inp) {
                 self.studio.layout.pos = pos;
             }
         }
 
-        cv.text(Font::Semibold, 13.0, r.x, r.y + 244.0, p.fg, "Clock color · #RRGGBB");
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 221.0, p.fg, "Clock color · #RRGGBB");
         let rgb = self.studio.clock_rgb();
-        if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 266.0, r.w, 30.0), rgb, inp) {
+        if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 241.0, r.w, 30.0), rgb, inp) {
             self.studio.set_clock_rgb(c);
         }
         let hex_str = format!("#{rgb:06X}");
-        self.input(cv, p, EditField::ClockHex, Rect::new(r.x, r.y + 306.0, 146.0, 34.0), &hex_str, "#FFFFFF", inp);
-        cv.surface(Rect::new(r.x + 154.0, r.y + 306.0, 42.0, 34.0), rgb, p.line);
-        if draw_btn(cv, p, Rect::new(r.x + 204.0, r.y + 306.0, 112.0, 34.0), "Reset White", false, false, inp) {
+        self.input(cv, p, EditField::ClockHex, Rect::new(r.x, r.y + 276.0, 122.0, 30.0), &hex_str, "#FFFFFF", inp);
+        cv.surface(Rect::new(r.x + 130.0, r.y + 276.0, 36.0, 30.0), rgb, p.line);
+        if draw_btn(cv, p, Rect::new(r.x + 174.0, r.y + 276.0, 104.0, 30.0), "Reset White", false, false, inp) {
             self.studio.set_clock_rgb(0xFF_FFFF);
         }
-
-        cv.text(Font::Semibold, 13.0, r.x, r.y + 356.0, p.fg, "Wrist gesture");
-        let w_on = self.studio.layout.wrist_switch;
-        if liquid::selection(cv, p, Rect::new(r.x, r.y + 378.0, 240.0, 34.0), if w_on { "Wrist-Raise Switch · On" } else { "Wrist-Raise Switch · Off" }, w_on, inp) {
-            self.studio.layout.wrist_switch = !w_on;
+        let wrist=self.studio.layout.wrist_switch;
+        if liquid::selection(cv,p,Rect::new(r.x+286.,r.y+276.,r.w-286.,30.),if wrist{"Switch on wrist raise · On"}else{"Switch on wrist raise · Off"},wrist,inp){
+            self.studio.layout.wrist_switch=!wrist;
         }
-        cv.text_clip(Font::Regular, 12.5, Rect::new(r.x + 254.0, r.y + 378.0, r.w - 254.0, 34.0), p.muted, "Apply Layout (<1s) syncs clock & widgets live.", false);
+        self.backing_controls(cv,p,r,inp,true);
+    }
+
+    fn backing_controls(&mut self,cv:&mut Canvas,p:Paint,r:Rect,inp:InputState,clock:bool) {
+        let mut b=if clock{self.studio.clock_back}else{self.studio.widgets_back};
+        let label=if clock{"Clock backing"}else{"Widget backing"};
+        cv.text(Font::Semibold,13.,r.x,r.y+317.,p.fg,label);
+        let w=(r.w-18.)/4.;
+        for (i,s) in studio::BackStyle::ALL.into_iter().enumerate(){
+            if liquid::selection(cv,p,Rect::new(r.x+i as f32*(w+6.),r.y+338.,w,30.),s.label(),b.style==s,inp){
+                b.style=s;
+            }
+        }
+        if b.style!=studio::BackStyle::None{
+            let mut alpha=f32::from(b.opacity);
+            let name=if clock{"clock_alpha"}else{"widget_alpha"};
+            if self.slider(cv,p,name,Rect::new(r.x,r.y+377.,194.,36.),"Opacity",&format!("{}%",b.opacity),&mut alpha,0.,100.,inp){
+                b.opacity=alpha.round()as u8;
+            }
+            let colors=[0x172334,0x000000,0xFFFFFF,0x504460,0x12586F,0x8B454F,0x165545,0x544736];
+            let sw=(r.w-210.-7.*6.)/8.;
+            for (i,color) in colors.into_iter().enumerate(){
+                let sr=Rect::new(r.x+210.+i as f32*(sw+6.),r.y+379.,sw,30.);
+                cv.register(sr);
+                cv.rounded(sr,8.,color,255);
+                if cv.glass[4]<0.36 { cv.line(sr.x+6.,sr.y+15.,sr.x+sw-6.,sr.y+15.,2.8,color); }
+                cv.ring(sr,8.,if b.tint==color{2.}else{1.},if b.tint==color{p.accent}else{p.edge});
+                if sr.contains(inp.mx,inp.my)&&inp.clicked{b.tint=color;}
+            }
+        }
+        cv.text_clip(Font::Regular,12.,Rect::new(r.x,r.y+421.,r.w,20.),p.muted,if clock{"Push updates backings. Sync all also applies the wrist switch."}else{"Widgets apply to this face. Push again to move or change backings."},false);
+        if clock{self.studio.clock_back=b;}else{self.studio.widgets_back=b;}
     }
 
     fn draw_studio_widgets_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) {
@@ -1779,21 +1790,7 @@ impl UiState {
             }
         }
 
-        // Clean 2×2 flat readout (hairline rules only — zero boxes-in-boxes)
-        cv.fill(Rect::new(r.x, r.y + 306.0, r.w, 1.0), p.line, 255);
-        cv.text(Font::Semibold, 13.0, r.x, r.y + 318.0, p.fg, "Current layout");
-        let half_w = (r.w - 16.0) * 0.5;
-        for (i, &tag) in corner_full.iter().enumerate() {
-            let col = (i % 2) as f32;
-            let row = (i / 2) as f32;
-            let rx = r.x + col * (half_w + 16.0);
-            let ry = r.y + 342.0 + row * 38.0;
-            let wdg = self.studio.layout.widgets.get(i).copied().unwrap_or(GalleryWidget::None);
-            let preview = if wdg == GalleryWidget::None { "Empty" } else { wdg.preview() };
-            cv.text(Font::Semibold, 11.5, rx, ry, if self.studio_corner == i { p.accent } else { p.muted }, tag);
-            cv.text_clip(Font::Semibold, 13.5, Rect::new(rx, ry + 15.0, half_w, 20.0), p.fg, &format!("{}  ·  {preview}", wdg.short_label()), false);
-        }
-        cv.text_clip(Font::Regular, 12.0, Rect::new(r.x, r.y + 426.0, r.w, 20.0), p.muted, "Real Watch D3 hardware widgets · Apply Layout (<1s) updates all 4 corners live.", false);
+        self.backing_controls(cv,p,r,inp,false);
     }
 
     fn draw_studio_layers_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) -> UiAction {
@@ -1814,10 +1811,25 @@ impl UiState {
 
         cv.fill(Rect::new(r.x, r.y + 94.0, r.w, 1.0), p.line, 255);
 
-        // 2. Custom Cyrillic/Latin Text / Watermark Layer
-        cv.text(Font::Semibold, 13.0, r.x, r.y + 106.0, p.fg, "Watermark · Cyrillic and Latin");
+        let text_open = self.active_edit == Some(EditField::StudioText) || !self.studio.text.text.is_empty();
+        if text_open {
+            self.draw_studio_text_layer(cv, p, r, inp);
+        } else {
+            let add = Rect::new(r.x, r.y + 110., 130., 34.);
+            if draw_btn(cv, p, add, "+ Add text", false, false, inp) {
+                self.begin_edit(EditField::StudioText, "");
+                self.hover_input = true;
+                self.focus.edit_rect = Some(Rect::new(r.x, r.y + 128., 242., 34.));
+            }
+        }
+        let offset = if text_open { 0. } else { 88. };
+        self.draw_studio_sticker(cv, p, Rect::new(r.x, r.y - offset, r.w, r.h + offset), inp)
+    }
+
+    fn draw_studio_text_layer(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) {
+        cv.text(Font::Semibold, 13.0, r.x, r.y + 106.0, p.fg, "Text layer");
         let txt_val = self.studio.text.text.clone();
-        self.input(cv, p, EditField::StudioText, Rect::new(r.x, r.y + 128.0, 242.0, 34.0), &txt_val, "Type badge / title…", inp);
+        self.input(cv, p, EditField::StudioText, Rect::new(r.x, r.y + 128.0, 242.0, 34.0), &txt_val, "Enter text", inp);
         let brand = self.studio.text.brand_font;
         if liquid::selection(cv, p, Rect::new(r.x + 250.0, r.y + 128.0, 126.0, 34.0), if brand { "Font · Brand" } else { "Font · Clean" }, brand, inp) {
             self.studio.text.brand_font = !brand;
@@ -1834,18 +1846,21 @@ impl UiState {
         }
         let sw3 = (r.w - 16.0) / 3.0;
         let mut tsz = f32::from(self.studio.text.size);
-        if self.slider(cv, p, "st_tsz", Rect::new(r.x, r.y + 204.0, sw3, 30.0), "Size", &format!("{}px", tsz.round() as u16), &mut tsz, 14.0, 48.0, inp) {
+        if self.slider(cv, p, "st_tsz", Rect::new(r.x, r.y + 204.0, sw3, 30.0), "Size", &format!("{}px", tsz.round() as u16), &mut tsz, 12.0, 56.0, inp) {
             self.studio.text.size = tsz.round() as u16;
         }
         let mut tx = f32::from(self.studio.text.x_pct);
-        if self.slider(cv, p, "st_tx", Rect::new(r.x + sw3 + 8.0, r.y + 204.0, sw3, 30.0), "Pos X", &format!("{:+}%", tx.round() as i8), &mut tx, -80.0, 80.0, inp) {
+        if self.slider(cv, p, "st_tx", Rect::new(r.x + sw3 + 8.0, r.y + 204.0, sw3, 30.0), "Pos X", &format!("{:+}%", tx.round() as i8), &mut tx, -100.0, 100.0, inp) {
             self.studio.text.x_pct = tx.round() as i8;
         }
         let mut ty = f32::from(self.studio.text.y_pct);
-        if self.slider(cv, p, "st_ty", Rect::new(r.x + (sw3 + 8.0) * 2.0, r.y + 204.0, sw3, 30.0), "Pos Y", &format!("{:+}%", ty.round() as i8), &mut ty, -80.0, 80.0, inp) {
+        if self.slider(cv, p, "st_ty", Rect::new(r.x + (sw3 + 8.0) * 2.0, r.y + 204.0, sw3, 30.0), "Pos Y", &format!("{:+}%", ty.round() as i8), &mut ty, -100.0, 100.0, inp) {
             self.studio.text.y_pct = ty.round() as i8;
         }
+    }
 
+    fn draw_studio_sticker(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) -> UiAction {
+        let sw3 = (r.w - 16.0) / 3.0;
         cv.fill(Rect::new(r.x, r.y + 248.0, r.w, 1.0), p.line, 255);
 
         // 3. Alpha PNG Sticker / Logo Layer
@@ -1865,19 +1880,19 @@ impl UiState {
         cv.text_clip(Font::Regular, 12.5, Rect::new(r.x + 308.0, r.y + 282.0, r.w - 308.0, 34.0), p.muted, &st_lbl, false);
 
         let mut sc = f32::from(self.studio.sticker.scale_pct);
-        if self.slider(cv, p, "st_sc", Rect::new(r.x, r.y + 326.0, sw3, 30.0), "Scale", &format!("{}%", sc.round() as u8), &mut sc, 15.0, 100.0, inp) {
+        if self.slider(cv, p, "st_sc", Rect::new(r.x, r.y + 326.0, sw3, 30.0), "Scale", &format!("{}%", sc.round() as u8), &mut sc, 0.0, 100.0, inp) {
             self.studio.sticker.scale_pct = sc.round() as u8;
         }
         let mut sx = f32::from(self.studio.sticker.x_pct);
-        if self.slider(cv, p, "st_sx", Rect::new(r.x + sw3 + 8.0, r.y + 326.0, sw3, 30.0), "Pos X", &format!("{:+}%", sx.round() as i8), &mut sx, -80.0, 80.0, inp) {
+        if self.slider(cv, p, "st_sx", Rect::new(r.x + sw3 + 8.0, r.y + 326.0, sw3, 30.0), "Pos X", &format!("{:+}%", sx.round() as i8), &mut sx, -100.0, 100.0, inp) {
             self.studio.sticker.x_pct = sx.round() as i8;
         }
         let mut sy = f32::from(self.studio.sticker.y_pct);
-        if self.slider(cv, p, "st_sy", Rect::new(r.x + (sw3 + 8.0) * 2.0, r.y + 326.0, sw3, 30.0), "Pos Y", &format!("{:+}%", sy.round() as i8), &mut sy, -80.0, 80.0, inp) {
+        if self.slider(cv, p, "st_sy", Rect::new(r.x + (sw3 + 8.0) * 2.0, r.y + 326.0, sw3, 30.0), "Pos Y", &format!("{:+}%", sy.round() as i8), &mut sy, -100.0, 100.0, inp) {
             self.studio.sticker.y_pct = sy.round() as i8;
         }
 
-        cv.text_clip(Font::Regular, 12.0, Rect::new(r.x, r.y + 374.0, r.w, 22.0), p.muted, "HUD frames, text & PNG stickers bake onto both Photo (.bin) & Video (.mp4) screens.", false);
+        cv.text_clip(Font::Regular, 12.0, Rect::new(r.x, r.y + 374.0, r.w, 22.0), p.muted, "0% hides the sticker. At +/-100%, the layer center is at the canvas edge.", false);
         UiAction::None
     }
 
@@ -1931,13 +1946,21 @@ impl UiState {
     }
 
     fn page_studio(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
-        let cw = snap.watch.link.connected();
+        let cw=snap.watch.link.connected();
+        self.bind_layout(cw);
+        let scope=self.studio.mode;
         let lw = 356.0;
 
         // Left Card: Interactive 408×480 Watch D3 Stage & Quick Sync
         let stage = Rect::new(w.x, w.y, lw, w.h);
         let stage_act = if self.studio_tab == StudioTab::Wear { self.wear_preview(cv,p,stage); UiAction::None } else { self.draw_studio_stage(cv,p,stage,cw,inp) };
+        if scope!=self.studio.mode||self.page!=Page::Studio{
+            self.cancel_layout();
+            self.slot_target=None;
+            self.bind_layout(cw);
+        }
         if !matches!(stage_act, UiAction::None) {
+            self.cancel_layout();
             return stage_act;
         }
 
@@ -1962,7 +1985,8 @@ impl UiState {
         cv.fill(Rect::new(c2.x + 18.0, c2.y + 50.0, c2.w - 36.0, 1.0), p.line, 255);
 
         let body = Rect::new(c2.x + 20.0, c2.y + 62.0, c2.w - 40.0, c2.h - 74.0);
-        match self.studio_tab {
+        let before=self.studio.layout.clone();
+        let action=match self.studio_tab {
             StudioTab::Bg => self.draw_studio_bg_tab(cv, p, body, inp),
             StudioTab::Clock => {
                 self.draw_studio_clock_tab(cv, p, body, inp);
@@ -1974,12 +1998,24 @@ impl UiState {
             }
             StudioTab::Layers => self.draw_studio_layers_tab(cv, p, body, inp),
             StudioTab::Wear => { self.wear_controls(cv,p,body,inp); UiAction::None },
+        };
+        if !matches!(action,UiAction::None)||self.studio_tab==StudioTab::Wear{
+            self.cancel_layout();
+            return action;
         }
+        if inp.clicked&&matches!(self.studio_tab,StudioTab::Clock|StudioTab::Widgets) {
+            self.layout_auto.edit(&before,&self.studio.layout,inp.now);
+        }
+        action
     }
 
     // -----------------------------------------------------------------------
     // Page 5: Watch Faces — On-Watch Photo/Video Slots + Installed .hwt Faces
     // -----------------------------------------------------------------------
+
+    fn slot_capacity(max:Option<u8>)->String {
+        max.filter(|n|*n>0).map_or_else(||"?".to_owned(),|n|n.to_string())
+    }
 
     fn page_faces(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
         let cw = snap.watch.link.connected();
@@ -1990,9 +2026,9 @@ impl UiState {
         cv.surface(c1, p.panel, p.line);
 
         let p_cnt = cw.map_or(0, |c| c.gallery_photos.len());
-        let p_max = cw.map_or(20, |c| c.gallery_max.max(1));
+        let p_max = Self::slot_capacity(cw.map(|c|c.gallery_max));
         let v_cnt = cw.map_or(0, |c| c.gallery_videos.iter().filter(|v| v.is_custom()).count());
-        let v_max = cw.map_or(11, |c| c.video_max.max(1));
+        let v_max = Self::slot_capacity(cw.map(|c|c.video_max));
         let tw = (c1.w - 44.0) * 0.5;
         if liquid::selection(cv, p, Rect::new(c1.x + 18.0, c1.y + 12.0, tw, 30.0), &format!("Photo Slots ({p_cnt}/{p_max})"), self.face_tab == FaceTab::Photo, inp) {
             self.face_tab = FaceTab::Photo;
@@ -2007,6 +2043,7 @@ impl UiState {
         // Quick action bar: jump to Screen Studio + Built-in video toggle / Refresh
         let ay = c1.y + 60.0;
         if draw_btn(cv, p, Rect::new(c1.x + 18.0, ay, 198.0, 34.0), "Open Screen Studio →", false, false, inp) {
+            self.slot_target=None;
             self.studio.mode = if self.face_tab == FaceTab::Video { ScreenMode::Video } else { ScreenMode::Photo };
             self.page = Page::Studio;
         }
@@ -2030,7 +2067,7 @@ impl UiState {
         if !matches!(slot_act, UiAction::None) {
             return slot_act;
         }
-        cv.text_clip(Font::Regular, 12.0, Rect::new(c1.x + 18.0, c1.y + c1.h - 32.0, c1.w - 36.0, 20.0), p.muted, "Tap watch to cycle slots · Design new screens in Screen Studio.", false);
+        cv.text_clip(Font::Regular, 12.0, Rect::new(c1.x + 18.0, c1.y + c1.h - 32.0, c1.w - 36.0, 20.0), p.muted, "Select a row to edit its layout. Thumbnails are local only.", false);
 
         // Right Card: Installed Watch Faces + .hwt Preview & Installer
         self.draw_installed_faces(cv, p, Rect::new(w.x + lw + 14.0, w.y, w.w - lw - 14.0, w.h), cw, inp)
@@ -2047,7 +2084,7 @@ impl UiState {
         match self.face_tab {
             FaceTab::Photo => {
                 let photos = cw.map_or(&[][..], |c| c.gallery_photos.as_slice());
-                let p_max = cw.map_or(20, |c| c.gallery_max.max(1));
+                let p_max = Self::slot_capacity(cw.map(|c|c.gallery_max));
                 cv.text(Font::Semibold, 13.0, r.x, r.y, p.fg, &format!("Photos · {}/{p_max} · reorder or remove", photos.len()));
                 let lr = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(38.0));
                 if lr.contains(inp.mx, inp.my) && inp.wheel.abs() > 0.1 {
@@ -2065,7 +2102,11 @@ impl UiState {
                     if vi > st {
                         cv.fill(Rect::new(row.x, row.y - 2.0, row.w, 1.0), p.line, 150);
                     }
-                    cv.text_clip(Font::Regular, 13.0, Rect::new(row.x, row.y, row.w - 108.0, row.h), p.fg, &format!("#{} · {}", vi + 1, ph.name), false);
+                    let edit=Rect::new(row.x,row.y,row.w-108.,row.h);
+                    if liquid::selection(cv,p,edit,&format!("#{} · {}",vi+1,ph.name),false,inp) {
+                        self.some_slot(cw,false,&ph.name);
+                        return UiAction::None;
+                    }
                     if vi > 0 && draw_btn(cv, p, Rect::new(row.x + row.w - 98.0, row.y + 3.0, 28.0, 28.0), "↑", false, false, inp) {
                         return UiAction::Watch(WatchCmd::ReorderGalleryPhoto { name: ph.name.clone(), up: true });
                     }
@@ -2081,23 +2122,43 @@ impl UiState {
                 let videos = cw.map_or(&[][..], |c| c.gallery_videos.as_slice());
                 let presets = videos.iter().filter(|v| !v.is_custom()).count();
                 let custom: Vec<_> = videos.iter().filter(|v| v.is_custom()).collect();
-                cv.text(Font::Semibold, 13.0, r.x, r.y, p.fg, &format!("Videos · {} custom · {presets} built-in", custom.len()));
-                let lr = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 24.0).max(38.0));
-                if lr.contains(inp.mx, inp.my) && inp.wheel.abs() > 0.1 {
-                    let max_s = ((custom.len() as i32) * 38 - lr.h as i32).max(0);
-                    self.gallery_scroll = (self.gallery_scroll - (inp.wheel * 38.0) as i32).clamp(0, max_s);
+                cv.text(Font::Semibold,13.,r.x,r.y,p.fg,&format!("Videos · {} custom · {presets} built-in",custom.len()));
+                let lr=Rect::new(r.x,r.y+24.,r.w,(r.h-24.).max(60.));
+                let vis=(lr.h/60.).max(1.)as usize;
+                if lr.contains(inp.mx,inp.my)&&inp.wheel.abs()>0.1{
+                    self.gallery_scroll-=inp.wheel.signum()as i32*60;
                 }
-                let st = (self.gallery_scroll / 38) as usize;
-                let vis = (lr.h / 38.0).max(1.0) as usize;
-                if custom.is_empty() {
-                    cv.text(Font::Regular, 13.5, lr.x, lr.y + 8.0, p.muted, "No custom videos yet · Open Screen Studio to push MP4/GIF.");
+                self.gallery_scroll=self.gallery_scroll.clamp(0,custom.len().saturating_sub(vis)as i32*60);
+                let st=(self.gallery_scroll/60)as usize;
+                let identity=cw.map_or("",|w|w.mac_str.as_str());
+                self.thumbs.request(identity,&custom,inp.now);
+                if custom.is_empty(){
+                    cv.text(Font::Regular,13.5,lr.x,lr.y+8.,p.muted,"No custom videos yet · Push a clip from Studio.");
                 }
-                for (vi, v) in custom.iter().enumerate().skip(st).take(vis) {
-                    let row = Rect::new(lr.x, lr.y + ((vi - st) as f32) * 38.0, lr.w, 34.0);
+                for (vi,v) in custom.iter().enumerate().skip(st).take(vis){
+                    let row=Rect::new(lr.x,lr.y+((vi-st)as f32)*60.,lr.w,58.);
                     if vi > st {
                         cv.fill(Rect::new(row.x, row.y - 2.0, row.w, 1.0), p.line, 150);
                     }
-                    cv.text_clip(Font::Regular, 13.0, Rect::new(row.x, row.y, row.w - 108.0, row.h), p.fg, &format!("#{} · {}", vi + 1, v.mp4), false);
+                    let thumb=Rect::new(row.x+2.,row.y+3.,44.2,52.);
+                    let img=self.thumbs.image(identity,&v.mp4);
+                    if let Some(pixels)=img{
+                        cv.blit_plane(thumb,studio::thumbs::W,studio::thumbs::H,pixels);
+                    }else{
+                        cv.ring(thumb,7.,1.,p.edge);
+                        cv.text_clip(Font::Regular,15.,thumb,p.muted,"—",true);
+                    }
+                    let editable=v.kind==2 && !v.hidden;
+                    let preview=if !editable{"Unavailable"}else if img.is_some(){"Edit layout · Saved preview"}else{"Edit layout · No preview"};
+                    let edit=Rect::new(row.x,row.y,row.w-108.,row.h);
+                    if editable { cv.register(edit); }
+                    let hov=editable&&edit.contains(inp.mx,inp.my);
+                    cv.text_clip(Font::Semibold,13.,Rect::new(row.x+57.,row.y+6.,row.w-166.,22.),if hov{p.accent}else{p.fg},&format!("#{} · {}",vi+1,v.mp4),false);
+                    cv.text_clip(Font::Regular,12.,Rect::new(row.x+57.,row.y+28.,row.w-166.,22.),p.muted,preview,false);
+                    if hov&&inp.clicked {
+                        self.some_slot(cw,true,&v.mp4);
+                        return UiAction::None;
+                    }
                     if vi > 0 && draw_btn(cv, p, Rect::new(row.x + row.w - 98.0, row.y + 3.0, 28.0, 28.0), "↑", false, false, inp) {
                         return UiAction::Watch(WatchCmd::ReorderGalleryVideo { mp4: v.mp4.clone(), up: true });
                     }
@@ -2362,10 +2423,9 @@ impl UiState {
 
     fn draw_overlay(&mut self, cv: &mut Canvas, p: Paint, anchor: Rect, inp: InputState) {
         let menu_r = match self.overlay {
-            Overlay::RuleSource=>Rect::new(305.,153.,404.,462.),
             Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 72.0, 366.0, 558.0),
             Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
-            Overlay::Tools|Overlay::None => return,
+            Overlay::CallTest|Overlay::Tools|Overlay::None => return,
         };
         if inp.clicked && !menu_r.contains(inp.mx, inp.my) {
             self.commit_edit();
@@ -2380,7 +2440,6 @@ impl UiState {
         cv.ring(menu_r,18.,0.9,p.line);
 
         match self.overlay {
-            Overlay::RuleSource=>self.rule_sources(cv,p,menu_r,inp),
             Overlay::ThemeMenu => self.appearance(cv,p,menu_r,inp),
             Overlay::ColorPicker(slot) => {
                 let lbl = ["Background", "Panel", "Text", "Accent"].get(slot).copied().unwrap_or("Color");
@@ -2411,7 +2470,7 @@ impl UiState {
                     cv.line(sample.x+12.,sample.y+14.,sample.x+sample.w-12.,sample.y+14.,2.5,cur);
                 }
             }
-            Overlay::Tools|Overlay::None => {}
+            Overlay::CallTest|Overlay::Tools|Overlay::None => {}
         }
     }
 
@@ -2438,6 +2497,16 @@ impl UiState {
         if active || invalid || hov || cv.accessibility.high_contrast {
             cv.ring(r,9.,if active{1.8}else{1.},if invalid{p.err}else if active{p.accent}else{p.edge});
         }
+        let mut r = r;
+        if let Some(max) = field.encoded_chars() {
+            let value = if active { &self.edit_buf } else { val };
+            let n = field.encoder_input(value).chars().count();
+            let hint = format!("{n}/{max}");
+            let w = cv.measure(Font::Regular, 12., &hint) + 10.;
+            cv.text_clip(Font::Regular, 12., Rect::new(r.x + r.w - w, r.y, w, r.h),
+                if n > max { p.err } else { p.muted }, &hint, false);
+            r.w -= w;
+        }
         let mut text=if active { self.edit_buf.clone() } else if val.is_empty(){placeholder.to_owned()}else{val.to_owned()};
         if field==EditField::AccountId && (active||!val.is_empty()){
             text="\u{2022}".repeat(text.chars().count());
@@ -2454,7 +2523,8 @@ impl UiState {
         }
         if active && !self.focus.selected{
             text.push('|');
-            while text.len()>1 && cv.measure(Font::Regular,14.,&text)>r.w-30.{text.remove(0);}
+            let bytes=cv.fitting_bytes(Font::Regular,14.,&text,r.w-30.,true);
+            text.drain(..text.len()-bytes);
         }
         cv.text_clip(Font::Regular,14.,Rect::new(r.x+10.,r.y,r.w-20.,r.h),fg,&text,false);
     }
@@ -2463,18 +2533,19 @@ impl UiState {
     fn slider(&mut self, cv: &mut Canvas, p: Paint, id: &'static str, r: Rect, label: &str, val_lbl: &str, val: &mut f32, min: f32, max: f32, inp: InputState) -> bool {
         cv.register(r);
         let mut changed = false;
-        let appearance=matches!(id,"opacity"|"blur");
-        if appearance && self.focus.focused(r) && let Some(last)=self.focus.endpoint{
+        let appearance=matches!(id,"opacity"|"blur"|"clock_alpha"|"widget_alpha");
+        let inset=appearance||matches!(id,"clip_speed"|"st_zoom");
+        if inset && self.focus.focused(r) && let Some(last)=self.focus.endpoint{
             *val=if last {max} else {min};changed=true;
         }
         if self.focus.focused(r) && self.focus.nudge!=0 {
-            let step=if max-min>1.{1.}else{0.01};
+            let step=if id=="st_zoom" || max-min<=1. {0.01} else {1.};
             *val=(*val+f32::from(self.focus.nudge)*step).clamp(min,max);
             changed=true;
         }
         if inp.down && (self.drag_slider == Some(id) || (self.drag_slider.is_none() && inp.pressed && r.contains(inp.mx, inp.my))) {
             self.drag_slider = Some(id);
-            let frac = if appearance {((inp.mx-r.x-10.)/(r.w-20.).max(1.)).clamp(0.,1.)}
+            let frac = if inset {((inp.mx-r.x-10.)/(r.w-20.).max(1.)).clamp(0.,1.)}
                 else {((inp.mx - r.x) / r.w.max(1.0)).clamp(0.0, 1.0)};
             let next = min + frac * (max - min);
             if (next - *val).abs() > 1e-4 {
@@ -2503,6 +2574,10 @@ impl UiState {
         cv.text(Font::Semibold, 13.0, r.x + r.w - 10.0 - vw, r.y + (r.h - 13.0) * 0.5 - if appearance {7.5}else{1.0}, p.fg, val_lbl);
         changed
     }
+}
+
+fn clock_sample(id:u8)->Font {
+    match id {2=>Font::Thin,3=>Font::Brand,4=>Font::Mono,5=>Font::Serif,6=>Font::Condensed,7=>Font::Slanted,8=>Font::Typewriter,_=>Font::Semibold}
 }
 
 fn draw_color_swatches(cv: &mut Canvas, p: Paint, r: Rect, current: u32, inp: InputState) -> Option<u32> {
@@ -2657,11 +2732,6 @@ fn repeat_label(r: u8) -> &'static str {
     }
 }
 
-fn parse_hm(s: &str) -> (u8, u8) {
-    let (h, m) = s.trim().split_once(':').unwrap_or(("8", "0"));
-    (h.parse::<u8>().unwrap_or(8).min(23), m.parse::<u8>().unwrap_or(0).min(59))
-}
-
 /// Renders `HiDPI` (1.25×) offscreen visual-audit BMPs for all pages + all 4 Screen Studio tabs (`--audit`).
 #[cfg(test)]
 mod optical_tests {
@@ -2694,18 +2764,6 @@ mod optical_tests {
         Ok(())
     }
 
-    #[test]
-    fn independently_broken_routes_can_be_disabled_one_at_a_time() {
-        let mut settings=Settings::default();
-        for i in 0..2 {
-            settings.rules.rows.push(crate::rules::Rule{enabled:true,source:crate::rules::Source::Zone(i),..crate::rules::Rule::example(i)});
-        }
-        let mut ui=UiState::new(settings,false);
-        let mut row=ui.settings.rules.rows[0].clone();
-        row.enabled=false;
-        assert!(matches!(ui.apply_rule(row),UiAction::Save));
-        assert!(!ui.settings.rules.rows[0].enabled);
-    }
 }
 
 #[cfg(test)]
@@ -2813,37 +2871,6 @@ mod contact_entrypoint_tests {
     }
 
     #[test]
-    fn click_preview_never_applies_a_rule_and_drafts_do_not_change_live_routes()->Result<(),String> {
-        let mut ui=UiState::new(Settings::default(),false);
-        ui.page=Page::Rules;
-        ui.settings.contact.zones[0].enabled=true;
-        let mut cv=Canvas::new()?;
-        let snap=fixture_snapshot(LinkState::default());
-        let mut click=|ui:&mut UiState,mx:f32,my:f32| {
-            cv.begin(980,700,1.,ui.settings.theme.palette()[0]);
-            let p=InputState{mx,my,pressed:true,down:true,clicked:false,wheel:0.,now:Instant::now()};
-            let _=ui.render_and_update(&mut cv,&snap,p);
-            ui.render_and_update(&mut cv,&snap,InputState{pressed:false,down:false,clicked:true,..p})
-        };
-        let _=click(&mut ui,917.,106.); // draft enabled, not live
-        let _=click(&mut ui,849.,502.); // dry preview
-        assert!(ui.settings.rules.rows.is_empty() && !ui.settings.rules.live);
-        assert!(matches!(ui.notice,Notice::Info(ref s) if s.contains("true") && s.contains("false")));
-        assert!(matches!(click(&mut ui,881.,616.),UiAction::Save));
-        assert!(ui.settings.rules.rows[0].enabled && !ui.settings.rules.live);
-        let _=click(&mut ui,243.,103.); // live
-        assert!(ui.settings.rules.live);
-        let live=ui.settings.rules.clone();
-        let _=click(&mut ui,494.,279.); // outgoing path
-        let _=ui.on_key(Key::Paste,Some("/lamp"));
-        let _=ui.on_key(Key::Enter,None);
-        assert_eq!(live,ui.settings.rules);
-        assert!(matches!(click(&mut ui,881.,616.),UiAction::Save));
-        assert_eq!(ui.settings.rules.rows[0].address,"/lamp");
-        Ok(())
-    }
-
-    #[test]
     fn hue_drag_reset_and_accessibility_toggles_work_through_the_native_entrypoint()->Result<(),String> {
         let mut ui=UiState::new(Settings::default(),false);
         let mut cv=Canvas::new()?;
@@ -2941,6 +2968,7 @@ mod contact_entrypoint_tests {
         let press=InputState{mx:855.,my:292.,down:true,pressed:true,clicked:false,wheel:0.,now:Instant::now()};
         let _=ui.render_and_update(&mut cv,&snap,press);
         snap.watch.link=LinkState::Connected(Box::new(crate::watch::ConnectedWatch{
+            layout_session:71, contact_device:crate::watch::contact_gate::ContactDevice::CurrentD3,
             info:crate::proto::ProductInfo{model:"RIV-B10".into(),..Default::default()},..Default::default()
         }));
         let release=InputState{down:false,pressed:false,clicked:true,..press};
@@ -2993,7 +3021,7 @@ fn minimal_home_and_primary_routes()->Result<(),String>{
     assert!(matches!(ui.on_key(Key::Escape,None),UiAction::None));
     assert_eq!(ui.overlay,Overlay::None);
     let _=render(&mut ui,-1.,-1.,false,false);
-    for (x,page) in [(434.,Page::Contacts),(546.,Page::Rules),(322.,Page::Pulse)] {
+    for (x,page) in [(434.,Page::Contacts),(546.,Page::Output),(322.,Page::Pulse)] {
         let _=render(&mut ui,x,40.,true,false);
         assert!(matches!(render(&mut ui,x,40.,false,true),UiAction::None));
         assert_eq!(ui.page,page);
@@ -3030,10 +3058,11 @@ fn minimal_home_and_primary_routes()->Result<(),String>{
         let button = InputState { mx: 855.0, my: 292.0, ..input };
         assert!(matches!(click(&mut ui,&snap, button), UiAction::None));
         snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
+            layout_session:71, contact_device:crate::watch::contact_gate::ContactDevice::CurrentD3,
             info: crate::proto::ProductInfo { model: "RIV-B10".into(), ..Default::default() },
             ..Default::default()
         }));
-        assert!(matches!(click(&mut ui,&snap, button), UiAction::TestTouch(0)));
+        assert!(matches!(click(&mut ui,&snap, button), UiAction::TestTouch(0,_)));
         Ok(())
     }
 }
@@ -3046,8 +3075,7 @@ impl UiState {
     pub(crate) fn audit_view_state(&mut self,state:&str,now:Instant) {
         let prompt=match state {
             "clear"=>Some(account::CLEAR), "forget"=>Some("forget_tok"),
-            "repair-confirm"=>Some("repair-osc"), "delete-face"=>Some("del_face:demo-dial"),
-            "remove"=>Some("delete-osc"),
+            "delete-face"=>Some("del_face:demo-dial"),
             "delete-song"=>Some("del_song:1"), "delete-app"=>Some("del_app:example.timer"),
             _=>None,
         };
@@ -3061,7 +3089,6 @@ impl UiState {
             "help"=>self.connection.help=true,
             "zones"|"timing"=>self.touch_zone=6,
             "preview"=>{self.touch_zone=4;self.touch_demo=Some("Local preview · Left hand · no notification sent".into());},
-            "list"=>self.editor.selected=4,
             "alarm"=>{self.alarm_time="06:45".into();self.alarm_label="Morning walk".into();self.alarm_repeat=0x60;},
             "account"=>{self.begin_edit(EditField::AccountId,"");self.edit_buf="12345678".to_owned();},
             "collapsed"=>self.rail_folded=2,

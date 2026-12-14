@@ -1,6 +1,7 @@
-//! Save only committed UI appearance preferences, never drafts in other panels.
+//! Save only a committed preference group, never drafts in other panels.
 //! This code is not compiled into the simulation or screenshot harness.
 use super::{Settings, WRITE_LOCK, appearance_key, data_dir};
+use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
 use crate::theme::Theme;
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -51,8 +52,10 @@ impl AppearanceSave {
         // release, not on every idle tick and not after a later edit.
         self.deadline = None;
         self.retry_on_release = held;
-        let _guard = WRITE_LOCK.lock().map_err(|_| "Settings locked.")?;
-        let written = write_theme(&data_dir()?, theme)?;
+        let written = record_save(Operation::SaveAppearance, || {
+            let _guard = WRITE_LOCK.lock().map_err(|_| "Settings locked.")?;
+            write_theme(&data_dir()?, theme)
+        })?;
         self.retry_on_release = false;
         self.last_saved = theme;
         Ok(written)
@@ -61,7 +64,7 @@ impl AppearanceSave {
 
 fn read(path: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(path) {
-        Ok(raw) if raw.contains('\0') || Settings::parse(&raw).rules.invalid_file => {
+        Ok(raw) if raw.contains('\0') => {
             Err("Existing settings need review.".into())
         }
         Ok(raw) => Ok(Some(raw)),
@@ -105,8 +108,113 @@ fn write_theme(dir: &Path, theme: Theme) -> Result<bool, String> {
         return Err("Invalid appearance values.".into());
     }
 
+    commit(dir, &path, &original, &next, "appearance")
+}
+
+fn record_save(op: Operation, save: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
+    let saved = save();
+    match saved {
+        Ok(true) => diagnose(Subsystem::Settings, op, Outcome::Ok),
+        Ok(false) => {}
+        Err(_) => diagnose(Subsystem::Settings, op, Outcome::Failed),
+    }
+    saved
+}
+
+pub(crate) fn save_pattern(pattern: crate::call::Pattern) -> Result<(),String>{
+    record_save(Operation::SaveCallPattern, || {
+        let _guard=WRITE_LOCK.lock().map_err(|_|"Settings locked.")?;
+        write_pattern(&data_dir()?,pattern)
+    }).map(|_|())
+}
+
+fn write_pattern(dir:&Path, pattern:crate::call::Pattern)->Result<bool,String>{
+    let path=dir.join("settings.ini");
+    let original=read(&path)?;
+    // Preserve the fresh-install output defaults, even if the first preference
+    // the owner changes is a call duration.
+    let initial=Settings::default().serialize();
+    let raw=original.as_deref().filter(|s|!s.trim().is_empty()).unwrap_or(&initial);
+    let body=raw.trim_start_matches('\u{feff}');
+    let newline=if body.contains("\r\n"){"\r\n"}else{"\n"};
+    let mut next=raw[..raw.len()-body.len()].to_owned();
+    next.push_str("call_pattern=");
+    next.push_str(&pattern.encode());
+    next.push_str(newline);
+    for line in body.split_inclusive('\n'){
+        if line.split_once('=').is_none_or(|(key,_)|key.trim()!="call_pattern") {
+            next.push_str(line);
+        }
+    }
+    if original.as_deref()==Some(next.as_str()){return Ok(false);}
+    if Settings::parse(&next).call!=pattern{return Err("Invalid call pattern.".into());}
+    commit(dir,&path,&original,&next,"call-pattern")
+}
+
+#[cfg(test)]
+#[test]
+fn call_pattern_save_only_changes_its_own_setting()->Result<(),String>{
+    let path=std::env::temp_dir().join(format!("pulse-pattern-{}-{:?}",std::process::id(),std::thread::current().id()));
+    fs::create_dir(&path).map_err(|e|e.to_string())?;
+    let file=path.join("settings.ini");
+    let legacy="\u{feff}watch_live_hr=0\r\nrule=broken\r\ncontact_cooldown_ms=0\r\ncall_pattern=20,5,1\r\n# extra";
+    fs::write(&file,legacy).map_err(|e|e.to_string())?;
+    let p=crate::call::Pattern{on_ms:12,gap_ms:0,repeats:4};
+    assert!(write_pattern(&path,p)?);
+    let next=fs::read_to_string(&file).map_err(|e|e.to_string())?;
+    assert_eq!(next,"\u{feff}call_pattern=12,0,4\r\nwatch_live_hr=0\r\nrule=broken\r\ncontact_cooldown_ms=0\r\n# extra");
+    assert_eq!(Settings::parse(&next).call,p);
+    assert!(!write_pattern(&path,p)?);
+    fs::remove_file(file).map_err(|e|e.to_string())?;
+    fs::remove_dir(path).map_err(|e|e.to_string())
+}
+
+pub(crate) fn save_live_hr(enabled: bool) -> Result<(), String> {
+    record_save(Operation::SaveLiveHr, || {
+        let _guard = WRITE_LOCK.lock().map_err(|_| "Settings locked.")?;
+        write_live_hr(&data_dir()?, enabled)
+    }).map(|_| ())
+}
+
+fn write_live_hr(dir: &Path, enabled: bool) -> Result<bool, String> {
+    let path = dir.join("settings.ini");
+    let original = read(&path)?;
+    let raw = original.as_deref().unwrap_or_default();
+    let body = raw.trim_start_matches('\u{feff}');
+    let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut next = raw[..raw.len() - body.len()].to_owned();
+    next.push_str(if enabled {
+        "watch_live_hr=1"
+    } else {
+        "watch_live_hr=0"
+    });
+    next.push_str(newline);
+    for line in body.split_inclusive('\n') {
+        if line
+            .split_once('=')
+            .is_none_or(|(key, _)| key.trim() != "watch_live_hr")
+        {
+            next.push_str(line);
+        }
+    }
+    if next == raw {
+        return Ok(false);
+    }
+    if Settings::parse(&next).watch.live_hr != enabled {
+        return Err("Invalid live heart rate setting.".into());
+    }
+    commit(dir, &path, &original, &next, "live-hr")
+}
+
+fn commit(
+    dir: &Path,
+    path: &Path,
+    original: &Option<String>,
+    next: &str,
+    group: &str,
+) -> Result<bool, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join(format!("settings.appearance-{}.tmp", std::process::id()));
+    let tmp = dir.join(format!("settings.{group}-{}.tmp", std::process::id()));
     let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
     let commit = || -> Result<(), String> {
         let written = file
@@ -114,14 +222,47 @@ fn write_theme(dir: &Path, theme: Theme) -> Result<bool, String> {
             .and_then(|_| file.sync_all());
         drop(file);
         written.map_err(|e| e.to_string())?;
-        if read(&path)? != original {
+        if &read(path)? != original {
             return Err("Settings changed while saving. Try again.".into());
         }
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        fs::rename(&tmp, path).map_err(|e| e.to_string())
     };
     if let Err(e) = commit() {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
     Ok(true)
+}
+
+#[test]
+fn live_hr_autosave_changes_one_key_and_preserves_a_bad_file() -> Result<(), String> {
+    let root = std::env::current_dir()
+        .map_err(|e| e.to_string())?
+        .join("target");
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let dir = root.join(format!(
+        "pulse-live-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("settings.ini");
+    let tail = "# user setting\r\nwatch_flags=528\r\nosc_flags=25\r\nopaque=kept\r\nstep_goal=3800";
+    let original = format!("\u{feff}watch_live_hr=0\r\nwatch_live_hr=1\r\n{tail}");
+    fs::write(&path, &original).map_err(|e| e.to_string())?;
+    for enabled in [false, true, false] {
+        assert!(write_live_hr(&dir, enabled)?);
+        assert!(!write_live_hr(&dir, enabled)?);
+        let saved = read(&path)?.unwrap_or_default();
+        assert_eq!(
+            saved,
+            format!("\u{feff}watch_live_hr={}\r\n{tail}", u8::from(enabled))
+        );
+        assert_eq!(Settings::parse(&saved).watch.live_hr, enabled);
+    }
+    fs::write(&path, "rule=broken\n").map_err(|e| e.to_string())?;
+    write_live_hr(&dir, true)?;
+    assert!(fs::read_to_string(&path).map_err(|e| e.to_string())?.contains("rule=broken\n"));
+    fs::remove_file(path).map_err(|e| e.to_string())?;
+    fs::remove_dir(dir).map_err(|e| e.to_string())
 }

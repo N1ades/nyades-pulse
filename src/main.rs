@@ -7,17 +7,27 @@ mod app;
 #[cfg(feature="study")]#[path="study_audio.rs"]mod audio;
 #[cfg(not(feature="study"))]
 mod audio;
+mod call;
 mod canvas;
 mod config;
 mod contact;
 mod crypto;
+mod diagnostics;
+mod history;
 mod osc;
 mod proto;
-mod rules;
 #[cfg_attr(feature="study",path="study_runtime.rs")]
 mod runtime;
 mod studio;
 mod theme;
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+mod arm;
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+mod elbow;
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+mod vr_source;
+#[cfg(all(feature="vr-dashboard", not(feature="study")))]
+mod vr_dashboard;
 mod ui;
 mod wear_layout;
 #[cfg_attr(feature="study",path="watch/api.rs")]mod watch;
@@ -65,8 +75,17 @@ impl Launch {
 
 #[cfg(not(feature="study"))]
 fn main() {
-    let res=Launch::current().and_then(|mode| app::run(mode.background));
+    use diagnostics::{Operation as Op, Outcome as Out, Subsystem as Sub, record};
+    #[cfg(all(feature="vr-dashboard",not(test)))]
+    if let Some(code)=vr_dashboard::early_entry(){std::process::exit(code);}
+    let launch=Launch::current();
+    let failure=if launch.is_err(){Op::Launch}else{Op::Shutdown};
+    let res=launch.and_then(|mode| app::run(mode.background));
+    // A second instance that merely focuses the resident window must
+    // never start a second file sink or rotate the resident process's log.
     if let Err(msg) = res {
+        record(Sub::App, failure, Out::Failed);
+        let _ = diagnostics::flush(std::time::Duration::from_millis(150));
         app::log_error(&msg);
         std::process::exit(1);
     }

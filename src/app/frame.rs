@@ -12,6 +12,7 @@ pub(super) struct Frames {
     page: Option<(Page, Overlay)>,
     size: (usize, usize),
     hover: Option<(i32, i32)>,
+    motion_busy: bool,
     at: Option<Instant>,
 }
 impl Frames {
@@ -25,6 +26,9 @@ impl Frames {
     ) -> bool {
         let page = (ui.page, ui.overlay);
         let hit = ui.pointer_target(input);
+        // A terminal transition can happen inside the previous paint, or
+        // synchronously on blur. Settle once even over the same hover target.
+        let motion_busy = ui.page == Page::Motion && ui.motion.dirty();
         let now = input.now;
         let before = self.at.unwrap_or(now);
         let elapsed = now.saturating_duration_since(before);
@@ -49,10 +53,13 @@ impl Frames {
                         || prev.observed != curr.observed
                         || prev.cooldown_ms.div_ceil(100) != curr.cooldown_ms.div_ceil(100)
                 }
-                Page::Rules => old.feedback.diagnostics != snap.feedback.diagnostics,
-                Page::Studio => elapsed >= Duration::from_millis(115),
+                Page::Studio => ui.studio_player.due.is_some_and(|due|now>=due)
+                    ||ui.layout_auto.next_due().is_some_and(|due|now>=due),
+                Page::Faces=>ui.face_tab==crate::ui::FaceTab::Video&&ui.thumbs.dirty(now),
                 Page::Media => elapsed >= Duration::from_millis(180),
-                Page::Pulse => old.hr != snap.hr,
+                Page::History => ui.history.dirty(elapsed),
+                Page::Motion => motion_busy || self.motion_busy,
+                Page::Pulse => old.hr != snap.hr || (ui.history_chart_active() && ui.timeline.dirty(now)),
                 _ => {
                     old.hr != snap.hr
                         || old.vrchat_running != snap.vrchat_running
@@ -77,19 +84,24 @@ impl Frames {
         }
         self.size = size;
         self.hover = hit;
+        self.motion_busy = motion_busy;
         self.last = Some(snap.clone());
         self.page = Some(page);
         self.at = Some(now);
         true
     }
     pub(super) fn wait_for(ui: &UiState) -> Duration {
-        Duration::from_millis(if ui.animating() {
+        let regular=Duration::from_millis(if ui.animating() {
             8
         } else if ui.page == Page::Contacts {
             50
         } else {
             80
-        })
+        });
+        if ui.page==Page::Studio&&let Some(due)=ui.studio_player.due.into_iter().chain(ui.layout_auto.next_due()).min(){
+            return regular.min(due.saturating_duration_since(Instant::now()));
+        }
+        regular
     }
 }
 #[cfg(test)]

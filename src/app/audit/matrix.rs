@@ -37,7 +37,6 @@ pub(super) fn run(before:bool)->Result<(),String>{
         let (page,tab)=match t[1]{
             "pulse"|"appearance"|"tools"|"picker0"|"picker1"|"picker2"|"picker3"=>(Page::Pulse,StudioTab::Bg),
             "touch"=>(Page::Contacts,StudioTab::Bg),
-            "rules"|"source"=>(Page::Rules,StudioTab::Bg),
             "output"=>(Page::Output,StudioTab::Bg),
             "device"=>(Page::Device,StudioTab::Bg),
             "alerts"=>(Page::Alerts,StudioTab::Bg),
@@ -52,12 +51,6 @@ pub(super) fn run(before:bool)->Result<(),String>{
             _=>return Err("Unknown route".into())
         };
         match state {
-            "repair"|"repair-confirm"=>{cfg.rules.invalid_file=true;}
-            "saved"|"list"|"remove"=>{cfg.rules.rows=(0..8).map(|k|{
-                let mut r=crate::rules::Rule::example(k);
-                r.source=crate::rules::Source::Zone(k);
-                r.enabled=k%2==0;r
-            }).collect();}
             "zones"|"preview"|"timing"=>{for (k,z) in cfg.contact.zones.iter_mut().enumerate(){z.enabled=k%2==0;}}
             _=>{}
         }
@@ -80,7 +73,6 @@ pub(super) fn run(before:bool)->Result<(),String>{
         let overlay=match t[1] {
             "appearance"=>Overlay::ThemeMenu,
             "tools"=>Overlay::Tools,
-            "source"=>Overlay::RuleSource,
             "picker0"=>Overlay::ColorPicker(0),
             "picker1"=>Overlay::ColorPicker(1),
             "picker2"=>Overlay::ColorPicker(2),

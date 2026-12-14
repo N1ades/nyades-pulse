@@ -3,6 +3,15 @@
 #![cfg(all(test, feature = "rust-glass-ui", not(feature = "study")))]
 use super::*;
 use std::sync::atomic::Ordering;
+mod history_panel;
+mod pulse_interval;
+mod motion;
+
+impl UiState {
+    pub(crate) fn has_d3_target(&self) -> bool {
+        self.focus.hit(855., 292.) == Some(touch::TEST)
+    }
+}
 
 struct Surface {
     cv: Canvas,
@@ -12,7 +21,7 @@ struct Surface {
     fallback: bool,
 }
 
-// Disable loading the owner's Studio presets during construction. No real
+// Disable reading a local draft during construction. No real
 // account is read: build WatchSnapshot explicitly, never through Default.
 fn fresh_ui(settings: Settings) -> UiState {
     static CONSTRUCT: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -54,6 +63,9 @@ impl Surface {
     }
 
     fn frame(&mut self, x: f32, y: f32, down: bool, up: bool) -> UiAction {
+        self.frame_at(x,y,down,up,Instant::now())
+    }
+    fn frame_at(&mut self, x:f32, y:f32, down:bool, up:bool, now:Instant)->UiAction {
         let s = self.scale;
         self.ui.sync(&self.snap);
         self.cv.begin(
@@ -72,7 +84,7 @@ impl Surface {
             down,
             clicked: up,
             wheel: 0.,
-            now: Instant::now(),
+            now,
         };
         self.ui.render_and_update(&mut self.cv, &self.snap, inp)
     }
@@ -98,18 +110,45 @@ impl Surface {
 }
 
 #[test]
-fn production_ten_routes_in_the_full_shell_and_solid_fallback() -> Result<(), String> {
+fn studio_text_is_an_optional_user_layer() -> Result<(), String> {
+    for s in [1., 1.25, 1.5] {
+        let mut f = Surface::new(s, Settings::default())?;
+        f.ui.page = Page::Studio;
+        f.ui.studio_tab = StudioTab::Layers;
+        f.settle();
+        assert!(f.ui.studio.text.text.is_empty());
+        assert_eq!(f.ui.active_edit, None);
+        assert!(matches!(f.local(458., 302.), UiAction::None));
+        assert_eq!(f.ui.active_edit, Some(EditField::StudioText));
+        assert!(f.ui.edit_buf.is_empty());
+        for ch in "Кадр | B".chars() {
+            f.ui.on_char(ch);
+        }
+        let _ = f.ui.on_key(Key::Enter, None);
+        assert_eq!(f.ui.studio.text.text, "Кадр | B");
+        f.settle();
+        assert!(matches!(f.local(925., 321.), UiAction::None));
+        assert_eq!(f.ui.active_edit, None);
+        assert!(f.ui.studio.text.text.is_empty());
+        assert_eq!(f.ui.layout_auto.next_due(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn production_eleven_routes_in_the_full_shell_and_solid_fallback() -> Result<(), String> {
     let pages = [
         (Page::Pulse, 105.),
         (Page::Contacts, 141.),
-        (Page::Rules, 177.),
-        (Page::Output, 213.),
+        (Page::Output, 177.),
+        (Page::History, 213.),
         (Page::Device, 294.),
         (Page::Alerts, 330.),
         (Page::Health, 366.),
         (Page::Media, 402.),
-        (Page::Studio, 483.),
-        (Page::Faces, 519.),
+        (Page::Motion, 438.),
+        (Page::Studio, 519.),
+        (Page::Faces, 555.),
     ];
     for (scale, fallback) in [(1., false), (1.25, false), (1.5, false), (1.25, true)] {
         let mut f = Surface::new(scale, Settings::parse("background_opacity=20\n"))?;
@@ -140,7 +179,13 @@ fn production_options_and_opacity_keep_preferences_separate() -> Result<(), Stri
     let mut f = Surface::new(1.5, Settings::parse("background_opacity=20\n"))?;
     assert!(matches!(f.local(709., 35.), UiAction::None));
     assert_eq!(f.ui.overlay, Overlay::Tools);
-    assert!(matches!(f.local(738., 424.), UiAction::ToggleStartup));
+    // The eighth menu row now opens local history. Startup follows the divider.
+    assert!(matches!(f.local(738., 424.), UiAction::None));
+    assert_eq!(f.ui.page,Page::History);
+    assert_eq!(f.ui.overlay,Overlay::None);
+    assert!(matches!(f.local(709.,35.), UiAction::None));
+    assert_eq!(f.ui.overlay,Overlay::Tools);
+    assert!(matches!(f.local(738.,467.), UiAction::ToggleStartup));
     assert!(!f.ui.startup); // this test never dispatches anything to Windows
     if f.ui.overlay != Overlay::None {
         assert!(matches!(f.ui.on_key(Key::Escape, None), UiAction::None));
@@ -449,6 +494,8 @@ fn production_touch_simulation_and_watch_action_never_cross() -> Result<(), Stri
         UiAction::None
     ));
     f.snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
+        layout_session: 72,
+        contact_device: crate::watch::contact_gate::ContactDevice::CurrentD3,
         info: crate::proto::ProductInfo {
             model: "RIV-B10".into(),
             ..Default::default()
@@ -460,27 +507,107 @@ fn production_touch_simulation_and_watch_action_never_cross() -> Result<(), Stri
         UiAction::None
     ));
     assert!(matches!(f.local(650., 292.), UiAction::None));
-    assert!(matches!(f.local(855., 292.), UiAction::TestTouch(0)));
+    assert!(matches!(f.local(855., 292.), UiAction::TestTouch(0, _)));
     f.snap.feedback.cooldown_ms = 2500;
     assert!(matches!(f.local(855., 292.), UiAction::None));
     Ok(())
 }
 
 #[test]
-fn production_osc_preview_is_not_apply_and_apply_is_not_live() -> Result<(), String> {
-    let mut cfg = Settings::default();
-    cfg.contact.zones[0].enabled = true;
-    let mut f = Surface::new(1.25, cfg)?;
-    f.nav(Page::Rules, 177.);
-    assert!(matches!(f.local(917., 106.), UiAction::None));
-    assert!(matches!(f.local(849., 502.), UiAction::None));
-    assert!(matches!(&f.ui.notice, Notice::Info(s) if s.contains("true") && s.contains("false")));
-    assert!(f.ui.settings.rules.rows.is_empty() && !f.ui.settings.rules.live);
-    assert!(matches!(f.local(881., 616.), UiAction::Save));
-    assert_eq!(f.ui.settings.rules.rows.len(), 1);
-    assert!(f.ui.settings.rules.rows[0].enabled && !f.ui.settings.rules.live);
-    assert!(matches!(f.local(535., 35.), UiAction::None));
-    assert_eq!(f.ui.page, Page::Output);
+fn production_touch_zero_and_long_times_are_not_clamped() -> Result<(), String> {
+    let mut f = Surface::new(1.25, Settings::default())?;
+    f.nav(Page::Contacts, 141.);
+    for (hold, cooldown, threshold) in [(0u64, 0u64, 0), (60001, 912345, 100), (u64::MAX, u64::MAX, 1)] {
+        for (x, value) in [(716., hold.to_string()), (895., cooldown.to_string()), (555., threshold.to_string())] {
+            f.local(x, 539.);
+            f.ui.on_key(Key::SelectAll, None);
+            f.ui.on_key(Key::Paste, Some(&value));
+            f.ui.on_key(Key::Enter, None);
+            assert_eq!(f.ui.active_edit, None, "{value}");
+        }
+        assert!(matches!(f.local(893., 624.), UiAction::Save));
+        let c = Settings::parse(&f.ui.settings.serialize()).contact;
+        assert_eq!((c.hold_ms,c.cooldown_ms,c.threshold_pct), (hold,cooldown,threshold));
+    }
+    for bad in ["-1", "18446744073709551616", "1.5", ""] {
+        f.local(895.,539.);
+        f.ui.on_key(Key::SelectAll,None);
+        f.ui.on_key(Key::Paste, Some(bad));
+        f.ui.on_key(Key::Enter, None);
+        assert_eq!(f.ui.active_edit,Some(EditField::ContactCooldown));
+        assert_eq!(f.ui.settings.contact.cooldown_ms,u64::MAX);
+        f.ui.on_key(Key::Escape,None);
+    }
+    Ok(())
+}
+
+#[test]
+fn production_touch_bonded_suffix_only_on_same_idle_authorized_session() -> Result<(), String> {
+    use crate::watch::{ConnectedWatch, TransferState, contact_gate};
+    for scale in [1.0, 1.25, 1.5] {
+        let mut f = Surface::new(scale, Settings::default())?;
+        f.nav(Page::Contacts, 141.);
+        assert!(!f.ui.settings.contact.active);
+        assert!(f.ui.settings.contact.zones.iter().all(|z| !z.enabled));
+        let sample = ConnectedWatch {
+            layout_session: 91,
+            contact_device: contact_gate::ContactDevice::authenticated(
+                crate::win::is_watch_d3("HUAWEI WATCH D3-A1F"),
+                &crate::proto::ProductInfo::parse(&crate::proto::Tlv::new().str(0x0A,"Riva-B10"))),
+            info: crate::proto::ProductInfo::parse(&crate::proto::Tlv::new().str(0x0A,"Riva-B10")),
+            name: "untrusted saved alias".into(),
+            ..Default::default()
+        };
+        let set = |f: &mut Surface, w: ConnectedWatch| {
+            f.snap.watch.link = LinkState::Connected(Box::new(w));
+        };
+        set(&mut f, sample.clone());
+        assert!(matches!(f.local(650., 292.), UiAction::None));
+        assert!(matches!(f.local(855., 292.), UiAction::TestTouch(0, 91)));
+        f.settle();
+        f.snap.feedback.cooldown_ms = 2460;
+        assert!(matches!(f.local(855., 292.), UiAction::None));
+        f.snap.feedback.cooldown_ms = 0;
+        for kind in 0..4 {
+            set(&mut f, sample.clone());
+            f.settle();
+            assert!(matches!(f.frame(RAIL + 855., 292., true, false), UiAction::None));
+            let mut changed = sample.clone();
+            match kind {
+                0 => changed.transfer = TransferState::Running { label:"fixture".into(), pct:10 },
+                1 => changed.contact_device=contact_gate::ContactDevice::Unconfirmed,
+                2 => changed.contact_device=contact_gate::ContactDevice::Conflict,
+                _ => changed.layout_session += 1,
+            }
+            set(&mut f, changed);
+            assert!(matches!(f.frame(RAIL + 855., 292., false, true), UiAction::None));
+            if kind != 3 { assert!(matches!(f.local(855., 292.), UiAction::None)); }
+        }
+        f.snap.watch.link = LinkState::default();
+        assert!(matches!(f.local(855., 292.), UiAction::None));
+    }
+    Ok(())
+}
+
+#[test]
+fn production_archived_rules_are_inert_in_navigation_and_editing() -> Result<(), String> {
+    let source="rules_live=1\nrule_port=9312\nrule=broken\nrule=1|z0|both|0.65|b|state|1|250|/avatar/parameters/Test\n";
+    for scale in [1.,1.25,1.5] {
+        let mut f=Surface::new(scale, Settings::parse(source))?;
+        f.nav(Page::Contacts,141.);
+        assert!(f.ui.edit_error(EditField::ContactPort,"9312").is_none());
+        assert!(f.ui.edit_error(EditField::ContactAddress(0),"/avatar/parameters/Test").is_none());
+        assert!(matches!(f.ui.on_key(Key::NextPage,None),UiAction::None));
+        assert_eq!(f.ui.page,Page::Output);
+        f.settle();
+        assert_eq!(PAGES.len(),11);
+        assert!(f.ui.settings.serialize().contains(source));
+        assert!(matches!(f.ui.on_key(Key::PreviousPage,None),UiAction::None));
+        assert_eq!(f.ui.page,Page::Contacts);
+        f.tap(109.,70.);
+        f.nav(Page::Device,150.);
+        assert_eq!(f.ui.page,Page::Device);
+    }
     Ok(())
 }
 
@@ -622,6 +749,54 @@ fn appearance_restart_phases() -> Result<(), String> {
 }
 
 #[test]
+fn live_hr_switch_works_before_connect_and_with_readings() -> Result<(), String> {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let mut f = Surface::new(scale, Settings::default())?;
+        let original = f.ui.settings.clone();
+        let toggle = |f: &mut Surface, state: &str| {
+            assert!(matches!(f.local(902., 97.), UiAction::None));
+            assert!(f.ui.settings.serialize().lines().any(|line| line == state));
+            assert_eq!(f.ui.settings.watch.flags, original.watch.flags);
+            assert_eq!(f.ui.settings.osc, original.osc);
+            assert_eq!(f.ui.settings.archived_rules, original.archived_rules);
+        };
+        toggle(&mut f, "watch_live_hr=0");
+        f.snap.watch.link = LinkState::Connected(Default::default());
+        toggle(&mut f, "watch_live_hr=1");
+        f.snap.hr.live = true;
+        f.snap.hr.bpm = 73;
+        f.snap.hr.history = vec![(72, 72), (73, 72)];
+        toggle(&mut f, "watch_live_hr=0");
+        f.settle();
+        assert_eq!(f.ui.page, Page::Pulse);
+        toggle(&mut f, "watch_live_hr=1");
+    }
+    Ok(())
+}
+
+#[test]
+fn live_hr_reconnect_is_explicit_and_never_interrupts_a_transfer() -> Result<(), String> {
+    let mut f = Surface::new(1.25, Settings::default())?;
+    f.snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
+        bg_hr_active: true,
+        live_hr_needs_reconnect: true,
+        transfer: TransferState::Running { label: "Test".into(), pct: 10 },
+        ..Default::default()
+    }));
+    assert!(matches!(f.local(901., 94.), UiAction::None));
+    assert!(!f.ui.settings.watch.live_hr);
+    assert!(matches!(f.local(490., 466.), UiAction::None));
+    f.ui.go(Page::Pulse);
+    if let Some(w) = f.snap.watch.link.connected_mut() {
+        w.transfer = TransferState::Idle;
+    }
+    f.settle();
+    assert!(matches!(f.local(490., 466.), UiAction::Watch(WatchCmd::Connect)));
+    assert!(!f.ui.settings.watch.live_hr);
+    Ok(())
+}
+
+#[test]
 fn appearance_settings_rows_keep_press_release_and_one_target() -> Result<(), String> {
     for s in [1.0,1.25,1.5] {
         let mut f=Surface::new(s,Settings::parse("background_opacity=0\n"))?;
@@ -661,17 +836,6 @@ fn appearance_black_levels_and_quiet_form() -> Result<(), String> {
     for grade in [p.bg,p.panel,p.raised] {assert!(theme::ratio(grade,p.muted)>=4.5);}
     for scale in [1.,1.25,1.5] {
         let mut f=Surface::new(scale,settings.clone())?;
-        f.nav(Page::Rules,177.);
-        let buttons=f.cv.mirrors.iter().filter_map(|m|match m{
-            crate::rust_layer::Control::Button{r,primary}=>Some((*r,*primary)),
-            _=>None,
-        }).collect::<Vec<_>>();
-        assert_eq!(buttons,vec![(Rect::new(822.,605.,128.,38.),true)],"Only Add rule uses a lifted glass action.");
-        assert!(matches!(f.local(873.,499.),UiAction::None));
-        assert!(f.ui.settings.rules.rows.is_empty() && !f.ui.settings.rules.live);
-        assert!(matches!(f.local(892.,623.),UiAction::Save));
-        assert_eq!(f.ui.settings.rules.rows.len(),1);
-        assert!(!f.ui.settings.rules.live);
         f.nav(Page::Contacts,141.);
         // The RC5 avatar replaced the list. A stale list click must not
         // change a receiver; the chest button is centred on the figure.
@@ -915,8 +1079,15 @@ fn appearance_autosave_without_hiding_or_applying_watch_settings() -> Result<(),
     assert!(!save.tick(surface.ui.settings.theme,true,time+Duration::from_secs(2))?);
     assert!(save.tick(surface.ui.settings.theme,false,time+Duration::from_secs(2))?);
     assert_eq!(Settings::load().theme.hue_shift,-52);
+    // Retired rule records are inert text, never an obstacle to saving appearance.
+    let old=b"rule=not-valid\n";
+    fs::write(&file,old).unwrap();
+    surface.ui.settings.theme.hue_shift+=1;
+    assert!(save.tick(surface.ui.settings.theme,false,Instant::now())?);
+    assert!(fs::read(&file).unwrap().ends_with(old));
+    assert_eq!(Settings::load().theme, surface.ui.settings.theme);
     // Binary and damaged files must never be repaired implicitly.
-    for raw in [&b"rule=not-valid\n"[..],&[0xffu8,0xfe,0x01,0][..]] {
+    for raw in [&b"not\0text\n"[..],&[0xffu8,0xfe,0x01,0][..]] {
         fs::write(&file,raw).unwrap();
         surface.ui.settings.theme.hue_shift+=1;
         assert!(save.tick(surface.ui.settings.theme,false,Instant::now()).is_err());
@@ -930,7 +1101,304 @@ fn appearance_autosave_without_hiding_or_applying_watch_settings() -> Result<(),
     assert!(save.tick(surface.ui.settings.theme,false,Instant::now())?);
     let fresh=fs::read_to_string(&file).unwrap();
     assert_eq!(fresh.lines().count(),7);
-    assert_eq!(Settings::load(),Settings{theme:surface.ui.settings.theme,..Settings::default()});
+    // An appearance-only file is indistinguishable from an old installation
+    // without an explicit OSC mask. Do not silently opt it into Chatbox.
+    let mut expected=Settings{theme:surface.ui.settings.theme,..Settings::default()};
+    expected.osc.flags.0 &= !(OscFlags::DIGITS | OscFlags::CHATBOX);
+    assert_eq!(Settings::load(),expected);
     println!("300 drag frames: 0 writes; quiet commit {first:?}; reader verified while open; 240 idle frames: 0 writes");
+    Ok(())
+}
+
+#[test]
+fn production_output_edits_reach_actual_user_rows() -> Result<(),String>{
+    let mut f=Surface::new(1.25,Settings::default())?;
+    f.ui.page=Page::Output;
+    for (i,bit) in [OscFlags::VRCOSC,OscFlags::NYADES,OscFlags::CLASSIC,OscFlags::DIGITS,OscFlags::CHATBOX].into_iter().enumerate(){
+        let mask=f.ui.settings.osc.flags.0;
+        assert!(matches!(f.local(889.,321.+i as f32*44.),UiAction::None));
+        assert_eq!(f.ui.settings.osc.flags.0,mask^bit);
+        assert!(f.ui.settings.osc.custom_routes.is_empty());
+    }
+    let long=format!("User{}", "A".repeat(300));
+    assert!(matches!(f.local(858.,276.),UiAction::None));
+    assert_eq!(f.ui.active_edit,Some(EditField::CustomOsc(0)));
+    f.ui.on_key(Key::Paste,Some(&long));
+    f.ui.on_key(Key::Enter,None);
+    f.settle();
+    let row=f.ui.settings.osc.custom_routes.first().ok_or("missing row")?;
+    assert_eq!(row.address,long);
+    assert!(!row.enabled);
+    assert!(matches!(f.local(889.,541.),UiAction::None));
+    assert!(f.ui.settings.osc.custom_routes[0].enabled);
+    assert!(matches!(f.local(524.,132.),UiAction::Save));
+    let stored=Settings::parse(&f.ui.settings.serialize());
+    assert_eq!(stored.osc,f.ui.settings.osc);
+    Ok(())
+}
+
+#[test]
+fn studio_bridge_five_riva_slots_require_selection_then_one_cosmetic_write()->Result<(),String>{
+    for scale in [1.,1.25,1.5]{
+        let mut f=Surface::new(scale,Settings::default())?;
+        let mut w=studio_sample();
+        w.info.model="Riva-B10".into();
+        w.contact_device=crate::watch::contact_gate::ContactDevice::authenticated(true,&w.info);
+        w.faces[0].face_type=0x11;
+        w.video_max=11;
+        w.gallery_videos=(1..=11).map(|index|crate::proto::GalleryVideo{
+            index,kind:if index<=5{2}else{1},hidden:index>5,mp4:if index<=5{format!("movie{index}.mp4")}else{format!("A100_{index}.mp4")},..Default::default()
+        }).collect();
+        f.snap.watch.link=LinkState::Connected(Box::new(w.clone()));
+        f.ui.page=Page::Studio;
+        f.ui.studio.mode=ScreenMode::Video;
+        f.ui.studio_tab=StudioTab::Clock;
+        f.settle();
+        assert!(matches!(f.local(505.,312.),UiAction::None));
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        assert!(matches!(f.local(292.,578.),UiAction::None));
+        assert_eq!(f.ui.page,Page::Faces);
+        assert_eq!(f.ui.face_tab,FaceTab::Video);
+        assert!(matches!(f.local(161.,270.),UiAction::None));
+        assert_eq!(f.ui.page,Page::Studio);
+        assert_eq!(f.ui.slot_target,Some((77,true,"movie1.mp4".into())));
+        f.settle();
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        assert!(matches!(f.local(570.,312.),UiAction::None));
+        let due=f.ui.layout_auto.next_due().ok_or("Riva-B10 clock should arm")?;
+        let UiAction::Watch(WatchCmd::AutoLayout(req))=f.frame_at(-5.,-8.,false,false,due) else{return Err("one expected request".into())};
+        assert!(req.validate(&w));
+        w.gallery_videos[0].mp4="replacement.mp4".into();
+        assert!(!req.validate(&w));
+    }
+    Ok(())
+}
+
+fn studio_sample() -> crate::watch::ConnectedWatch {
+    let mut w=crate::watch::ConnectedWatch{layout_session:77,gallery_max:20,..Default::default()};
+    w.info.model="RIV-B10".into();
+    w.contact_device=crate::watch::contact_gate::ContactDevice::authenticated(true,&w.info);
+    w.faces.push(crate::proto::InstalledFace{name:"studio".into(),version:"3".into(),face_type:0x21,..Default::default()});
+    w.gallery_photos.push(crate::proto::GalleryPhoto{index:0,name:"day.png".into(),..Default::default()});
+    w
+}
+
+#[test]
+fn studio_bridge_edits_are_debounced_no_implicit_push_or_stale_session() -> Result<(), String> {
+    for s in [1.,1.25,1.5] {
+        let mut f=Surface::new(s,Settings::default())?;
+        f.snap.watch.link=LinkState::Connected(Box::new(studio_sample()));
+        f.ui.page=Page::Studio;
+        f.ui.studio_tab=StudioTab::Clock;
+        f.settle();
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        // Baked-only backing and manual wrist setting do not touch the watch.
+        assert!(matches!(f.local(877.,529.),UiAction::None));
+        assert_eq!(f.ui.studio.clock_back.style,studio::BackStyle::Glass);
+        assert!(matches!(f.local(809.,468.),UiAction::None));
+        assert!(f.ui.studio.layout.wrist_switch);
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        assert!(matches!(f.local(505.,312.),UiAction::None));
+        assert_eq!(f.ui.studio.layout.font,2);
+        let due=f.ui.layout_auto.next_due().ok_or("missing debounce")?;
+        assert!(matches!(f.frame_at(-5.,-8.,false,false,due-Duration::from_millis(1)),UiAction::None));
+        let UiAction::Watch(WatchCmd::AutoLayout(req))=f.frame_at(-5.,-8.,false,false,due) else{return Err("expected only a cosmetic request".into())};
+        assert!(req.validate(&studio_sample()));
+        f.settle();
+        let _=f.ui.on_key(Key::Escape,None);
+        assert!(!req.validate(&studio_sample()));
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        // Commit must stay scoped to the session where the edit began.
+        assert!(matches!(f.local(453.,466.),UiAction::None));
+        assert_eq!(f.ui.active_edit,Some(EditField::ClockHex));
+        f.ui.edit_buf="#1A5762".into();
+        let mut new=studio_sample();new.layout_session=78;
+        f.snap.watch.link=LinkState::Connected(Box::new(new));
+        f.settle();
+        assert_eq!(f.ui.active_edit,None);
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+        assert_ne!(f.ui.studio.clock_rgb(),0x1A5762);
+        assert!(matches!(f.local(206.,577.),UiAction::None));
+        assert!(f.ui.confirm.is_some());
+        f.snap.watch.link=LinkState::Connected(Box::new(studio_sample()));
+        f.settle();
+        assert!(f.ui.confirm.is_none());
+        assert!(matches!(f.local(206.,577.),UiAction::None));
+        assert!(matches!(f.local(206.,577.),UiAction::Watch(WatchCmd::ApplyStudioLayout{is_video:false,..})));
+        assert!(matches!(f.local(98.,578.),UiAction::None));
+        assert!(!f.ui.layout_auto.enabled());
+        assert!(matches!(f.local(570.,312.),UiAction::None));
+        assert_eq!(f.ui.studio.layout.font,3);
+        assert_eq!(f.ui.layout_auto.next_due(),None);
+    }
+    Ok(())
+}
+
+#[test]
+fn production_alarm_overflow_cannot_partially_replace_a_longer_list() -> Result<(),String>{
+    let mut f=Surface::new(1.0, Settings::default())?;
+    let six=(1..=6).map(|index| WatchAlarm {index, hour:index, ..Default::default()}).collect::<Vec<_>>();
+    assert_eq!(crate::proto::parse_alarms(&crate::proto::build_alarms_tlv(&six[..5])?),six[..5]);
+    assert!(crate::proto::build_alarms_tlv(&six).is_err());
+    let mut item=six[0].clone();
+    item.name="a".repeat(25);
+    assert!(crate::proto::build_alarms_tlv(&[item]).is_err());
+    f.snap.watch.link=LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
+        alarms:six.clone(), ..Default::default()
+    }));
+    f.ui.page=Page::Health;
+    f.settle();
+    assert_eq!(f.ui.alarms_local.len(),6);
+    assert!(matches!(f.local(889.,222.),UiAction::None));
+    f.snap.watch.link.connected_mut().unwrap().alarms.truncate(5);
+    f.settle();
+    assert!(matches!(f.local(889.,222.),UiAction::Watch(WatchCmd::SaveAlarms(list)) if list==six[..5]));
+    Ok(())
+}
+
+#[test]
+fn live_hr_release_ui_tracks_only_the_current_session() -> Result<(), String> {
+    use crate::watch::LiveHrRelease::{Acknowledged, Idle, Stopping, Unverified};
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for (release, outstanding, busy, allow_connect) in [
+            (Stopping, true, false, false),
+            (Acknowledged, false, false, false),
+            (Unverified, true, true, false),
+            (Unverified, true, false, true),
+            (Idle, false, false, false),
+        ] {
+            let mut f = Surface::new(scale, Settings::default())?;
+            f.snap.watch.link = LinkState::Connected(Box::new(crate::watch::ConnectedWatch {
+                layout_session: 13,
+                bg_hr_active: true,
+                ..Default::default()
+            }));
+            f.snap.hr.live = true;
+            f.snap.hr.bpm = 73;
+            f.snap.hr.history = vec![(72, 72), (73, 72)];
+            let untouched = f.ui.settings.clone();
+            assert!(matches!(f.local(902., 97.), UiAction::None));
+            assert!(!f.ui.settings.watch.live_hr);
+            // Old readings can still be in the frame that handled mouse-up.
+            // Polling and drawing may never issue Connect, health or Pair by themselves.
+            f.settle();
+            f.snap.hr = Default::default();
+            let w = f.snap.watch.link.connected_mut().ok_or("missing fixture")?;
+            w.live_hr_release = release;
+            w.bg_hr_active = release == Stopping;
+            w.live_hr_needs_reconnect = outstanding;
+            if busy {
+                w.transfer = TransferState::Running { label: "Fixture".into(), pct: 10 };
+            }
+            f.settle();
+            f.settle();
+            let action = f.local(490., 466.);
+            if allow_connect {
+                assert!(matches!(action, UiAction::Watch(WatchCmd::Connect)));
+            } else {
+                assert!(matches!(action, UiAction::None));
+            }
+            assert!(!f.ui.settings.watch.live_hr);
+            assert_eq!(f.ui.settings.watch.flags, untouched.watch.flags);
+            assert_eq!(f.ui.settings.osc, untouched.osc);
+            assert_eq!(f.ui.settings.contact, untouched.contact);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pulse_call_stop_details_do_not_restart_a_failed_pattern() -> Result<(), String> {
+    use crate::call::session_trace::{Observation,ResultKind,Stage};
+    for s in [1., 1.25, 1.5, 2.] {
+        let mut f=Surface::new(s,Settings::default())?;
+        let mut w=studio_sample();
+        w.layout_session=91;
+        w.call_id=Some(102);
+        w.call_status="Stop not verified. Check your watch.";
+        w.call_trace.note(Stage::End,Observation{result:ResultKind::OtherStage,ms:30});
+        f.snap.watch.link=LinkState::Connected(Box::new(w));
+        f.ui.page=Page::Alerts;
+        f.settle();
+        assert!(matches!(f.local(401.,632.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::CallTest);
+        f.settle();
+        assert!(matches!(f.local(696.,511.),UiAction::None));
+        assert!(!f.ui.call_queued);
+        assert!(matches!(f.local(555.,511.),UiAction::StopCall(91)));
+        assert!(matches!(f.local(722.,180.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::None);
+        f.settle();
+        assert!(matches!(f.local(180.,632.),UiAction::StopCall(91)));
+    }
+    Ok(())
+}
+
+#[test]
+fn pulse_call_starts_only_after_an_intentional_release() -> Result<(), String> {
+    for s in [1., 1.25, 1.5, 2.] {
+        let mut f=Surface::new(s,Settings::default())?;
+        let mut w=studio_sample();
+        w.layout_session=91;
+        f.snap.watch.link=LinkState::Connected(Box::new(w));
+        f.ui.page=Page::Contacts;
+        assert!(matches!(f.local(572.,625.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::CallTest);
+        f.settle();
+        for (x,field,v) in [(327.,EditField::CallOn,"1"),(505.,EditField::CallGap,"0"),(683.,EditField::CallCount,"5")] {
+            assert!(matches!(f.local(x,290.),UiAction::None));
+            assert_eq!(f.ui.active_edit,Some(field));
+            f.ui.on_key(Key::SelectAll,None);
+            f.ui.on_key(Key::Paste,Some(v));
+            assert!(matches!(f.ui.on_key(Key::Enter,None),UiAction::None));
+            assert_eq!(f.ui.active_edit,None);
+        }
+        assert_eq!(f.ui.settings.call.encode(),"1,0,5");
+        assert_eq!(Settings::parse(&f.ui.settings.serialize()).call,f.ui.settings.call);
+        assert!(matches!(f.frame(696.+RAIL,511.,true,false),UiAction::None));
+        f.snap.watch.link.connected_mut().unwrap().layout_session=95;
+        assert!(matches!(f.frame(696.+RAIL,511.,false,true),UiAction::None));
+        assert!(matches!(f.local(696.,511.),UiAction::StartCall(95)));
+        assert!(f.ui.call_queued);
+        assert!(matches!(f.local(696.,511.),UiAction::None));
+        assert!(matches!(f.local(555.,511.),UiAction::StopCall(95)));
+        let w=f.snap.watch.link.connected_mut().unwrap();
+        w.call_id=Some(102);
+        w.transfer=TransferState::Running {label:"fixture".into(),pct:21};
+        assert!(matches!(f.local(555.,511.),UiAction::StopCall(95)));
+        // Dismiss cancels in-flight work out of band. It is not consent to retry
+        // a failed Stop against an otherwise idle watch.
+        f.ui.call_queued=false;
+        assert!(matches!(f.local(722.,180.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::None);
+        assert!(!f.ui.settings.contact.active);
+        assert!(f.ui.settings.contact.zones.iter().all(|z| !z.enabled));
+    }
+    Ok(())
+}
+#[test]
+fn pulse_call_dismiss_and_invalid_edit_never_arm() -> Result<(), String> {
+    let mut f=Surface::new(1.25,Settings::default())?;
+    f.ui.page=Page::Contacts;
+    assert!(matches!(f.local(572.,625.),UiAction::None));
+    assert_eq!(f.ui.overlay,Overlay::CallTest);
+    assert!(matches!(f.local(696.,511.),UiAction::None));
+    f.snap.watch.link=LinkState::Connected(Box::new(studio_sample()));
+    for (x,bad) in [(327.,"0"),(505.,"-1"),(683.,"65537"),(327.,"4294967296")] {
+        assert!(matches!(f.local(x,290.),UiAction::None));
+        f.ui.on_key(Key::SelectAll,None);
+        f.ui.on_key(Key::Paste,Some(bad));
+        assert!(matches!(f.local(696.,511.),UiAction::None));
+        assert!(f.ui.active_edit.is_some());
+        assert!(!f.ui.call_queued);
+        assert!(matches!(f.local(722.,180.),UiAction::None));
+        assert_eq!(f.ui.overlay,Overlay::None);
+        assert!(matches!(f.local(572.,625.),UiAction::None));
+    }
+    f.ui.on_key(Key::Escape,None);
+    assert_eq!(f.ui.overlay,Overlay::None);
+    assert!(matches!(f.local(572.,625.),UiAction::None));
+    f.ui.window_blur();
+    assert_eq!(f.ui.overlay,Overlay::None);
     Ok(())
 }
