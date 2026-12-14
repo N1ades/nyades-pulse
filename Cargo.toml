@@ -13,6 +13,8 @@ arm-source=[]
 arm-calibration=["arm-source"]
 # Guarded read-only dashboard. Native archive is wired by the build wrapper.
 vr-dashboard=["arm-calibration"]
+# Off by default. Local, signed, privacy-minimal diagnostic state only.
+elbow-diagnostic-transport=["arm-calibration"]
 appearance-proof=["rust-glass-study","windows/Win32_Graphics_Direct2D","windows/Win32_Graphics_Direct2D_Common"]
 rust-glass-ui=["dep:rust-glass"]
 rust-glass-study=["study","rust-glass-ui"]

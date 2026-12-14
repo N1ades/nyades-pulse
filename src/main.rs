@@ -24,6 +24,8 @@ mod theme;
 mod arm;
 #[cfg(all(feature="arm-calibration",not(feature="study")))]
 mod elbow;
+#[cfg(all(windows,target_arch="x86_64",feature="elbow-diagnostic-transport",not(feature="study")))]
+mod elbow_diagnostic;
 #[cfg(all(feature="arm-calibration",not(feature="study")))]
 mod vr_source;
 #[cfg(all(feature="vr-dashboard", not(feature="study")))]
@@ -51,16 +53,26 @@ fn main(){
 }
 #[cfg(not(feature="study"))]
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-struct Launch { background:bool, auto:bool }
+struct Launch {
+    background:bool, auto:bool,
+    #[cfg(all(windows,target_arch="x86_64",feature="elbow-diagnostic-transport"))]
+    elbow_diagnostic:bool,
+}
 
 #[cfg(not(feature="study"))]
 impl Launch {
     fn parse(flags:impl IntoIterator<Item=impl AsRef<str>>)->Result<Self,String>{
-        let mut mode=Self{background:false,auto:true};
+        let mut mode=Self{
+            background:false,auto:true,
+            #[cfg(all(windows,target_arch="x86_64",feature="elbow-diagnostic-transport"))]
+            elbow_diagnostic:false,
+        };
         for flag in flags {
             match flag.as_ref() {
                 "--manual-connect"=>mode.auto=false,
                 "--background"=>mode.background=true,
+                #[cfg(all(windows,target_arch="x86_64",feature="elbow-diagnostic-transport"))]
+                "--elbow-diagnostic-transport"=>mode.elbow_diagnostic=true,
                 _=>return Err("Usage: nyades-pulse [--background] [--manual-connect]".into())
             }
         }

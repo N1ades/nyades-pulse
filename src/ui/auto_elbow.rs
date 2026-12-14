@@ -372,6 +372,8 @@ impl Auto {
     fn clear_pose(&mut self) {
         #[cfg(feature = "vr-dashboard")]
         crate::vr_dashboard::offer(None);
+        #[cfg(all(windows,target_arch="x86_64",feature="elbow-diagnostic-transport"))]
+        crate::elbow_diagnostic::offer(None);
         self.frame = None;
         self.views = None;
         self.model.reset();
@@ -710,6 +712,8 @@ impl UiState {
     pub(crate) fn authorize_auto(&mut self, focused: bool) -> bool {
         let a = &mut self.motion.auto;
         if !a.open || !a.dirty() {
+            #[cfg(all(windows,target_arch="x86_64",feature="elbow-diagnostic-transport"))]
+            crate::elbow_diagnostic::offer(None);
             return true;
         }
         if self.page != Page::Motion || !focused {
@@ -718,6 +722,14 @@ impl UiState {
             return !stale;
         }
         a.attach_optical();
+        #[cfg(all(windows,target_arch="x86_64",feature="elbow-diagnostic-transport"))]
+        {
+            #[cfg(feature="vr-dashboard")]
+            let demo=a.example.active;
+            #[cfg(not(feature="vr-dashboard"))]
+            let demo=false;
+            crate::elbow_diagnostic::offer(if self.overlay==Overlay::None && !demo {a.diagnostic()} else {None});
+        }
         true
     }
     pub(crate) fn connect_auto(
@@ -864,6 +876,8 @@ impl Auto {
             self.shown = PreviewControl::Disabled;
             self.press_control = None;
             crate::vr_dashboard::offer(None);
+        #[cfg(all(windows,target_arch="x86_64",feature="elbow-diagnostic-transport"))]
+        crate::elbow_diagnostic::offer(None);
             return UiAction::None;
         }
         cv.text(B, 24., 42., 123., p.fg, "Auto Elbow");
