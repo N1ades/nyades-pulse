@@ -1,4 +1,8 @@
 //! Read-only, manually armed OpenVR pose source with a one-snapshot mailbox.
+#[path = "vr_space.rs"]
+mod vr_space;
+#[allow(unused_imports)] // The pose publisher may read metadata, not build it.
+pub(crate) use vr_space::{Binding, RawSpace};
 use std::{
     fmt,
     sync::{
@@ -57,9 +61,25 @@ impl Fault {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Sample {
+    standing: Pose,
+    raw: Option<RawSpace>,
+}
+
+impl From<Pose> for Sample {
+    fn from(standing: Pose) -> Self { Self { standing, raw: None } }
+}
+
+impl fmt::Debug for Sample {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("SteamVR optical sample (<redacted>)")
+    }
+}
+
 struct Shared {
     stopped: AtomicBool,
-    latest: Mutex<Result<Pose, Fault>>,
+    latest: Mutex<Result<Sample, Fault>>,
 }
 
 impl Shared {
@@ -71,6 +91,10 @@ impl Shared {
     }
 
     fn set(&self, value: Result<Pose, Fault>) {
+        self.set_sample(value.map(Sample::from));
+    }
+
+    fn set_sample(&self, value: Result<Sample, Fault>) {
         if let Ok(mut snapshot) = self.latest.lock() {
             if !self.done() {
                 *snapshot = value;
@@ -127,6 +151,21 @@ impl Client {
     }
 
     pub(crate) fn latest(&self, now: Instant) -> Result<Pose, Fault> {
+        self.latest_sample(now, MAX_AGE).map(|s| s.standing)
+    }
+
+    /// The standing read and its raw-space witness are one mailbox entry:
+    /// loss, reset, change or Stop withdraws both at once.
+    #[cfg(any(test, feature = "elbow-pose-transport"))]
+    #[allow(dead_code)] // Not yet called by an enrolled estimator.
+    pub(crate) fn latest_with_space(&self, now: Instant) -> Result<(Pose, RawSpace), Fault> {
+        let s = self.latest_sample(now, Duration::from_nanos(vr_space::MAX_AGE_NS - 1))?;
+        let witness = s.raw.filter(|w| w.binding().optical_epoch == s.standing.epoch)
+            .ok_or(Fault::Stale)?;
+        Ok((s.standing, witness))
+    }
+
+    fn latest_sample(&self, now: Instant, max_age: Duration) -> Result<Sample, Fault> {
         if self.shared.done() {
             return Err(Fault::Off);
         }
@@ -134,18 +173,18 @@ impl Client {
         if self.shared.done() {
             return Err(Fault::Off);
         }
-        let pose = value?;
+        let sample = value?;
         // A sample may be replaced as the UI waits on the one-entry mailbox.
         // Re-read host time under the production clock; tests use injected time.
         #[cfg(not(test))]
         let now = now.max(Instant::now());
         if now
-            .checked_duration_since(pose.at)
-            .is_none_or(|age| age > MAX_AGE)
+            .checked_duration_since(sample.standing.at)
+            .is_none_or(|age| age > max_age)
         {
             return Err(Fault::Stale);
         }
-        Ok(pose)
+        Ok(sample)
     }
 
     /// Synchronously retires the mailbox without waiting on the native runtime.
@@ -196,6 +235,9 @@ mod native {
     const CONTROLLER_CLASS: i32 = 2;
     const RUNNING_OK: i32 = 200;
     const STANDING: i32 = 1;
+    const RAW_UNCALIBRATED: i32 = 2;
+    const CURRENT_UNIVERSE: i32 = 2004;
+    const PROPERTY_SUCCESS: i32 = 0;
     const LEFT: i32 = 1;
     const RIGHT: i32 = 2;
     const EVENT_BUDGET: usize = 32;
@@ -203,6 +245,7 @@ mod native {
     const WAIT: Duration = Duration::from_millis(250);
     const START_GRACE: Duration = Duration::from_secs(8);
     static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+    static NEXT_RAW_EPOCH: AtomicU64 = AtomicU64::new(1);
 
     // Valve OpenVR 2.18.4 openvr_capi.h, x64, IVRSystem_026.
     // These are C FnTable offsets, not C++ vtable offsets. Foreign booleans
@@ -227,6 +270,14 @@ mod native {
         pub(super) data: [u64; 6],
     }
 
+    // 48-byte by-value aggregate, MSVC x64 sret convention via extern system.
+    #[repr(C)]
+    pub(super) struct HmdMatrix34 {
+        pub(super) m: vr_space::Matrix,
+    }
+
+    type RawToStanding = unsafe extern "system" fn() -> HmdMatrix34;
+    type Uint64Property = unsafe extern "system" fn(u32, i32, *mut i32) -> u64;
     type Poses = unsafe extern "system" fn(i32, f32, *mut TrackingPose, u32);
     type Hint = unsafe extern "system" fn(i32) -> u32;
     type Role = unsafe extern "system" fn(u32) -> i32;
@@ -238,16 +289,20 @@ mod native {
     pub(super) struct FunctionTable {
         pub(super) _before_poses: [usize; 12],
         pub(super) poses: Option<Poses>,
-        pub(super) _before_hint: [usize; 5],
+        pub(super) _seated_to_standing: usize,
+        pub(super) raw_to_standing: Option<RawToStanding>,
+        pub(super) _before_hint: [usize; 3],
         pub(super) hint: Option<Hint>,
         pub(super) role: Option<Role>,
         pub(super) class: Option<Class>,
         pub(super) connected: Option<Connected>,
-        pub(super) _before_poll: [usize; 8],
+        pub(super) _before_uint64_property: [usize; 3],
+        pub(super) uint64_property: Option<Uint64Property>,
+        pub(super) _before_poll: [usize; 4],
         pub(super) poll: Option<Poll>,
     }
 
-    // Only the six read-only methods escape the validated prefix. The DLL
+    // Only these read-only methods escape the validated prefix. The DLL
     // owner must outlive Tables and its calls must stay on the owner thread.
     #[derive(Clone, Copy)]
     pub(super) struct Tables {
@@ -257,6 +312,8 @@ mod native {
         class: Class,
         connected: Connected,
         poll: Poll,
+        raw_to_standing: Option<RawToStanding>,
+        uint64_property: Option<Uint64Property>,
     }
 
     impl Tables {
@@ -268,7 +325,21 @@ mod native {
                 class: p.class.ok_or(Fault::Failed)?,
                 connected: p.connected.ok_or(Fault::Failed)?,
                 poll: p.poll.ok_or(Fault::Failed)?,
+                raw_to_standing: p.raw_to_standing,
+                uint64_property: p.uint64_property,
             })
+        }
+
+        fn basis(self) -> Option<vr_space::Basis> {
+            let property = self.uint64_property?;
+            let transform = self.raw_to_standing?;
+            let mut error = -1;
+            // SAFETY: pinned v2.18.4 C slots 25 / 14; the HMD index and
+            // property key are constants, and error is a writable 32-bit enum.
+            let universe = unsafe { property(HMD, CURRENT_UNIVERSE, &mut error) };
+            if error != PROPERTY_SUCCESS { return None; }
+            let matrix = unsafe { transform() };
+            vr_space::Basis::new(universe, matrix.m)
         }
 
         fn drain(self, hand: Option<u32>, standby: &mut bool) -> Result<(), Fault> {
@@ -309,6 +380,8 @@ mod native {
         standby: bool,
         good: bool,
         epoch: u64,
+        raw_origin: Option<(vr_space::Basis, u64)>,
+        raw_qpc_highwater: u64,
     }
 
     impl Tracker {
@@ -318,6 +391,17 @@ mod native {
             left: bool,
             at: Instant,
         ) -> Result<Pose, Fault> {
+            self.read_with_qpc(table, left, at, || None).map(|s| s.standing)
+        }
+
+        pub(super) fn read_with_qpc(
+            &mut self,
+            table: Tables,
+            left: bool,
+            at: Instant,
+            mut qpc: impl FnMut() -> Option<u64>,
+        ) -> Result<Sample, Fault> {
+            let previous_basis = self.raw_origin.take();
             let was_good = std::mem::take(&mut self.good);
             table.drain(self.hand,&mut self.standby)?;
             if self.standby {return Err(Fault::Stale);}
@@ -329,6 +413,8 @@ mod native {
             if expected < DEVICE_COUNT as u32 && unsafe { (table.hint)(other) }==expected {
                 return Err(if self.hand.is_some() {Fault::Changed} else {Fault::Hand});
             }
+            let before = qpc().filter(|n| *n > self.raw_qpc_highwater)
+                .and_then(|n| table.basis().map(|b| (n, b)));
             let mut rows = [TrackingPose::default(); DEVICE_COUNT];
             // SAFETY: exact tracking array layout, 64 writable entries, zero prediction.
             unsafe { (table.poses)(STANDING, 0., rows.as_mut_ptr(), DEVICE_COUNT as u32) };
@@ -365,6 +451,23 @@ mod native {
             }
             let idx = selected.filter(|i| *i == expected).ok_or(Fault::Hand)?;
             let (hand, hand_axes) = transform(&rows[idx as usize]).ok_or(Fault::Hand)?;
+            let raw = before.and_then(|(began, base)| {
+                let mut raw = [TrackingPose::default(); DEVICE_COUNT];
+                // SAFETY: same retained table, array layout and bounded indices
+                // as the standing read; enum value 2 requests raw in this call.
+                unsafe { (table.poses)(RAW_UNCALIBRATED, 0., raw.as_mut_ptr(), DEVICE_COUNT as u32) };
+                let head = &raw[HMD as usize];
+                let controller = &raw[idx as usize];
+                transform(head)?;
+                transform(controller)?;
+                let after = table.basis()?;
+                // Recheck connectivity/class sometime after the second snapshot.
+                if unsafe { (table.class)(HMD) != HMD_CLASS || (table.connected)(HMD) != 1
+                    || (table.class)(idx) != CONTROLLER_CLASS || (table.connected)(idx) != 1 } {
+                    return None;
+                }
+                Some((began, base, after, [head.matrix, controller.matrix]))
+            });
             // Another role result / recenter received mid-read may invalidate the pose.
             // SAFETY: selectors and the already validated index are bounded.
             if unsafe { (table.hint)(side) != idx || (table.hint)(other) == idx || (table.role)(idx) != side } {
@@ -378,9 +481,26 @@ mod native {
             if !was_good {
                 self.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
             }
+            let witness = raw.and_then(|(began, basis, after, raw)| {
+                let ended = qpc()?;
+                let origin = if basis == after {
+                    match previous_basis {
+                        Some((prior,epoch)) if was_good && prior == basis => Some(epoch),
+                        _ => NEXT_RAW_EPOCH.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok(),
+                    }?
+                } else { return None; };
+                let observation = vr_space::Observation {
+                    before: basis, after, began_qpc_ns: began, ended_qpc_ns: ended,
+                    standing: [rows[HMD as usize].matrix, rows[idx as usize].matrix], raw,
+                };
+                let witness = observation.witness(left, self.epoch, origin)?;
+                self.raw_origin = Some((basis, origin));
+                self.raw_qpc_highwater = ended;
+                Some(witness)
+            });
             self.hand = Some(idx);
             self.good = true;
-            Ok(Pose {
+            Ok(Sample { raw: witness, standing: Pose {
                 at,
                 head,
                 hand,
@@ -388,7 +508,7 @@ mod native {
                 up: hand_axes[1],
                 forward: axes[2].map(|v| -v),
                 epoch: self.epoch,
-            })
+            } })
         }
     }
 
@@ -432,6 +552,9 @@ mod native {
 
     pub(super) trait Source {
         fn sample(&mut self, left: bool, now: Instant) -> Result<Pose, Fault>;
+        fn sample_with_space(&mut self, left: bool, now: Instant) -> Result<Sample, Fault> {
+            self.sample(left, now).map(Sample::from)
+        }
     }
 
     pub(super) trait Runtime {
@@ -512,14 +635,14 @@ mod native {
                 shared.set(Err(Fault::Changed));
                 return;
             }
-            let result = source.sample(left, Instant::now());
+            let result = source.sample_with_space(left, Instant::now());
             if !server.alive() {
                 shared.set(Err(Fault::Changed));
                 return;
             }
             #[cfg(all(feature = "arm-calibration", not(test)))]
-            if let Ok(pose) = result { crate::diagnostics::forensics::optical(left, pose); }
-            shared.set(result);
+            if let Ok(sample) = result { crate::diagnostics::forensics::optical(left, sample.standing); }
+            shared.set_sample(result);
             if matches!(result, Err(Fault::Changed | Fault::Failed)) {
                 return;
             }
@@ -581,6 +704,13 @@ mod tests {
 
     struct Fixture {
         next: [TrackingPose; 64],
+        basis: vr_space::Matrix,
+        universe: u64,
+        universe_during_raw: Option<u64>,
+        basis_during_raw: Option<vr_space::Matrix>,
+        event_during_raw: Option<(u32,u32)>,
+        disconnect_raw: bool,
+        property_error: bool,
         role: [i32; 64],
         class: [i32; 64],
         hint: [u32; 2],
@@ -593,6 +723,13 @@ mod tests {
         fn default() -> Self {
             Self {
                 next: [TrackingPose::default(); 64],
+                basis: [[0.,-1.,0.,0.3],[1.,0.,0.,0.2],[0.,0.,1.,-0.7]],
+                universe: 41,
+                universe_during_raw: None,
+                basis_during_raw: None,
+                event_during_raw: None,
+                disconnect_raw: false,
+                property_error: false,
                 role: [0; 64],
                 class: [0; 64],
                 hint: [u32::MAX; 2],
@@ -603,17 +740,51 @@ mod tests {
         }
     }
 
+    impl Fixture {
+        fn converted(&self, p: TrackingPose) -> TrackingPose {
+            let mut relative = p.matrix;
+            for (row,basis) in relative.iter_mut().zip(self.basis) { row[3]-=basis[3]; }
+            let matrix=std::array::from_fn(|i| std::array::from_fn(|j|
+                self.basis.iter().zip(relative).map(|(r,p)|r[i]*p[j]).sum()));
+            TrackingPose { matrix, ..p }
+        }
+        fn converted_hand(&self, left:bool) -> [f32;3] {
+            self.converted(self.next[if left{1}else{2}]).matrix.map(|r| r[3])
+        }
+    }
+
+    unsafe extern "system" fn basis_matrix() -> HmdMatrix34 {
+        HmdMatrix34 { m: FIXTURE.with_borrow(|f| f.basis) }
+    }
+    unsafe extern "system" fn universe_property(device:u32, property:i32, error:*mut i32) -> u64 {
+        assert_eq!((device, property),(0,2004));
+        FIXTURE.with_borrow(|f| {
+            // SAFETY: test thunk receives the production writable enum pointer.
+            unsafe { error.write(if f.property_error{4}else{0}) };
+            f.universe
+        })
+    }
+
     thread_local! { static FIXTURE: RefCell<Fixture> = RefCell::new(Fixture::default()); }
 
     unsafe extern "system" fn poses(origin: i32, predict: f32, out: *mut TrackingPose, count: u32) {
-        assert_eq!((origin, predict, count), (1, 0., 64));
+        assert_eq!((predict, count), (0., 64));
+        assert!(origin==1 || origin==2);
         FIXTURE.with_borrow_mut(|f| {
             f.reads += 1;
-            if let Some(e) = f.deferred.take() {
-                f.events.push_back(e);
-            }
+            let rows=if origin==1 {
+                if let Some(e)=f.deferred.take() { f.events.push_back(e); }
+                f.next
+            } else {
+                if let Some(u)=f.universe_during_raw.take() { f.universe=u; }
+                if let Some(b)=f.basis_during_raw.take() { f.basis=b; }
+                if let Some(e)=f.event_during_raw.take() { f.events.push_back(e); }
+                let mut out=f.next.map(|p|f.converted(p));
+                if f.disconnect_raw {out[1].valid=0;}
+                out
+            };
             // SAFETY: thunk is called with a writable array of exactly 64 poses.
-            unsafe { out.copy_from_nonoverlapping(f.next.as_ptr(), 64) };
+            unsafe { out.copy_from_nonoverlapping(rows.as_ptr(), 64) };
         });
     }
 
@@ -667,16 +838,22 @@ mod tests {
         let ffi = FunctionTable {
             _before_poses: [0; 12],
             poses: Some(poses),
-            _before_hint: [0; 5],
+            _seated_to_standing: 0,
+            raw_to_standing: Some(basis_matrix),
+            _before_hint: [0; 3],
             hint: Some(hint),
             role: Some(role),
             class: Some(class),
             connected: Some(connected),
-            _before_poll: [0; 8],
+            _before_uint64_property: [0; 3],
+            uint64_property: Some(universe_property),
+            _before_poll: [0; 4],
             poll: Some(event),
         };
         Tables::from_prefix(&ffi).unwrap()
     }
+
+    include!("vr_source_space_tests.rs");
 
     #[test]
     fn abi_shape_offsets_are_valve_026_x64() {
@@ -694,6 +871,9 @@ mod tests {
         assert_eq!([size_of::<VrEvent>(), align_of::<VrEvent>()], [64, 8]);
         assert_eq!(offset_of!(VrEvent, data), 16);
         assert_eq!(offset_of!(FunctionTable, poses), 96);
+        assert_eq!([size_of::<HmdMatrix34>(), align_of::<HmdMatrix34>()], [48, 4]);
+        assert_eq!(offset_of!(FunctionTable, raw_to_standing), 112);
+        assert_eq!(offset_of!(FunctionTable, uint64_property), 200);
         assert_eq!(offset_of!(FunctionTable, hint), 144);
         assert_eq!(offset_of!(FunctionTable, role), 152);
         assert_eq!(offset_of!(FunctionTable, class), 160);
@@ -1188,6 +1368,11 @@ mod win {
     }
 
     impl native::Source for WorkerSource {
+        #[cfg(feature = "elbow-pose-transport")]
+        fn sample_with_space(&mut self, left: bool, now: Instant) -> Result<Sample, Fault> {
+            self.read_with_space(left,now)
+        }
+
         fn sample(&mut self, left: bool, now: Instant) -> Result<Pose, Fault> {
             if !self.active.owns() {
                 return Err(Fault::Changed);
@@ -1199,6 +1384,32 @@ mod win {
                 value
             }
         }
+    }
+
+    impl WorkerSource {
+        #[cfg(feature = "elbow-pose-transport")]
+        fn read_with_space(&mut self, left: bool, now: Instant) -> Result<Sample, Fault> {
+            if !self.active.owns() { return Err(Fault::Changed); }
+            let result=self.tracker.read_with_qpc(self.tables,left,now,space_qpc_ns);
+            if self.active.owns() { result } else { Err(Fault::Changed) }
+        }
+    }
+
+    // Same local QPC clock as driver/transport. This only bounds the native read,
+    // not the acquisition time of SteamVR's underlying optical measurements.
+    #[cfg(feature = "elbow-pose-transport")]
+    fn space_qpc_ns() -> Option<u64> {
+        #[link(name="kernel32")]
+        unsafe extern "system" {
+            fn QueryPerformanceCounter(value:*mut i64) -> i32;
+            fn QueryPerformanceFrequency(value:*mut i64) -> i32;
+        }
+        let mut ticks=0;
+        let mut resolution=0;
+        // SAFETY: both calls write a single signed 64-bit LARGE_INTEGER.
+        let ok=unsafe { QueryPerformanceFrequency(&mut resolution)!=0 && QueryPerformanceCounter(&mut ticks)!=0 };
+        if !ok || !(1..=1_000_000_000).contains(&resolution) || ticks<=0 {return None;}
+        u64::try_from((ticks as u128) * 1_000_000_000 / (resolution as u128)).ok().filter(|n|*n!=0)
     }
 
     pub(super) struct Runtime;
@@ -1364,5 +1575,13 @@ impl SimAbi {
 
     pub(crate) fn latest(&mut self, left: bool, at: Instant) -> Result<Pose, Fault> {
         self.tracker.read(self.tables, left, at)
+    }
+
+    // Test seam only; production callers cannot select fixture poses or clocks.
+    pub(crate) fn latest_with_space(
+        &mut self, left: bool, at: Instant, qpc: impl FnMut() -> Option<u64>,
+    ) -> Result<(Pose, Option<RawSpace>), Fault> {
+        let s = self.tracker.read_with_qpc(self.tables, left, at, qpc)?;
+        Ok((s.standing, s.raw))
     }
 }
