@@ -66,7 +66,7 @@ pub(super) struct Basis {
 }
 
 impl Basis {
-    #[cfg(feature="private-optical-acceptance")]
+    #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
     pub(super) fn universe(self) -> u64 { self.universe }
     #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
     pub(super) fn identity_bits(self) -> [u32;12] {

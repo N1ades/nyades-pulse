@@ -276,7 +276,7 @@ mod native {
         pub(super) m: vr_space::Matrix,
     }
 
-    #[cfg(feature="private-optical-acceptance")]
+    #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
     type StringProperty = unsafe extern "system" fn(u32, i32, *mut u8, u32, *mut i32) -> u32;
     type RawToStanding = unsafe extern "system" fn() -> HmdMatrix34;
     type Uint64Property = unsafe extern "system" fn(u32, i32, *mut i32) -> u64;
@@ -316,7 +316,7 @@ mod native {
         poll: Poll,
         raw_to_standing: Option<RawToStanding>,
         uint64_property: Option<Uint64Property>,
-        #[cfg(feature="private-optical-acceptance")]
+        #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
         string_property: Option<StringProperty>,
     }
 
@@ -331,7 +331,7 @@ mod native {
                 poll: p.poll.ok_or(Fault::Failed)?,
                 raw_to_standing: p.raw_to_standing,
                 uint64_property: p.uint64_property,
-                #[cfg(feature="private-optical-acceptance")]
+                #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
                 string_property: (p._before_poll[2] != 0).then(|| {
                     // SAFETY: pinned IVRSystem_026 v2.18.4 C slot 28; the existing
                     // read-only ABI table has passed its checked version/owner.
@@ -340,7 +340,7 @@ mod native {
             })
         }
 
-        #[cfg(feature="private-optical-acceptance")]
+        #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
         fn string(self, index:u32, prop:i32) -> Option<String> {
             let f=self.string_property?;
             let mut out=[0u8;256]; let mut error=-1;
@@ -424,6 +424,45 @@ mod native {
                 universe:world.universe(),basis_identity:world.identity_bits(),
                physical_reference,same_side_controller,head,
                virtual_echo:selection.echo.and_then(pose),virtual_present:selection.echo.is_some()})
+        }
+
+        #[cfg(feature="steamvr-forearm")]
+        pub(super) fn auto_check(self,left:bool)->Result<(u64,[u32;12],bool),&'static str>{
+            const WRIST_CLASS:i32=3;
+            let serial=if left{"NYADES-PULSE-FOREARM-L"}else{"NYADES-PULSE-FOREARM-R"};
+            let expected=format!("nyades_pulse_forearm/{serial}");
+            let before=self.basis().ok_or("StandingBasisUnavailable")?;
+            let role=if left{LEFT}else{RIGHT};
+            let index=unsafe{(self.hint)(role)};
+            let other=unsafe{(self.hint)(if left{RIGHT}else{LEFT})};
+            if index==other || !(1..DEVICE_COUNT as u32).contains(&index) ||
+                unsafe{(self.role)(index)}!=role || unsafe{(self.class)(index)}!=2 ||
+                self.string(index,1000).as_deref()!=Some("lighthouse"){
+                return Err("SameHandOpticalControllerUnavailable");
+            }
+            let mut found=None;
+            for k in 1..DEVICE_COUNT as u32{
+                if self.string(k,1002).as_deref()!=Some(serial){continue;}
+                if found.is_some() || k==index || unsafe{(self.class)(k)}!=WRIST_CLASS ||
+                   self.string(k,1036).as_deref()!=Some(expected.as_str()){
+                    return Err("DuplicateOrForeignForearmIdentity");
+                }
+                found=Some(k);
+            }
+            let fw=found.ok_or("OwnForearmSerialNotVisible")?;
+            let mut poses=[TrackingPose::default();DEVICE_COUNT];
+            unsafe{(self.poses)(STANDING,0.,poses.as_mut_ptr(),DEVICE_COUNT as u32)};
+            let ctrl=poses.get(index as usize).ok_or("SameHandOpticalControllerUnavailable")?;
+            if ctrl.valid!=1 || ctrl.connected!=1 || ctrl.result!=RUNNING_OK{return Err("SameHandOpticalControllerUnavailable");}
+            let echo=poses.get(fw as usize).ok_or("OwnForearmSerialNotVisible")?;
+            let good=echo.valid==1 && echo.connected==1 && echo.result==RUNNING_OK;
+            if self.basis()!=Some(before) || unsafe{(self.hint)(role)}!=index ||
+                self.string(fw,1002).as_deref()!=Some(serial) || self.string(fw,1036).as_deref()!=Some(expected.as_str()){
+                return Err("OriginOrRuntimeChanged");
+            }
+            // Represent exact identity and validity independently. Never infer
+            // input timestamps or waveform pairing from this state probe.
+            Ok((before.universe(),before.identity_bits(),good))
         }
 
         fn basis(self) -> Option<vr_space::Basis> {
@@ -1267,7 +1306,7 @@ mod win {
         fn Module32NextW(snapshot:HandleValue,entry:*mut LoadedModule)->i32;
         fn Process32FirstW(snapshot: HandleValue, entry: *mut ProcessEntry) -> i32;
         fn Process32NextW(snapshot: HandleValue, entry: *mut ProcessEntry) -> i32;
-        #[cfg(feature="private-optical-acceptance")]
+        #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
         fn GetLastError() -> u32;
         fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HandleValue;
@@ -1429,7 +1468,7 @@ mod win {
             // SAFETY: same retained snapshot and caller-owned entry.
             more = unsafe { Process32NextW(snapshot.0, &mut e) };
         }
-        #[cfg(feature="private-optical-acceptance")]
+        #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
         if unsafe{GetLastError()}!=18 {return None;} // ERROR_NO_MORE_FILES
         result
     }
@@ -1523,7 +1562,7 @@ mod win {
         u64::try_from((ticks as u128) * 1_000_000_000 / (resolution as u128)).ok().filter(|n|*n!=0)
     }
 
-    #[cfg(feature="private-optical-acceptance")]
+    #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
     fn verify_acceptance_files() -> Option<[std::fs::File;3]> {
         use std::io::Read as _;
         const PINS:[(&str,u64,&str);3]=[
@@ -1551,7 +1590,7 @@ mod win {
         files.try_into().ok()
     }
 
-    #[cfg(feature="private-optical-acceptance")]
+    #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
     fn vrchat_is_running() -> Option<bool> {
         let own=session(std::process::id())?;
         // SAFETY: query-only Toolhelp snapshot. No configuration or control handles.
@@ -1690,7 +1729,29 @@ mod win {
         Ok(result)
     }
 
-    #[cfg(feature="private-optical-acceptance")]
+    #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
+    #[cfg(feature="steamvr-forearm")]
+    pub(super) fn check_forearm(left:bool)->Result<&'static str,&'static str>{
+        use super::native::Runtime as _;
+        if vrchat_is_running()!=Some(false){return Err("VRChatRunningOrUnproven");}
+        let server=running_server().ok_or("RuntimeNotRunningInSupportedSession")?;
+        let _files=verify_acceptance_files().ok_or("ValveRuntimePinMismatch")?;
+        let shared=Shared::new(Fault::Starting);
+        let source=Runtime.attach(&server,&shared).map_err(|_|"BackgroundOpenVRUnavailable")?;
+        let mut baseline=None;
+        for _ in 0..8{
+            if !server.alive() || !source.active.owns() || vrchat_is_running()!=Some(false){return Err("OriginOrRuntimeChanged");}
+            let proof=source.tables.auto_check(left)?;
+            let baseline=baseline.get_or_insert((proof.0,proof.1));
+            if *baseline!=(proof.0,proof.1){return Err("OriginOrRuntimeChanged");}
+            if proof.2{return Err("UnexpectedPoseWithoutProbeAuthority");}
+            std::thread::sleep(Duration::from_millis(32));
+        }
+        if !server.alive() || !source.active.owns() || vrchat_is_running()!=Some(false){return Err("OriginOrRuntimeChanged");}
+        Ok("OwnForearmVisibleInvalid; waiting for independently paired writer-space receipts")
+    }
+
+    #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
     pub(super) fn inspection() -> &'static str {
         if vrchat_is_running()!=Some(false){return "VRChatRunningOrUnproven";}
         let Some(_server)=running_server() else{return "RuntimeNotRunningInSupportedSession";};
@@ -1915,6 +1976,9 @@ impl SimAbi {
         Ok((s.standing, s.raw))
     }
 }
+
+#[cfg(all(windows,target_arch="x86_64",feature="steamvr-forearm",not(any(test,feature="study"))))]
+pub(crate) fn forearm_auto_check(left:bool)->Result<&'static str,&'static str>{win::check_forearm(left)}
 
 #[cfg(all(windows,target_arch="x86_64",feature="private-optical-acceptance",not(any(test,feature="study"))))]
 pub(crate) fn acceptance_preflight() -> &'static str { win::inspection() }

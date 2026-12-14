@@ -39,6 +39,8 @@ mod forearm_tracking;
 mod forearm_space;
 #[cfg(all(windows,target_arch="x86_64",feature="steamvr-forearm"))]
 mod forearm_output;
+#[cfg(all(windows,target_arch="x86_64",feature="steamvr-forearm"))]
+mod forearm_identity;
 #[cfg(all(windows,feature="vr-diagnostic-capture",not(any(test,feature="study"))))]
 mod vr_diagnostic_proof;
 #[cfg(all(feature="arm-calibration",not(feature="study")))]
@@ -107,7 +109,10 @@ fn main() { std::process::exit(optical_acceptance::entry()); }
 fn main() {
     use diagnostics::{Operation as Op, Outcome as Out, Subsystem as Sub, record};
     #[cfg(all(windows,target_arch="x86_64",feature="steamvr-forearm"))]
-    forearm_output::init();
+    {
+        if let Some(code)=forearm_identity::cli(){std::process::exit(code);}
+        forearm_output::init();
+    }
     #[cfg(all(windows,feature="vr-diagnostic-capture",not(test)))]
     if let Some(code)=vr_diagnostic_proof::early_entry(){std::process::exit(code);}
     #[cfg(all(feature="vr-dashboard",not(test)))]

@@ -205,6 +205,10 @@ pub(crate) struct Auto {
     forearm_requested: Option<Instant>,
     #[cfg(all(windows,feature="steamvr-forearm"))]
     forearm_highwater: u64,
+    #[cfg(all(windows,feature="steamvr-forearm",not(test)))]
+    forearm_check: Option<std::sync::mpsc::Receiver<&'static str>>,
+    #[cfg(all(windows,feature="steamvr-forearm",not(test)))]
+    forearm_check_label: Option<&'static str>,
     #[cfg(feature = "vr-dashboard")]
     example: Example,
     left: Option<bool>,
@@ -967,6 +971,27 @@ impl Auto {
                      else if estimate.is_some() {"Forearm estimate available; output is off until Start."}
                      else {"Forearm unavailable: need fresh, unambiguous D3 and controller input."};
             cv.text(R, 12., 43., 179., p.muted, label);
+        }
+        #[cfg(all(windows,feature="steamvr-forearm",not(test)))]
+        {
+            if let Some(result)=self.forearm_check.as_ref().and_then(|rx|rx.try_recv().ok()) {
+                self.forearm_check=None;
+                self.forearm_check_label=Some(result);
+            }
+            let check=Rect::new(704.,146.,153.,28.);
+            if self.left.is_some() && self.forearm_check.is_none() && !self.dirty()
+                && draw_btn(cv,p,check,"Auto Check",true,false,i) && self.hit(check,i,false,24,0) {
+                let left=self.left==Some(true);
+                let (tx,rx)=std::sync::mpsc::sync_channel(1);
+                if std::thread::Builder::new().name("pulse-forearm-check".into()).spawn(move||{
+                    let report=crate::vr_source::forearm_auto_check(left).unwrap_or_else(|e|e);
+                    let _=tx.send(report);
+                }).is_ok(){
+                    self.forearm_check_label=Some("Checking existing SteamVR session.");
+                    self.forearm_check=Some(rx);
+                }
+            }
+            if let Some(label)=self.forearm_check_label{cv.text(R,12.,43.,195.,p.muted,label);}
         }
         let active = self.dirty();
         for (r, side, label, idx) in [
