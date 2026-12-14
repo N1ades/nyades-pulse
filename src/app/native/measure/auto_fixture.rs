@@ -152,9 +152,10 @@ fn auto_elbow_native_proof() -> Result<(), String> {
     let (mut pose, _) = path(0);
     pose.at = t;
     p.tracking(Ok(pose));
-    assert!(matches!(p.idle(t), UiAction::PreviewArm(SESSION)));
+    let UiAction::PreviewArm(ticket) = p.idle(t) else { panic!("no arm request") };
+    assert_eq!(ticket.session, SESSION);
     let (r, feed) = fixture::start(SESSION);
-    p.ui.connect_auto(SESSION, t, |_| Ok(r));
+    p.ui.connect_auto(ticket, t, |_| Ok(r));
 
     let mut now = t;
     let mut saw_ik = false;
@@ -349,6 +350,65 @@ fn rc31_first_loss_clears_the_visible_preview_even_on_dashboard_release() -> Res
     assert_eq!(p.ui.motion.auto.status(), "Waist input unavailable");
     p.image(dir, "waist-during-preview")?;
     p.ui.window_blur();
+    Ok(())
+}
+
+#[cfg(feature = "vr-dashboard")]
+#[test]
+#[ignore = "Hidden native proof, scripted optical mailbox and real frame scheduler"]
+fn rc32_first_loss_repaints_even_with_a_stationary_pointer_and_retires_stop() -> Result<(), String> {
+    let dir = std::path::Path::new("target/wrist-qa/desktop-rc32");
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for (index, fault) in [Fault::Stale, Fault::Changed, Fault::Failed].into_iter().enumerate() {
+        let t = Instant::now();
+        let mut p = Proof::new()?;
+        p.snapshot.watch.link = Default::default();
+        p.ui.sync(&p.snapshot);
+        for button in [AUTO, RIGHT, (105., 193.), START_STOP] {
+            let _ = p.click(t, button);
+        }
+        assert!(p.ui.authorize_auto(true));
+        let mut gate = crate::app::frame::Frames::default();
+        let mut settled = 0;
+        for i in 0..50 {
+            let now = t + Duration::from_millis(i * 80);
+            if i < 20 {
+                let mut pose = path(i).0;
+                pose.at = now;
+                p.tracking(Ok(pose));
+            } else if i == 20 {
+                p.tracking(Err(fault));
+            }
+            let input = InputState {
+                mx: START_STOP.0, my: START_STOP.1, now, pressed: false,
+                down: false, clicked: false, wheel: 0.,
+            };
+            let redraw = gate.should_paint(&p.ui, &p.snapshot, input, (W, H), false);
+            if redraw {
+                p.ui.sync(&p.snapshot);
+                let _ = p.render(now, START_STOP, false, false);
+                assert!(p.ui.authorize_auto(true));
+            } else if i > 21 {
+                settled += 1;
+            }
+            if i == 20 || i == 21 {
+                assert!(redraw, "no terminal redraw for {fault:?}, frame {i}");
+                assert!(!p.ui.motion.auto.dirty() && p.ui.motion.auto.diagnostic().is_none());
+                assert!(p.ui.motion.auto.frame.is_none());
+            }
+            if matches!(i, 19 | 20 | 21 | 49) {
+                p.image(dir, &format!("retire-{index}-{i}"))?;
+            }
+        }
+        assert!(settled > 10, "terminal redraw cannot spin in idle");
+        let later = t + Duration::from_millis(4010);
+        let _ = p.click(later, START_STOP);
+        assert!(p.ui.authorize_auto(true));
+        assert!(!p.ui.motion.auto.dirty(), "a click on the previous Stop became Start");
+        let _ = p.click(later, (200., 502.));
+        assert!(p.ui.motion.auto.dirty() && p.ui.authorize_auto(true));
+        p.ui.window_blur();
+    }
     Ok(())
 }
 

@@ -436,12 +436,15 @@ pub(crate) mod fixture {
             );
             self.0.lease.finish();
         }
-        pub(crate) fn push(&self, mut rows: Vec<Pair>) {
+        pub(crate) fn push(&self, rows: Vec<Pair>) {
+            assert!(self.try_push(rows));
+        }
+        pub(crate) fn try_push(&self, mut rows: Vec<Pair>) -> bool {
             for p in &mut rows {
                 p.session = self.0.lease.session;
                 p.stream = self.0.lease.serial;
             }
-            assert!(self.0.push(&rows));
+            self.0.push(&rows)
         }
     }
 }

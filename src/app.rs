@@ -747,7 +747,7 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
             }
         },
         #[cfg(all(feature="arm-calibration",not(feature="study")))]
-        UiAction::PreviewArm(session) => ui.connect_auto(session, Instant::now(), |s|rt.start_arm(s)),
+        UiAction::PreviewArm(ticket) => ui.connect_auto(ticket, Instant::now(), |s|rt.start_arm(s)),
         #[cfg(all(feature="vr-dashboard",not(feature="study")))]
         UiAction::Dashboard(start) => if let Err(reason)=crate::vr_dashboard::request(start){ui.set_err(reason);},
         UiAction::TestTouch(zone, session) => match rt.test_touch(zone, session) {

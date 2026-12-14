@@ -55,7 +55,7 @@ impl Auto {
     pub(super) fn example_playing(&self)->bool {
         self.open && self.example.active && self.example.since.is_some()
     }
-    fn show_example(&mut self, cv:&mut Canvas, p:Paint, i:InputState, keys:[bool;4],buttons:[bool;7]) -> bool {
+    fn show_example(&mut self, cv:&mut Canvas, p:Paint, i:InputState, keys:[bool;4],buttons:[bool;8]) -> bool {
         if self.blocks() || !cfg!(dashboard_native) {
             self.example=Example::default();
             return false;
@@ -126,6 +126,27 @@ pub(super) const OPEN: Rect = Rect::new(486., 606., 192., 38.);
 const LEFT: Rect = Rect::new(494., 132., 94., 42.);
 const RIGHT: Rect = Rect::new(602., 132., 94., 42.);
 const START: Rect = Rect::new(722., 132., 200., 42.);
+const RETRY: Rect = Rect::new(88., 476., 224., 52.);
+
+/// The rendered command is distinct from the latest eligibility. A command
+/// captured on pointer-down cannot switch meaning under a held pointer or key.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PreviewControl {
+    #[default]
+    Disabled,
+    Start { session: u64, link: u64, left: bool, retry: bool, generation: u64 },
+    Stop(u64),
+    Closing,
+}
+impl PreviewControl {
+    fn rect(self) -> Option<Rect> {
+        match self {
+            Self::Start { retry: true, .. } => Some(RETRY),
+            Self::Start { .. } | Self::Stop(_) => Some(START),
+            _ => None,
+        }
+    }
+}
 const BACK: Rect = Rect::new(39., 594., 154., 40.);
 #[cfg(feature = "vr-dashboard")]
 const DASH: Rect = Rect::new(437., 181., 179., 24.);
@@ -182,6 +203,8 @@ pub(crate) struct Auto {
     example: Example,
     left: Option<bool>,
     press: Option<(u8, u64)>,
+    shown: PreviewControl,
+    press_control: Option<PreviewControl>,
     stage: Stage,
     message: Option<&'static str>,
     owner: u64,
@@ -191,7 +214,8 @@ pub(crate) struct Auto {
     // before an observed loss, even inside their ordinary freshness TTL.
     lost_at: Option<Instant>,
     arm_optical: bool,
-    pending: bool,
+    pending: Option<PreviewGrant>,
+    generation: u64,
     client: Option<Client>,
     #[cfg(test)]
     pub(crate) sim: Option<crate::vr_source::SimFeed>,
@@ -222,7 +246,11 @@ fn read_time(t: Instant) -> Instant {
 
 impl Auto {
     pub(crate) fn dirty(&self) -> bool {
-        self.reader.is_some() || self.client.is_some() || self.pending || self.arm_optical
+        self.reader.is_some() || self.client.is_some() || self.pending.is_some() || self.arm_optical
+    }
+    #[cfg(test)]
+    pub(crate) fn pending_grant(&self) -> Option<PreviewGrant> {
+        self.pending
     }
     pub(super) fn blocks(&self) -> bool {
         self.dirty() || self.stage == Stage::Unverified
@@ -302,6 +330,10 @@ impl Auto {
         if self.left.is_none() || self.blocks() || !self.open {
             return;
         }
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let Ok(next) = NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)) else { return };
+        self.generation = next;
         self.owner = owner;
         self.link = link;
         self.optical = 0;
@@ -352,7 +384,8 @@ impl Auto {
     fn withdraw(&mut self) {
         self.clear_pose();
         self.arm_optical = false;
-        self.pending = false;
+        self.pending = None;
+        self.press_control = None;
         if let Some(mut c) = self.client.take() {
             c.stop();
         }
@@ -377,6 +410,8 @@ impl Auto {
         if let Some(s)=self.example.since.take() {
             self.example.elapsed+=Instant::now().saturating_duration_since(s);
         }
+        self.press_control = None;
+        self.press = None;
         self.stop("Preview left the foreground. Start again to resume.");
     }
     fn finish(&mut self, stage: Stage) {
@@ -438,7 +473,10 @@ impl Auto {
         let w = snap.watch.link.connected();
         if self.dirty()
             && self.owner != 0
-            && !w.is_some_and(|w| w.layout_session == self.owner && w.motion_link == self.link)
+            && !w.is_some_and(|w| {
+                w.layout_session == self.owner && w.motion_link == self.link
+                    && (self.pending.is_none() || w.motion.can_start())
+            })
         {
             let streaming = self.reader.is_some();
             self.stop("The D3 connection changed. Start again to resume.");
@@ -472,6 +510,29 @@ impl Auto {
         }
         Ok(p)
     }
+    fn select_variant(&mut self, v: Variant) {
+        if v != Variant::Hybrid && self.owner != 0 && self.dirty() {
+            if self.reader.is_some() {
+                // A Start may already be on the wire. Cancel the worker lease,
+                // clear every view, and retain ownership until both Stops settle.
+                self.stop("Changed view. Waiting for the watch to stop.");
+            } else {
+                // No radio checkout yet. Keep only the authorized optical client.
+                // Returning to + D3 cannot resurrect this attempt.
+                self.pending = None;
+                self.owner = 0;
+                self.link = 0;
+                self.clear_pose();
+                self.update(Stage::Optical(Fault::Starting));
+            }
+        }
+        self.variant = v;
+        self.frame = self.views.and_then(|f| v.select(f));
+    }
+    fn leaving_watch(&self) -> bool {
+        self.variant != Variant::Hybrid || matches!(self.press, Some((4 | 5 | 18, _)))
+            || matches!(self.press_control, Some(PreviewControl::Stop(_)))
+    }
     fn input_lost(&mut self, f: Fault) {
         let op = match f {
             Fault::Head => Op::HeadPose,
@@ -498,7 +559,7 @@ impl Auto {
             }
             Ok(p) => p,
             Err(f @ (Fault::Missing | Fault::Starting | Fault::Head | Fault::Hand))
-                if self.reader.is_none() && !self.pending =>
+                if self.reader.is_none() && self.pending.is_none() =>
             {
                 if self.optical != 0 {
                     self.lost_at = Some(read_time(now));
@@ -520,7 +581,7 @@ impl Auto {
         if self.reader.is_none() {
             // A dashboard click occupies this frame's one action slot.
             // Postpone a new lease, never an input check or cancellation.
-            if self.pending || !can_dispatch_arm {
+            if self.pending.is_some() || !can_dispatch_arm || self.leaving_watch() {
                 return UiAction::None;
             }
             if !snap.watch.link.contact_target().is_ok_and(|w| {
@@ -529,10 +590,17 @@ impl Auto {
                 self.stop("D3 is no longer available. Start again when connected.");
                 return UiAction::None;
             }
-            self.pending = true;
+            let ticket = PreviewGrant {
+                session: self.owner,
+                link: self.link,
+                generation: self.generation,
+                optical: pose.epoch,
+                left: self.left == Some(true),
+            };
+            self.pending = Some(ticket);
             self.optical = pose.epoch;
             self.update(Stage::Pending);
-            return UiAction::PreviewArm(self.owner);
+            return UiAction::PreviewArm(ticket);
         }
         self.stream(read_time(now), pose);
         UiAction::None
@@ -654,26 +722,31 @@ impl UiState {
     }
     pub(crate) fn connect_auto(
         &mut self,
-        session: u64,
+        ticket: PreviewGrant,
         now: Instant,
         start: impl FnOnce(u64) -> Result<ArmRequest, &'static str>,
     ) {
         let a = &mut self.motion.auto;
-        if self.page != Page::Motion
-            || !a.open
-            || !a.pending
-            || a.owner == 0
-            || a.owner != session
-            || a.reader.is_some()
+        // A delayed or duplicate reply must not consume a later checkout,
+        // even on the same watch session, role, optical epoch and hand.
+        if a.pending != Some(ticket) {
+            return;
+        }
+        if self.page != Page::Motion || self.overlay != Overlay::None
+            || !a.open || a.leaving_watch() || a.stage != Stage::Pending
+            || a.owner == 0 || a.owner != ticket.session || a.link != ticket.link
+            || a.generation != ticket.generation || a.optical != ticket.optical
+            || a.left != Some(ticket.left) || a.reader.is_some()
         {
+            a.stop("The preview changed. No new watch request was made.");
             return;
         }
         if let Err(f) = a.optical(now) {
             a.input_lost(f);
             return;
         }
-        a.pending = false;
-        match start(session) {
+        a.pending = None;
+        match start(ticket.session) {
             Ok(r) => {
                 a.reader = Some(r);
                 a.update(Stage::Waiting);
@@ -686,6 +759,65 @@ impl UiState {
 }
 
 impl Auto {
+    fn preview_control(&self, snap: &AppSnapshot) -> PreviewControl {
+        if self.stage == Stage::Closing {
+            return PreviewControl::Closing;
+        }
+        if self.dirty() {
+            return PreviewControl::Stop(self.generation);
+        }
+        let (Some(left), Ok((session, link))) = (self.left, self.target(snap)) else {
+            return PreviewControl::Disabled;
+        };
+        PreviewControl::Start {
+            session, link, left, generation: self.generation,
+            retry: matches!(self.stage, Stage::Paused | Stage::Done),
+        }
+    }
+    fn preview_intent(&mut self, snap: &AppSnapshot, i: InputState, key: bool, retry_key: bool) {
+        let shown = self.shown;
+        let over = shown.rect().is_some_and(|r| r.contains(i.mx, i.my));
+        let current = self.preview_control(snap);
+        if shown != current {
+            self.press_control = None;
+            return;
+        }
+        if i.pressed {
+            self.press_control = over.then_some(shown);
+        }
+        let keyboard = if shown.rect() == Some(RETRY) { retry_key } else { key };
+        let fire = i.clicked && over && (keyboard || self.press_control == Some(shown));
+        if !i.down || i.clicked {
+            self.press_control = None;
+        }
+        if fire {
+            match shown {
+                PreviewControl::Start { session, link, .. } => self.begin(session, link),
+                PreviewControl::Stop(_) => self.stop("Start again to reconnect. No motion was saved."),
+                PreviewControl::Disabled | PreviewControl::Closing => {}
+            }
+        }
+    }
+    fn paint_control(&mut self, cv: &mut Canvas, p: Paint, i: InputState, snap: &AppSnapshot) {
+        let control = self.preview_control(snap);
+        if control != self.shown {
+            self.press_control = None;
+        }
+        self.shown = control;
+        match control {
+            PreviewControl::Closing => liquid::muted_button(cv, p, START, "Stopping"),
+            PreviewControl::Disabled => liquid::muted_button(cv, p, START, "Start preview"),
+            PreviewControl::Stop(_) => { draw_btn(cv, p, START, "Stop preview", false, true, i); }
+            PreviewControl::Start { retry: false, .. } => {
+                draw_btn(cv, p, START, "Start preview", true, false, i);
+            }
+            PreviewControl::Start { retry: true, .. } => {
+                // Never put a restart underneath the old Stop target. Focus
+                // drops with the old rectangle; Tab reaches the new action.
+                draw_btn(cv, p, RETRY, "Restart preview", true, false, i);
+            }
+        }
+    }
     fn hit(&mut self, r: Rect, i: InputState, key: bool, id: u8, stamp: u64) -> bool {
         if !r.contains(i.mx, i.my) {
             return false;
@@ -722,13 +854,15 @@ impl Auto {
         p: Paint,
         i: InputState,
         snap: &AppSnapshot,
-        keys: [bool; 7],
+        keys: [bool; 8],
         #[cfg(feature = "vr-dashboard")] dash_key: bool,
         #[cfg(feature = "vr-dashboard")] demo_keys: [bool;4],
     ) -> UiAction {
         #[cfg(feature = "vr-dashboard")]
         if self.show_example(cv,p,i,demo_keys,keys) {
             if !i.down || i.clicked {self.press=None;}
+            self.shown = PreviewControl::Disabled;
+            self.press_control = None;
             crate::vr_dashboard::offer(None);
             return UiAction::None;
         }
@@ -766,8 +900,7 @@ impl Auto {
             if draw_btn(cv, p, MODES[i_mode], v.label(), self.variant == v, false, i) && hit {
                 #[cfg(feature = "vr-dashboard")]
                 { self.example=Example::default(); }
-                self.variant = v;
-                self.frame = self.views.and_then(|f| v.select(f));
+                self.select_variant(v);
             }
         }
         #[cfg(not(feature = "vr-dashboard"))]
@@ -794,25 +927,9 @@ impl Auto {
             );
             action
         };
-        let target = self.target(snap);
-        if self.stage == Stage::Closing {
-            liquid::muted_button(cv, p, START, "Stopping");
-        } else if active {
-            if draw_btn(cv, p, START, "Stop preview", false, true, i) {
-                self.stop("Start again to reconnect. No motion was saved.");
-            }
-        } else if let Ok((session, link)) = target
-            && self.left.is_some()
-        {
-            let hit = self.hit(START, i, keys[2], 3, session);
-            if draw_btn(cv, p, START, "Start preview", true, false, i) && hit {
-                self.begin(session, link);
-            }
-        } else {
-            self.press = self.press.filter(|p| p.0 != 3);
-            liquid::muted_button(cv, p, START, "Start preview");
-        }
-        if draw_btn(cv, p, BACK, "Back", false, false, i) {
+        self.preview_intent(snap, i, keys[2], keys[7]);
+        let back = self.hit(BACK, i, keys[3], 18, 0);
+        if draw_btn(cv, p, BACK, "Back", false, false, i) && back {
             self.stop("Preview closed.");
             self.open = false;
             return UiAction::None;
@@ -824,6 +941,7 @@ impl Auto {
         #[cfg(feature = "vr-dashboard")]
         crate::vr_dashboard::offer(self.diagnostic());
         self.display(cv, p, snap);
+        self.paint_control(cv, p, i, snap);
         dashboard_action.unwrap_or(action)
     }
     fn display(&self, cv: &mut Canvas, p: Paint, snap: &AppSnapshot) {
@@ -945,9 +1063,7 @@ impl Auto {
                 _ if self.waist_unavailable() => (
                     "Choose Controller to preview without a waist tracker",
                     "This version of Pulse does not read a waist tracker. Your Vive roles are unchanged.",
-                    if self.reader.is_some() {
-                        "D3 motion is still on. Use Stop preview to turn it off."
-                    } else if self.dirty() {
+                    if self.dirty() {
                         "Your preview is already running. Select Controller above to return to it."
                     } else {
                         "Select Controller above, then choose a hand and start the preview."
@@ -1071,7 +1187,7 @@ impl UiState {
         inp: InputState,
     ) -> UiAction {
         let keys =
-            [LEFT, RIGHT, START, BACK, MODES[0], MODES[1], MODES[2]].map(|r| self.focus.focused(r));
+            [LEFT, RIGHT, START, BACK, MODES[0], MODES[1], MODES[2], RETRY].map(|r| self.focus.focused(r));
         #[cfg(feature = "rust-glass-ui")]
         let split = std::mem::replace(&mut cv.split, false);
         let opacity = std::mem::replace(&mut cv.glass[4], 1.);

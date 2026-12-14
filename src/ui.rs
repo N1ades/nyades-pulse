@@ -110,13 +110,25 @@ pub enum FaceTab {
     Video,
 }
 
+/// Single-use checkout issued by a particular foreground preview. A watch
+/// session ID alone cannot distinguish two visits to the same mode.
+#[cfg(all(feature="arm-calibration",not(feature="study")))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PreviewGrant {
+    pub(crate) session: u64,
+    link: u64,
+    generation: u64,
+    optical: u64,
+    left: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum UiAction {
     None,
     #[cfg(all(feature="arm-calibration",not(feature="study")))]
     CalibrateArm(u64),
     #[cfg(all(feature="arm-calibration",not(feature="study")))]
-    PreviewArm(u64),
+    PreviewArm(PreviewGrant),
     #[cfg(all(feature="vr-dashboard",not(feature="study")))]
     Dashboard(bool),
     DragWindow,

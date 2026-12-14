@@ -26,18 +26,23 @@ fn enter(scale: f32) -> Result<Surface, String> {
     assert!(f.ui.motion.auto.dirty());
     Ok(f)
 }
+fn grant(action: UiAction) -> crate::ui::PreviewGrant {
+    let UiAction::PreviewArm(grant) = action else { panic!("no preview grant") };
+    assert_eq!(grant.session, 77);
+    grant
+}
 fn agree(f: &mut Surface, t: Instant) -> Feed {
     let (mut p, _) = path(0);
     p.at = t;
     vr(f, Ok(p));
-    assert!(matches!(tick(f, t), UiAction::PreviewArm(77)));
+    let ticket = grant(tick(f, t));
     let (r, feed) = fixture::start(77);
-    f.ui.connect_auto(77, t, |key| {
+    f.ui.connect_auto(ticket, t, |key| {
         assert_eq!(key, 77);
         Ok(r)
     });
     // One checkout per deliberate request; a duplicate cannot start a second reader.
-    f.ui.connect_auto(77, t, |_| panic!("duplicate reader"));
+    f.ui.connect_auto(ticket, t, |_| panic!("duplicate reader"));
     feed
 }
 fn move_at(f: &mut Surface, feed: &Feed, t: Instant, i: u64) {
@@ -177,9 +182,9 @@ fn auto_elbow_wire_replay_and_event_proof() {
             };
             vr(&f, Err(Fault::Missing));
             assert!(matches!(tick(&mut f, start), UiAction::None));
-            assert!(matches!(update(&mut f, start), UiAction::PreviewArm(77)));
+            let ticket = grant(update(&mut f, start));
             let (mut replay, r) = crate::watch::AutoReplay::begin(77, start);
-            f.ui.connect_auto(77, start, |_| Ok(r));
+            f.ui.connect_auto(ticket, start, |_| Ok(r));
             let t = start + Duration::from_millis(450);
             replay.enable(t);
             let _ = update(&mut f, t);
@@ -305,13 +310,13 @@ fn stop_before_attach_and_pending_role_loss_never_dispatch_to_d3() -> Result<(),
         let mut p = path(0).0;
         p.at = t;
         vr(&f, Ok(p));
-        assert!(matches!(tick(&mut f, t), UiAction::PreviewArm(77)));
+        let ticket = grant(tick(&mut f, t));
         if lost_before {
             f.ui.window_blur();
         } else {
             vr(&f, Err(Fault::Changed));
         }
-        f.ui.connect_auto(77, t, |_| panic!("lost authorization"));
+        f.ui.connect_auto(ticket, t, |_| panic!("lost authorization"));
         assert!(!f.ui.motion.auto.dirty());
     }
     Ok(())
@@ -438,14 +443,14 @@ fn rc31_dashboard_never_eats_or_duplicates_the_first_valid_arm_request() -> Resu
         vr(&f, Ok(pose));
         let click = f.frame_at(RAIL + 530., 193., false, true, t);
         assert!(matches!(click, UiAction::Dashboard(true)));
-        f.ui.connect_auto(77, t, |_| panic!("Dashboard click granted an arm lease"));
+        assert!(f.ui.motion.auto.pending_grant().is_none());
         if fault_after_click {
             vr(&f, Err(Fault::Head));
             assert!(matches!(tick(&mut f, t), UiAction::None));
             assert!(f.ui.motion.auto.frame.is_none());
-            f.ui.connect_auto(77, t, |_| panic!("pose loss granted an arm lease"));
+            assert!(f.ui.motion.auto.pending_grant().is_none());
         } else {
-            assert!(matches!(tick(&mut f, t), UiAction::PreviewArm(77)));
+            let _ = grant(tick(&mut f, t));
             assert!(matches!(tick(&mut f, t), UiAction::None));
         }
         f.ui.window_blur();
@@ -466,6 +471,189 @@ fn rc31_unavailable_waist_has_explanation_and_cannot_arm_a_source() -> Result<()
     let _ = f.local(105., 193.);
     let _ = f.local(824., 153.);
     assert!(f.ui.authorize_auto(true));
+    Ok(())
+}
+
+#[cfg(feature = "vr-dashboard")]
+#[test]
+fn rc32_stop_never_turns_into_start_or_keeps_keyboard_activation() -> Result<(), String> {
+    for fault in [Fault::Stale, Fault::Changed, Fault::Failed] {
+        for route in 0..4 {
+            let mut f = controller_only()?;
+            let mut p = path(0).0;
+            let t = Instant::now();
+            let at = |n| t + Duration::from_millis(n);
+            p.at = t;
+            vr(&f, Ok(p));
+            let _ = tick(&mut f, t);
+            let stop = Rect::new(722., 132., 200., 42.);
+            if route == 1 {
+                let _ = f.frame_at(RAIL + 824., 153., true, false, t);
+            } else if route >= 2 {
+                for _ in 0..48 {
+                    if f.ui.focus.focused(stop) { break; }
+                    let _ = f.ui.on_key(Key::Tab, None);
+                    let _ = tick(&mut f, t);
+                }
+                assert!(f.ui.focus.focused(stop));
+            }
+            vr(&f, Err(fault));
+            let _ = tick(&mut f, at(1));
+            assert!(!f.ui.motion.auto.dirty());
+            assert!(f.ui.motion.auto.frame.is_none() && f.ui.motion.auto.diagnostic().is_none());
+            match route {
+                0 => { let _ = f.frame_at(RAIL + 824., 153., true, false, at(4000)); }
+                1 => {}
+                _ => { let _ = f.ui.on_key(if route == 2 { Key::Enter } else { Key::Space }, None); }
+            }
+            let _ = f.frame_at(RAIL + 824., 153., false, route < 2, at(4010));
+            assert!(!f.ui.motion.auto.dirty(), "old stop armed {fault:?} via route {route}");
+            // Explicit recovery must remain reachable by a *new* action.
+            let _ = f.frame_at(RAIL + 200., 502., true, false, at(4020));
+            let _ = f.frame_at(RAIL + 200., 502., false, true, at(4030));
+            assert!(f.ui.motion.auto.dirty() && f.ui.authorize_auto(true));
+            f.ui.window_blur();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vr-dashboard")]
+#[test]
+fn rc32_switch_away_while_waiting_does_not_open_d3_later() -> Result<(), String> {
+    for mode in [105., 233.] {
+        for when in [0, 1, 2] {
+            let mut f = enter(1.)?;
+            let t = Instant::now();
+            vr(&f, Err(Fault::Missing));
+            let _ = tick(&mut f, t);
+            let mut p = path(0).0;
+            p.at = t;
+            if when == 0 { vr(&f, Ok(p)); }
+            assert!(matches!(f.frame_at(RAIL + mode, 193., true, false, t), UiAction::None));
+            if when == 1 { vr(&f, Ok(p)); }
+            assert!(matches!(f.frame_at(RAIL + mode, 193., false, true, t), UiAction::None));
+            if when == 2 { vr(&f, Ok(p)); }
+            assert!(matches!(tick(&mut f, t), UiAction::None));
+            assert!(matches!(f.frame_at(RAIL + 361., 193., true, false, t), UiAction::None));
+            assert!(matches!(f.frame_at(RAIL + 361., 193., false, true, t), UiAction::None));
+            assert!(matches!(tick(&mut f, t), UiAction::None));
+            f.ui.window_blur();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vr-dashboard")]
+#[test]
+fn rc32_leaving_active_watch_cancels_both_lanes_before_any_more_data() -> Result<(), String> {
+    for mode in [105., 233.] {
+        for clean in [true, false] {
+            let mut f = enter(1.)?;
+            let t = Instant::now();
+            let feed = agree(&mut f, t);
+            move_at(&mut f, &feed, t, 0);
+            let _ = f.frame_at(RAIL + mode, 193., true, false, t);
+            let _ = f.frame_at(RAIL + mode, 193., false, true, t);
+            assert!(feed.cancelled() && f.ui.motion.auto.frame.is_none());
+            assert!(f.ui.motion.auto.diagnostic().is_none());
+            assert_eq!(f.ui.motion.auto.status(), "Stopping both sensors");
+            assert!(!feed.try_push(rows(t, 1, [0., 1., 0.], 0)), "late data accepted");
+            f.ui.window_blur();
+            let _ = tick(&mut f, t);
+            assert!(f.ui.motion.auto.frame.is_none() && f.ui.motion.auto.diagnostic().is_none());
+            feed.finish(clean);
+            let _ = tick(&mut f, t);
+            assert!(!f.ui.motion.auto.dirty());
+            if !clean { assert_eq!(f.ui.motion.auto.status(), "Stop not verified"); }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vr-dashboard")]
+#[test]
+fn rc32_a_late_grant_is_not_reusable_in_the_same_watch_session() -> Result<(), String> {
+    for mode in [105., 233.] {
+        let mut f = enter(1.)?;
+        let t = Instant::now();
+        let mut p = path(0).0;
+        p.at = t;
+        vr(&f, Ok(p));
+        let old = grant(tick(&mut f, t));
+        let _ = f.frame_at(RAIL + mode, 193., true, false, t);
+        let _ = f.frame_at(RAIL + mode, 193., false, true, t);
+        f.ui.connect_auto(old, t, |_| panic!("old checkout after changing mode"));
+        // Optics can remain active, but cannot re-authorize either D3 lane.
+        if f.ui.motion.auto.dirty() {
+            let _ = f.frame_at(RAIL + 824., 153., true, false, t);
+            let _ = f.frame_at(RAIL + 824., 153., false, true, t);
+        }
+        let _ = f.frame_at(RAIL + 361., 193., true, false, t);
+        let _ = f.frame_at(RAIL + 361., 193., false, true, t);
+        let _ = f.frame_at(RAIL + 200., 502., true, false, t);
+        let _ = f.frame_at(RAIL + 200., 502., false, true, t);
+        assert!(f.ui.motion.auto.dirty() && f.ui.authorize_auto(true));
+        vr(&f, Ok(p));
+        let new = grant(tick(&mut f, t));
+        assert_ne!(old, new);
+        f.ui.connect_auto(old, t, |_| panic!("stale grant consumed new checkout"));
+        let (r, feed) = fixture::start(77);
+        f.ui.connect_auto(new, t, |s| { assert_eq!(s, 77); Ok(r) });
+        f.ui.connect_auto(new, t, |_| panic!("duplicate grant"));
+        f.ui.window_blur();
+        assert!(feed.cancelled());
+        feed.finish(true);
+        let _ = tick(&mut f, t);
+        assert!(!f.ui.motion.auto.dirty());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vr-dashboard")]
+#[test]
+fn rc32_exit_during_start_late_ack_never_republishes_before_confirmed_stop() -> Result<(), String> {
+    for via_mode in [false, true] {
+        for late in [false, true] {
+            let mut f = enter(1.)?;
+            let start = Instant::now();
+            let set_pose = |f: &Surface, at: Instant| {
+                let mut p = path(0).0;
+                p.at = at;
+                vr(f, Ok(p));
+            };
+            set_pose(&f, start);
+            let ticket = grant(tick(&mut f, start));
+            let (mut wire, request) = crate::watch::AutoReplay::begin(77, start);
+            f.ui.connect_auto(ticket, start, |_| Ok(request));
+            let t = start + Duration::from_millis(450);
+            wire.enable(t); // One Start ACK; the other is still pending.
+            set_pose(&f, t);
+            let _ = tick(&mut f, t);
+            if via_mode {
+                let _ = f.frame_at(RAIL + 105., 193., true, false, t);
+                let _ = f.frame_at(RAIL + 105., 193., false, true, t);
+            } else {
+                f.ui.window_blur();
+            }
+            assert_eq!(f.ui.motion.auto.status(), "Stopping both sensors");
+            assert!(f.ui.motion.auto.frame.is_none() && f.ui.motion.auto.diagnostic().is_none());
+            wire.disable(t); // Observe both real Stop commands and one Stop response.
+            wire.second_ack(t); // A delayed Start reply does not authorize anything.
+            let _ = tick(&mut f, t);
+            assert_eq!(f.ui.motion.auto.status(), "Stopping both sensors");
+            wire.acknowledge(t);
+            let _ = tick(&mut f, t);
+            assert_eq!(f.ui.motion.auto.status(), "Stopping both sensors");
+            let done = t + Duration::from_millis(450);
+            wire.quiet(done, late);
+            let _ = tick(&mut f, done);
+            assert_eq!(f.ui.motion.auto.status(), if late { "Stop not verified" } else { "Both sensors stopped" });
+            assert!(f.ui.motion.auto.frame.is_none() && f.ui.motion.auto.diagnostic().is_none());
+            f.ui.connect_auto(ticket, done, |_| panic!("delayed checkout revived a retired D3"));
+            assert!(!f.ui.motion.auto.dirty());
+        }
+    }
     Ok(())
 }
 

@@ -9,7 +9,7 @@ $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 Push-Location -LiteralPath $root
 try {
-    if ((Get-Content -LiteralPath 'Cargo.toml' -Raw) -notmatch 'version = "0\.3\.0-rc\.31"') { throw 'Wrong Pulse candidate tree.' }
+    if ((Get-Content -LiteralPath 'Cargo.toml' -Raw) -notmatch 'version = "0\.3\.0-rc\.32"') { throw 'Wrong Pulse candidate tree.' }
     $archive=(Resolve-Path -LiteralPath $NativeArchive).Path
     if ((Get-FileHash -LiteralPath $archive).Hash -ne $NativeSha256) { throw 'Native bridge SHA mismatch.' }
     function VRCount { @(Get-Process vrserver,vrmonitor,vrcompositor,vrstartup,vrdashboard,VRChat -ErrorAction SilentlyContinue).Count }
@@ -17,7 +17,7 @@ try {
     $key=$NativeSha256.Substring(0,16).ToUpperInvariant()
     $bound=Join-Path $target "linked-native\$key"
     $profile=Join-Path $target 'offline-proof-profile'
-    $ship=Join-Path $root "dist\rc.31\$key"
+    $ship=Join-Path $root "dist\rc.32\$key"
     $final=Join-Path $ship 'Nyades Pulse.exe'
     if (Test-Path -LiteralPath $final) { throw 'Candidate already exists; preserve the verified copy.' }
     New-Item -ItemType Directory -Force -Path $target,$bound,$profile | Out-Null
@@ -47,7 +47,7 @@ try {
         [BitConverter]::ToUInt16($raw,$pe+4) -ne 0x8664 -or
         [BitConverter]::ToUInt16($raw,$pe+92) -ne 2) { throw 'Expected an x64 GUI PE.' }
     $strings=[Text.Encoding]::ASCII.GetString($raw)
-    foreach ($marker in '0.3.0-rc.31','SteamVR dashboard') {
+    foreach ($marker in '0.3.0-rc.32','SteamVR dashboard') {
         if (-not $strings.Contains($marker)) { throw "Missing integrated entry: $marker" }
     }
     $wide=[Text.Encoding]::Unicode.GetString($raw)

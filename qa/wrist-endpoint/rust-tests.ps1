@@ -29,7 +29,7 @@ try {
     if($bins.Count -ne 1){throw "Unexpected test executable count: $($bins.Count)"}
     $pi=[Diagnostics.ProcessStartInfo]::new()
     $pi.FileName=$bins[0].executable
-    $pi.Arguments='elbow::tests:: elbow::temporal:: vr_source::tests:: ui::production_tests::motion::auto_elbow:: app::native::measure::auto_fixture:: --include-ignored --test-threads=1'
+    $pi.Arguments='elbow::tests:: elbow::temporal:: vr_source::tests:: ui::production_tests::motion:: app::frame::tests:: ui::focus::tests:: explicit_keyboard_actions_and_shortcuts_never_repeat app::native::measure::auto_fixture:: --include-ignored --test-threads=1'
     $pi.WorkingDirectory=$root
     $pi.UseShellExecute=$false
     $pi.CreateNoWindow=$true
@@ -40,10 +40,10 @@ try {
     try{
         $o=$p.StandardOutput.ReadToEndAsync()
         $e=$p.StandardError.ReadToEndAsync()
-        if(!$p.WaitForExit(90000)){throw "Timeout"}
+        if(!$p.WaitForExit(360000)){throw "Timeout"}
         $s=$o.Result
         $s
-        if($p.ExitCode -ne 0 -or $s -notmatch 'test result: ok\. (\d+) passed' -or [int]$Matches[1] -lt 46){
+        if($p.ExitCode -ne 0 -or $s -notmatch 'test result: ok\. (\d+) passed' -or [int]$Matches[1] -lt 55){
             $e.Result
             throw 'Rust fixture failure'
         }
