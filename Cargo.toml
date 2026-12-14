@@ -11,6 +11,13 @@ appearance-proof=["rust-glass-study","windows/Win32_Graphics_Direct2D","windows/
 rust-glass-ui=["dep:rust-glass"]
 rust-glass-study=["study","rust-glass-ui"]
 
+# cargo build --profile dev-lean
+[profile.dev-lean]
+inherits = "dev"
+debug = 0
+opt-level = 2
+strip = "symbols"
+
 [profile.study]
 inherits="release"
 opt-level=2
