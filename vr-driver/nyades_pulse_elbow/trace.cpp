@@ -118,8 +118,26 @@ auto similar(const TraceRow& old,const TraceRow& newer) noexcept -> bool {
            old.origin==newer.origin && old.optical_epoch==newer.optical_epoch &&
            newer.now>=old.now && newer.now-old.now<250*ms;
 }
+auto allow_health(const TraceRow& r) noexcept -> bool {
+    switch(r.event){
+        case Event::Factory: case Event::DriverInit: case Event::Register:
+        case Event::Activate: case Event::Deactivate: case Event::Cleanup: case Event::StateChanged:
+        case Event::OriginChange: case Event::RoleChange: case Event::Standby: case Event::Wake:
+           return true;
+        case Event::Pipe: return r.reason!=Reason::SignedDiagnostic;
+        case Event::PoseAccepted: case Event::PoseRejected: case Event::PoseWithdrawn: return false;
+    }
+    return false;
+}
 constexpr std::size_t line_cap=384, header_room=330;
-auto render(char (&line)[line_cap],const TraceRow& row,bool startup) noexcept -> int {
+auto render(char (&line)[line_cap],const TraceRow& row,bool startup,bool health,Tick begin) noexcept -> int {
+    if(health){
+        const auto elapsed= row.now>=begin ? (row.now-begin)/ms : 0;
+        return std::snprintf(line,sizeof(line),
+            "{\"elapsed_ms\":%llu,\"event\":\"%s\",\"reason\":\"%s\",\"side\":\"%s\","
+            "\"repeat\":%u,\"startup\":%s}\n",ull(elapsed),event_name(row.event),
+            reason_name(row.reason),hand_name(row.hand),row.repeat,startup?"true":"false");
+    }
     char age[32]="null";
     if(row.observed && row.now>=row.observed) std::snprintf(age,sizeof(age),"%llu",ull((row.now-row.observed)/ms));
     return std::snprintf(line,sizeof(line),
@@ -132,6 +150,11 @@ auto render(char (&line)[line_cap],const TraceRow& row,bool startup) noexcept ->
 }
 void Trace::record(TraceRow row) noexcept {
     if(!enabled_.load(std::memory_order_acquire)) return;
+    const auto cap=mode_==TraceMode::Health?std::size_t{64}:capacity;
+    if(mode_==TraceMode::Health){
+        if(!allow_health(row)) return;
+        row.sequence=row.observed=row.origin=row.channel_epoch=row.lease_generation=row.optical_epoch=0;
+    }
     if(const std::unique_lock lock{guard_,std::try_to_lock};lock.owns_lock()){
         if(!enabled_.load(std::memory_order_acquire)) return;
         if(boot_event(row.event)){
@@ -147,47 +170,54 @@ void Trace::record(TraceRow row) noexcept {
         // Keep individual pose rejections if their source sequences differ;
         // state/IPC spam aggregates across a short interval.
         if(count_ && row.event!=Event::PoseRejected){
-            auto& prev=rows_[(start_+count_-1)%capacity];
+            auto& prev=rows_[(start_+count_-1)%cap];
             if(similar(prev,row)){
                 row.repeat=prev.repeat==0xffffffffu?prev.repeat:prev.repeat+1;
                 prev=row;
                 return;
             }
         }
-        rows_[(start_+count_)%capacity]=row;
-        if(count_<capacity) ++count_;
-        else {start_=(start_+1)%capacity; dropped_.fetch_add(1,std::memory_order_relaxed);}
+        rows_[(start_+count_)%cap]=row;
+        if(count_<cap) ++count_;
+        else {start_=(start_+1)%cap; dropped_.fetch_add(1,std::memory_order_relaxed);}
     } else dropped_.fetch_add(1,std::memory_order_relaxed);
 }
 void Trace::dump(char* out,std::uint32_t size) noexcept {
     if(!out || !size) return;
-    const auto limit=static_cast<std::size_t>(std::min(size,32768u));
+    const auto health=mode_==TraceMode::Health;
+    const auto cap=health?std::size_t{64}:capacity;
+    const auto limit=static_cast<std::size_t>(std::min(size,health?16384u:32768u));
     *out=0;
     const std::lock_guard lock{guard_};
     const bool enabled=enabled_.load(std::memory_order_acquire);
     std::size_t used=0, pinned=0, normal=0, bytes_left=limit>header_room?limit-header_room:0;
     char line[line_cap]{};
     const auto plan=[&](const TraceRow& row,bool startup) noexcept {
-        const auto n=render(line,row,startup);
+        const auto n=render(line,row,startup,health,created_qpc_ns_);
         if(n<=0 || n>=static_cast<int>(line_cap) || static_cast<std::size_t>(n)>bytes_left) return false;
         bytes_left-=static_cast<std::size_t>(n);return true;
     };
     if(enabled){
         while(pinned<boot_count_ && plan(boot_[pinned],true)) ++pinned;
-        while(pinned==boot_count_ && normal<count_ && plan(rows_[(start_+count_-1-normal)%capacity],false)) ++normal;
+        while(pinned==boot_count_ && normal<count_ && plan(rows_[(start_+count_-1-normal)%cap],false)) ++normal;
     }
     const auto append=[&](int n) noexcept {
         if(n<=0||n>=static_cast<int>(line_cap)||static_cast<std::size_t>(n)>=limit-used) return false;
         std::memcpy(out+used,line,static_cast<std::size_t>(n));used+=static_cast<std::size_t>(n);out[used]=0;return true;
     };
-    const auto header=std::snprintf(line,sizeof(line),
+    const auto header=health?std::snprintf(line,sizeof(line),
+        "{\"schema\":\"nyades-elbow-health/v1\",\"driver\":\"0.1.0-health\",\"openvr_sdk\":\"2.18.4\","
+        "\"protocol\":1,\"provider_run\":\"%s\",\"enabled\":%s,\"kept\":%zu,"
+        "\"startup\":%zu,\"omitted\":%zu,\"dropped\":\"%llu\"}\n",
+        run_.data(),enabled?"true":"false",pinned+normal,pinned,(boot_count_-pinned)+(count_-normal),ull(dropped_.load(std::memory_order_relaxed)))
+        :std::snprintf(line,sizeof(line),
         "{\"schema\":\"nyades-elbow-trace/v1\",\"driver\":\"0.1.0-qa\",\"openvr_sdk\":\"2.18.4\","
         "\"protocol\":1,\"clock\":\"qpc_ns\",\"provider_run\":\"%s\",\"created_utc_ms\":%llu,"
         "\"created_qpc_ns\":\"%llu\",\"enabled\":%s,\"kept\":%zu,"
         "\"startup\":%zu,\"omitted\":%zu,\"dropped\":\"%llu\"}\n",
         run_.data(),ull(created_utc_ms_),ull(created_qpc_ns_),enabled?"true":"false",pinned+normal,pinned,(boot_count_-pinned)+(count_-normal),ull(dropped_.load(std::memory_order_relaxed)));
     if(!append(header) || !enabled) return;
-    for(std::size_t i=0;i<pinned;i++) if(!append(render(line,boot_[i],true))) return;
-    for(std::size_t i=0;i<normal;i++) if(!append(render(line,rows_[(start_+count_-1-i)%capacity],false))) return;
+    for(std::size_t i=0;i<pinned;i++) if(!append(render(line,boot_[i],true,health,created_qpc_ns_))) return;
+    for(std::size_t i=0;i<normal;i++) if(!append(render(line,rows_[(start_+count_-1-i)%cap],false,health,created_qpc_ns_))) return;
 }
 }

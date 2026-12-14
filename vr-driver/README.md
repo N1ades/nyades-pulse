@@ -1,8 +1,8 @@
 # Nyades Pulse SteamVR elbow driver
-**Engineering QA only — do not install this unsigned archive.** No production upper-arm pose source is qualified. The DLL can register one real Valve-interface virtual tracker when explicitly enabled, but the default and QA ZIP binaries have no approved producer policy linked. They cannot give VRChat a valid calibration pose. There is no installer, device enablement, SteamVR launch, role-setting command, or network listener in either ZIP.
+**Engineering QA only - do not install this unsigned archive.** No production upper-arm pose source is qualified. The DLL can register one real Valve-interface virtual tracker when explicitly enabled, but the default and QA ZIP binaries have no approved producer policy linked. They cannot give VRChat a valid calibration pose. There is no installer, device enablement, SteamVR launch, role-setting command, or network listener in either ZIP.
 
 ## Supported boundary
-The pinned Valve SDK v2.18.4 server ABI is IServerTrackedDeviceProvider_004 → ITrackedDeviceServerDriver_005 → IVRServerDriverHost_006. The only DLL export is HmdDriverFactory. The provider asks the host for one TrackedDeviceClass_GenericTracker, with immutable NYADES-PULSE-ELBOW-L or NYADES-PULSE-ELBOW-R. It sets properties only in its assigned container, writes no IVRSettings, and will not emit a pose until the explicit side is bound to the corresponding TrackerRole_LeftElbow or TrackerRole_RightElbow. It does not imitate Vive hardware or assign Handed.
+The pinned Valve SDK v2.18.4 server ABI is IServerTrackedDeviceProvider_004  ITrackedDeviceServerDriver_005  IVRServerDriverHost_006. The only DLL export is HmdDriverFactory. The provider asks the host for one TrackedDeviceClass_GenericTracker, with immutable NYADES-PULSE-ELBOW-L or NYADES-PULSE-ELBOW-R. It sets properties only in its assigned container, writes no IVRSettings, and will not emit a pose until the explicit side is bound to the corresponding TrackerRole_LeftElbow or TrackerRole_RightElbow. It does not imitate Vive hardware or assign Handed.
 
 The Valve manifest packages a real win64 DLL and /pose/raw capability. Current QA manifest keeps alwaysActivate=false, own enable=false, own allow_registration=false, and no selected side. Valve's per-driver alwaysActivate option is the supported way to load alongside a different active HMD driver when deliberately enabled; that release choice must be validated, not replaced by a global activateMultipleDrivers edit. A mock host has not proven that actual SteamVR grants a role, loads alongside an HMD, or advertises the virtual tracker to VRChat. Existing Vive role mappings are neither written nor used as authorization. The future installer must consent to its own add-on, leave every other role alone and support an uninstall of only its files/registration. No signing key is supplied or used.
 
@@ -34,3 +34,21 @@ Authoritative references:
 - VRChat Full-Body Tracking: https://docs.vrchat.com/docs/full-body-tracking
 - SlimeVR mixed tracking (an example of the SteamVR path, not a dependency): https://docs.slimevr.dev/tools/steamvr-trackers-mixing.html
 - Microsoft logon SID ACL for pipes: https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights
+
+## Stable health-only capture
+For the ordinary driver build used after a deliberate future add-on installation, use
+  .\vr-driver\build-offline.ps1 -StableHealth
+
+No trace switch is needed after the actual runtime loads this driver. This variant
+writes only a compact local lifecycle/health journal under
+LocalAppData/NyadesPulse/DriverHealth, with the same two rotated snapshots.
+Each JSONL file written by this variant is capped at 16 KiB, with up to 64 normal
+summary rows and 16 pinned startup rows. It includes a random provider run,
+relative elapsed time, stable factory/init/register/device/standby/IPC states
+and a repeat count. It omits sample times, absolute clocks, capture epochs and
+sequence IDs, all pose-specific rows, successful packet detail, and motion data.
+The QA build is unchanged and used only with private diagnostic consent.
+
+The historical -StableBaseline option proves the disabled-writer negative
+control; it is not the recommended stable distribution mode. All artifacts
+from this offline script remain unsigned and not for installation.

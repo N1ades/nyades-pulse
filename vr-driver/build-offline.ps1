@@ -4,10 +4,12 @@ param(
     [string]$WindowsSdk = (Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Windows Kits\10'),
     [string]$SdkVersion = '10.0.26100.0',
     [switch]$StableBaseline,
+    [switch]$StableHealth,
     [string]$RustProof,
     [string]$RustProofSha256
 )
 $ErrorActionPreference='Stop'
+if($StableBaseline -and $StableHealth){throw 'Choose exactly one baseline mode'}
 function Check([bool]$Pass,[string]$Failure) { if (!$Pass) { throw $Failure } }
 function Run([string]$Exe,[string[]]$Arguments) {
     & $Exe @Arguments
@@ -56,7 +58,10 @@ try {
     $link=@('/link','/INCREMENTAL:NO','/DYNAMICBASE','/HIGHENTROPYVA','/NXCOMPAT','/guard:cf','/Brepro')
     foreach($name in 'gate','provider','entry','trace','diagnostic_wire','diagnostic_pipe','signed_peer') {
         $defines=@()
-        if($name -eq 'entry' -and !$StableBaseline){$defines+=@('/DNYADES_ELBOW_QA_TRACE')}
+        if($name -eq 'entry' -and !$StableBaseline){
+            if($StableHealth){$defines+=@('/DNYADES_ELBOW_STABLE_HEALTH')}
+            else {$defines+=@('/DNYADES_ELBOW_QA_TRACE')}
+        }
         Run $cl ($flags+$defines+@('/c',"/Fo:$build\$name.obj","$drv\$name.cpp"))
     }
     if(!$StableBaseline) { Run $cl ($flags+@('/c',"/Fo:$build\sidecar.obj","$drv\sidecar.cpp")) }
@@ -67,7 +72,8 @@ try {
         $testDefines=@('/DELBOW_DLL_TEST')
         if(!$StableBaseline) {
             $shipLib+=@('sidecar.obj','shell32.lib','ole32.lib','uuid.lib')
-            $testDefines+=@('/DEXPECT_QA_TRACE')
+            if($StableHealth){$testDefines+=@('/DEXPECT_STABLE_HEALTH')}
+            else {$testDefines+=@('/DEXPECT_QA_TRACE')}
         }
         Run $cl ($flags+@('/LD',"/Fe:$dll")+$shipLib+$link)
         Run $cl ($flags+@('/Fo:gate-test.obj','/Fe:gate-test.exe',"$drv\tests\gate.cpp",'gate.obj')+$link)
@@ -76,6 +82,7 @@ try {
         Run $cl ($flags+@('/Fo:wire-test.obj','/Fe:wire-test.exe',"$drv\tests\diagnostic_wire.cpp",'diagnostic_wire.obj','bcrypt.lib')+$link)
         Run $cl ($flags+@('/Fo:pipe-test.obj','/Fe:pipe-test.exe',"$drv\tests\diagnostic_pipe.cpp",'diagnostic_pipe.obj','diagnostic_wire.obj','bcrypt.lib','advapi32.lib')+$link)
         Run $cl ($flags+@('/Fo:trace-test.obj','/Fe:trace-test.exe',"$drv\tests\trace.cpp",'trace.obj','bcrypt.lib')+$link)
+        Run $cl ($flags+@('/Fo:health-test.obj','/Fe:health-test.exe',"$drv\tests\health_trace.cpp",'trace.obj','bcrypt.lib')+$link)
         Run $cl ($flags+@('/Fo:peer-test.obj','/Fe:peer-test.exe',"$drv\tests\signed_peer.cpp",'signed_peer.obj','bcrypt.lib','wintrust.lib','crypt32.lib')+$link)
         Run $cl ($flags+@("/external:I$clientHeaders",'/Fo:trace-reader.obj','/Fe:trace-reader.exe',"$PSScriptRoot\client\read_trace_test.cpp")+$link)
         if(!$StableBaseline) {
@@ -95,6 +102,7 @@ try {
         Run "$build\wire-test.exe" @()
         Run "$build\pipe-test.exe" @()
         Run "$build\trace-test.exe" @()
+        Run "$build\health-test.exe" @()
         Run "$build\peer-test.exe" @((Get-FileHash -LiteralPath "$build\peer-test.exe").Hash)
         Run "$build\trace-reader.exe" @()
         if(!$StableBaseline) {
@@ -124,13 +132,14 @@ try {
         Copy-Item -LiteralPath (Join-Path $drv 'resources') -Destination $driver -Recurse
         Copy-Item -LiteralPath (Join-Path $vendor 'LICENSE') -Destination (Join-Path $bundle 'LICENSE-OpenVR.txt')
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $bundle 'README.txt')
+        $mode=if($StableBaseline){'default-OFF'}elseif($StableHealth){'stable-health'}else{'QA-journal'}
         $metadata=[ordered]@{
             format=1
             edition='developer transport proof only'
             platform='windows-x64'; sdk='OpenVR v2.18.4'
             source_head=$sourceHead; source_dirty=($dirty.Count -gt 0); source_inputs=$sourceInputs
             valve_header_sha256=$versionPin.ToLowerInvariant()
-            producer='not linked'; ready_for_game=$false; qa_trace_and_sidecar=(!$StableBaseline)
+            producer='not linked'; ready_for_game=$false; journal_mode=$mode; qa_trace_and_sidecar=(!$StableBaseline -and !$StableHealth)
             rust_cross_proof_sha256=$RustProofSha256
             signature=(Get-AuthenticodeSignature -LiteralPath (Join-Path $binDir $dll)).Status.ToString()
         }
@@ -144,7 +153,6 @@ try {
         [IO.File]::WriteAllLines($checksum,[string[]]@($expected.Keys | Sort-Object | ForEach-Object {"$($expected[$_])  $_"}))
         $expected['SHA256SUMS.txt']=(Get-FileHash -LiteralPath $checksum).Hash.ToLowerInvariant()
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $mode=if($StableBaseline){'default-OFF'}else{'QA-journal'}
         $zip=Join-Path $build "nyades-elbow-transport-$mode-UNSIGNED-NOT-FOR-INSTALL.zip"
         [IO.Compression.ZipFile]::CreateFromDirectory($bundle,$zip)
         $archive=[IO.Compression.ZipFile]::OpenRead($zip)

@@ -23,9 +23,11 @@ struct TraceRow {
     Tick channel_epoch{}, lease_generation{}, optical_epoch{};
     std::uint32_t repeat{1};
 };
+enum class TraceMode {Off,Health,Qa};
 class Trace {
     static constexpr std::size_t capacity=128;
     const bool requested_;
+    const TraceMode mode_;
     std::atomic_bool enabled_{};
     std::array<char,33> run_{};
     Tick created_utc_ms_{}, created_qpc_ns_{};
@@ -36,7 +38,8 @@ class Trace {
     std::size_t start_{}, count_{};
     std::atomic<Tick> dropped_{};
 public:
-    explicit Trace(bool enabled=false) noexcept : requested_(enabled) { start(); }
+    explicit Trace(bool enabled=false) noexcept : requested_(enabled),mode_(enabled?TraceMode::Qa:TraceMode::Off) { start(); }
+    explicit Trace(TraceMode mode) noexcept : requested_(mode!=TraceMode::Off),mode_(mode) { start(); }
     void start() noexcept;
     void record(TraceRow) noexcept;
     // Whole JSONL records only; startup evidence first, then newest ring records.
