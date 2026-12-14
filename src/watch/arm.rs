@@ -198,7 +198,7 @@ impl Join {
             if !s.push(&data) {
                 return Err("B08: The paired reader no longer accepts samples.");
             }
-            #[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+            #[cfg(all(feature = "arm-calibration", not(test)))]
             crate::diagnostics::forensics::paired(s.lease.session, s.lease.serial, self.sequence, data.len(), a.tick, g.tick);
             self.last_pair = Some(received);
             self.pending[0].pop_front();
@@ -697,7 +697,7 @@ impl Engine {
             return;
         }
         let Some(parts) = records(self.ids, raw) else {
-            #[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+            #[cfg(all(feature = "arm-calibration", not(test)))]
             if let Some(s) = &self.job {
                 crate::diagnostics::forensics::motion_rejected(s.lease.session, s.lease.serial, raw.len());
             }
@@ -711,7 +711,7 @@ impl Engine {
                     return;
                 };
                 for (i, p) in parts.iter().enumerate() {
-                    #[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+                    #[cfg(all(feature = "arm-calibration", not(test)))]
                     if let Some(batch) = p.and_then(|frame| Batch::new(frame, now)) {
                         crate::diagnostics::forensics::sensor(s.lease.session, s.lease.serial, i, batch.tick, batch.stamp, &batch.axes);
                     }

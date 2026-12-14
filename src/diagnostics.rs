@@ -2,7 +2,7 @@
 //! free-form text, packet samples, watch identity, or a disk error.
 mod events;
 mod report;
-#[cfg(any(test, feature = "vr-diagnostic-capture"))]
+#[cfg(any(test, feature = "arm-calibration"))]
 pub(crate) mod forensics;
 pub(crate) use events::*;
 
@@ -24,8 +24,8 @@ const FILE: &str = "pulse.log";
 const PREVIOUS: &str = "pulse.log.1";
 const FILES: [&str; 4] = [FILE, PREVIOUS, "pulse.log.2", "pulse.log.3"];
 const MAX_FILE: u64 = 1024 * 1024;
-#[cfg(feature = "vr-diagnostic-capture")]
 const REPLAY_FILES: [&str; 4] = ["vr-replay.jsonl", "vr-replay.jsonl.1", "vr-replay.jsonl.2", "vr-replay.jsonl.3"];
+const MOTION_FILES: [&str; 4] = ["motion-replay.jsonl","motion-replay.jsonl.1","motion-replay.jsonl.2","motion-replay.jsonl.3"];
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const QUEUE: usize = 256;
 const NORMAL: usize = QUEUE - 32;
@@ -376,9 +376,9 @@ impl Application {
 enum Item {
     Wrist(Event),
     Application(Application),
-    #[cfg(feature = "vr-diagnostic-capture")]
+    #[cfg(feature = "arm-calibration")]
     Replay(String),
-    Report(SyncSender<Option<String>>),
+    Report(bool, SyncSender<Option<String>>),
     Flush(SyncSender<bool>),
 }
 
@@ -448,7 +448,7 @@ fn clock_origin() -> Instant {
     *ZERO.get_or_init(Instant::now)
 }
 
-#[cfg(all(windows, feature = "vr-diagnostic-capture"))]
+#[cfg(all(windows, feature = "arm-calibration"))]
 fn qpc_ns() -> Option<u64> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -467,7 +467,7 @@ fn qpc_ns() -> Option<u64> {
     if ok == 0 || counter < 0 { return None; }
     u64::try_from(u128::from(counter as u64) * 1_000_000_000u128 / u128::from(hz)).ok()
 }
-#[cfg(not(all(windows, feature = "vr-diagnostic-capture")))]
+#[cfg(not(all(windows, feature = "arm-calibration")))]
 fn qpc_ns() -> Option<u64> { None }
 
 fn queue(tx: &SyncSender<Queued>, stats: &Stats, item: Item, priority: bool) {
@@ -597,7 +597,7 @@ pub(crate) fn record(sub: Subsystem, op: Operation, outcome: Outcome) {
         record_at(p, sub, op, outcome)
     }
 }
-#[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+#[cfg(all(feature = "arm-calibration", not(test)))]
 fn enqueue_replay(line: String) {
     if let Some(p) = port() { queue(&p.tx, &p.stats, Item::Replay(line), false); }
 }
@@ -658,10 +658,10 @@ pub(crate) fn flush(timeout: Duration) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn bug_report() -> Option<String> {
+pub(crate) fn bug_report(include_motion: bool) -> Option<String> {
     let p = port()?;
     let (reply, result) = mpsc::sync_channel(1);
-    queue(&p.tx, &p.stats, Item::Report(reply), true);
+    queue(&p.tx, &p.stats, Item::Report(include_motion, reply), true);
     result.recv_timeout(Duration::from_millis(1500)).ok().flatten()
 }
 
@@ -673,18 +673,18 @@ fn dropped_line(n: u64) -> String {
 }
 
 fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) {
-    #[cfg(feature = "vr-diagnostic-capture")]
-    let mut replay = Sink::new(sink.dir.clone(), 32 * 1024 * 1024);
-    #[cfg(feature = "vr-diagnostic-capture")]
-    { replay.names = REPLAY_FILES; }
+    #[cfg(feature = "arm-calibration")]
+    let mut replay = Sink::new(sink.dir.clone(), if cfg!(feature="vr-diagnostic-capture") {32*1024*1024} else {8*1024*1024});
+    #[cfg(feature = "arm-calibration")]
+    { replay.names = if cfg!(feature="vr-diagnostic-capture") {REPLAY_FILES} else {MOTION_FILES}; }
     let started = clock_origin();
     let session = format!("{}-{}", utc().unwrap_or_default(), std::process::id());
     let mut throttle = Throttle::default();
     let mut app_recent: VecDeque<((Subsystem, Operation, Outcome), Instant)> = VecDeque::new();
     let mut backoff = None;
-    #[cfg(feature = "vr-diagnostic-capture")]
+    #[cfg(feature = "arm-calibration")]
     let mut replay_backoff = None;
-    #[cfg(feature = "vr-diagnostic-capture")]
+    #[cfg(feature = "arm-calibration")]
     let mut last_replay_sync = Instant::now();
     let mut last_app_sync = Instant::now();
     for q in rx {
@@ -711,7 +711,7 @@ fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) 
                     a.line(q.abs)
                 }
             }
-            #[cfg(feature = "vr-diagnostic-capture")]
+            #[cfg(feature = "arm-calibration")]
             Item::Replay(line) => {
                 let now = Instant::now();
                 if replay_backoff.is_some_and(|until| now < until) {
@@ -733,8 +733,8 @@ fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) 
                 }
                 continue;
             }
-            Item::Report(reply) => {
-                let _ = reply.try_send(report::gather(&sink.dir));
+            Item::Report(include_motion, reply) => {
+                let _ = reply.try_send(report::gather_report(&sink.dir,include_motion));
                 continue;
             }
             Item::Flush(reply) => {
@@ -747,7 +747,7 @@ fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) 
                 if let Some(file) = &sink.file {
                     ok &= file.sync_data().is_ok();
                 }
-                #[cfg(feature = "vr-diagnostic-capture")]
+                #[cfg(feature = "arm-calibration")]
                 if let Some(file) = &replay.file { ok &= file.sync_data().is_ok(); }
                 let _ = reply.try_send(ok);
                 continue;

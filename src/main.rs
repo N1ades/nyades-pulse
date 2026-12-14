@@ -96,7 +96,7 @@ fn main() {
     if let Some(code)=vr_dashboard::early_entry(){std::process::exit(code);}
     #[cfg(not(test))]
     if std::env::args_os().skip(1).eq([std::ffi::OsStr::new("--save-bug-report")]) {
-        app::save_bug_report(0);
+        app::save_bug_report(0,false);
         return;
     }
     let launch=Launch::current();

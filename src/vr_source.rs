@@ -517,7 +517,7 @@ mod native {
                 shared.set(Err(Fault::Changed));
                 return;
             }
-            #[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+            #[cfg(all(feature = "arm-calibration", not(test)))]
             if let Ok(pose) = result { crate::diagnostics::forensics::optical(left, pose); }
             shared.set(result);
             if matches!(result, Err(Fault::Changed | Fault::Failed)) {

@@ -394,7 +394,7 @@ impl Auto {
         self.press = None;
     }
     fn stop(&mut self, why: &'static str) {
-        #[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+        #[cfg(all(feature = "arm-calibration", not(test)))]
         crate::diagnostics::forensics::preview_stop(why, self.left);
         self.press = None;
         if !self.dirty() || self.stage == Stage::Closing {
@@ -694,7 +694,7 @@ impl Auto {
         let f = self
             .model
             .advance(now, pose, self.left == Some(true), waist);
-        #[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+        #[cfg(all(feature = "arm-calibration", not(test)))]
         crate::diagnostics::forensics::estimate(f, self.variant as u8, now);
         self.frame = self.variant.select(f);
         self.views = Some(f);
@@ -794,7 +794,7 @@ impl Auto {
         let shown = self.shown;
         let over = shown.rect().is_some_and(|r| r.contains(i.mx, i.my));
         let current = self.preview_control(snap);
-        #[cfg(all(feature = "vr-diagnostic-capture", not(test)))]
+        #[cfg(all(feature = "arm-calibration", not(test)))]
         if i.clicked && START.contains(i.mx, i.my) && current == PreviewControl::Disabled {
             use crate::diagnostics::forensics::{StartGate, preview_gate};
             let state = if self.left.is_none() { StartGate::NoSide }
@@ -819,7 +819,7 @@ impl Auto {
         if fire {
             match shown {
                 PreviewControl::Start { session, link, .. } => self.begin(session, link),
-                PreviewControl::Stop(_) => self.stop(if cfg!(feature="vr-diagnostic-capture") {"Stopped by user. Local diagnostic log stays on this PC."} else {"Start again to reconnect. No motion was saved."}),
+                PreviewControl::Stop(_) => self.stop("Stopped by user. Recent motion stays on this PC for bug reports."),
                 PreviewControl::Disabled | PreviewControl::Closing => {}
             }
         }
@@ -1201,7 +1201,7 @@ impl Auto {
                 214.,
                 602.,
                 p.muted,
-                if cfg!(feature="vr-diagnostic-capture") {"Local QA log active. The preview does not send game poses."} else if cfg!(feature="vr-dashboard") {"The local preview does not send poses to the game."} else {"Switching apps or leaving this page stops the preview. No motion data is saved."},
+                if cfg!(feature="vr-diagnostic-capture") {"Local QA log active. The preview does not send game poses."} else if cfg!(feature="vr-dashboard") {"No game output. Recent motion stays on this PC for bug reports."} else {"Switching apps stops the preview. Recent motion stays on this PC for bug reports."},
             );
         }
     }

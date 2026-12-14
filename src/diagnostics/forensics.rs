@@ -8,7 +8,7 @@ pub(super) fn batch(link: u64, stream: u64, index: usize, tick: u64, watch_ms: u
         "sensor":sensor,"tick":tick,"watch_utc_ms":watch_ms,"samples":axes}).to_string())
 }
 
-#[cfg(all(feature = "vr-diagnostic-capture", not(any(test, feature = "study"))))]
+#[cfg(all(feature = "arm-calibration", not(any(test, feature = "study"))))]
 mod capture {
     use super::*;
     use crate::{elbow::temporal::Frame, vr_source::Pose, ui::Page};
@@ -72,7 +72,7 @@ mod capture {
             "Sensor or tracking origin changed. Start again." => "estimator_input_changed",
             "The preview changed. No new watch request was made." => "preview_changed",
             "The watch is busy. Start again when connected." => "watch_busy",
-            "Stopped by user. Local diagnostic log stays on this PC." => "user_stop",
+            "Stopped by user. Recent motion stays on this PC for bug reports." => "user_stop",
             "Preview closed." => "preview_closed",
             "SteamVR input off" => "steamvr_off",
             "Open SteamVR yourself to continue" => "runtime_missing",
@@ -101,6 +101,6 @@ mod capture {
     }
 }
 
-#[cfg(all(feature = "vr-diagnostic-capture", not(any(test, feature = "study"))))]
+#[cfg(all(feature = "arm-calibration", not(any(test, feature = "study"))))]
 pub(crate) use capture::*;
 

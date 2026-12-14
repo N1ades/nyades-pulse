@@ -52,6 +52,8 @@ const IDM_STARTUP: u32 = 1002;
 const IDM_QUIT: u32 = 1003;
 #[cfg(not(feature="study"))]
 const IDM_BUG_REPORT: u32 = 1004;
+#[cfg(not(feature="study"))]
+const IDM_MOTION_REPORT: u32 = 1005;
 
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const HTCAPTION: usize = 2;
@@ -405,6 +407,8 @@ fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>) {
         let _ = AppendMenuW(menu, st_flags, IDM_STARTUP as usize, wide(if cfg!(feature="study"){"Simulate startup"}else{"Start with Windows"}).as_ptr());
         #[cfg(not(feature="study"))]
         let _ = AppendMenuW(menu, 0, IDM_BUG_REPORT as usize, wide("Save bug report...").as_ptr());
+        #[cfg(not(feature="study"))]
+        let _ = AppendMenuW(menu, 0, IDM_MOTION_REPORT as usize, wide("Save bug report with motion...").as_ptr());
         let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
         let _ = AppendMenuW(menu, 0, IDM_QUIT as usize, wide("Quit").as_ptr());
         let mut pt = Point::default();
@@ -418,7 +422,9 @@ fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>) {
             IDM_OPEN => open_or_focus_window(rt),
             IDM_STARTUP => { let _ = win::set_startup(!win::startup_enabled()); }
             #[cfg(not(feature="study"))]
-            IDM_BUG_REPORT => save_bug_report(hwnd),
+            IDM_BUG_REPORT => save_bug_report(hwnd,false),
+            #[cfg(not(feature="study"))]
+            IDM_MOTION_REPORT => save_bug_report(hwnd,true),
             IDM_QUIT => PostQuitMessage(0),
             _ => { let _ = set_tray_icon(hwnd, 0, NIM_SETFOCUS, ""); }
         }
@@ -426,10 +432,15 @@ fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>) {
 }
 
 #[cfg(not(feature="study"))]
-pub(crate) fn save_bug_report(hwnd: H) {
+pub(crate) fn save_bug_report(hwnd: H, include_motion: bool) {
+    if include_motion {
+        let text=wide("Include the recent raw watch, head and controller motion in this file? Only share it with someone you trust. Nothing will be sent automatically.");
+        let title=wide("Include motion data?");
+        if unsafe { MessageBoxW(hwnd,text.as_ptr(),title.as_ptr(),0x0004 | 0x0030 | 0x0100) } != 6 { return; }
+    }
     use std::io::Write;
     let Some(path) = win::pick_bug_report_destination(hwnd) else { return; };
-    let message = if let Some(text)=crate::diagnostics::bug_report() {
+    let message = if let Some(text)=crate::diagnostics::bug_report(include_motion) {
         let write = || -> std::io::Result<()> {
             let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
             f.write_all(text.as_bytes())?;
