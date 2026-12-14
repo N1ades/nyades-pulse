@@ -21,6 +21,22 @@ fn geometry(e:V,w:V,oldest_input:Instant,epoch:u64)->Option<Midpoint>{
     Some(Midpoint{point:std::array::from_fn(|i|0.5*(e[i]+w[i])),
         axis:v.map(|x|x/len),oldest_input,epoch})
 }
+/// Encode a stable visual frame, not anatomical roll. Up parallel to the
+/// forearm has no defined frame, so the caller must withdraw rather than flip.
+fn visual_basis(axis:V,up_hint:V)->Option<[V;3]> {
+    fn unit(x:V)->Option<V>{
+        let d=x[0].hypot(x[1]).hypot(x[2]);
+        (d.is_finite() && d>0.15).then(||x.map(|v|v/d))
+    }
+    fn cross(a:V,b:V)->V{
+        [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+    }
+    let z=unit(axis)?;
+    let hint=unit(up_hint)?;
+    let x=unit(cross(hint,z))?;
+    let y=unit(cross(z,x))?;
+    Some([x,y,z])
+}
 pub(crate) fn from_live(frame:&Frame,now:Instant)->Option<Midpoint>{
     let d=&frame.diagnostic;
     let pose=d.pose?;
@@ -39,7 +55,9 @@ pub(crate) fn from_live(frame:&Frame,now:Instant)->Option<Midpoint>{
     }
     // Always a PROXY: model.hand is the same-side controller-origin endpoint.
     // Never mark it anatomical, independent or a verified driver-space pose.
-    geometry(d.views[2].point?,model.hand,oldest,d.epoch)
+    let mid=geometry(d.views[2].point?,model.hand,oldest,d.epoch)?;
+    visual_basis(mid.axis, pose.up)?;
+    Some(mid)
 }
 
 #[cfg(test)]
