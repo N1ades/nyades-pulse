@@ -1,5 +1,5 @@
 
-param([ValidateSet('Gate','All')][string]$Mode='All',[switch]$Forearm)
+param([ValidateSet('Gate','All')][string]$Mode='All',[switch]$Forearm,[switch]$ForearmBootstrap)
 $ErrorActionPreference='Stop'
 function Check([bool]$Pass,[string]$Why){ if(!$Pass){throw $Why} }
 function Run([string]$Exe,[string[]]$Arguments){ & $Exe @Arguments; Check ($LASTEXITCODE -eq 0) "Native command failed: $Exe ($LASTEXITCODE)" }
@@ -29,7 +29,9 @@ try {
     $env:LIB="$msvc\lib\x64;$lib\um\x64;$lib\ucrt\x64"
     $env:CL=$env:_CL_=$env:LINK=$env:_LINK_=''
     $flags=@('/nologo','/std:c++20','/utf-8','/EHsc','/permissive-','/sdl','/W4','/WX','/MT','/O2','/fp:precise','/guard:cf',"/external:I$v",'/external:W0')
-    $testName=if($Forearm){ $flags+=@('/DNYADES_FOREARM_OUTPUT'); 'forearm_probe_test.cpp'}else{'probe_test.cpp'}
+    $testName=if($Forearm){ $flags+=@('/DNYADES_FOREARM_OUTPUT'); 'forearm_probe_test.cpp'}elseif($ForearmBootstrap){
+      $flags+=@('/DNYADES_FOREARM_BOOTSTRAP'); 'forearm_bootstrap_test.cpp'
+    }else{'probe_test.cpp'}
     $link=@('/link','/INCREMENTAL:NO','/DYNAMICBASE','/HIGHENTROPYVA','/NXCOMPAT','/guard:cf','/Brepro')
     Run $cl ($flags+@('/Fo:gate-test.obj','/Fe:gate-test.exe',"$PSScriptRoot\gate_test.cpp")+$link)
     Run (Join-Path $build 'gate-test.exe') @()

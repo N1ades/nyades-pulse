@@ -13,6 +13,8 @@ auto allowed(const std::wstring& name_) ->bool {
 #elif defined(NYADES_FOREARM_OUTPUT)
     DWORD owner{}; if(!ProcessIdToSessionId(GetCurrentProcessId(),&owner) || !owner)return false;
     prefix=L"\\\\.\\pipe\\Nyades.Pulse.Forearm.v3.Local."+std::to_wstring(owner)+L".";
+#elif defined(NYADES_FOREARM_BOOTSTRAP) && defined(NYADES_REF_OFFLINE_FIXTURE)
+    prefix=L"\\\\.\\pipe\\Nyades.Pulse.ForearmBootstrap.v3.Offline.";
 #elif defined(NYADES_FOREARM_BOOTSTRAP)
     DWORD owner{}; if(!ProcessIdToSessionId(GetCurrentProcessId(),&owner) || !owner)return false;
     prefix=L"\\\\.\\pipe\\Nyades.Pulse.ForearmBootstrap.v3.Local."+std::to_wstring(owner)+L".";

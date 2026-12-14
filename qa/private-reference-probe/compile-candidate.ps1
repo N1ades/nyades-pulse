@@ -27,7 +27,8 @@ Check ((Get-FileHash -LiteralPath (Join-Path $v 'openvr_driver.h')).Hash -ceq '5
 $id=[guid]::NewGuid().ToString('N')
 $build=Join-Path $repo ("target\private-reference-NON-INSTALL-"+$id)
 $private=Join-Path $build 'owner-only'
-$driver=Join-Path $build 'nyades_pulse_ref_acceptance'
+$driverId=if($ForearmBootstrap){'nyades_pulse_forearm'}else{'nyades_pulse_ref_acceptance'}
+$driver=Join-Path $build $driverId
 $binOut=Join-Path $driver 'bin\win64'
 $resources=Join-Path $driver 'resources\settings'
 foreach($dir in $private,$binOut,$resources){[IO.Directory]::CreateDirectory($dir)|Out-Null}
@@ -46,9 +47,13 @@ $reopened=& $sender --check-local-reference-credential $Hand $PhysicalReference 
 Check ($LASTEXITCODE -eq 0 -and $reopened.status -eq 'LocalCredentialVerifiedNoMotion') 'Exact credential did not decrypt and reimport'
 $wrong=& $sender --check-local-reference-credential $Hand 'DIFFERENT-REFERENCE-ALIAS' $credential | ConvertFrom-Json
 Check ($LASTEXITCODE -eq 65 -and $wrong.status -eq 'PrivateCredentialInvalid') 'Wrong reference accepted'
-Copy-Item -LiteralPath (Join-Path $drv 'driver.vrdrivermanifest') -Destination $driver
-Copy-Item -LiteralPath (Join-Path $drv 'resources\settings\default.vrsettings') -Destination $resources
-$dll=Join-Path $binOut 'driver_nyades_pulse_ref_acceptance.dll'
+if($ForearmBootstrap){
+  '{"name":"nyades_pulse_forearm","directory":"","alwaysActivate":false,"resourceOnly":false,"redirectsDisplay":false,"prefersUpperDeviceIndices":true}' | Set-Content -LiteralPath (Join-Path $driver 'driver.vrdrivermanifest') -Encoding utf8NoBOM
+}else{ Copy-Item -LiteralPath (Join-Path $drv 'driver.vrdrivermanifest') -Destination $driver }
+if($ForearmBootstrap){
+  '{"driver_nyades_pulse_forearm":{"enable":false,"allow_registration":false,"side":""}}' | Set-Content -LiteralPath (Join-Path $resources 'default.vrsettings') -Encoding utf8NoBOM
+}else{ Copy-Item -LiteralPath (Join-Path $drv 'resources\settings\default.vrsettings') -Destination $resources }
+$dll=Join-Path $binOut ("driver_"+$driverId+".dll")
 $factory=Join-Path $build 'ExactPrivateFactoryProof.exe'
 $msvc=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207'
 $sdk=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Windows Kits\10'
@@ -64,6 +69,7 @@ try {
     $env:LIB="$msvc\lib\x64;$lib\um\x64;$lib\ucrt\x64"
     $env:CL=$env:_CL_=$env:LINK=$env:_LINK_=''
     $flags=@('/nologo','/std:c++20','/utf-8','/EHsc','/permissive-','/sdl','/W4','/WX','/MT','/O2','/fp:precise','/guard:cf',"/external:I$v",'/external:W0')
+    if($ForearmBootstrap){$flags+=@('/DNYADES_FOREARM_BOOTSTRAP')}
     $link=@('/link','/INCREMENTAL:NO','/DYNAMICBASE','/HIGHENTROPYVA','/NXCOMPAT','/guard:cf','/Brepro')
     Run $cl ($flags+@('/c','/Fo:diag.obj',"$base\diagnostic_wire.cpp"))
     foreach($n in 'wire','provider','pipe','authority') {
@@ -89,7 +95,7 @@ $summary=[ordered]@{
   exact_probe_dll_declined_other_host=$true; exact_sender_preflight_without_openvr=$true
   exact_dpapi_private_credential_reopened=$true; wrong_reference_declined=$true
   app='Nyades Pulse Optical Trial.exe'; app_bytes=(Get-Item -LiteralPath $sender).Length; app_sha256=$AppSha256.ToUpperInvariant()
-  driver=(+'/bin/win64/driver_'++'.dll'); bootstrap_only=[bool]
+  driver=($driverId+'/bin/win64/driver_'+$driverId+'.dll'); bootstrap_only=[bool]$ForearmBootstrap
   dll_bytes=(Get-Item -LiteralPath $dll).Length; dll_sha256=$hash
   enrolled_pubkey_sha256=$data.public_key_sha256; source=(git -C $repo rev-parse HEAD)
   candidate_directory=$build; manual_live_install_not_authorized=$true
