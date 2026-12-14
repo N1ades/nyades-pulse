@@ -600,7 +600,7 @@ fn production_archived_rules_are_inert_in_navigation_and_editing() -> Result<(),
         assert!(matches!(f.ui.on_key(Key::NextPage,None),UiAction::None));
         assert_eq!(f.ui.page,Page::Output);
         f.settle();
-        assert_eq!(PAGES.len(),10);
+        assert_eq!(PAGES.len(),11);
         assert!(f.ui.settings.serialize().contains(source));
         assert!(matches!(f.ui.on_key(Key::PreviousPage,None),UiAction::None));
         assert_eq!(f.ui.page,Page::Contacts);

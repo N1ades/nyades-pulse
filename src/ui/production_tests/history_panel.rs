@@ -86,7 +86,7 @@ fn history_panel_selection_and_paging_use_only_local_reads() -> Result<(), Strin
 }
 
 #[test]
-fn history_rail_opens_a_tenth_destination_without_device_actions() -> Result<(), String> {
+fn history_rail_opens_without_device_actions() -> Result<(), String> {
     for s in [1., 1.25, 1.5] {
         let mut f = Surface::new(s, Settings::default())?;
         let original = f.ui.settings.clone();
@@ -95,7 +95,7 @@ fn history_rail_opens_a_tenth_destination_without_device_actions() -> Result<(),
         f.settle();
         assert_ne!(before, f.ui.page);
         assert_eq!(format!("{:?}", f.ui.page), "History");
-        assert_eq!(PAGES.len(), 10);
+        assert_eq!(PAGES.len(), 11);
         assert!(matches!(
             f.ui.on_key(Key::PreviousPage, None),
             UiAction::None
