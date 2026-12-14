@@ -53,6 +53,12 @@ fn mul(a: Q, b: Q) -> Q {
     ]
 }
 
+#[cfg(feature="private-optical-acceptance")]
+pub(super) fn standing_pose(matrix: Matrix) -> Option<crate::optical_acceptance::Pose6> {
+    let r=Rigid::new(matrix)?;
+    Some(crate::optical_acceptance::Pose6{position_m:r.translation,rotation_xyzw:r.rotation})
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Basis {
     universe: u64,
@@ -60,6 +66,13 @@ pub(super) struct Basis {
 }
 
 impl Basis {
+    #[cfg(feature="private-optical-acceptance")]
+    pub(super) fn universe(self) -> u64 { self.universe }
+    #[cfg(feature="private-optical-acceptance")]
+    pub(super) fn identity_bits(self) -> [u32;12] {
+        std::array::from_fn(|i|self.raw_to_standing[i/4][i%4].to_bits())
+    }
+
     pub(super) fn new(universe: u64, raw_to_standing: Matrix) -> Option<Self> {
         (universe != 0).then_some(())?;
         Rigid::new(raw_to_standing)?;

@@ -276,6 +276,8 @@ mod native {
         pub(super) m: vr_space::Matrix,
     }
 
+    #[cfg(feature="private-optical-acceptance")]
+    type StringProperty = unsafe extern "system" fn(u32, i32, *mut u8, u32, *mut i32) -> u32;
     type RawToStanding = unsafe extern "system" fn() -> HmdMatrix34;
     type Uint64Property = unsafe extern "system" fn(u32, i32, *mut i32) -> u64;
     type Poses = unsafe extern "system" fn(i32, f32, *mut TrackingPose, u32);
@@ -314,6 +316,8 @@ mod native {
         poll: Poll,
         raw_to_standing: Option<RawToStanding>,
         uint64_property: Option<Uint64Property>,
+        #[cfg(feature="private-optical-acceptance")]
+        string_property: Option<StringProperty>,
     }
 
     impl Tables {
@@ -327,7 +331,98 @@ mod native {
                 poll: p.poll.ok_or(Fault::Failed)?,
                 raw_to_standing: p.raw_to_standing,
                 uint64_property: p.uint64_property,
+                #[cfg(feature="private-optical-acceptance")]
+                string_property: (p._before_poll[2] != 0).then(|| {
+                    // SAFETY: pinned IVRSystem_026 v2.18.4 C slot 28; the existing
+                    // read-only ABI table has passed its checked version/owner.
+                    unsafe { std::mem::transmute::<usize,StringProperty>(p._before_poll[2]) }
+                }),
             })
+        }
+
+        #[cfg(feature="private-optical-acceptance")]
+        fn string(self, index:u32, prop:i32) -> Option<String> {
+            let f=self.string_property?;
+            let mut out=[0u8;256]; let mut error=-1;
+            // SAFETY: named nonmutating property and fixed writable buffer.
+            let n=unsafe {f(index,prop,out.as_mut_ptr(),out.len() as u32,&mut error)};
+            if error!=PROPERTY_SUCCESS {return None;}
+            let b=out.get(..n as usize)?.strip_suffix(&[0])?;
+            if b.is_empty() || b.iter().any(|c| !c.is_ascii_graphic()) {return None;}
+            std::str::from_utf8(b).ok().map(str::to_owned)
+        }
+
+        #[cfg(feature="private-optical-acceptance")]
+        fn optical_identity(self, index:u32) -> Option<crate::optical_acceptance::Identity> {
+            use crate::optical_acceptance::{Identity,CONTROLLER,TRACKER};
+            // SAFETY: never passes index beyond the Valve device array.
+            let class=unsafe {(self.class)(index)};
+            if !matches!(class,CONTROLLER|TRACKER){return None;}
+            Some(Identity{
+                index,class,serial:self.string(index,1002)?,system:self.string(index,1000)?,
+                registered_type:self.string(index,1036)?,
+                connected:unsafe{(self.connected)(index)}==1,
+            })
+        }
+
+        #[cfg(feature="private-optical-acceptance")]
+        fn trial_events(self) -> Result<(),crate::optical_acceptance::FrameFault> {
+            use crate::optical_acceptance::FrameFault;
+            for _ in 0..EVENT_BUDGET {
+                let mut e=VrEvent::default();
+                if unsafe{(self.poll)(&mut e,size_of::<VrEvent>() as u32)}==0{return Ok(());}
+                match e.kind {
+                    100 |101|106|107|108|112|113|700|704|705|800..=808 => return Err(FrameFault::Origin),
+                    _=>{}
+                }
+            }
+            Err(FrameFault::Origin)
+        }
+
+        #[cfg(feature="private-optical-acceptance")]
+        pub(super) fn trial(self, request: &crate::optical_acceptance::Request,
+                   qpc:impl Fn()->Option<u64>) -> Result<crate::optical_acceptance::Frame,crate::optical_acceptance::FrameFault> {
+            use crate::optical_acceptance::{Frame,FrameFault,select};
+            self.trial_events()?;
+            let world=self.basis().ok_or(FrameFault::Basis)?;
+            // Read role hints and serials outside the small native pose-call bracket.
+            let roles=|| unsafe{((self.hint)(LEFT),(self.hint)(RIGHT))};
+            let (left,right)=roles();
+            let ids:Vec<_>=(1..DEVICE_COUNT as u32).filter_map(|i|self.optical_identity(i)).collect();
+            let selection=select(request,&ids,left,right).map_err(FrameFault::Identity)?;
+            if unsafe{(self.role)(left)}!=LEFT || unsafe{(self.role)(right)}!=RIGHT{return Err(FrameFault::Origin);}
+            let mut raw=[TrackingPose::default();DEVICE_COUNT];
+            let began=qpc().ok_or(FrameFault::Timing)?;
+            // SAFETY: full SDK-sized caller-owned pose array. Only Standing is requested.
+            unsafe{(self.poses)(STANDING,0.,raw.as_mut_ptr(),DEVICE_COUNT as u32)};
+            let ended=qpc().ok_or(FrameFault::Timing)?;
+            if !ended.checked_sub(began).is_some_and(|d| d<=5_000_000){return Err(FrameFault::Timing);}
+            self.trial_events()?;
+            if self.basis()!=Some(world) || roles()!=(left,right) ||
+               unsafe{(self.role)(left)}!=LEFT || unsafe{(self.role)(right)}!=RIGHT ||
+               unsafe{(self.class)(HMD)}!=HMD_CLASS || unsafe{(self.connected)(HMD)}!=1 {
+                return Err(FrameFault::Origin);
+            }
+            for index in [Some(selection.reference),Some(selection.same_hand),selection.echo].into_iter().flatten(){
+                let Some(before)=ids.iter().find(|d|d.index==index) else{return Err(FrameFault::Origin);};
+                if !self.optical_identity(index).is_some_and(|after|before.same_device(&after)){return Err(FrameFault::Origin);}
+            }
+            // Identity property reads can block or dispatch events. Do not retain
+            // an apparently good snapshot across a later observed origin change.
+            self.trial_events()?;
+            if self.basis()!=Some(world) || roles()!=(left,right) {return Err(FrameFault::Origin);}
+            self.trial_events()?;
+            let pose=|i:u32| {
+                let p=raw.get(i as usize)?;
+                if p.valid!=1 || p.connected!=1 || p.result!=RUNNING_OK{return None;}
+                vr_space::standing_pose(p.matrix)
+            };
+            let physical_reference=pose(selection.reference).ok_or(FrameFault::NoTracking)?;
+            let same_side_controller=pose(selection.same_hand).ok_or(FrameFault::NoTracking)?;
+            let head=pose(HMD).ok_or(FrameFault::NoTracking)?;
+            Ok(Frame{read_started_qpc_ns:began,read_finished_qpc_ns:ended,universe:world.universe(),basis_identity:world.identity_bits(),
+               physical_reference,same_side_controller,head,
+               virtual_echo:selection.echo.and_then(pose),virtual_present:selection.echo.is_some()})
         }
 
         fn basis(self) -> Option<vr_space::Basis> {
@@ -1160,6 +1255,8 @@ mod win {
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HandleValue;
         fn Process32FirstW(snapshot: HandleValue, entry: *mut ProcessEntry) -> i32;
         fn Process32NextW(snapshot: HandleValue, entry: *mut ProcessEntry) -> i32;
+        #[cfg(feature="private-optical-acceptance")]
+        fn GetLastError() -> u32;
         fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HandleValue;
         fn QueryFullProcessImageNameW(
@@ -1320,6 +1417,8 @@ mod win {
             // SAFETY: same retained snapshot and caller-owned entry.
             more = unsafe { Process32NextW(snapshot.0, &mut e) };
         }
+        #[cfg(feature="private-optical-acceptance")]
+        if unsafe{GetLastError()}!=18 {return None;} // ERROR_NO_MORE_FILES
         result
     }
 
@@ -1410,6 +1509,106 @@ mod win {
         let ok=unsafe { QueryPerformanceFrequency(&mut resolution)!=0 && QueryPerformanceCounter(&mut ticks)!=0 };
         if !ok || !(1..=1_000_000_000).contains(&resolution) || ticks<=0 {return None;}
         u64::try_from((ticks as u128) * 1_000_000_000 / (resolution as u128)).ok().filter(|n|*n!=0)
+    }
+
+    #[cfg(feature="private-optical-acceptance")]
+    fn verify_acceptance_files() -> Option<[std::fs::File;3]> {
+        use std::io::Read as _;
+        const PINS:[(&str,u64,&str);3]=[
+          (SERVER,4_801_688,"509DBEA26305C9803A0D60F569A6CBD19794DC6304284623FCB3C128C59079FF"),
+          (API,820_376,"31F3FE4852266A8B01911505FF088259CEA7560AFEF361B6996CECADEFBA176A"),
+          (VRCLIENT,5_649_048,"D38E5417712412336E63205569811FD36AF87A57B07E8A2882019C4BEB738B67"),
+        ];
+        let mut files=Vec::with_capacity(PINS.len());
+        for (path,size,hash) in PINS {
+            if !plain_file(path){return None;}
+            let mut f=fs::OpenOptions::new().read(true).share_mode(1)
+                .custom_flags(0x0020_0000).open(path).ok()?;
+            let metadata=f.metadata().ok()?;
+            if !metadata.is_file() || metadata.file_attributes()&REPARSE_POINT!=0 || metadata.len()!=size {
+                return None;
+            }
+            let mut b=Vec::new();
+            (&mut f).take(size+1).read_to_end(&mut b).ok()?;
+            if u64::try_from(b.len()).ok()?!=size{return None;}
+            let bytes=crate::crypto::sha256(&b).ok()?;
+            let digest:String=bytes.iter().map(|b|format!("{b:02X}")).collect();
+            if digest!=hash{return None;}
+            files.push(f); // No share-write/delete while the loader is used.
+        }
+        files.try_into().ok()
+    }
+
+    #[cfg(feature="private-optical-acceptance")]
+    fn vrchat_is_running() -> Option<bool> {
+        let own=session(std::process::id())?;
+        // SAFETY: query-only Toolhelp snapshot. No configuration or control handles.
+        let snapshot=Handle::checked(unsafe{CreateToolhelp32Snapshot(SNAP_PROCESS,0)})?;
+        let mut e:ProcessEntry=unsafe{std::mem::zeroed()};
+        e.size=size_of::<ProcessEntry>() as u32;
+        let mut more=unsafe{Process32FirstW(snapshot.0,&mut e)};
+        if more==0{return None;}
+        while more!=0 {
+            let name=&e.executable[..e.executable.iter().position(|v|*v==0).unwrap_or(e.executable.len())];
+            let matches=String::from_utf16(name).ok()?.eq_ignore_ascii_case("VRChat.exe");
+            if matches {
+                match session(e.pid) {Some(x) if x==own => return Some(true),Some(_)=>{},None=>return None}
+            }
+            more=unsafe{Process32NextW(snapshot.0,&mut e)};
+        }
+        (unsafe{GetLastError()}==18).then_some(false)
+    }
+
+    #[cfg(feature="private-optical-acceptance")]
+    pub(super) fn inspection() -> &'static str {
+        if vrchat_is_running()!=Some(false){return "VRChatRunningOrUnproven";}
+        let Some(_server)=running_server() else{return "RuntimeNotRunningInSupportedSession";};
+        if verify_acceptance_files().is_none(){return "ValveRuntimePinMismatch";}
+        "SameSessionRuntimeReadyNotLoaded"
+    }
+
+    #[cfg(feature="private-optical-acceptance")]
+    pub(super) fn observe(request: &crate::optical_acceptance::Request)
+      -> Result<Vec<Result<crate::optical_acceptance::Frame,crate::optical_acceptance::FrameFault>>, &'static str> {
+        use crate::optical_acceptance::FrameFault;
+        use super::native::Runtime as _;
+        if vrchat_is_running()!=Some(false){return Err("VRChatRunningOrUnproven");}
+        let server=running_server().ok_or("RuntimeNotRunningInSupportedSession")?;
+        // The Windows runtime, its server process and loader resources stay pinned.
+        let _files=verify_acceptance_files().ok_or("ValveRuntimePinMismatch")?;
+        let shared=Shared::new(Fault::Starting);
+        let source=Runtime.attach(&server,&shared).map_err(|e|match e {
+            Fault::Starting=>"RuntimeNotReady",Fault::Changed=>"OriginOrRuntimeChanged",_=>"BackgroundOpenVRUnavailable",
+        })?;
+        let mut samples=Vec::new();
+        let mut definition=None;
+        let mut highwater=0;
+        for _ in 0..12 {
+            if !server.alive() || !source.active.owns() || vrchat_is_running()!=Some(false) {
+                return Err("OriginOrRuntimeChanged");
+            }
+            let frame=source.tables.trial(request,space_qpc_ns);
+            if !source.active.owns() || !server.alive() || vrchat_is_running()!=Some(false) {
+                return Err("OriginOrRuntimeChanged");
+            }
+            if matches!(frame,Err(FrameFault::Origin)){
+                return Err("OriginOrRuntimeChanged");
+            }
+            if let Ok(ref f)=frame {
+                let key=(f.universe,f.basis_identity);
+                if definition.is_some_and(|v|v!=key) || f.read_started_qpc_ns<=highwater {
+                    return Err("OriginOrClockChanged");
+                }
+                definition=Some(key);
+                highwater=f.read_finished_qpc_ns;
+            }
+            samples.push(frame);
+            std::thread::sleep(Duration::from_millis(32));
+        }
+        if vrchat_is_running()!=Some(false) || !source.active.owns() || !server.alive() {
+            return Err("OriginOrRuntimeChanged");
+        }
+        Ok(samples)
     }
 
     pub(super) struct Runtime;
@@ -1583,5 +1782,22 @@ impl SimAbi {
     ) -> Result<(Pose, Option<RawSpace>), Fault> {
         let s = self.tracker.read_with_qpc(self.tables, left, at, qpc)?;
         Ok((s.standing, s.raw))
+    }
+}
+
+#[cfg(all(windows,target_arch="x86_64",feature="private-optical-acceptance",not(any(test,feature="study"))))]
+pub(crate) fn acceptance_preflight() -> &'static str { win::inspection() }
+
+#[cfg(all(windows,target_arch="x86_64",feature="private-optical-acceptance",not(any(test,feature="study"))))]
+pub(crate) fn acceptance_observe(request:&crate::optical_acceptance::Request)
+ -> Result<Vec<Result<crate::optical_acceptance::Frame,crate::optical_acceptance::FrameFault>>,&'static str>{
+    win::observe(request)
+}
+
+#[cfg(all(test,feature="private-optical-acceptance"))]
+impl SimAbi {
+    pub(crate) fn trial_reference(&self, request:&crate::optical_acceptance::Request,
+        qpc:impl Fn()->Option<u64>)->Result<crate::optical_acceptance::Frame,crate::optical_acceptance::FrameFault>{
+        self.tables.trial(request,qpc)
     }
 }

@@ -1,4 +1,5 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(feature="private-optical-acceptance"), windows_subsystem="windows")]
+#![cfg_attr(feature="private-optical-acceptance",allow(dead_code,unused_variables))]
 
 #![cfg_attr(feature="study",allow(dead_code,unused_imports))]
 mod app;
@@ -15,6 +16,8 @@ mod crypto;
 mod diagnostics;
 mod history;
 mod osc;
+#[cfg(all(windows,target_arch="x86_64",feature="private-optical-acceptance",not(feature="study")))]
+mod optical_acceptance;
 mod proto;
 #[cfg_attr(feature="study",path="study_runtime.rs")]
 mod runtime;
@@ -89,7 +92,10 @@ impl Launch {
     }
 }
 
-#[cfg(not(feature="study"))]
+#[cfg(all(windows,target_arch="x86_64",feature="private-optical-acceptance",not(any(test,feature="study"))))]
+fn main() { std::process::exit(optical_acceptance::entry()); }
+
+#[cfg(all(not(feature="study"), not(all(windows,target_arch="x86_64",feature="private-optical-acceptance"))))]
 fn main() {
     use diagnostics::{Operation as Op, Outcome as Out, Subsystem as Sub, record};
     #[cfg(all(windows,feature="vr-diagnostic-capture",not(test)))]
