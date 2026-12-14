@@ -116,6 +116,28 @@ pub(crate) struct Frame {
     pub(crate) context:Context, pub(crate) epoch:u64, pub(crate) origin:u64,
     pub(crate) start:u64,pub(crate) end:u64,pub(crate) pose:Pose,pub(crate) head:[f64;3],
 }
+/// Shared desktop writer entry. Binding, app authorization and hardware scope
+/// are established by the caller before entering; the signed Worker still
+/// validates them and maps this Standing pose exactly once.
+pub(crate) fn estimated_sample(
+    estimate: &mut crate::forearm_tracking::Approximation,
+    frame: &crate::elbow::temporal::Frame,
+    now: std::time::Instant,
+    optical: crate::vr_source::Pose,
+    context: Context,
+    origin: u64,
+    (start,end): (u64,u64),
+) -> Option<Frame> {
+    let source=frame.diagnostic.pose?;
+    if source.at!=optical.at || source.epoch!=optical.epoch ||
+        frame.diagnostic.side!=(context.side==1) || origin==0 || start==0 || start>end {
+        return None;
+    }
+    let trial=estimate.observe(frame,now)?;
+    let basis=crate::forearm_tracking::visual_basis(trial.midpoint.axis,optical.up)?;
+    Some(Frame{context,epoch:trial.midpoint.epoch,origin,start,end,
+        pose:Pose{point:trial.midpoint.point,basis},head:optical.head})
+}
 struct Stream { p:Pipe, grant:Approval, pid:u32, now:Qpc, nonce:[u8;32], era:u64, optical:u64, origin:u64, seq:u64, armed:u64 }
 impl Stream{
     fn connect(g:Approval,f:Frame)->Option<Self>{
@@ -296,39 +318,51 @@ pub(crate) fn offline_sender_lab()->bool{
         auth.stop();
         if auth.activate(&witness,session,now.now()?,verify){return None;}
         unsafe{step_lab();}
-        let frame=|x: f64|->Option<Frame>{
+        use crate::forearm_tracking::Approximation;
+        let (left,right,stale)=crate::forearm_motion_lab::same_optical_fixture()
+            .or_else(|| {eprintln!("no controlled ambiguous watch A/B fixture");None})?;
+        let mut estimate=Approximation::default();
+        let compose=|estimate:&mut Approximation, f:&crate::elbow::temporal::Frame|{
+            let p=f.diagnostic.pose?;
             let at=now.now()?;
-            Some(Frame{context:C,epoch:1,origin:1,start:at,end:at,pose:Pose{point:[x,1.21,-0.28],basis:I},head:[0.,1.6,0.]})
+            estimated_sample(estimate,f,p.at,p,C,1,(at,at))
         };
         let mut work=Worker::default();
         std::thread::sleep(Duration::from_millis(12));
-        if !work.arm(frame(0.20)?){return None;}
+        if !work.arm(compose(&mut Approximation::default(),left.first()?)?){return None;}
         let tick=||{unsafe{step_lab();} std::thread::yield_now();};
         let until=Instant::now()+Duration::from_millis(120);
         while Instant::now()<until && work.receipts()<1{tick();}
         if work.receipts()!=1 {eprintln!("Forearm arm acknowledgment did not arrive");return None;}
-        for j in 0..8 {
-            let x=0.20+0.002*f64::from(j);
-            work.submit(Some(frame(x)?));
+        let mut alternate=Approximation::default();
+        let mut delta=0.0_f64;
+        for (j,(real,other)) in left.iter().zip(&right).enumerate() {
+            let a=compose(&mut estimate,real)?;
+            let b=compose(&mut alternate,other)?;
+            let p=a.pose.point;
+            let q=b.pose.point;
+            delta=delta.max((p[0]-q[0]).hypot(p[1]-q[1]).hypot(p[2]-q[2]));
+            work.submit(Some(a));
             let until=Instant::now()+Duration::from_millis(48);
             let mut ok=false;
             while Instant::now()<until{
                 tick();
                 let mut pos=[0.;3];
-                if unsafe{last_lab(pos.as_mut_ptr())}==1 && (pos[0]-(0.2-x)).abs()<1e-8 && (pos[1]+0.91).abs()<1e-8 && work.receipts()==u64::from(j as u32)+2 {ok=true;break;}
+                if unsafe{last_lab(pos.as_mut_ptr())}==1 && (pos[0]-(0.2-p[0])).abs()<1e-8 && (pos[1]-(0.3-p[1])).abs()<1e-8 && (pos[2]-(p[2]-0.1)).abs()<1e-8 && work.receipts()==j as u64+2 {ok=true;break;}
             }
-            if !ok{eprintln!("no Forearm writer receipt for sample {j}");return None;}
+            if !ok{eprintln!("no Forearm writer receipt for sample {j}; writer sequence {}",work.receipts());return None;}
             // The submitting thread must read and validate its exact receipt
             // before a new source sample may enter the single-slot queue.
             let until=Instant::now()+Duration::from_millis(4);
             while Instant::now()<until{tick();}
         }
+        if delta<0.004 || compose(&mut estimate,&stale).is_some(){return None;}
         work.submit(None);
         let until=Instant::now()+Duration::from_millis(120);
         while Instant::now()<until{
             tick();let mut pos=[0.;3];
             if unsafe{last_lab(pos.as_mut_ptr())}==0 {
-                println!("PASS same DLL bootstrap withdrew; CNG witness activates exact Rust sender; 8 moving Forearm host submissions, then source-loss invalid");
+                println!("PASS same DLL bootstrap withdrew; CNG witness activates exact Rust sender; 8 Estimated Forearm midpoint receipts using paired Watch input; A/B >4 mm; stale withdrawn");
                 return Some(());
             }
         }

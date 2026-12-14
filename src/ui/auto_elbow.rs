@@ -202,9 +202,15 @@ pub(crate) struct Auto {
     #[cfg(all(windows,feature="steamvr-forearm"))]
     forearm: crate::forearm_output::Worker,
     #[cfg(all(windows,feature="steamvr-forearm"))]
+    forearm_estimate: crate::forearm_tracking::Approximation,
+    #[cfg(all(windows,feature="steamvr-forearm"))]
+    forearm_status: Option<&'static str>,
+    #[cfg(all(windows,feature="steamvr-forearm"))]
     forearm_requested: Option<Instant>,
     #[cfg(all(windows,feature="steamvr-forearm"))]
     forearm_highwater: u64,
+    #[cfg(all(windows,feature="steamvr-forearm"))]
+    forearm_scope: Option<(u64,u64)>,
     #[cfg(all(windows,feature="steamvr-forearm",not(test)))]
     forearm_check: Option<std::sync::mpsc::Receiver<&'static str>>,
     #[cfg(all(windows,feature="steamvr-forearm",not(test)))]
@@ -395,7 +401,7 @@ impl Auto {
     }
     fn withdraw(&mut self) {
         #[cfg(all(windows,feature="steamvr-forearm"))]
-        {self.forearm.stop();self.forearm_requested=None;self.forearm_highwater=0;}
+        {self.forearm_invalidate(None);self.forearm_requested=None;}
         self.clear_pose();
         self.arm_optical = false;
         self.pending = None;
@@ -663,6 +669,8 @@ impl Auto {
             return;
         }
         if !v.fresh || self.received.is_none() {
+            #[cfg(all(windows,feature="steamvr-forearm"))]
+            self.forearm_invalidate(Some("D3 signal lost. Stop and start tracking to resume."));
             self.update(Stage::Gap);
             return;
         }
@@ -685,6 +693,8 @@ impl Auto {
                 return;
             }
             Ingest::Reset => {
+                #[cfg(all(windows,feature="steamvr-forearm"))]
+                self.forearm_invalidate(Some("D3 signal interrupted. Stop and start tracking to resume."));
                 self.update(Stage::Gap);
                 return;
             }
@@ -719,35 +729,48 @@ impl Auto {
         });
     }
     #[cfg(all(windows,feature="steamvr-forearm"))]
+    fn forearm_invalidate(&mut self, message:Option<&'static str>) {
+        if self.forearm_highwater!=0 || message.is_none() {
+            self.forearm.stop();
+            self.forearm_highwater=0;self.forearm_scope=None;
+            self.forearm_estimate=Default::default();
+            self.forearm_status=message;
+        }
+    }
+    #[cfg(all(windows,feature="steamvr-forearm"))]
     fn forearm_update(&mut self, now:Instant, f:&Frame) {
         if self.forearm_requested.is_none() && self.forearm_highwater==0 {return;}
         let found=(||{
             if self.variant!=Variant::Hybrid || self.reader.is_none() {return None;}
-            let mid=crate::forearm_tracking::from_live(f,now)?;
             let (optical,space)=self.client.as_ref()?.latest_with_space(now).ok()?;
-            if f.diagnostic.pose?.at!=optical.at || mid.epoch!=optical.epoch {return None;}
             let binding=space.binding();
             let context=crate::forearm_output::context()?;
             let bits:Vec<_>=space.basis_bits().iter().flat_map(|x|x.to_le_bytes()).collect();
             if binding.universe!=context.universe || (if binding.left{1}else{2})!=context.side ||
                 crate::crypto::sha256(&bits).ok()?!=context.basis_digest {return None;}
+            if f.diagnostic.pose.is_none_or(|p| p.at!=optical.at || p.epoch!=optical.epoch) ||
+                self.forearm_scope.is_some_and(|scope| scope!=(optical.epoch,binding.origin_epoch)){return None;}
             let (start,end)=space.read_window_qpc_ns();
-            let basis=crate::forearm_tracking::visual_basis(mid.axis,optical.up)?;
-            Some(crate::forearm_output::Frame{context,epoch:mid.epoch,origin:binding.origin_epoch,start,end,
-                pose:crate::forearm_space::Pose{point:mid.point,basis},head:optical.head})
+            if self.forearm_highwater!=0 && start==self.forearm_highwater &&
+               crate::forearm_tracking::experimental::cue_fresh(f,now) {return Some(None);}
+            if self.forearm_highwater!=0 && start<self.forearm_highwater {return None;}
+            Some(Some(crate::forearm_output::estimated_sample(&mut self.forearm_estimate,f,now,optical,context,
+                binding.origin_epoch,(start,end))?))
         })();
-        if let Some(frame)=found {
+        if let Some(found)=found {
+            let Some(frame)=found else {return;};
             if let Some(requested)=self.forearm_requested.take(){
                 if now.saturating_duration_since(requested)<std::time::Duration::from_secs(8) && self.forearm.arm(frame){
-                    self.forearm_highwater=frame.start;
-                }
+                    self.forearm_highwater=frame.start;self.forearm_scope=Some((frame.epoch,frame.origin));
+                } else {self.forearm_status=Some("Could not arm Estimated Forearm. Run Auto Check before starting.");}
             }else if frame.start>self.forearm_highwater{
                 self.forearm_highwater=frame.start;self.forearm.submit(Some(frame));
             }
         }else if self.forearm_highwater!=0{
-            self.forearm_highwater=0;self.forearm.stop();
+            self.forearm_invalidate(Some("Estimate withdrawn. Stop and start tracking to resume."));
         }else if self.forearm_requested.is_some_and(|t|now.saturating_duration_since(t)>=std::time::Duration::from_secs(8)){
             self.forearm_requested=None;
+            self.forearm_status=Some("No usable estimate yet. Stop and restart tracking to try again.");
         }
     }
     /// Read-only diagnostic view of the estimator.
@@ -868,7 +891,7 @@ impl Auto {
                     self.begin(session, link);
                     #[cfg(all(windows,feature="steamvr-forearm"))]
                     if self.variant==Variant::Hybrid && crate::forearm_output::enrolled(){
-                        self.forearm_requested=Some(Instant::now());
+                        self.forearm_requested=Some(Instant::now());self.forearm_status=None;
                     }
                 }
                 PreviewControl::Stop(_) => self.stop("Stopped by user. Recent motion stays on this PC for bug reports."),
@@ -889,7 +912,7 @@ impl Auto {
             PreviewControl::Start { retry: false, .. } => {
                 let label="Start preview";
                 #[cfg(all(windows,feature="steamvr-forearm"))]
-                let label=if self.variant==Variant::Hybrid && crate::forearm_output::enrolled() {"Start Forearm beta"}else{label};
+                let label=if self.variant==Variant::Hybrid && crate::forearm_output::enrolled() {"Start Estimated Forearm"}else{label};
                 draw_btn(cv, p, START, label, true, false, i);
             }
             PreviewControl::Start { retry: true, .. } => {
@@ -897,7 +920,7 @@ impl Auto {
                 // drops with the old rectangle; Tab reaches the new action.
                 let label="Restart preview";
                 #[cfg(all(windows,feature="steamvr-forearm"))]
-                let label=if self.variant==Variant::Hybrid && crate::forearm_output::enrolled() {"Restart Forearm beta"}else{label};
+                let label=if self.variant==Variant::Hybrid && crate::forearm_output::enrolled() {"Restart Estimated Forearm"}else{label};
                 draw_btn(cv, p, RETRY, label, true, false, i);
             }
         }
@@ -963,13 +986,13 @@ impl Auto {
         );
         #[cfg(feature="steamvr-forearm")]
         {
-            let estimate=self.views.as_ref().and_then(|f|crate::forearm_tracking::from_live(f,Instant::now()));
-            let label=if self.forearm.receipts()==u64::MAX {"Forearm connection lost. Stop and start again."}
-                     else if self.forearm.receipts()>1 {"Forearm estimate sent to SteamVR (controller + D3)."}
-                     else if self.forearm.receipts()==1 {"Forearm driver armed; waiting for a fresh estimate."}
-                     else if estimate.is_some() && !crate::forearm_output::enrolled() {"Forearm estimate available; SteamVR output not enrolled."}
-                     else if estimate.is_some() {"Forearm estimate available; output is off until Start."}
-                     else {"Forearm unavailable: need fresh, unambiguous D3 and controller input."};
+            let label=if let Some(message)=self.forearm_status {message}
+                     else if self.forearm.receipts()==u64::MAX {"Forearm connection lost. Stop and start again."}
+                     else if self.forearm.receipts()>1 {"Estimated midpoint sent to SteamVR (controller + D3)."}
+                     else if self.forearm.receipts()==1 {"SteamVR is ready. Waiting for an estimated midpoint."}
+                     else if self.forearm_requested.is_some() {"Waiting for fresh movement from the watch and controller."}
+                     else if !crate::forearm_output::enrolled() {"Estimated Forearm is off. This copy is not paired with the driver."}
+                     else {"Estimated Forearm: between elbow and wrist. Run Auto Check before starting."};
             cv.text(R, 12., 43., 179., p.muted, label);
         }
         #[cfg(all(windows,feature="steamvr-forearm",not(test)))]

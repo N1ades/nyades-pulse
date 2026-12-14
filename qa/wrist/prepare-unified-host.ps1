@@ -115,11 +115,36 @@ ProcessLocal 0 @('--stage-unified-forearm-host',$Side,$Controller)
 Check (Test-Path -LiteralPath (Join-Path $private 'unified.forearm-host') -PathType Leaf) 'Scoped per-PC capsule missing'
 ProcessLocal 69 @('--run-steamvr-only-optical-probe',$Side,$Controller,(Arg $bc),(Arg $dll),$hash)
 NoVR
+if($StageActivation){
+    # Sibling opt-in copies only. Never edit the inactive installed media
+    # or call vrpathreg; whoever is authorized applies the selected side.
+    $plan=Join-Path $build 'activation-plan'
+    [IO.Directory]::CreateDirectory($plan)|Out-Null
+    $manifest=Join-Path $driver 'driver.vrdrivermanifest'
+    $settings=Join-Path $resources 'default.vrsettings'
+    $m=Get-Content -LiteralPath $manifest -Raw|ConvertFrom-Json
+    $s=Get-Content -LiteralPath $settings -Raw|ConvertFrom-Json
+    Check ($m.name -ceq 'nyades_pulse_forearm' -and !$m.alwaysActivate -and !$s.driver_nyades_pulse_forearm.enable) 'Unexpected default driver state'
+    $planData=[ordered]@{schema='nyades-forearm-activation-plan/v1'; side=$Side; registered=$false;
+      add=@('adddriver',$driver); remove=@('removedriver',$driver); app_sha256=$AppSha256.ToUpperInvariant(); dll_sha256=$hash
+      default_config_sha256=@((Get-FileHash -LiteralPath $manifest).Hash,(Get-FileHash -LiteralPath $settings).Hash)}
+    Copy-Item -LiteralPath $manifest -Destination (Join-Path $plan 'driver.vrdrivermanifest.off')
+    Copy-Item -LiteralPath $settings -Destination (Join-Path $plan 'default.vrsettings.off')
+    $m.alwaysActivate=$true; $m|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $plan 'driver.vrdrivermanifest.opt-in') -Encoding utf8NoBOM
+    $s.driver_nyades_pulse_forearm.enable=$true
+    $s.driver_nyades_pulse_forearm.allow_registration=$true
+    $s.driver_nyades_pulse_forearm.side=$Side
+    $s|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $plan 'default.vrsettings.opt-in') -Encoding utf8NoBOM
+    $planData|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $plan 'plan.json') -Encoding utf8NoBOM
+    Check ($planData.default_config_sha256[0] -ceq (Get-FileHash -LiteralPath $manifest).Hash -and
+           $planData.default_config_sha256[1] -ceq (Get-FileHash -LiteralPath $settings).Hash) 'Default media changed'
+}
+Check ((Get-FileHash -LiteralPath $dll).Hash -ceq $hash) 'The staged addon DLL changed'
 $record=[ordered]@{
   schema='nyades-forearm-unified-host/v1'; source=(git -C $repo rev-parse HEAD); directory=$build
   app_sha256=$AppSha256.ToUpperInvariant(); dll_sha256=$hash; app_bytes=(Get-Item -LiteralPath $sender).Length; dll_bytes=(Get-Item -LiteralPath $dll).Length
   side=$Side; protected_distinct_keys=$true; hardware_identity_live_verified=$false; exact_foreign_host_refused=$true
-  installed=$false; registered=$false; game_ready=$false; live_mapping=$false
+  installed=$false; registered=$false; game_ready=$false; live_mapping=$false; activation_plan=[bool]$StageActivation
   planned_add=@('adddriver',$driver); planned_remove=@('removedriver',$driver)
 }
 $record | ConvertTo-Json -Depth 4 | Tee-Object -FilePath (Join-Path $build 'unified-proof.json')

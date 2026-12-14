@@ -1,4 +1,4 @@
-//! Opt-in experimental midpoint; no driver or mainline UI wiring.
+//! Approximate, continuous midpoint for the opt-in Forearm beta.
 use super::{fresh, geometry, visual_basis, Midpoint, V};
 use crate::elbow::temporal::{Frame, SceneStatus, ViewState};
 use std::time::{Duration, Instant};
@@ -14,6 +14,14 @@ pub(crate) struct Approximation {
     previous: Option<(u64, bool, Instant, V, V)>,
 }
 
+pub(crate) fn cue_fresh(frame:&Frame, now:Instant)->bool {
+    let d=&frame.diagnostic;
+    d.pose.is_some_and(|p| p.epoch==d.epoch && fresh(now,p.at,50)) &&
+    d.d3_at.is_some_and(|at| fresh(now,at,180)) &&
+    frame.oldest().is_some_and(|at| fresh(now,at,180)) &&
+    matches!(frame.status,SceneStatus::Range | SceneStatus::Identified) &&
+    matches!(d.views[2].state,ViewState::Ambiguous | ViewState::Constrained)
+}
 impl Approximation {
     pub(crate) fn observe(&mut self, frame: &Frame, now: Instant) -> Option<ApproximateMidpoint> {
         let d = &frame.diagnostic;
