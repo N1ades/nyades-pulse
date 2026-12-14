@@ -1,0 +1,5 @@
+# Preserve exact frozen evaluator, result and helper hashes on every checkout.
+heldout/** -text whitespace=cr-at-eol
+"Nyades Pulse - Elbow Real Motion QA/**" -text whitespace=cr-at-eol
+# This exact pinned helper contains a pre-existing trailing space.
+"Nyades Pulse - Elbow Real Motion QA/score.py" -text whitespace=cr-at-eol,-blank-at-eol

@@ -585,6 +585,10 @@ impl Estimator {
         })
     }
 }
+#[path = "elbow/temporal.rs"]
+#[allow(dead_code, reason = "typed diagnostic/pose seam intentionally has no production publisher")]
+pub(crate) mod temporal;
+
 #[cfg(test)]
 #[path = "elbow_tests.rs"]
 pub(crate) mod tests;

@@ -332,3 +332,42 @@ fn start_loses_focus_before_dispatch_no_loader_and_no_stream() -> Result<(), Str
     assert!(f.ui.motion.auto.sim.is_none());
     Ok(())
 }
+
+#[test]
+fn estimator_variants_are_preview_only_and_optical_can_run_without_a_watch() -> Result<(), String> {
+    for scale in [1., 1.5] {
+        let mut f = setup(scale)?;
+        let _ = f.local(580., 625.);
+        f.snap.watch.link = Default::default();
+        let _ = f.local(105., 193.); // Baseline
+        let _ = f.local(648., 153.); // Right
+        let _ = f.local(824., 153.); // Start preview
+        assert!(f.ui.authorize_auto(true));
+        assert!(f.ui.motion.auto.dirty(), "a baseline needs no D3");
+        let at = Instant::now();
+        let mut p = path(0).0;
+        p.at = at;
+        vr(&f, Ok(p));
+        assert!(matches!(tick(&mut f, at), UiAction::None));
+        let base = f.ui.motion.auto.frame.expect("optical-only preview");
+        assert!(base.hypotheses.is_none());
+        let next = at + Duration::from_millis(9);
+        let mut q = p;
+        q.at = next;
+        vr(&f, Ok(q));
+        // Switching to Torso does not relabel an optical-only estimate.
+        assert!(matches!(f.frame_at(RAIL + 233., 193., true, false, next), UiAction::None));
+        assert!(matches!(f.frame_at(RAIL + 233., 193., false, true, next), UiAction::None));
+        assert!(f.ui.motion.auto.frame.is_none(), "without waist, Torso is unavailable");
+        // Choosing the Hybrid display cannot grant an arm lease. Only a
+        // new deliberate Start after Stop may authorize Hybrid.
+        assert!(matches!(f.frame_at(RAIL + 361., 193., true, false, next), UiAction::None));
+        assert!(matches!(f.frame_at(RAIL + 361., 193., false, true, next), UiAction::None));
+        assert!(f.ui.motion.auto.dirty());
+        assert_eq!(f.ui.motion.auto.frame.unwrap().estimate, base.estimate);
+        f.ui.window_blur();
+        assert!(!f.ui.motion.auto.dirty());
+        assert!(f.ui.motion.auto.frame.is_none());
+    }
+    Ok(())
+}

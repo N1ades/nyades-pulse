@@ -1,5 +1,7 @@
 # Auto Elbow: local model preview (rc.27, Windows x64)
 
+rc.28 controls, benchmark and non-claims: [Auto Elbow comparison](auto-elbow-rc28.md). The following is the historical rc.27 baseline.
+
 Entry point: **Motion & elbow → Auto Elbow → Left / Right → Start preview**.
 Choose the wrist wearing the D3. A D3 already connected to Pulse is required.
 The calibration wizard is not called, and no existing profile is read or changed.

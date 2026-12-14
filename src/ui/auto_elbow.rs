@@ -3,7 +3,10 @@
 use super::*;
 use crate::{
     diagnostics::{Operation as Op, Outcome as Out, Subsystem, record},
-    elbow::{self, Estimator, Ingest, Preview},
+    elbow::{
+        self, Ingest, Preview,
+        temporal::{self, Frame, Tracker},
+    },
     vr_source::{Client, Fault, Pose},
     watch::arm_api::{ArmPhase, ArmRequest, MAX_AGE},
 };
@@ -14,6 +17,35 @@ const LEFT: Rect = Rect::new(494., 132., 94., 42.);
 const RIGHT: Rect = Rect::new(602., 132., 94., 42.);
 const START: Rect = Rect::new(722., 132., 200., 42.);
 const BACK: Rect = Rect::new(39., 594., 154., 40.);
+const MODES: [Rect; 3] = [
+    Rect::new(42., 181., 123., 24.),
+    Rect::new(171., 181., 123., 24.),
+    Rect::new(300., 181., 123., 24.),
+];
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Variant {
+    Baseline,
+    Torso,
+    #[default]
+    Hybrid,
+}
+impl Variant {
+    const ALL: [Self; 3] = [Self::Baseline, Self::Torso, Self::Hybrid];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "Baseline",
+            Self::Torso => "Torso",
+            Self::Hybrid => "Hybrid",
+        }
+    }
+    fn select(self, f: Frame) -> Option<Preview> {
+        match self {
+            Self::Baseline => f.baseline,
+            Self::Torso => f.torso,
+            Self::Hybrid => f.hybrid,
+        }
+    }
+}
 
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
 enum Stage {
@@ -49,8 +81,12 @@ pub(crate) struct Auto {
     reader: Option<ArmRequest>,
     received: Option<Instant>,
     gaps: u64,
-    model: Estimator,
+    model: Tracker,
+    variant: Variant,
+    views: Option<Frame>,
     pub(crate) frame: Option<Preview>,
+    #[cfg(test)]
+    pub(crate) sim_waist: Option<temporal::Waist>,
 }
 
 fn event(op: Op, out: Out) {
@@ -123,6 +159,11 @@ impl Auto {
         if self.blocks() {
             return Err("Check sensor status first.");
         }
+        // Baseline/Torso can be deliberately started as optical-only.
+        // Selection changes what we draw, never the active radio lease.
+        if self.variant != Variant::Hybrid {
+            return Ok((0, 0));
+        }
         let w = snap.watch.link.contact_target()?;
         if w.layout_session == 0 || w.motion_link == 0 || !w.motion.can_start() {
             return Err("Both motion sensors must be available on this D3.");
@@ -140,6 +181,7 @@ impl Auto {
         self.received = None;
         self.message = None;
         self.model.reset();
+        self.views = None;
         self.frame = None;
         // The click does not attach anything. Win32 checks the current HWND
         // again *after* drawing before granting this one-shot request.
@@ -168,7 +210,12 @@ impl Auto {
         self.arm_optical = false;
         self.pending = false;
         self.frame = None;
+        self.views = None;
         self.model.reset();
+        #[cfg(test)]
+        {
+            self.sim_waist = None;
+        }
         self.received = None;
         if let Some(mut c) = self.client.take() {
             c.stop();
@@ -250,6 +297,7 @@ impl Auto {
     pub(super) fn sync(&mut self, snap: &AppSnapshot) {
         let w = snap.watch.link.connected();
         if self.dirty()
+            && self.owner != 0
             && !w.is_some_and(|w| w.layout_session == self.owner && w.motion_link == self.link)
         {
             let streaming = self.reader.is_some();
@@ -315,6 +363,11 @@ impl Auto {
                 return UiAction::None;
             }
         };
+        if self.owner == 0 {
+            self.optical = pose.epoch;
+            self.render_pose(read_time(now), pose);
+            return UiAction::None;
+        }
         if self.reader.is_none() {
             if self.pending {
                 return UiAction::None;
@@ -335,6 +388,7 @@ impl Auto {
     }
     fn stream(&mut self, now: Instant, pose: Pose) {
         self.frame = None;
+        self.views = None;
         if self.terminal(now) {
             return;
         }
@@ -379,7 +433,7 @@ impl Auto {
         }
         let status = if v.gaps != self.gaps {
             self.gaps = v.gaps;
-            self.model.reset();
+            self.model.mark_gap();
             Ingest::Reset
         } else {
             self.model.ingest(
@@ -404,12 +458,31 @@ impl Auto {
         if rows.is_empty() && self.stage == Stage::Gap {
             return;
         }
-        self.frame = self.model.render(now, pose, self.left == Some(true));
-        self.update(match self.frame {
+        self.render_pose(now, pose);
+    }
+    fn render_pose(&mut self, now: Instant, pose: Pose) {
+        // A GenericTracker or a guessed SteamVR role is not waist input.
+        // Until an independently verified waist role supplies a stamped
+        // sample, the ordinary app explicitly leaves this cue absent.
+        #[cfg(not(test))]
+        let waist = None;
+        #[cfg(test)]
+        let waist = self.sim_waist;
+        let f = self
+            .model
+            .advance(now, pose, self.left == Some(true), waist);
+        self.frame = self.variant.select(f);
+        self.views = Some(f);
+        self.update(match f.hybrid {
             Some(v) if v.hypotheses.is_some() => Stage::Range,
             Some(_) => Stage::Ik,
             None => Stage::Outside,
         });
+    }
+    /// Read-only staged consumer. No persistence or data transport here.
+    #[allow(dead_code)]
+    pub(crate) fn diagnostic(&self) -> Option<temporal::Diagnostic> {
+        self.views.map(|f| f.diagnostic)
     }
 }
 impl UiState {
@@ -438,6 +511,7 @@ impl UiState {
         if self.page != Page::Motion
             || !a.open
             || !a.pending
+            || a.owner == 0
             || a.owner != session
             || a.reader.is_some()
         {
@@ -497,7 +571,7 @@ impl Auto {
         p: Paint,
         i: InputState,
         snap: &AppSnapshot,
-        keys: [bool; 4],
+        keys: [bool; 7],
     ) -> UiAction {
         cv.text(B, 24., 42., 123., p.fg, "Auto Elbow");
         cv.text(
@@ -526,6 +600,13 @@ impl Auto {
                 self.left = Some(side);
             } else if i.pressed {
                 self.hit(r, i, false, 1 + idx as u8, 0);
+            }
+        }
+        for (i_mode, v) in Variant::ALL.iter().copied().enumerate() {
+            let hit = self.hit(MODES[i_mode], i, keys[i_mode + 4], 4 + i_mode as u8, 0);
+            if draw_btn(cv, p, MODES[i_mode], v.label(), self.variant == v, false, i) && hit {
+                self.variant = v;
+                self.frame = self.views.and_then(|f| v.select(f));
             }
         }
         let target = self.target(snap);
@@ -618,11 +699,17 @@ impl Auto {
                 (
                     376.,
                     ink,
-                    "D3 possibilities",
-                    if frame.hypotheses.is_some() {
-                        "Both arcs are possible"
-                    } else {
-                        "No narrow range yet"
+                    match self.variant {
+                        Variant::Baseline => "Optical input",
+                        Variant::Torso => "Waist cue",
+                        Variant::Hybrid => "D3 possibilities",
+                    },
+                    match self.variant {
+                        Variant::Baseline => "Headset + controller",
+                        Variant::Torso => "Soft shoulder adjustment",
+                        Variant::Hybrid if self.owner == 0 => "D3 not started",
+                        Variant::Hybrid if frame.hypotheses.is_some() => "Both arcs are possible",
+                        Variant::Hybrid => "No narrow range yet",
                     },
                 ),
             ] {
@@ -632,16 +719,26 @@ impl Auto {
                 cv.text(B, 16., 679., y, p.fg, name);
                 cv.text(R, 14., 679., y + 26., p.muted, desc);
             }
-            let note = if let Some(b) = frame.hypotheses {
-                format!("Height span   {:.0} cm", b.height_span_cm().ceil())
-            } else {
-                format!("Distinct views   {}", frame.accepted)
+            let note = match self.variant {
+                Variant::Baseline => "Headset and hand only".into(),
+                Variant::Torso => "Waist is a soft cue".into(),
+                Variant::Hybrid if self.owner == 0 => "Start Hybrid to use D3".into(),
+                Variant::Hybrid => {
+                    if let Some(width) = self.views.and_then(|f| f.advisory_width()) {
+                        format!("Spread at most   {:.0} cm", (width * 100.).ceil())
+                    } else {
+                        format!("Distinct views   {}", frame.accepted)
+                    }
+                }
             };
             cv.text(B, 14., 659., 465., p.fg, &note);
-            let line = frame
-                .tilt
-                .map(|a| format!("Tilt change   {:.0} deg", a))
-                .unwrap_or_else(|| "Tilt not isolated".into());
+            let line = match self.variant {
+                Variant::Baseline | Variant::Torso => "Inferred elbow".into(),
+                Variant::Hybrid => frame
+                    .tilt
+                    .map(|a| format!("Tilt change   {:.0} deg", a))
+                    .unwrap_or_else(|| "Tilt not isolated".into()),
+            };
             cv.text(R, 14., 659., 493., p.muted, &line);
             cv.text(
                 R,
@@ -649,10 +746,15 @@ impl Auto {
                 213.,
                 601.,
                 p.muted,
-                "Assumes a steady watch fit and grip. D3 tilt cannot pinpoint the elbow.",
+                "Switching views only changes the display. Nothing is sent to SteamVR.",
             );
         } else {
             let (title, line1, line2) = match self.stage {
+                Stage::Ik | Stage::Range | Stage::Outside if self.variant == Variant::Torso => (
+                    "No current waist pose",
+                    "Torso needs a separate waist reading. It will not reuse the Baseline estimate.",
+                    "Choose Baseline to see the estimate from your headset and controller.",
+                ),
                 Stage::Idle if self.target(snap).is_err() => (
                     "Connect your Watch D3",
                     "Connect the watch from Connection, then return to Auto Elbow.",
@@ -665,7 +767,7 @@ impl Auto {
                 ),
                 Stage::Idle => (
                     "Ready for a local preview",
-                    "Your headset and controller give a rough arm pose. D3 tilt can narrow it.",
+                    "Baseline uses your headset and controller. Hybrid can also use D3.",
                     "No calibration routine. The preview does not start SteamVR.",
                 ),
                 Stage::Optical(Fault::Missing) => (
@@ -755,7 +857,8 @@ impl UiState {
         snap: &AppSnapshot,
         inp: InputState,
     ) -> UiAction {
-        let keys = [LEFT, RIGHT, START, BACK].map(|r| self.focus.focused(r));
+        let keys =
+            [LEFT, RIGHT, START, BACK, MODES[0], MODES[1], MODES[2]].map(|r| self.focus.focused(r));
         #[cfg(feature = "rust-glass-ui")]
         let split = std::mem::replace(&mut cv.split, false);
         let opacity = std::mem::replace(&mut cv.glass[4], 1.);

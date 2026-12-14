@@ -205,8 +205,73 @@ fn auto_elbow_native_proof() -> Result<(), String> {
 
     // Confirm Stop through the synthetic worker, never by bypassing the UI.
     feed.finish(true);
+    p.ui.sync(&p.snapshot);
     assert!(matches!(p.idle(now), UiAction::None));
     assert!(p.ui.motion.auto.frame.is_none());
     p.image(dir, "stopped")?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Hidden native GPU comparative proof, no real runtime or watch"]
+fn auto_elbow_temporal_variants_proof() -> Result<(), String> {
+    use crate::elbow::temporal::{ViewState, Waist};
+    let dir = std::path::Path::new("target/temporal-fixtures/gpu");
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    let mut p = Proof::new()?;
+    p.snapshot.watch.link = Default::default();
+    let _ = p.click(t, AUTO);
+    let _ = p.click(t, (105., 193.)); // Baseline
+    let _ = p.click(t, RIGHT);
+    let _ = p.click(t, START_STOP);
+    assert!(p.ui.authorize_auto(true));
+    let now = t + Duration::from_millis(10);
+    let mut pose = crate::elbow::tests::pose(now, [0.30, 1.34, -0.43]);
+    pose.at = now;
+    p.tracking(Ok(pose));
+    assert!(matches!(p.idle(now), UiAction::None));
+    let base = p.ui.motion.auto.frame.ok_or("no optical-only frame")?;
+    let d =
+        p.ui.motion
+            .auto
+            .diagnostic()
+            .ok_or("no baseline diagnostic")?;
+    assert_eq!(d.views[0].state, ViewState::Inferred);
+    assert_eq!(d.views[1].state, ViewState::NeedsWaist);
+    assert_eq!(d.views[2].state, ViewState::NoD3);
+    p.image(dir, "baseline-optical")?;
+
+    assert!(matches!(p.click(now, (233., 193.)), UiAction::None));
+    assert!(p.ui.motion.auto.frame.is_none());
+    p.image(dir, "torso-needs-waist")?;
+
+    let now = now + Duration::from_millis(15);
+    pose.at = now;
+    p.tracking(Ok(pose));
+    let s = pose.head;
+    p.ui.motion.auto.sim_waist = Some(Waist {
+        at: now,
+        epoch: pose.epoch,
+        pos: [s[0] - 0.34, s[1] - 0.63, s[2] + 0.12],
+    });
+    assert!(matches!(p.idle(now), UiAction::None));
+    let torso =
+        p.ui.motion
+            .auto
+            .frame
+            .ok_or("verified fixture waist did not render")?;
+    assert_ne!(torso.estimate, base.estimate);
+    assert_eq!(
+        p.ui.motion.auto.diagnostic().unwrap().views[1].state,
+        ViewState::Inferred
+    );
+    p.image(dir, "torso-soft")?;
+
+    assert!(matches!(p.click(now, (361., 193.)), UiAction::None));
+    assert!(p.ui.motion.auto.frame.unwrap().hypotheses.is_none());
+    p.image(dir, "hybrid-no-watch")?;
+    p.ui.window_blur();
+    assert!(p.ui.motion.auto.frame.is_none() && !p.ui.motion.auto.dirty());
     Ok(())
 }
