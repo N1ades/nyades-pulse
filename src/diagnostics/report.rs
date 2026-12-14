@@ -95,9 +95,10 @@ fn records(blob: &[u8]) -> impl Iterator<Item=Value> + '_ {
         serde_json::from_slice::<Value>(line).ok()
     })
 }
-fn motion_row(v: &Value) -> Option<(u64, String, Value)> {
+fn motion_row(v: &Value) -> Option<(u64, u64, String, Value)> {
     if num(v,"schema")? != 1 { return None; }
     let time=num(v,"logged_utc_ms")?;
+    let mono=num(v,"session_us")?;
     let session=v.get("session")?.as_str()?;
     let (a,b)=session.split_once('-')?;
     if a.is_empty() || b.is_empty() || session.len()>32
@@ -128,8 +129,8 @@ fn motion_row(v: &Value) -> Option<(u64, String, Value)> {
     entry["kind"]=json!(kind);
     entry["logged_utc_ms"]=json!(time);
     entry["qpc_ns"]=json!(qpc.map(|n| n.to_string()));
-    entry["session_us"]=json!(num(v,"session_us"));
-    Some((time,session.to_owned(),entry))
+    entry["session_us"]=json!(mono);
+    Some((time,mono,session.to_owned(),entry))
 }
 
 fn motion(dir: &Path) -> String {
@@ -150,27 +151,31 @@ fn motion(dir: &Path) -> String {
         let Some(blob)=input(&dir.join(name),file_limit) else { continue; };
         for row in blob.rsplit(|x|*x==b'\n')
             .filter(|s|s.len()<=4096).filter_map(|s|serde_json::from_slice::<Value>(s).ok()) {
-            let Some((at,id,row))=motion_row(&row) else {continue;};
+            let Some((at,mono,id,row))=motion_row(&row) else {continue;};
             let target=session.get_or_insert(id.clone());
             if *target!=id {continue;}
-            let end=*latest.get_or_insert(at);
-            if end.saturating_sub(at)>WINDOW_MS {continue;}
+            let (end,_)=*latest.get_or_insert((mono,at));
+            // File order can differ slightly across producers. Never admit future or old samples.
+            if !end.checked_sub(mono).is_some_and(|age_us| age_us<=WINDOW_MS*1000) {continue;}
             let row=row.to_string();
             if bytes+1+row.len()>BUDGET {
                 truncated=true;
                 break 'files;
             }
-            min=Some(min.map_or(at, |t:u64|t.min(at)));
+            if min.is_none_or(|(t,_)| mono<t) { min=Some((mono,at)); }
             bytes+=1+row.len();
-            output.push(row);
+            output.push((mono,row));
         }
     }
-    output.reverse();
-    let span=latest.zip(min).map_or(0,|(b,a)|b.saturating_sub(a));
-    let mut metadata=json!({"start_utc_ms":min,"end_utc_ms":latest,"window_ms":span,
+    output.sort_by_key(|(mono,_)| *mono);
+    let span=latest.zip(min).map_or(0,|((b,_),(a,_))|b.saturating_sub(a)/1000);
+    let start_wall=min.map(|(_,utc)|utc);
+    let end_wall=latest.map(|(_,utc)|utc);
+    let changed=end_wall.zip(start_wall).is_some_and(|(b,a)| b.checked_sub(a).is_none_or(|d| d.abs_diff(span)>2000));
+    let mut metadata=json!({"start_utc_ms":start_wall,"end_utc_ms":end_wall,"window_ms":span,"wall_clock_jump_observed":changed,
         "max_window_ms":WINDOW_MS,"export_limit_reached":truncated,"count":output.len()}).to_string();
     let _=metadata.pop(); // Remove the canonical object's closing brace.
-    format!("{metadata},\"records\":[{}]}}",output.join(","))
+    format!("{metadata},\"records\":[{}]}}",output.into_iter().map(|(_,row)|row).collect::<Vec<_>>().join(","))
 }
 
 #[cfg(test)]
@@ -265,9 +270,9 @@ fn raw_movement_requires_explicit_report_and_uses_recent_window() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("pulse.log"),"{\"schema\":1,\"subsystem\":\"App\",\"operation\":\"Panic\",\"outcome\":\"Failed\"}\n").unwrap();
     std::fs::write(dir.join("motion-replay.jsonl"), concat!(
-        "{\"schema\":1,\"kind\":\"d3_batch\",\"session\":\"400-77\",\"logged_utc_ms\":400,\"sensor\":\"acc\",\"samples\":[[77,78,79]]}\n",
-        "{\"schema\":1,\"kind\":\"d3_batch\",\"session\":\"700000-78\",\"logged_utc_ms\":700000,\"sensor\":\"gyro\",\"samples\":[[111,-222,333]],\"personal_message\":\"SECRET_CAM\"}\n",
-        "{\"schema\":1,\"kind\":\"d3_batch\",\"session\":\"700000-78\",\"logged_utc_ms\":700450,\"sensor\":\"acc\",\"samples\":[[1,2,3]]}\n",
+        "{\"schema\":1,\"kind\":\"d3_batch\",\"session\":\"400-77\",\"logged_utc_ms\":400,\"session_us\":1000,\"sensor\":\"acc\",\"samples\":[[77,78,79]]}\n",
+        "{\"schema\":1,\"kind\":\"d3_batch\",\"session\":\"700000-78\",\"logged_utc_ms\":700000,\"session_us\":700000000,\"sensor\":\"gyro\",\"samples\":[[111,-222,333]],\"personal_message\":\"SECRET_CAM\"}\n",
+        "{\"schema\":1,\"kind\":\"d3_batch\",\"session\":\"700000-78\",\"logged_utc_ms\":700450,\"session_us\":700450000,\"sensor\":\"acc\",\"samples\":[[1,2,3]]}\n",
         "{\"schema\":1,\"kind\":\"camera\",\"logged_utc_ms\":700000,\"payload\":\"camera_image\"}\n",
     )).unwrap();
     let normal = gather_report(&dir,false).unwrap();
@@ -278,5 +283,22 @@ fn raw_movement_requires_explicit_report_and_uses_recent_window() {
     assert_eq!(v["motion"]["records"].as_array().unwrap().len(),2);
     assert_eq!(v["motion"]["records"][0]["samples"][0],json!([111,-222,333]));
     assert!(!detailed.contains("SECRET_CAM") && !detailed.contains("camera_image"));
+}
+
+#[cfg(test)]
+#[test]
+fn raw_movement_window_ignores_backward_wall_clock_jump() {
+    let dir = std::env::temp_dir().join(format!("pulse-motion-clock-{}-{}",
+        std::process::id(), super::utc().unwrap()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let row = |wall,mono,axes| json!({"schema":1,"kind":"d3_batch","session":"123-45",
+        "logged_utc_ms":wall,"session_us":mono,"sensor":"acc","samples":[axes]}).to_string();
+    let rows = [row(3_000_000,1000,[900,0,0]), row(2_900_000,610_100_000,[10,20,30]),
+        row(2_000_000,620_100_000,[40,50,60])].join("\n");
+    std::fs::write(dir.join("motion-replay.jsonl"), rows).unwrap();
+    let detail:Value=serde_json::from_str(&gather_report(&dir,true).unwrap()).unwrap();
+    assert_eq!(detail["motion"]["count"],2);
+    assert_eq!(detail["motion"]["window_ms"],10_000);
+    assert_eq!(detail["motion"]["records"][0]["samples"][0],json!([10,20,30]));
 }
 
