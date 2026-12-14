@@ -3,6 +3,7 @@
 #include "diagnostic_pipe.hpp"
 #include "pose_wire.hpp"
 #include "provider.hpp"
+#include <atomic>
 #include <condition_variable>
 
 namespace nyades::elbow::posev2 {
@@ -31,6 +32,8 @@ class PoseFeed final : public Feed {
     std::optional<Hand> side_;
     std::optional<Active> current_;
     Tick selection_{}, last_generation_{};
+    std::atomic<Tick> authority_{1};
+    void bump_authority_locked() noexcept;
     auto valid(Tick now) const noexcept -> bool;
     void revoke_locked() noexcept;
     void run() noexcept;
@@ -47,6 +50,7 @@ public:
     void pause() noexcept override;
     auto requires_universe() const noexcept -> bool override {return true;}
     auto active(const Lease&,Tick) noexcept -> bool override;
+    auto authority_epoch() const noexcept -> Tick override {return authority_.load(std::memory_order_acquire);}
     void arm_accepted(const Lease&,Tick) noexcept override;
     auto poll() noexcept -> Packet override;
     void retire() noexcept override;

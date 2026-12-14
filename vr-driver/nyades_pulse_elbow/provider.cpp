@@ -253,7 +253,8 @@ void Provider::RunFrame() noexcept {
     if (e.lease.hand!=*side_ || !e.exclusive_role || e.claim!=Claim::VerifiedHardware || !e.independent_origin || !e.mapped_time) {
         lose(Status::NeedsQualifiedPose); invalid(!seen_live_); return;
     }
-    if(!world_matches(e.lease.universe) || !feed_.active(e.lease,now)) {
+    if(!feed_.active(e.lease,now) || !world_matches(e.lease.universe) ||
+       feed_.authority_epoch()!=packet.authority_epoch) {
         feed_.pause(); lose(Status::Lost); invalid(false); return;
     }
     const auto accept_at=clock_.now();
@@ -270,15 +271,26 @@ void Provider::RunFrame() noexcept {
     }
     const auto submit_at=clock_.now();
     if (const auto next=gate_.next(e,submit_at)) {
-        if(!world_matches(next->lease.universe) || !feed_.active(next->lease,clock_.now())) {
+        // Feed checks and runtime queries can take time. Re-read all host
+        // predicates after that callback, then verify the in-process lease
+        // token without another callback into the host or pipe worker.
+        if(!feed_.active(next->lease,clock_.now()) || !ready_to_sample() ||
+           selected()!=side_ || !role_ready() || !world_matches(next->lease.universe) ||
+           !sound_events() || !ready_to_sample()) {
             feed_.pause(); lose(Status::Lost); invalid(false); return;
         }
         const auto call_at=clock_.now();
+        if(feed_.authority_epoch()!=packet.authority_epoch) {
+            feed_.pause(); lose(Status::Lost); invalid(false); return;
+        }
         if(!gate_.view(call_at)){
             note(Event::PoseRejected,Reason::Time,&*next);
             lose(Status::Lost); invalid(false); return;
         }
         origin_=next->lease.origin_epoch;
+        published_sequence_=next->sequence;
+        published_channel_=next->lease.channel;
+        published_authority_=packet.authority_epoch;
         submit(pose(*next,call_at));
         if(valid(index_) && live_){
             note(Event::PoseAccepted,Reason::Valid,&*next);
@@ -347,12 +359,13 @@ auto Provider::GetPose() noexcept -> vr::DriverPose_t {
     const std::lock_guard lock{state_};
     if (host_ && enabled_ && valid(index_) && !standby_) {
         const auto now=clock_.now();
-        if (const auto f=gate_.view(now)) {
+        if (const auto f=gate_.view(now);f && f->sequence==published_sequence_ &&
+            f->lease.channel==published_channel_ && live_) {
             if(!f->lease.universe)return pose(*f,now); // No v1 release feed can produce a frame.
-            if(world_matches(f->lease.universe) && role_ready() && !host_->IsExiting() &&
-               feed_.active(f->lease,clock_.now())){
+            if(feed_.active(f->lease,clock_.now()) && world_matches(f->lease.universe) &&
+               selected()==side_ && role_ready() && !host_->IsExiting()){
                 const auto call_at=clock_.now();
-                if(gate_.view(call_at))return pose(*f,call_at);
+                if(feed_.authority_epoch()==published_authority_ && gate_.view(call_at))return pose(*f,call_at);
             }
         }
         return invalid_pose(!seen_live_);

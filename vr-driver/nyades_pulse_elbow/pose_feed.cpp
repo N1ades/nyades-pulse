@@ -41,8 +41,12 @@ PoseFeed::~PoseFeed() noexcept {
     if(worker_.joinable())worker_.join();
     if(wake_)CloseHandle(wake_);
 }
+void PoseFeed::bump_authority_locked() noexcept {
+    const auto old=authority_.load(std::memory_order_relaxed);
+    if(old<std::numeric_limits<Tick>::max())authority_.store(old+1,std::memory_order_release);
+}
 void PoseFeed::revoke_locked() noexcept {
-    current_.reset();
+    current_.reset(); bump_authority_locked();
     if(selection_<std::numeric_limits<Tick>::max())++selection_;
     if(wake_)SetEvent(wake_);
     changed_.notify_one();
@@ -68,7 +72,8 @@ void PoseFeed::retire() noexcept {
     revoke_locked();
 }
 auto PoseFeed::valid(Tick now) const noexcept -> bool {
-    return side_ && current_ && now>=current_->updated &&
+    return authority_epoch()!=std::numeric_limits<Tick>::max() && side_ && current_ &&
+        now>=current_->updated &&
         now-current_->updated<connection_age && current_->lease.hand==*side_ &&
         current_->lease.universe!=0;
 }
@@ -83,7 +88,7 @@ auto PoseFeed::poll() noexcept -> Packet {
     // Profile and executable identity were verified by the independently
     // enrolled receiver, not asserted by a diagnostic/preview frame.
     Packet r{{p.lease,Claim::VerifiedHardware,true,true,true,true,true},
-             !std::exchange(p.offered_arm,true),false,std::exchange(p.next,std::nullopt),{}};
+             !std::exchange(p.offered_arm,true),false,std::exchange(p.next,std::nullopt),{},authority_epoch()};
     return r;
 }
 void PoseFeed::arm_accepted(const Lease& lease,Tick at) noexcept {
@@ -97,7 +102,7 @@ auto PoseFeed::receive_arm(Tick selection,const Message& r) noexcept -> bool {
     if(quitting_ || !side_ || selection!=selection_ || r.kind!=Kind::Arm ||
        r.lease.hand!=*side_ || r.lease.generation<=last_generation_ || current_)return false;
     last_generation_=r.lease.generation; // Consumed even if Valve refuses it.
-    current_=Active{r.lease,r.emitted,0,false,{}};
+    current_=Active{r.lease,r.emitted,0,false,{}}; bump_authority_locked();
     return true;
 }
 auto PoseFeed::wait_accepted(Tick selection) noexcept -> Tick {
@@ -117,7 +122,7 @@ auto PoseFeed::receive_pose(Tick selection,const Message& r) noexcept -> bool {
 }
 void PoseFeed::disconnected(Tick selection) noexcept {
     const std::lock_guard lock{mutex_};
-    if(selection==selection_)current_.reset();
+    if(selection==selection_ && current_){current_.reset();bump_authority_locked();}
 }
 void PoseFeed::run() noexcept {
     try{
@@ -171,7 +176,7 @@ void PoseFeed::run() noexcept {
         }
     } catch(...) {
         const std::lock_guard lock{mutex_};
-        current_.reset();
+        current_.reset();bump_authority_locked();
     }
 }
 }

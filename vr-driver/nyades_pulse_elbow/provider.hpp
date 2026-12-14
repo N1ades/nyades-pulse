@@ -16,6 +16,7 @@ struct Packet {
     bool explicit_start{}, stop{};
     std::optional<Frame> next;
     std::optional<Notice> notice;
+    Tick authority_epoch{}; // Process-only token, not a wire timestamp.
 };
 class Feed {
 public:
@@ -25,6 +26,7 @@ public:
     virtual void pause() noexcept {}
     virtual auto requires_universe() const noexcept -> bool { return false; }
     virtual auto active(const Lease&,Tick) noexcept -> bool { return true; }
+    virtual auto authority_epoch() const noexcept -> Tick { return 0; }
     virtual void arm_accepted(const Lease&,Tick) noexcept {}
     virtual auto poll() noexcept -> Packet = 0;
     virtual void retire() noexcept = 0;
@@ -46,7 +48,7 @@ class Provider final : public vr::IServerTrackedDeviceProvider, public vr::ITrac
     Trace* trace_{};
     TraceLifecycle* lifecycle_{};
     bool attempted_{};
-    Tick last_trace_{}, origin_{};
+    Tick last_trace_{}, origin_{}, published_sequence_{}, published_channel_{}, published_authority_{};
     // Host reentry on the submitting thread is allowed. No worker calls host interfaces.
     std::recursive_mutex state_;
     vr::IVRServerDriverHost* host_{};

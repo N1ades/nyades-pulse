@@ -18,6 +18,8 @@ static unsigned assertions{};
 struct Host final : vr::IVRDriverContext,vr::IVRServerDriverHost,vr::IVRProperties,vr::IVRSettings {
     bool permission=false, reject=false, exiting=false, immediate=true, interfaces=true, universe_readable=true;
     Tick universe=17;
+    void (*during_universe)(void*){};
+    void* universe_data{};
     const char* hand="left"; const char* role="";
     const char* tracked_name{};
     unsigned attempts{}, writes{}, valid{}, invalid{}, read_role{}, settings_writes{}, discovery{};
@@ -64,6 +66,7 @@ struct Host final : vr::IVRDriverContext,vr::IVRServerDriverHost,vr::IVRProperti
     void SetDisplayProjectionRaw(std::uint32_t,const vr::HmdRect2_t&,const vr::HmdRect2_t&) override { CHECK(false); }
     void SetRecommendedRenderTargetSize(std::uint32_t,std::uint32_t,std::uint32_t) override { CHECK(false); }
     vr::ETrackedPropertyError ReadPropertyBatch(vr::PropertyContainerHandle_t c,vr::PropertyRead_t* p,std::uint32_t n) override {
+        if(during_universe)during_universe(universe_data);
         if(c!=100 || !universe_readable)return vr::TrackedProp_UnknownProperty;
         CHECK(n==1 && p && p->prop==vr::Prop_CurrentUniverseId_Uint64 && p->unBufferSize>=sizeof(universe));
         p->unTag=vr::k_unUint64PropertyTag; p->unRequiredBufferSize=sizeof(universe); p->eError=vr::TrackedProp_Success;
@@ -115,7 +118,14 @@ struct FeedF final : Feed {
     Status state=Status::Disabled;
     unsigned polls{}, retires{}, starts{}, accepted{};
     bool strict_space{};
-    Tick armed_time{};
+    Tick armed_time{},authority{};
+    unsigned activity{};
+    void (*during_active)(void*){};
+    auto active(const Lease&,Tick) noexcept -> bool override {
+        if(++activity==2 && during_active)during_active(data);
+        return true;
+    }
+    auto authority_epoch() const noexcept -> Tick override {return authority;}
     auto requires_universe() const noexcept -> bool override {return strict_space;}
     void arm_accepted(const Lease& l,Tick t) noexcept override {CHECK(l==packet.evidence.lease); ++accepted; armed_time=t;}
     void (*during)(void*){};
@@ -123,7 +133,7 @@ struct FeedF final : Feed {
     auto poll() noexcept -> Packet override {
         ++polls;
         if(during) during(data);
-        Packet p=packet;
+        Packet p=packet; p.authority_epoch=authority;
         packet.explicit_start=false;
         packet.stop=false;
         packet.next.reset();
@@ -246,7 +256,34 @@ int main(){
         { Fixture x; x.qualified(side,17); x.f.packet.evidence.lease.universe=0;
           x.f.packet.explicit_start=true; x.p.RunFrame(); CHECK(x.f.accepted==0 && !x.h.last.poseIsValid); }
     }
-    std::printf("PASS OpenVR Provider004, own GenericTracker and raw universe: %u assertions, no real runtime\n",assertions);
+    for(const auto side:{Hand::Left,Hand::Right}) {
+        for(int mode=0;mode<7;++mode) {
+            Fixture x;x.qualified(side,17);x.start();x.f.activity=0;
+            struct Race{Fixture& x;int mode;};
+            Race race{x,mode};
+            x.f.data=&race;
+            x.f.during_active=[](void* data){
+                auto& r=*static_cast<Race*>(data);
+                auto& y=r.x;
+                switch(r.mode){
+                    case 0:y.h.role="TrackerRole_Waist";break;
+                    case 1:y.h.universe=18;break;
+                    case 2:y.h.evt=vr::VREvent_StandingZeroPoseReset;break;
+                    case 3:y.h.exiting=true;break;
+                    case 4:y.h.permission=false;break;
+                    case 5:++y.f.authority;break;
+                    case 6:
+                        y.h.universe_data=&y.f;
+                        y.h.during_universe=[](void* feed){++static_cast<FeedF*>(feed)->authority;};
+                        break;
+                    default:CHECK(false);
+                }
+            };
+            x.offer(2,3*ms);
+            CHECK(x.f.activity==2 && x.h.valid==0 && !x.h.last.poseIsValid && !x.p.GetPose().poseIsValid);
+        }
+    }
+    std::printf("PASS OpenVR Provider004, own GenericTracker and final authority/world fence: %u assertions, no real runtime\n",assertions);
 }
 
 #endif

@@ -39,6 +39,25 @@ try {
         Run $cl ($flags+@('/c',"/Fo:$build\pose_feed.obj","$drv\pose_feed.cpp"))
         Run $cl ($flags+@('/DNYADES_ELBOW_V2_OFFLINE_FIXTURE','/c',"/Fo:$build\pose_fixture_feed.obj","$drv\pose_feed.cpp"))
         Run $cl ($flags+@('/c',"/Fo:$build\diagnostic_pipe.obj","$drv\diagnostic_pipe.cpp"))
+
+        # Validate the optional production-shaped factory but provision no key,
+        # no peer, no release profile. The fake host must receive no valid pose.
+        $src=(Join-Path $drv 'entry.cpp').Replace('\','/')
+        [IO.File]::WriteAllText((Join-Path $build 'empty-pose-policy.hpp'),
+          'inline auto nyades_elbow_upper_arm_policy() noexcept -> nyades::elbow::posev2::Policy { return {}; }')
+        [IO.File]::WriteAllLines((Join-Path $build 'never-enrolled-entry.cpp'),
+          @('#define NYADES_ELBOW_POSE_POLICY_HEADER "empty-pose-policy.hpp"',('#include "'+$src+'"')))
+        Run $cl ($flags+@("/I$build",'/c','/Fo:never-enrolled-entry.obj','never-enrolled-entry.cpp'))
+        Run $cl ($flags+@('/LD','/Fe:never-enrolled-pose-driver.dll','never-enrolled-entry.obj','pose_feed.obj',
+             'pose_wire.obj','diagnostic_wire.obj','gate.obj','provider.obj','trace.obj','bcrypt.lib','advapi32.lib')+$link)
+        Run $cl ($flags+@('/DELBOW_DLL_TEST','/Fo:never-enrolled-host.obj','/Fe:never-enrolled-host.exe',
+             "$drv\tests\host.cpp",'gate.obj','provider.obj','trace.obj','bcrypt.lib')+$link)
+        Run (Join-Path $build 'never-enrolled-host.exe') @((Join-Path $build 'never-enrolled-pose-driver.dll'))
+        [IO.File]::WriteAllLines((Join-Path $build 'forbidden-mixed-mode.cpp'),
+          @('#define NYADES_ELBOW_V2_OFFLINE_FIXTURE','#include "never-enrolled-entry.cpp"'))
+        $conflict=(& $cl @flags "/I$build" '/c' '/Fo:forbidden-mixed-mode.obj' 'forbidden-mixed-mode.cpp' 2>&1) | Out-String
+        Check ($LASTEXITCODE -ne 0 -and $conflict -match 'No diagnostic or fixture authority') 'Fixture authority compiled inside release-shaped factory'
+        'PASS compile-time fixture/production separation; unprovisioned factory emitted no valid pose.'
         if($RustFixture) {
             $RustFixture=(Resolve-Path -LiteralPath $RustFixture).Path
             Check ($RustFixtureSha -match '^[0-9A-Fa-f]{64}$' -and (Get-FileHash -LiteralPath $RustFixture).Hash -eq $RustFixtureSha) 'Rust mock fixture SHA mismatch'
