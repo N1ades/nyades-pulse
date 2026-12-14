@@ -60,7 +60,7 @@ try {
         New-Item -ItemType Directory -Force -Path $fake | Out-Null
         $env:LOCALAPPDATA=$fake
         Native 'cargo' @('test','--offline','--locked','--profile','study','--bin','nyades-pulse','--features',$features,'--',
-                         'elbow_diagnostic::','diagnostics::forensics','auto_elbow::','vr_source::')
+                         'elbow_diagnostic::','diagnostics::forensics','diagnostics::report','auto_elbow::','vr_source::','ui::motion::axis_scale')
         $env:LOCALAPPDATA=$old[6]
     }
     Check ((git rev-parse HEAD) -ceq $source -and @(git status --porcelain).Count -eq 0) 'Changed source during build'
