@@ -167,6 +167,23 @@ impl Band {
         self.circle
             .solutions(self.lo + (self.hi - self.lo) * t.clamp(0., 1.))
     }
+    /// Closest point on the continuous bilateral arc to an explicit visual
+    /// prior. This is not a physiological measurement, even when reachable.
+    pub(crate) fn closest_proxy(self, target: V) -> Option<V> {
+        let v=sub(target,self.circle.center);
+        let a=dot(v,self.circle.high);
+        let b=dot(v,self.circle.side);
+        let norm=a.hypot(b);
+        if !norm.is_finite() || norm<1e-7 {return None;}
+        let preferred=(a/norm).clamp(self.lo,self.hi);
+        // Keep the visual prior strong, but move slightly toward the fresh
+        // watch interval's center even when the prior already lies inside.
+        let c=0.82*preferred+0.18*(0.5*(self.lo+self.hi));
+        // Reject a genuine equal-cost mirror instead of using iteration order.
+        if b.abs()<1e-7 && 1.-c.abs()>1e-7 {return None;}
+        let (positive,negative)=self.circle.solutions(c);
+        Some(if b>=0. {positive} else {negative})
+    }
     pub(crate) fn height_span_cm(self) -> f64 {
         100. * self.circle.r * self.circle.high[1] * (self.hi - self.lo)
     }
