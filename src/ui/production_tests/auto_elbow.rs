@@ -333,6 +333,142 @@ fn start_loses_focus_before_dispatch_no_loader_and_no_stream() -> Result<(), Str
     Ok(())
 }
 
+#[cfg(feature = "vr-dashboard")]
+fn controller_only() -> Result<Surface, String> {
+    let mut f = setup(1.)?;
+    let _ = f.local(580., 625.);
+    f.snap.watch.link = Default::default();
+    let _ = f.local(105., 193.);
+    let _ = f.local(648., 153.);
+    let _ = f.local(824., 153.);
+    assert!(f.ui.authorize_auto(true));
+    Ok(f)
+}
+
+#[cfg(feature = "vr-dashboard")]
+#[test]
+fn rc31_first_loss_withdraws_both_views_until_new_same_epoch_sample() -> Result<(), String> {
+    for fault in [Fault::Missing, Fault::Starting, Fault::Head, Fault::Hand] {
+        let mut f = controller_only()?;
+        let mut p = path(0).0;
+        let t = Instant::now();
+        p.at = t;
+        vr(&f, Ok(p));
+        let _ = tick(&mut f, t);
+        assert!(f.ui.motion.auto.frame.is_some() && f.ui.motion.auto.diagnostic().is_some());
+        vr(&f, Err(fault));
+        for lag in [1, 1000, 2000] {
+            let at = t + Duration::from_millis(lag);
+            let _ = tick(&mut f, at);
+            assert!(f.ui.motion.auto.frame.is_none(), "visible {fault:?} +{lag}ms");
+            assert!(f.ui.motion.auto.diagnostic().is_none(), "diagnostic {fault:?}");
+            assert!(f.ui.motion.auto.dirty(), "retry same input without rearming");
+        }
+        let at = t + Duration::from_millis(2001);
+        for x in [233., 105.] {
+            let _ = f.frame_at(RAIL + x, 193., true, false, at);
+            let _ = f.frame_at(RAIL + x, 193., false, true, at);
+            assert!(f.ui.motion.auto.frame.is_none() && f.ui.motion.auto.diagnostic().is_none());
+        }
+        p.at = at + Duration::from_millis(1);
+        vr(&f, Ok(p));
+        let _ = tick(&mut f, p.at);
+        assert!(f.ui.motion.auto.frame.is_some() && f.ui.motion.auto.diagnostic().is_some());
+        vr(&f, Err(fault));
+        let _ = tick(&mut f, p.at + Duration::from_millis(1));
+        // A pre-loss sample can still fit the TTL. It must not reappear.
+        vr(&f, Ok(p));
+        let _ = tick(&mut f, p.at + Duration::from_millis(2));
+        assert!(f.ui.motion.auto.frame.is_none() && f.ui.motion.auto.diagnostic().is_none());
+        p.epoch += 1;
+        p.at += Duration::from_millis(3);
+        vr(&f, Ok(p));
+        let _ = tick(&mut f, p.at);
+        assert!(!f.ui.motion.auto.dirty(), "changed epoch must require fresh authorization");
+        assert!(f.ui.motion.auto.frame.is_none() && f.ui.motion.auto.diagnostic().is_none());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vr-dashboard")]
+#[test]
+fn rc31_dashboard_release_never_skips_loss_or_delays_d3_stop() -> Result<(), String> {
+    for watch in [false, true] {
+        for fault in [Fault::Missing, Fault::Starting, Fault::Head, Fault::Hand,
+                      Fault::Changed, Fault::Stale, Fault::Failed] {
+            let mut f = if watch { enter(1.)? } else { controller_only()? };
+            let t = Instant::now();
+            let feed = if watch {
+                let feed = agree(&mut f, t);
+                move_at(&mut f, &feed, t, 0);
+                Some(feed)
+            } else {
+                let mut p = path(0).0;
+                p.at = t;
+                vr(&f, Ok(p));
+                let _ = tick(&mut f, t);
+                None
+            };
+            let _ = f.frame_at(RAIL + 530., 193., true, false, t);
+            assert!(f.ui.motion.auto.frame.is_some());
+            vr(&f, Err(fault));
+            let _ = f.frame_at(RAIL + 530., 193., false, true, t + Duration::from_millis(1));
+            assert!(f.ui.motion.auto.frame.is_none(), "Dashboard {fault:?} D3={watch}");
+            assert!(f.ui.motion.auto.diagnostic().is_none());
+            if let Some(feed) = feed {
+                assert!(feed.cancelled(), "cancel D3 on the same frame");
+                feed.finish(true);
+                let _ = tick(&mut f, t + Duration::from_millis(2));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vr-dashboard")]
+#[test]
+fn rc31_dashboard_never_eats_or_duplicates_the_first_valid_arm_request() -> Result<(), String> {
+    for fault_after_click in [false, true] {
+        let mut f = enter(1.)?;
+        let t = Instant::now();
+        vr(&f, Err(Fault::Starting));
+        let _ = f.frame_at(RAIL + 530., 193., true, false, t);
+        let mut pose = path(0).0;
+        pose.at = t;
+        vr(&f, Ok(pose));
+        let click = f.frame_at(RAIL + 530., 193., false, true, t);
+        assert!(matches!(click, UiAction::Dashboard(true)));
+        f.ui.connect_auto(77, t, |_| panic!("Dashboard click granted an arm lease"));
+        if fault_after_click {
+            vr(&f, Err(Fault::Head));
+            assert!(matches!(tick(&mut f, t), UiAction::None));
+            assert!(f.ui.motion.auto.frame.is_none());
+            f.ui.connect_auto(77, t, |_| panic!("pose loss granted an arm lease"));
+        } else {
+            assert!(matches!(tick(&mut f, t), UiAction::PreviewArm(77)));
+            assert!(matches!(tick(&mut f, t), UiAction::None));
+        }
+        f.ui.window_blur();
+        assert!(!f.ui.motion.auto.dirty());
+    }
+    Ok(())
+}
+
+#[test]
+fn rc31_unavailable_waist_has_explanation_and_cannot_arm_a_source() -> Result<(), String> {
+    let mut f = setup(1.)?;
+    let _ = f.local(580., 625.);
+    let _ = f.local(233., 193.);
+    let _ = f.local(648., 153.);
+    let _ = f.local(824., 153.);
+    assert!(!f.ui.motion.auto.dirty());
+    assert_eq!(f.ui.motion.auto.status(), "Waist input unavailable");
+    let _ = f.local(105., 193.);
+    let _ = f.local(824., 153.);
+    assert!(f.ui.authorize_auto(true));
+    Ok(())
+}
+
 #[test]
 fn estimator_variants_are_preview_only_and_optical_can_run_without_a_watch() -> Result<(), String> {
     for scale in [1., 1.5] {

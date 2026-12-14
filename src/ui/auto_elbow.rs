@@ -187,6 +187,9 @@ pub(crate) struct Auto {
     owner: u64,
     link: u64,
     optical: u64,
+    // Preserve the authorized epoch while rejecting samples captured
+    // before an observed loss, even inside their ordinary freshness TTL.
+    lost_at: Option<Instant>,
     arm_optical: bool,
     pending: bool,
     client: Option<Client>,
@@ -250,7 +253,16 @@ impl Auto {
         };
         event(op, out);
     }
+    fn waist_unavailable(&self) -> bool {
+        self.variant == Variant::Torso
+            && self.frame.is_none()
+            && matches!(self.stage, Stage::Idle | Stage::Paused | Stage::Done
+                | Stage::Optical(_) | Stage::Ik | Stage::Range | Stage::Outside)
+    }
     pub(crate) fn status(&self) -> &'static str {
+        if self.waist_unavailable() {
+            return "Waist input unavailable";
+        }
         match self.stage {
             Stage::Idle => "Local preview",
             Stage::Optical(Fault::Missing) => "Waiting for SteamVR",
@@ -273,10 +285,12 @@ impl Auto {
         if self.blocks() {
             return Err("Check sensor status first.");
         }
-        // Baseline/Torso can be deliberately started as optical-only.
-        // Selection changes what we draw, never the active radio lease.
-        if self.variant != Variant::Hybrid {
-            return Ok((0, 0));
+        // A waist view cannot authorize a substitute controller-only capture.
+        // A view change alone must never reassign or open a tracker.
+        match self.variant {
+            Variant::Torso => return Err("No verified waist input. Choose Controller."),
+            Variant::Baseline => return Ok((0, 0)),
+            Variant::Hybrid => {}
         }
         let w = snap.watch.link.contact_target()?;
         if w.layout_session == 0 || w.motion_link == 0 || !w.motion.can_start() {
@@ -291,6 +305,7 @@ impl Auto {
         self.owner = owner;
         self.link = link;
         self.optical = 0;
+        self.lost_at = None;
         self.gaps = 0;
         self.received = None;
         self.message = None;
@@ -320,11 +335,11 @@ impl Auto {
             self.sim = Some(f);
         }
     }
-    fn withdraw(&mut self) {
+    // Clear every representation at the same boundary. Keeping the client
+    // alive for a recoverable optical outage does not keep its pose alive.
+    fn clear_pose(&mut self) {
         #[cfg(feature = "vr-dashboard")]
         crate::vr_dashboard::offer(None);
-        self.arm_optical = false;
-        self.pending = false;
         self.frame = None;
         self.views = None;
         self.model.reset();
@@ -333,6 +348,11 @@ impl Auto {
             self.sim_waist = None;
         }
         self.received = None;
+    }
+    fn withdraw(&mut self) {
+        self.clear_pose();
+        self.arm_optical = false;
+        self.pending = false;
         if let Some(mut c) = self.client.take() {
             c.stop();
         }
@@ -466,15 +486,24 @@ impl Auto {
         event(op, how);
         self.stop(f.label());
     }
-    fn poll(&mut self, now: Instant, snap: &AppSnapshot) -> UiAction {
+    fn poll(&mut self, now: Instant, snap: &AppSnapshot, can_dispatch_arm: bool) -> UiAction {
         if self.client.is_none() || self.stage == Stage::Closing {
             return UiAction::None;
         }
         let pose = match self.optical(now) {
+            Ok(p) if self.lost_at.is_some_and(|lost| p.at <= lost) => {
+                self.clear_pose();
+                self.update(Stage::Optical(Fault::Starting));
+                return UiAction::None;
+            }
             Ok(p) => p,
             Err(f @ (Fault::Missing | Fault::Starting | Fault::Head | Fault::Hand))
                 if self.reader.is_none() && !self.pending =>
             {
+                if self.optical != 0 {
+                    self.lost_at = Some(read_time(now));
+                }
+                self.clear_pose();
                 self.update(Stage::Optical(f));
                 return UiAction::None;
             }
@@ -489,7 +518,9 @@ impl Auto {
             return UiAction::None;
         }
         if self.reader.is_none() {
-            if self.pending {
+            // A dashboard click occupies this frame's one action slot.
+            // Postpone a new lease, never an input check or cancellation.
+            if self.pending || !can_dispatch_arm {
                 return UiAction::None;
             }
             if !snap.watch.link.contact_target().is_ok_and(|w| {
@@ -739,8 +770,10 @@ impl Auto {
                 self.frame = self.views.and_then(|f| v.select(f));
             }
         }
+        #[cfg(not(feature = "vr-dashboard"))]
+        let dashboard_action: Option<UiAction> = None;
         #[cfg(feature = "vr-dashboard")]
-        {
+        let dashboard_action = {
             use crate::vr_dashboard::{Status, status};
             let phase = status();
             let on = matches!(phase, Status::Starting | Status::Enabled);
@@ -759,12 +792,8 @@ impl Auto {
                 phase.label(),
                 false,
             );
-            if let Some(a) = action {
-                self.press = None;
-                self.display(cv, p, snap);
-                return a;
-            }
-        }
+            action
+        };
         let target = self.target(snap);
         if self.stage == Stage::Closing {
             liquid::muted_button(cv, p, START, "Stopping");
@@ -791,16 +820,17 @@ impl Auto {
         if !i.down || i.clicked {
             self.press = None;
         }
-        let action = self.poll(i.now, snap);
+        let action = self.poll(i.now, snap, dashboard_action.is_none());
         #[cfg(feature = "vr-dashboard")]
         crate::vr_dashboard::offer(self.diagnostic());
         self.display(cv, p, snap);
-        action
+        dashboard_action.unwrap_or(action)
     }
     fn display(&self, cv: &mut Canvas, p: Paint, snap: &AppSnapshot) {
         let module = Rect::new(40., 206., 882., 358.);
         cv.surface(module, p.panel, p.line);
         let tone = match self.stage {
+            _ if self.waist_unavailable() => p.warn,
             Stage::Range | Stage::Ik => p.ok,
             Stage::Unverified => p.err,
             Stage::Gap | Stage::Paused | Stage::Closing | Stage::Outside => p.warn,
@@ -912,10 +942,16 @@ impl Auto {
             );
         } else {
             let (title, line1, line2) = match self.stage {
-                Stage::Ik | Stage::Range | Stage::Outside if self.variant == Variant::Torso => (
-                    "No current waist pose",
-                    "This view needs a verified waist tracker. A foot tracker cannot substitute.",
-                    "Choose Controller to see an estimate without the waist tracker.",
+                _ if self.waist_unavailable() => (
+                    "Choose Controller to preview without a waist tracker",
+                    "This version of Pulse does not read a waist tracker. Your Vive roles are unchanged.",
+                    if self.reader.is_some() {
+                        "D3 motion is still on. Use Stop preview to turn it off."
+                    } else if self.dirty() {
+                        "Your preview is already running. Select Controller above to return to it."
+                    } else {
+                        "Select Controller above, then choose a hand and start the preview."
+                    },
                 ),
                 #[cfg(feature="vr-dashboard")]
                 Stage::Idle if matches!(crate::vr_dashboard::status(),

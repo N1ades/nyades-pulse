@@ -43,7 +43,7 @@ try {
         if(!$p.WaitForExit(90000)){throw "Timeout"}
         $s=$o.Result
         $s
-        if($p.ExitCode -ne 0 -or $s -notmatch 'test result: ok\. (\d+) passed' -or [int]$Matches[1] -lt 41){
+        if($p.ExitCode -ne 0 -or $s -notmatch 'test result: ok\. (\d+) passed' -or [int]$Matches[1] -lt 46){
             $e.Result
             throw 'Rust fixture failure'
         }

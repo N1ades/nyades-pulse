@@ -304,6 +304,54 @@ fn dashboard_switch_visible_without_opening_a_device() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "vr-dashboard")]
+#[test]
+#[ignore = "Hidden native proof, scripted optical mailbox only"]
+fn rc31_first_loss_clears_the_visible_preview_even_on_dashboard_release() -> Result<(), String> {
+    let dir = std::path::Path::new("target/wrist-qa/desktop-rc31");
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    let mut p = Proof::new()?;
+    p.snapshot.watch.link = Default::default();
+    let _ = p.click(t, AUTO);
+    let _ = p.click(t, RIGHT);
+    let _ = p.click(t, (233., 193.));
+    let _ = p.click(t, START_STOP);
+    let _ = p.idle(t);
+    assert!(!p.ui.motion.auto.dirty());
+    p.image(dir, "waist-offline")?;
+    let _ = p.click(t, (105., 193.));
+    let _ = p.click(t, START_STOP);
+    assert!(p.ui.authorize_auto(true));
+    let mut pose = path(0).0;
+    pose.at = t;
+    p.tracking(Ok(pose));
+    let _ = p.idle(t);
+    assert!(p.ui.motion.auto.frame.is_some());
+    p.image(dir, "before-loss")?;
+    let _ = p.render(t, (530., 193.), true, false);
+    p.tracking(Err(Fault::Hand));
+    let lost = t + Duration::from_millis(1);
+    assert!(matches!(p.render(lost, (530., 193.), false, true), UiAction::Dashboard(true)));
+    assert!(p.ui.motion.auto.frame.is_none() && p.ui.motion.auto.diagnostic().is_none());
+    p.image(dir, "loss-release")?;
+    let _ = p.idle(t + Duration::from_secs(2));
+    assert!(p.ui.motion.auto.frame.is_none() && p.ui.motion.auto.diagnostic().is_none());
+    p.image(dir, "loss-2s")?;
+    pose.at = t + Duration::from_millis(2010);
+    p.tracking(Ok(pose));
+    let _ = p.idle(pose.at);
+    assert!(p.ui.motion.auto.frame.is_some());
+    p.image(dir, "recovered")?;
+    let _ = p.click(pose.at, (233., 193.));
+    let _ = p.idle(pose.at);
+    assert!(p.ui.motion.auto.frame.is_none());
+    assert_eq!(p.ui.motion.auto.status(), "Waist input unavailable");
+    p.image(dir, "waist-during-preview")?;
+    p.ui.window_blur();
+    Ok(())
+}
+
 #[cfg(all(feature = "vr-dashboard",dashboard_native))]
 #[test]
 #[ignore = "Offline click proof; requires the reviewed native demo archive, no real runtime or watch"]
