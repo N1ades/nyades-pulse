@@ -31,6 +31,10 @@ mod elbow;
 mod elbow_diagnostic;
 #[cfg(all(windows,target_arch="x86_64",feature="elbow-pose-transport",not(feature="study")))]
 mod elbow_pose;
+#[cfg(feature="steamvr-forearm")]
+mod wrist_tracking;
+#[cfg(feature="steamvr-forearm")]
+mod forearm_tracking;
 #[cfg(all(windows,feature="vr-diagnostic-capture",not(any(test,feature="study"))))]
 mod vr_diagnostic_proof;
 #[cfg(all(feature="arm-calibration",not(feature="study")))]

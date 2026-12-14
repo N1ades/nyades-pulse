@@ -5,6 +5,15 @@
 
 namespace nyades::elbow {
 namespace {
+#if defined(NYADES_FOREARM_DISCOVERY)
+constexpr char own_section[]="driver_nyades_pulse_forearm";
+constexpr char own_driver[]="nyades_pulse_forearm";
+constexpr char own_model[]="Nyades Pulse Forearm (discovery only)";
+constexpr auto serial(Hand h) noexcept ->const char* {
+    return h==Hand::Left?"NYADES-PULSE-FOREARM-L":"NYADES-PULSE-FOREARM-R";
+}
+#else
+constexpr char own_driver[]="nyades_pulse_elbow";
 constexpr char own_section[]="driver_nyades_pulse_elbow";
 constexpr auto serial(Hand h) noexcept -> const char* {
     return h==Hand::Left ? "NYADES-PULSE-ELBOW-L" : "NYADES-PULSE-ELBOW-R";
@@ -12,6 +21,7 @@ constexpr auto serial(Hand h) noexcept -> const char* {
 constexpr auto role(Hand h) noexcept -> const char* {
     return h==Hand::Left ? "TrackerRole_LeftElbow" : "TrackerRole_RightElbow";
 }
+#endif
 constexpr auto valid(vr::TrackedDeviceIndex_t i) noexcept -> bool { return i>0 && i<vr::k_unMaxTrackedDeviceCount; }
 auto invalid_pose(bool connected) noexcept -> vr::DriverPose_t {
     vr::DriverPose_t p{};
@@ -126,10 +136,14 @@ auto Provider::selected() const noexcept -> std::optional<Hand> {
     return {};
 }
 auto Provider::role_ready() const noexcept -> bool {
+#if defined(NYADES_FOREARM_DISCOVERY)
+    return false; // wrist discovery is never an elbow and cannot publish.
+#else
     if (!settings_ || !side_) return false;
     char key[96]{}; char assigned[48]{};
     std::snprintf(key,sizeof(key),"/devices/nyades_pulse_elbow/%s",serial(*side_));
     return setting(*settings_,"trackers",key,assigned) && std::strcmp(assigned,role(*side_))==0;
+#endif
 }
 auto Provider::world_matches(Tick universe) const noexcept -> bool {
     if(!universe)return !feed_.requires_universe();
@@ -225,7 +239,11 @@ void Provider::RunFrame() noexcept {
     if (!added_) { lose(Status::HostRejected); return; }
     if (!ready_to_sample()) return;
     if (!role_ready()) {
+#if defined(NYADES_FOREARM_DISCOVERY)
+        feed_.pause(); lose(Status::WaitingForSource); invalid(!seen_live_); return;
+#else
         feed_.pause(); lose(Status::WaitingForRole); invalid(!seen_live_); return;
+#endif
     }
 
     feed_.listen(*side_);
@@ -312,7 +330,14 @@ auto Provider::Activate(vr::TrackedDeviceIndex_t index) noexcept -> vr::EVRInitE
     const auto container=properties.TrackedDeviceToPropertyContainer(index);
     if (!container) return vr::VRInitError_Driver_Failed;
     char registered[80]{};
-    std::snprintf(registered,sizeof(registered),"nyades_pulse_elbow/%s",serial(*side_));
+    std::snprintf(registered,sizeof(registered),"%s/%s",own_driver,serial(*side_));
+#if defined(NYADES_FOREARM_DISCOVERY)
+    if (properties.SetStringProperty(container,vr::Prop_ManufacturerName_String,"Nyades Lab")!=vr::TrackedProp_Success ||
+        properties.SetStringProperty(container,vr::Prop_ModelNumber_String,own_model)!=vr::TrackedProp_Success ||
+        properties.SetStringProperty(container,vr::Prop_RegisteredDeviceType_String,registered)!=vr::TrackedProp_Success ||
+        properties.SetStringProperty(container,vr::Prop_SerialNumber_String,serial(*side_))!=vr::TrackedProp_Success)
+        return vr::VRInitError_Driver_Failed;
+#else
     if (properties.SetStringProperty(container,vr::Prop_ManufacturerName_String,"Nyades Lab")!=vr::TrackedProp_Success ||
         properties.SetStringProperty(container,vr::Prop_ModelNumber_String,*side_==Hand::Left?"Nyades Pulse Left Elbow":"Nyades Pulse Right Elbow")!=vr::TrackedProp_Success ||
         properties.SetStringProperty(container,vr::Prop_RegisteredDeviceType_String,registered)!=vr::TrackedProp_Success ||
@@ -320,6 +345,7 @@ auto Provider::Activate(vr::TrackedDeviceIndex_t index) noexcept -> vr::EVRInitE
         properties.SetStringProperty(container,vr::Prop_InputProfilePath_String,"{nyades_pulse_elbow}/input/nyades_pulse_elbow_profile.json")!=vr::TrackedProp_Success) {
         return vr::VRInitError_Driver_Failed;
     }
+#endif
     index_=index;
     note(Event::Activate);
     last_connected_.reset();

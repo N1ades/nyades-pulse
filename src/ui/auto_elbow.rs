@@ -903,6 +903,13 @@ impl Auto {
             p.muted,
             "Preview only. No pose is sent to the game.",
         );
+        #[cfg(feature="steamvr-forearm")]
+        {
+            let estimate=self.views.as_ref().and_then(|f|crate::forearm_tracking::from_live(f,Instant::now()));
+            let label=if estimate.is_some() {"Forearm estimate available; SteamVR output not enrolled."}
+                     else {"Forearm unavailable: need fresh, unambiguous D3 and controller input."};
+            cv.text(R, 12., 43., 179., p.muted, label);
+        }
         let active = self.dirty();
         for (r, side, label, idx) in [
             (LEFT, true, "Left", 0usize),

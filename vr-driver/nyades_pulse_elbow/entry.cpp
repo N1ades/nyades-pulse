@@ -2,6 +2,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include "provider.hpp"
+#if defined(NYADES_FOREARM_DISCOVERY) && (defined(NYADES_ELBOW_POSE_POLICY_HEADER) || defined(NYADES_ELBOW_DIAGNOSTIC_POLICY_HEADER))
+#error "No elbow publication policy in wrist discovery"
+#endif
 #include <cstring>
 #include <limits>
 #if defined(NYADES_ELBOW_QA_TRACE) || defined(NYADES_ELBOW_STABLE_HEALTH)
