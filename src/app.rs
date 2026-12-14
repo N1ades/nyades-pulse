@@ -426,7 +426,7 @@ fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>) {
 }
 
 #[cfg(not(feature="study"))]
-fn save_bug_report(hwnd: H) {
+pub(crate) fn save_bug_report(hwnd: H) {
     use std::io::Write;
     let Some(path) = win::pick_bug_report_destination(hwnd) else { return; };
     let message = if let Some(text)=crate::diagnostics::bug_report() {

@@ -94,6 +94,11 @@ fn main() {
     if let Some(code)=vr_diagnostic_proof::early_entry(){std::process::exit(code);}
     #[cfg(all(feature="vr-dashboard",not(test)))]
     if let Some(code)=vr_dashboard::early_entry(){std::process::exit(code);}
+    #[cfg(not(test))]
+    if std::env::args_os().skip(1).eq([std::ffi::OsStr::new("--save-bug-report")]) {
+        app::save_bug_report(0);
+        return;
+    }
     let launch=Launch::current();
     let failure=if launch.is_err(){Op::Launch}else{Op::Shutdown};
     let res=launch.and_then(|mode| app::run(mode.background));
