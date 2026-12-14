@@ -1,0 +1,108 @@
+#include "wire.hpp"
+namespace nyades::reference::wire {
+namespace {
+constexpr std::array<Byte,5> protocol{'N','Y','R','1',1};
+constexpr Tick command_age=100*ms;
+}
+Key::Key() noexcept {if(BCryptOpenAlgorithmProvider(&alg_,BCRYPT_ECDSA_P256_ALGORITHM,nullptr,0)!=0)alg_=nullptr;}
+Key::~Key() noexcept {if(key_)BCryptDestroyKey(key_);if(alg_)BCryptCloseAlgorithmProvider(alg_,0);}
+auto Key::generate() noexcept ->bool {
+    if(!alg_ || key_ || BCryptGenerateKeyPair(alg_,&key_,256,0)!=0)return false;
+    if(BCryptFinalizeKeyPair(key_,0)==0)return true;
+    BCryptDestroyKey(key_);key_=nullptr;return false;
+}
+auto Key::import(PublicKey b) noexcept ->bool {
+    return alg_ && !key_ && BCryptImportKeyPair(alg_,nullptr,BCRYPT_ECCPUBLIC_BLOB,&key_,b.data(),static_cast<ULONG>(b.size()),0)==0;
+}
+auto Key::import(SecretKey& b) noexcept ->bool {
+    return alg_ && !key_ && BCryptImportKeyPair(alg_,nullptr,BCRYPT_ECCPRIVATE_BLOB,&key_,b.data(),static_cast<ULONG>(b.size()),0)==0;
+}
+auto Key::public_blob() const noexcept ->std::optional<PublicKey> {
+    PublicKey p{}; ULONG used{};
+    if(!key_ || BCryptExportKey(key_,nullptr,BCRYPT_ECCPUBLIC_BLOB,p.data(),static_cast<ULONG>(p.size()),&used,0)!=0 ||
+       used!=p.size())return {};
+    return p;
+}
+auto Key::secret_blob(SecretKey& s) const noexcept ->bool {
+    ULONG used{};
+    return key_ && BCryptExportKey(key_,nullptr,BCRYPT_ECCPRIVATE_BLOB,s.data(),static_cast<ULONG>(s.size()),&used,0)==0 && used==s.size();
+}
+auto Key::sign(Bytes& b) const noexcept ->bool {
+    Digest d{};ULONG n{};
+    return key_ && elbow::diag::sha256(std::span<const Byte>{b}.first<body>(),d) &&
+        BCryptSignHash(key_,nullptr,d.data(),static_cast<ULONG>(d.size()),b.data()+body,signature,&n,0)==0 && n==signature;
+}
+auto Key::verify(const Bytes& b) const noexcept ->bool {
+    Digest d{};
+    return key_ && elbow::diag::sha256(std::span<const Byte>{b}.first<body>(),d) &&
+        BCryptVerifySignature(key_,nullptr,d.data(),static_cast<ULONG>(d.size()),const_cast<Byte*>(b.data()+body),signature,0)==0;
+}
+auto command(const Challenge& challenge,const Id& id,Kind kind,Tick seq,Tick emitted,
+             std::optional<Captured> c) noexcept ->Bytes {
+    Bytes b{};
+    std::copy(protocol.begin(),protocol.end(),b.begin());
+    b[5]=static_cast<Byte>(kind); b[6]=static_cast<Byte>(id.side); b[7]=1; // probe only, never gameplay
+    std::copy(challenge.begin()+8,challenge.end(),b.begin()+8);
+    put(b,40,id.generation);put(b,48,id.universe);put(b,56,id.optical_generation);put(b,64,id.origin);
+    std::copy(id.reference.begin(),id.reference.end(),b.begin()+72);
+    put(b,104,seq);put(b,112,emitted);
+    if(c && kind==Kind::PhysicalUpperArmProbe && c->id==id && c->sequence==seq && c->published==emitted){
+        put(b,120,c->start);put(b,128,c->end);put(b,136,c->ref);put(b,160,c->q);put(b,192,c->head);
+    }
+    return b;
+}
+Verifier::Verifier(PublicKey key,Hand h,Digest r) noexcept :side_(h),reference_(r) {(void)key_.import(key);}
+void Verifier::retire() noexcept { id_.reset();challenge_.fill(0);first_=previous_=accepted_=sequence_=query_=0; }
+auto Verifier::begin(Tick now) noexcept ->std::optional<Challenge> {
+    retire();
+    if(!ready() || !now)return {};
+    Challenge next{'N','Y','H','1',1,static_cast<Byte>(side_),1,0};
+    if(BCryptGenRandom(nullptr,next.data()+8,32,BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0 ||
+       std::all_of(next.begin()+8,next.end(),[](auto n){return n==0;}))return {};
+    first_=now;challenge_=next;return next;
+}
+auto Verifier::accept(const Bytes& b,Tick now) noexcept ->std::optional<Message> {
+    const auto fail=[this]() noexcept ->std::optional<Message>{retire();return {};};
+    if(!first_ || !ready() || !std::equal(protocol.begin(),protocol.end(),b.begin()) ||
+       b[6]!=static_cast<Byte>(side_) || b[7]!=1 ||
+       !std::equal(challenge_.begin()+8,challenge_.end(),b.begin()+8) ||
+       !std::equal(reference_.begin(),reference_.end(),b.begin()+72) ||
+       !std::all_of(b.begin()+216,b.begin()+body,[](auto x){return x==0;}))return fail();
+    const auto k=static_cast<Kind>(b[5]);
+    const Id id{side_,num(b,40),num(b,48),num(b,56),num(b,64),reference_};
+    const auto seq=num(b,104),emitted=num(b,112);
+    if(!id.generation || !id.universe || !id.optical_generation || !id.origin ||
+       emitted<first_ || emitted<=previous_ || !relative_now(now,emitted,command_age) ||
+       sequence_==UINT64_MAX || seq!=sequence_+1)return fail();
+    std::optional<Captured> frame;
+    switch(k) {
+        case Kind::Arm:
+            if(id_ || seq!=1 || !std::all_of(b.begin()+120,b.begin()+216,[](auto x){return x==0;}))return fail();
+            break;
+        case Kind::Stop:
+            if(!id_ || *id_!=id || !std::all_of(b.begin()+120,b.begin()+216,[](auto x){return x==0;}))return fail();
+            break;
+        case Kind::PhysicalUpperArmProbe: {
+            if(!id_ || *id_!=id || !relative_now(now,accepted_,trial_span))return fail();
+            const auto start=num(b,120),end=num(b,128);
+            if(start<accepted_ || start<=query_ || end<start || end-start>max_query || end>emitted ||
+               !relative_now(now,start,max_age))return fail();
+            frame=Captured{id,seq,start,end,emitted,read<3>(b,136),read<4>(b,160),read<3>(b,192)};
+        } break;
+        default: return fail();
+    }
+    if(!key_.verify(b))return fail();
+    if(k==Kind::Arm)id_=id;
+    if(frame)query_=frame->start;
+    sequence_=seq;previous_=emitted;
+    if(k==Kind::Stop)retire();
+    return Message{k,Arm{id,emitted},frame};
+}
+auto Verifier::acknowledge(const Id& id,Tick at) noexcept ->std::optional<Ack> {
+    if(!id_ || *id_!=id || accepted_ || sequence_!=1 || !relative_now(at,previous_,command_age))return {};
+    accepted_=at;
+    Ack b{'N','Y','K','1',1,static_cast<Byte>(side_),1,0};
+    std::copy(challenge_.begin()+8,challenge_.end(),b.begin()+8);
+    put(b,40,id.generation);put(b,48,at);put(b,56,id.universe);return b;
+}
+}

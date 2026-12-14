@@ -1,0 +1,6 @@
+{
+  "driver_nyades_pulse_ref_acceptance": {
+    "enable": false,
+    "allow_registration": false
+  }
+}

@@ -1,6 +1,8 @@
 
-//! Dedicated private observer, not a publisher or normal Pulse startup.
+//! Dedicated private acceptance tooling, never normal Pulse startup.
 //! Physical identity is checked before motion can enter the local proof.
+#[cfg(all(windows,feature="private-reference-probe",not(test)))]
+pub(crate) mod probe;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Side { Left, Right }
 impl Side {
@@ -13,7 +15,15 @@ impl Side {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Request { pub side: Side, pub serial: String, pub local_motion: bool }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Command { Help, Preflight, Observe(Request) }
+pub(crate) enum Command {
+    Help, Preflight, Observe(Request),
+    #[cfg(feature="private-reference-probe")]
+    Prepare(Request,String),
+    #[cfg(feature="private-reference-probe")]
+    CheckCredential(Request,String),
+    #[cfg(feature="private-reference-probe")]
+    Probe(Request,String,String,String),
+}
 pub(crate) fn parse(argv: &[String]) -> Result<Command, ()> {
     let a: Vec<_> = argv.iter().map(String::as_str).collect();
     match a.as_slice() {
@@ -24,6 +34,23 @@ pub(crate) fn parse(argv: &[String]) -> Result<Command, ()> {
             if serial.is_empty() || serial.len() > 64 || !serial.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'|b'.'|b':'))
                 || serial.to_ascii_uppercase().starts_with("NYADES-PULSE-") { return Err(()); }
             Ok(Command::Observe(Request{side,serial:(*serial).to_owned(),local_motion:a.len()==4}))
+        }
+        #[cfg(feature="private-reference-probe")]
+        ["--prepare-local-reference-trial", side, serial, directory] => {
+            let Ok(Command::Observe(r))=parse(&["--observe".into(),(*side).into(),(*serial).into()]) else{return Err(());};
+            Ok(Command::Prepare(r,(*directory).into()))
+        }
+        #[cfg(feature="private-reference-probe")]
+        ["--check-local-reference-credential", side, serial, credential] => {
+            let Ok(Command::Observe(r))=parse(&["--observe".into(),(*side).into(),(*serial).into()]) else{return Err(());};
+            Ok(Command::CheckCredential(r,(*credential).into()))
+        }
+        #[cfg(feature="private-reference-probe")]
+        ["--run-steamvr-only-optical-probe", side, serial, credential, dll, sha]
+        | ["--run-steamvr-only-optical-probe", side, serial, credential, dll, sha, "--include-local-motion"] => {
+            let Ok(Command::Observe(mut r))=parse(&["--observe".into(),(*side).into(),(*serial).into()]) else{return Err(());};
+            r.local_motion=a.len()==7;
+            Ok(Command::Probe(r,(*credential).into(),(*dll).into(),(*sha).into()))
         }
         _ => Err(())
     }
@@ -72,7 +99,7 @@ pub(crate) fn select(request: &Request, devices: &[Identity], left: u32, right: 
         return Err(Issue::RoleUnavailable);
     }
     let echo = choose(request.side.virtual_serial()).map_err(|()| Issue::VirtualIdentity)?;
-    if echo.is_some_and(|e| e.index == same || e.index == other || e.index == 0 || e.class != TRACKER ||
+    if echo.is_some_and(|e| e.index == same || e.index == other || e.index == 0 || e.class != TRACKER || e.system != "nyades" ||
         e.registered_type.strip_prefix("nyades_pulse_ref_acceptance/") != Some(request.side.virtual_serial())) {
         return Err(Issue::VirtualIdentity);
     }
@@ -107,6 +134,8 @@ pub(crate) struct Frame {
     pub read_started_qpc_ns: u64,
     #[cfg_attr(not(test), serde(serialize_with="decimal"))]
     pub read_finished_qpc_ns: u64,
+    pub requested_prediction_s: f32,
+    pub source_hardware_qpc_ns: Option<u64>,
     #[cfg_attr(not(test), serde(serialize_with="decimal"))]
     pub universe: u64,
     #[cfg_attr(not(test), serde(skip))]
@@ -202,6 +231,25 @@ pub(crate) fn entry() -> i32 {
             r["loaded_openvr"]=json!(false);
             (r,0)
         }
+        #[cfg(feature="private-reference-probe")]
+        Ok(Command::Prepare(request, directory)) =>
+            match probe::prepare(&request,std::path::Path::new(&directory)) {
+                Some(value)=>(value,0),
+                None=>(safe("PrivateEnrollmentRefused"),65),
+            },
+        #[cfg(feature="private-reference-probe")]
+        Ok(Command::CheckCredential(request,path)) => {
+            let ok=probe::Credential::load(&request,std::path::Path::new(&path)).is_some();
+            (safe(if ok{"LocalCredentialVerifiedNoMotion"}else{"PrivateCredentialInvalid"}),if ok{0}else{65})
+        },
+        #[cfg(feature="private-reference-probe")]
+        Ok(Command::Probe(request, credential, dll, sha)) => {
+            match crate::vr_source::acceptance_probe(&request,std::path::Path::new(&credential),
+                std::path::Path::new(&dll),&sha) {
+                Ok(value)=>(value,0),
+                Err(why)=>(safe(why),69),
+            }
+        },
         Ok(Command::Observe(request)) => match crate::vr_source::acceptance_observe(&request) {
             Err(why)=>(safe(why),69),
             Ok(samples)=>{

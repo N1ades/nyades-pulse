@@ -420,7 +420,8 @@ mod native {
             let physical_reference=pose(selection.reference).ok_or(FrameFault::NoTracking)?;
             let same_side_controller=pose(selection.same_hand).ok_or(FrameFault::NoTracking)?;
             let head=pose(HMD).ok_or(FrameFault::NoTracking)?;
-            Ok(Frame{read_started_qpc_ns:began,read_finished_qpc_ns:ended,universe:world.universe(),basis_identity:world.identity_bits(),
+            Ok(Frame{read_started_qpc_ns:began,read_finished_qpc_ns:ended,requested_prediction_s:0.,source_hardware_qpc_ns:None,
+                universe:world.universe(),basis_identity:world.identity_bits(),
                physical_reference,same_side_controller,head,
                virtual_echo:selection.echo.and_then(pose),virtual_present:selection.echo.is_some()})
         }
@@ -1250,9 +1251,20 @@ mod win {
         executable: [u16; 260],
     }
 
+    #[cfg(feature="private-reference-probe")]
+    #[repr(C)]
+    struct LoadedModule {
+        size:u32, module_id:u32, process_id:u32, global_usage:u32,process_usage:u32,
+        base:*mut u8, image_size:u32, module:HandleValue, name:[u16;256], path:[u16;260],
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HandleValue;
+        #[cfg(feature="private-reference-probe")]
+        fn Module32FirstW(snapshot:HandleValue,entry:*mut LoadedModule)->i32;
+        #[cfg(feature="private-reference-probe")]
+        fn Module32NextW(snapshot:HandleValue,entry:*mut LoadedModule)->i32;
         fn Process32FirstW(snapshot: HandleValue, entry: *mut ProcessEntry) -> i32;
         fn Process32NextW(snapshot: HandleValue, entry: *mut ProcessEntry) -> i32;
         #[cfg(feature="private-optical-acceptance")]
@@ -1309,7 +1321,7 @@ mod win {
         }
     }
 
-    pub(super) struct Process(Handle);
+    pub(super) struct Process(Handle,#[cfg(feature="private-reference-probe")] u32);
     impl native::Server for Process {
         fn alive(&self) -> bool {
             // SAFETY: a retained SYNCHRONIZE handle identifies this incarnation,
@@ -1379,7 +1391,7 @@ mod win {
         {
             return None;
         }
-        let proc = Process(handle);
+        let proc = Process(handle,#[cfg(feature="private-reference-probe")] pid);
         proc.alive().then_some(proc)
     }
 
@@ -1557,6 +1569,96 @@ mod win {
             more=unsafe{Process32NextW(snapshot.0,&mut e)};
         }
         (unsafe{GetLastError()}==18).then_some(false)
+    }
+
+    #[cfg(feature="private-reference-probe")]
+    fn probe_module(server:&Process,path:&Path)->bool{
+        fn check(server:&Process,path:&Path)->Option<bool>{
+            if !server.alive(){return None;}
+            let path=path.to_str()?;
+            // Read only the pinned already-running process's native DLL list.
+            let snap=Handle::checked(unsafe{CreateToolhelp32Snapshot(8|16,server.1)})?;
+            let mut item:LoadedModule=unsafe{std::mem::zeroed()};
+            item.size=size_of::<LoadedModule>() as u32;
+            let mut more=unsafe{Module32FirstW(snap.0,&raw mut item)};
+            if more==0{return None;}
+            let mut seen=false;
+            while more!=0 {
+                let name=String::from_utf16(&item.name[..item.name.iter().position(|v|*v==0)?]).ok()?;
+                if name.eq_ignore_ascii_case(crate::optical_acceptance::probe::DLL){
+                    let loaded=String::from_utf16(&item.path[..item.path.iter().position(|v|*v==0)?]).ok()?;
+                    if seen || !loaded.eq_ignore_ascii_case(path) || item.base.is_null() || item.image_size==0{return None;}
+                    seen=true;
+                }
+                more=unsafe{Module32NextW(snap.0,&raw mut item)};
+            }
+            if unsafe{GetLastError()}!=18{return None;}
+            Some(seen && server.alive())
+        }
+        check(server,path)==Some(true)
+    }
+
+    #[cfg(feature="private-reference-probe")]
+    pub(super) fn probe(request:&crate::optical_acceptance::Request,credential:&Path,dll:&Path,sha:&str)
+      -> Result<serde_json::Value,&'static str>{
+        use crate::optical_acceptance::{Frame,probe::{Client,Credential,DLL,digest,pin}};
+        use super::native::Runtime as _;
+        use serde_json::json;
+        if vrchat_is_running()!=Some(false){return Err("VRChatRunningOrUnproven");}
+        let server=running_server().ok_or("RuntimeNotRunningInSupportedSession")?;
+        let _files=verify_acceptance_files().ok_or("ValveRuntimePinMismatch")?;
+        if dll.file_name().and_then(|n|n.to_str())!=Some(DLL){return Err("WrongReferenceDriverName");}
+        let (_pinned,actual)=pin(dll,Some(digest(sha).ok_or("BadReferenceDriverPin")?)).ok_or("ReferenceDriverPinMismatch")?;
+        if !probe_module(&server,dll){return Err("PinnedReferenceDriverNotLoaded");}
+        let ticket=Credential::load(request,credential).ok_or("PrivateCredentialInvalid")?;
+        let shared=Shared::new(Fault::Starting);
+        let source=Runtime.attach(&server,&shared).map_err(|_|"BackgroundOpenVRUnavailable")?;
+        let runtime=||server.alive() && source.active.owns() && vrchat_is_running()==Some(false);
+        let snapshot=||->Result<Frame,&'static str>{
+            if !runtime(){return Err("OriginOrRuntimeChanged");}
+            let f=source.tables.trial(request,space_qpc_ns).map_err(|e|e.label())?;
+            if !runtime(){return Err("OriginOrRuntimeChanged");}
+            if !f.virtual_present{return Err("OwnedVirtualTrackerNotVisible");}
+            Ok(f)
+        };
+        let initial=snapshot()?;
+        let peer=||runtime() && probe_module(&server,dll);
+        let mut client=Client::open(&ticket,server.1,request.side,&initial,&peer).ok_or("PrivateProbeNotArmed")?;
+        let mut raw=Vec::new();
+        let mut sends=0u32;
+        let mut echoes=0u32;
+        let mut after=initial.read_finished_qpc_ns;
+        // A single deliberate geometry trial, no auto rearm. Source cadence
+        // is not a hardware clock and each frame is checked independently.
+        for _ in 0..96 {
+            let frame=snapshot()?;
+            if frame.universe!=initial.universe || frame.basis_identity!=initial.basis_identity ||
+               frame.read_started_qpc_ns<=after{return Err("OriginOrClockChanged");}
+            after=frame.read_finished_qpc_ns;
+            let seq=client.send(2,Some(&frame),&peer).ok_or("ProbeChannelExpiredOrRevoked")?;
+            sends+=1;
+            echoes+=u32::from(frame.virtual_echo.is_some());
+            if request.local_motion {raw.push(json!({"sent_sequence":seq.to_string(),"standalone_read_not_matched":frame}));}
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let stopped=client.send(3,None,&peer).is_some();
+        drop(client);
+        if !stopped || !runtime(){return Err("ProbeChannelExpiredOrRevoked");}
+        let mut withdrawn=false;
+        for _ in 0..10 {
+            if let Ok(frame)=snapshot() && frame.universe==initial.universe &&
+              frame.basis_identity==initial.basis_identity && frame.virtual_echo.is_none() {
+                withdrawn=true;break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !runtime(){return Err("OriginOrRuntimeChanged");}
+        let mut result=json!({"status":"PhysicalProbeEndedUnpaired","stop_sent":true,"withdrawal_observed":withdrawn,"source":"real_optical_reference_only","qualified":false,
+          "ready_for_game":false,"calibrate_fbt":false,"d3_opened":false,"loaded_openvr":true,"sent":sends,
+          "own_echo_observed_unpaired":echoes,"requested_prediction_s":0.0,"source_hardware_qpc_ns":null,
+          "driver_sha256":crate::optical_acceptance::probe::hex(&actual),"local_motion_included":request.local_motion});
+        if request.local_motion{result["local_motion"]=json!(raw);}
+        Ok(result)
     }
 
     #[cfg(feature="private-optical-acceptance")]
@@ -1793,6 +1895,10 @@ pub(crate) fn acceptance_observe(request:&crate::optical_acceptance::Request)
  -> Result<Vec<Result<crate::optical_acceptance::Frame,crate::optical_acceptance::FrameFault>>,&'static str>{
     win::observe(request)
 }
+
+#[cfg(all(windows,target_arch="x86_64",feature="private-reference-probe",not(any(test,feature="study"))))]
+pub(crate) fn acceptance_probe(request:&crate::optical_acceptance::Request,credential:&std::path::Path,dll:&std::path::Path,sha:&str)
+ -> Result<serde_json::Value,&'static str>{win::probe(request,credential,dll,sha)}
 
 #[cfg(all(test,feature="private-optical-acceptance"))]
 impl SimAbi {

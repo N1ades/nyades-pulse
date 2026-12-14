@@ -149,6 +149,15 @@ impl Pipe {
         Self::open_named_local(name)
     }
 
+    #[cfg(feature="private-reference-probe")]
+    pub(crate) fn open_reference_probe(name:&str)->Option<Self>{
+        let suffix=name.strip_prefix(r"\\.\pipe\Nyades.Pulse.Reference.Probe.Local.")?;
+        let (owner,token)=suffix.split_once('.')?;
+        if owner.parse::<u32>().ok()?!=session_id(std::process::id())? || token.len()!=32 ||
+           !token.bytes().all(|n|n.is_ascii_digit() || matches!(n,b'a'..=b'f')){return None;}
+        Self::open_named_local(name)
+    }
+
     fn open_named_local(name: &str) -> Option<Self> {
         let h = owned(unsafe {
             CreateFileW(
