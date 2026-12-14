@@ -48,6 +48,10 @@ auto Provider::available() noexcept ->bool {
     return value && e==vr::VRSettingsError_None;
 }
 auto Provider::unassigned() noexcept ->bool {
+#ifdef NYADES_FOREARM_OUTPUT
+    // A generic forearm device never claims an elbow role or writes roles.
+    return settings_!=nullptr;
+#else
     if(!settings_)return false;
     char key[96]{},role[48]{};
     const auto n=std::snprintf(key,sizeof(key),"/devices/%s/%s",name,serial(side_));
@@ -59,6 +63,7 @@ auto Provider::unassigned() noexcept ->bool {
     return e==vr::VRSettingsError_UnsetSettingHasNoDefault ||
         (e==vr::VRSettingsError_None && std::memchr(role,0,sizeof(role)) &&
          (!role[0] || std::strcmp(role,"TrackerRole_Disabled")==0 || std::strcmp(role,"TrackerRole_None")==0));
+#endif
 }
 auto Provider::world(Tick expected) noexcept ->bool {
     if(!properties_ || !expected)return false;
@@ -159,13 +164,18 @@ auto Provider::Activate(vr::TrackedDeviceIndex_t index) noexcept ->vr::EVRInitEr
     if((!adding_ && !registered_) || !properties_ || !valid(index) || valid(index_))return vr::VRInitError_Driver_Failed;
     vr::CVRPropertyHelpers p{properties_};
     const auto c=p.TrackedDeviceToPropertyContainer(index);
+    #ifdef NYADES_FOREARM_OUTPUT
+    constexpr char model_label[]="Nyades Pulse Forearm - Estimated";
+#else
+    constexpr char model_label[]="Nyades Optical Reference - Geometry Probe Only";
+#endif
     char id[96]{};
     const auto n=std::snprintf(id,sizeof(id),"%s/%s",name,serial(side_));
     if(!c || n<=0 || static_cast<std::size_t>(n)>=sizeof(id) ||
        p.SetStringProperty(c,vr::Prop_ManufacturerName_String,"Nyades Lab")!=vr::TrackedProp_Success ||
        p.SetStringProperty(c,vr::Prop_TrackingSystemName_String,"nyades")!=vr::TrackedProp_Success ||
        p.SetStringProperty(c,vr::Prop_SerialNumber_String,serial(side_))!=vr::TrackedProp_Success ||
-       p.SetStringProperty(c,vr::Prop_ModelNumber_String,"Nyades Optical Reference - Geometry Probe Only")!=vr::TrackedProp_Success ||
+       p.SetStringProperty(c,vr::Prop_ModelNumber_String,model_label)!=vr::TrackedProp_Success ||
        p.SetStringProperty(c,vr::Prop_RegisteredDeviceType_String,id)!=vr::TrackedProp_Success)return vr::VRInitError_Driver_Failed;
     index_=index;return vr::VRInitError_None;
 }
@@ -186,7 +196,12 @@ void Provider::DebugRequest(const char*,char* out,std::uint32_t size) noexcept {
     const char* state="NotAuthorized";
     switch(status_){
         case State::Waiting:state="WaitingForExplicitPhysicalProbe";break;
-        case State::TrialProbeOnly:state="PhysicalGeometryProbeOnly";break;
+        case State::TrialProbeOnly:
+#ifdef NYADES_FOREARM_OUTPUT
+         state="EstimatedForearm";break;
+#else
+         state="PhysicalGeometryProbeOnly";break;
+#endif
         case State::Rejected:state="ProbeRevoked";break;
         case State::Standby:state="Standby";break;
         default:break;

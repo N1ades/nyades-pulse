@@ -68,7 +68,7 @@ pub(super) struct Basis {
 impl Basis {
     #[cfg(feature="private-optical-acceptance")]
     pub(super) fn universe(self) -> u64 { self.universe }
-    #[cfg(feature="private-optical-acceptance")]
+    #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
     pub(super) fn identity_bits(self) -> [u32;12] {
         std::array::from_fn(|i|self.raw_to_standing[i/4][i%4].to_bits())
     }
@@ -197,6 +197,8 @@ impl Observation {
                 universe: self.before.universe,
             },
             read_window_qpc_ns: (self.began_qpc_ns, self.ended_qpc_ns),
+            #[cfg(feature="steamvr-forearm")]
+            basis_bits:self.before.identity_bits(),
             to_standing,
         })
     }
@@ -217,9 +219,13 @@ pub(crate) struct Binding {
 pub(crate) struct RawSpace {
     binding: Binding,
     read_window_qpc_ns: (u64, u64),
+    #[cfg(feature="steamvr-forearm")]
+    basis_bits:[u32;12],
     to_standing: Rigid,
 }
 impl RawSpace {
+    #[cfg(feature="steamvr-forearm")]
+    pub(crate) fn basis_bits(self)->[u32;12]{self.basis_bits}
     pub(crate) fn binding(self) -> Binding {
         self.binding
     }

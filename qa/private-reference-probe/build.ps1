@@ -1,5 +1,5 @@
 
-param([ValidateSet('Gate','All')][string]$Mode='All')
+param([ValidateSet('Gate','All')][string]$Mode='All',[switch]$Forearm)
 $ErrorActionPreference='Stop'
 function Check([bool]$Pass,[string]$Why){ if(!$Pass){throw $Why} }
 function Run([string]$Exe,[string[]]$Arguments){ & $Exe @Arguments; Check ($LASTEXITCODE -eq 0) "Native command failed: $Exe ($LASTEXITCODE)" }
@@ -29,6 +29,7 @@ try {
     $env:LIB="$msvc\lib\x64;$lib\um\x64;$lib\ucrt\x64"
     $env:CL=$env:_CL_=$env:LINK=$env:_LINK_=''
     $flags=@('/nologo','/std:c++20','/utf-8','/EHsc','/permissive-','/sdl','/W4','/WX','/MT','/O2','/fp:precise','/guard:cf',"/external:I$v",'/external:W0')
+    $testName=if($Forearm){ $flags+=@('/DNYADES_FOREARM_OUTPUT'); 'forearm_probe_test.cpp'}else{'probe_test.cpp'}
     $link=@('/link','/INCREMENTAL:NO','/DYNAMICBASE','/HIGHENTROPYVA','/NXCOMPAT','/guard:cf','/Brepro')
     Run $cl ($flags+@('/Fo:gate-test.obj','/Fe:gate-test.exe',"$PSScriptRoot\gate_test.cpp")+$link)
     Run (Join-Path $build 'gate-test.exe') @()
@@ -37,8 +38,17 @@ try {
         foreach($n in 'wire','provider','pipe'){
             Run $cl ($flags+@('/DNYADES_REF_OFFLINE_FIXTURE','/c',"/Fo:$build\$n.obj","$drv\$n.cpp"))
         }
-        Run $cl ($flags+@('/Fo:probe-test.obj','/Fe:probe-test.exe',"$PSScriptRoot\probe_test.cpp",'provider.obj','wire.obj','pipe.obj','diag.obj','bcrypt.lib','advapi32.lib')+$link)
+        Run $cl ($flags+@('/Fo:probe-test.obj','/Fe:probe-test.exe',(Join-Path $PSScriptRoot $testName),'provider.obj','wire.obj','pipe.obj','diag.obj','bcrypt.lib','advapi32.lib')+$link)
         Run (Join-Path $build 'probe-test.exe') @()
+        if($Forearm){
+            Run $cl ($flags+@('/LD','/Fo:forearm_lab.obj','/Fe:forearm_lab.dll',"$PSScriptRoot\forearm_rust_lab.cpp",
+              'provider.obj','wire.obj','pipe.obj','diag.obj','bcrypt.lib','advapi32.lib')+$link)
+            $rust=Join-Path $env:USERPROFILE '.cargo\bin\rustc.exe'
+            # rustup is in the caller's profile, no install or dependency download.
+            Run $rust @('--edition','2024','--cfg','forearm_sender_lab','--cfg','feature="steamvr-forearm"',
+              '-C',"link-arg=$build\forearm_lab.lib",'-o',"$build\forearm-sender.exe","$PSScriptRoot\forearm_sender_lab.rs")
+            Run (Join-Path $build 'forearm-sender.exe') @()
+        }
     }
     Write-Output "build=$build"
 } finally {

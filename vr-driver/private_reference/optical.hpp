@@ -11,7 +11,13 @@ using Digest=std::array<std::uint8_t,32>;
 using V=std::array<double,3>;
 using Q=std::array<double,4>; // x,y,z,w
 struct Rigid{V t;Q q;}; // Unverified trial only. writer_from_standing.
-inline constexpr Tick max_query=5*ms, max_age=50*ms, trial_span=15000*ms;
+inline constexpr Tick max_query=5*ms, max_age=50*ms;
+#ifdef NYADES_FOREARM_OUTPUT
+// A deliberately armed foreground beta, not an always-on provider lease.
+inline constexpr Tick trial_span=30*60*1000*ms;
+#else
+inline constexpr Tick trial_span=15000*ms;
+#endif
 inline constexpr auto valid_side(Hand h) noexcept {return h==Hand::Left || h==Hand::Right;}
 inline auto present(const Digest& d) noexcept {return std::any_of(d.begin(),d.end(),[](auto n){return n!=0;});}
 inline auto norm(V p) noexcept -> double {return std::hypot(p[0],p[1],p[2]);}

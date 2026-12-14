@@ -3,11 +3,19 @@
 #include <mutex>
 #include <openvr_driver.h>
 namespace nyades::reference {
+#ifdef NYADES_FOREARM_OUTPUT
+inline constexpr char name[]="nyades_pulse_forearm";
+inline constexpr char settings_section[]="driver_nyades_pulse_forearm";
+inline constexpr auto serial(Hand h) noexcept {
+    return h==Hand::Left?"NYADES-PULSE-FOREARM-L":"NYADES-PULSE-FOREARM-R";
+}
+#else
 inline constexpr char name[]="nyades_pulse_ref_acceptance";
 inline constexpr char settings_section[]="driver_nyades_pulse_ref_acceptance";
 inline constexpr auto serial(Hand h) noexcept {
     return h==Hand::Left?"NYADES-PULSE-REFERENCE-ACCEPT-L":"NYADES-PULSE-REFERENCE-ACCEPT-R";
 }
+#endif
 enum class State{NotAuthorized, Waiting, TrialProbeOnly, Rejected, Standby};
 struct Packet {
     std::optional<Arm> arm;

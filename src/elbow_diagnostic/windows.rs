@@ -158,6 +158,22 @@ impl Pipe {
         Self::open_named_local(name)
     }
 
+    #[cfg(feature="steamvr-forearm")]
+    pub(crate) fn open_forearm(name:&str)->Option<Self>{
+        #[cfg(forearm_sender_lab)]
+        if let Some(id)=name.strip_prefix(r"\\.\pipe\Nyades.Pulse.Forearm.v3.Offline."){
+            if id.len()==32 && id.bytes().all(|n|n.is_ascii_digit() || matches!(n,b'a'..=b'f')) {
+                return Self::open_named_local(name);
+            }
+            return None;
+        }
+        if cfg!(forearm_sender_lab){return None;}
+        let suffix=name.strip_prefix(r"\\.\pipe\Nyades.Pulse.Forearm.v3.Local.")?;
+        let (owner,id)=suffix.split_once('.')?;
+        if owner.parse::<u32>().ok()?!=session_id(std::process::id())? || id.len()!=32 ||
+            !id.bytes().all(|n|n.is_ascii_digit() || matches!(n,b'a'..=b'f')){return None;}
+        Self::open_named_local(name)
+    }
     fn open_named_local(name: &str) -> Option<Self> {
         let h = owned(unsafe {
             CreateFileW(

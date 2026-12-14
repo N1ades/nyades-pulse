@@ -23,7 +23,7 @@ fn geometry(e:V,w:V,oldest_input:Instant,epoch:u64)->Option<Midpoint>{
 }
 /// Encode a stable visual frame, not anatomical roll. Up parallel to the
 /// forearm has no defined frame, so the caller must withdraw rather than flip.
-fn visual_basis(axis:V,up_hint:V)->Option<[V;3]> {
+pub(crate) fn visual_basis(axis:V,up_hint:V)->Option<[V;3]> {
     fn unit(x:V)->Option<V>{
         let d=x[0].hypot(x[1]).hypot(x[2]);
         (d.is_finite() && d>0.15).then(||x.map(|v|v/d))

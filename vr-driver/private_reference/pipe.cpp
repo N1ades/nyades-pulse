@@ -8,7 +8,12 @@ using namespace elbow::win_channel;
 using elbow::diag::qpc_now;
 auto allowed(const std::wstring& name_) ->bool {
     std::wstring prefix;
-#ifdef NYADES_REF_OFFLINE_FIXTURE
+#if defined(NYADES_FOREARM_OUTPUT) && defined(NYADES_REF_OFFLINE_FIXTURE)
+    prefix=L"\\\\.\\pipe\\Nyades.Pulse.Forearm.v3.Offline.";
+#elif defined(NYADES_FOREARM_OUTPUT)
+    DWORD owner{}; if(!ProcessIdToSessionId(GetCurrentProcessId(),&owner) || !owner)return false;
+    prefix=L"\\\\.\\pipe\\Nyades.Pulse.Forearm.v3.Local."+std::to_wstring(owner)+L".";
+#elif defined(NYADES_REF_OFFLINE_FIXTURE)
     prefix=L"\\\\.\\pipe\\Nyades.Pulse.Reference.Probe.Offline.";
 #else
     DWORD owner{}; if(!ProcessIdToSessionId(GetCurrentProcessId(),&owner) || !owner)return false;

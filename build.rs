@@ -120,6 +120,18 @@ fn pulse_icon(size: usize) -> Vec<u8> {
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(dashboard_native)");
+    println!("cargo:rustc-check-cfg=cfg(forearm_enrolled)");
+    println!("cargo:rustc-check-cfg=cfg(forearm_sender_lab)");
+    println!("cargo:rerun-if-env-changed=NYADES_FOREARM_ENROLLMENT_RS");
+    if env::var_os("CARGO_FEATURE_STEAMVR_FOREARM").is_some()
+        && let Some(path)=env::var_os("NYADES_FOREARM_ENROLLMENT_RS")
+    {
+        let path=std::path::PathBuf::from(path);
+        assert!(path.is_absolute() && path.is_file(),"explicit private Forearm enrollment file missing");
+        println!("cargo:rerun-if-changed={}",path.display());
+        println!("cargo:rustc-env=NYADES_FOREARM_ENROLLMENT_RS={}",path.display());
+        println!("cargo:rustc-cfg=forearm_enrolled");
+    }
     println!("cargo:rerun-if-env-changed=NYADES_DASHBOARD_NATIVE_DIR");
     #[allow(clippy::expect_used, reason = "a missing or invalid linked artifact must fail the build")]
     if env::var_os("CARGO_FEATURE_VR_DASHBOARD").is_some()
