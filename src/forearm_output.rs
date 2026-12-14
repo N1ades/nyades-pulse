@@ -17,17 +17,78 @@ pub(crate) struct Approval {
 /// No persisted authorization, credential lookup, or app autostart.
 static ENROLLMENT:std::sync::OnceLock<fn()->Option<Approval>>=std::sync::OnceLock::new();
 pub(crate) fn set_enrolled_source(factory:fn()->Option<Approval>)->bool { ENROLLMENT.set(factory).is_ok() }
-pub(crate) fn enrolled()->bool {ENROLLMENT.get().is_some()}
+pub(crate) fn enrolled()->bool {
+    if local_host().is_some(){return true;}
+    ENROLLMENT.get().is_some()
+}
 static CONTEXT:std::sync::OnceLock<Option<Context>>=std::sync::OnceLock::new();
-pub(crate) fn context()->Option<Context>{*CONTEXT.get_or_init(|| ENROLLMENT.get().and_then(|make|make()).map(|g|g.context))}
+pub(crate) fn context()->Option<Context>{
+    if let Some(host)=local_host(){return Some(host.context);}
+    *CONTEXT.get_or_init(|| ENROLLMENT.get().and_then(|make|make()).map(|g|g.context))
+}
 #[cfg(forearm_enrolled)]
 mod host_enrollment {
     use super::*;
     include!(env!("NYADES_FOREARM_ENROLLMENT_RS"));
 }
+pub(crate) struct HostEnrollment {
+    pub(crate) context:Context,
+    pub(crate) bootstrap_key:[u8;72],
+    pub(crate) witness:&'static std::path::Path,
+    pub(crate) cursor:&'static std::path::Path,
+    pub(crate) credential:&'static std::path::Path,
+    pub(crate) pipe:&'static str,
+    pub(crate) reference:[u8;32],
+    pub(crate) endpoint_binding:[u8;32],
+    /// Implementation pins this exact vrserver incarnation and Forearm DLL.
+    pub(crate) peer:fn(u32)->bool,
+}
+static HOST:std::sync::Mutex<Option<std::sync::Arc<HostEnrollment>>>=std::sync::Mutex::new(None);
+pub(crate) fn forget_mapping(){if let Ok(mut h)=HOST.lock(){*h=None;}}
+fn local_host()->Option<std::sync::Arc<HostEnrollment>>{
+    let mut h=HOST.lock().ok()?;
+    #[cfg(not(forearm_sender_lab))]
+    if h.is_none(){
+        *h=Some(std::sync::Arc::new(crate::forearm_identity::dynamic_enrollment()?));
+    }
+    h.clone()
+}
+#[cfg(not(forearm_sender_lab))]
+pub(crate) fn host_sign(body:&[u8;256])->Option<[u8;64]>{
+    crate::forearm_identity::sign_bound(local_host()?.credential,body)
+}
+#[cfg(forearm_sender_lab)]
+fn approved_host()->Option<Approval>{None}
+#[cfg(not(forearm_sender_lab))]
+fn approved_host()->Option<Approval>{
+    use crate::forearm_witness::{Activation,Session,LEFT,RIGHT,BODY};
+    use std::{fs::OpenOptions,io::{Read,Write},os::windows::fs::OpenOptionsExt};
+    let enrolled=local_host()?;
+    let (pid,server_creation)=crate::vr_source::current_forearm_runtime()?;
+    if !(enrolled.peer)(pid){return None;}
+    let c=enrolled.context;
+    let session=Session{context:c,server_creation,origin:u64::from_le_bytes(c.basis_digest[..8].try_into().ok()?),
+        serial:if c.side==1{LEFT}else{RIGHT}};
+    let mut bytes=Vec::new();
+    OpenOptions::new().read(true).share_mode(1).custom_flags(0x20_0000).open(enrolled.witness).ok()?
+        .take((BODY+65) as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len()!=BODY+64{return None;}
+    let mut a=Activation::default();
+    let now=Qpc::get()?.now()?;
+    if !a.activate(&bytes,session,now,|b,s|crate::forearm_identity::verify_witness(&enrolled.bootstrap_key,b,s)){return None;}
+    let map=a.take()?;
+    // Consume this exact captured witness once, without touching SteamVR.
+    // Crash/permission failure refuses; restarting Pulse cannot replay it.
+    let mut cursor=OpenOptions::new().create_new(true).write(true).share_mode(0).open(enrolled.cursor).ok()?;
+    cursor.write_all(bytes.get(8..24)?).ok()?;cursor.sync_all().ok()?;
+    Some(Approval{context:c,map,name:enrolled.pipe.into(),reference:enrolled.reference,
+        binding:enrolled.endpoint_binding,peer:enrolled.peer,sign:host_sign})
+}
 pub(crate) fn init(){
     #[cfg(forearm_enrolled)]
-    let _=set_enrolled_source(host_enrollment::approved);
+    if let Some(host)=host_enrollment::configured() && let Ok(mut slot)=HOST.lock(){
+        *slot=Some(std::sync::Arc::new(host));
+    }
 }
 fn u64_at(b:&[u8],i:usize)->Option<u64>{Some(u64::from_le_bytes(b.get(i..i+8)?.try_into().ok()?))}
 fn put(b:&mut [u8],i:usize,x:u64){b[i..i+8].copy_from_slice(&x.to_le_bytes());}
@@ -91,12 +152,12 @@ impl Stream{
             if kind!=2 || f.epoch!=self.optical || f.origin!=self.origin ||
                 f.start<self.armed || f.end.checked_sub(f.start)?>5_000_000 ||
                 now.checked_sub(f.start)?>=50_000_000 || now<f.end{return None;}
-            // Both the paired writer map and current context must agree;
-            // sender gives the Standing proxy, receiver applies its independent
-            // enrollment's same map. It is not the HMD raw transform.
-            self.grant.map.apply(f.context,f.pose)?;
+            // Unified native serial's bootstrap poses used provisional
+            // writer space. Map Standing exactly once here after re-fit.
+            let mapped=self.grant.map.apply(f.context,f.pose)?;
+            let head=self.grant.map.apply(f.context,Pose{point:f.head,basis:f.pose.basis})?;
             put(&mut b,120,f.start);put(&mut b,128,f.end);
-            put_vec(&mut b,136,&f.pose.point);put_vec(&mut b,160,&q(f.pose.basis)?);put_vec(&mut b,192,&f.head);
+            put_vec(&mut b,136,&mapped.point);put_vec(&mut b,160,&q(mapped.basis)?);put_vec(&mut b,192,&head.point);
         }else if kind==2{return None;}
         let sig=(self.grant.sign)(b[..256].try_into().ok()?)?;
         b[256..].copy_from_slice(&sig);
@@ -128,7 +189,8 @@ impl Worker{
     /// Call only from an explicit user action, not UI draw/init.
     pub(crate) fn arm(&mut self,f:Frame)->bool{
         if self.0.is_some(){return false;}
-        let Some(g)=ENROLLMENT.get().and_then(|make|make()) else{return false;};
+        let g=ENROLLMENT.get().and_then(|make|make()).or_else(approved_host);
+        let Some(g)=g else{return false;};
         use std::sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering}};
         let canceled=Arc::new(AtomicBool::new(false));
         let check=canceled.clone();
@@ -181,20 +243,20 @@ unsafe extern "C"{
     fn step_lab()->u32;
     fn last_lab(pos:*mut f64)->i32;
     fn close_lab();
+    fn bootstrap_lab(received:*mut f64)->i32;
+    fn attest_lab(body:*const u8,n:usize,sig:*mut u8)->i32;
+    fn check_lab(body:*const u8,n:usize,sig:*const u8)->i32;
 }
 #[cfg(forearm_sender_lab)]
 pub(crate) fn offline_sender_lab()->bool{
     use crate::forearm_space::Dwell;
     use std::{sync::OnceLock,time::{Duration,Instant}};
     static NAME:OnceLock<String>=OnceLock::new();
+    static APPROVED:OnceLock<std::sync::Mutex<Option<Mapping>>>=OnceLock::new();
     const C:Context=Context{universe:9,basis_digest:[2;32],side:1,driver_digest:[3;32]};
     const I:[[f64;3];3]=[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
     fn approval()->Option<Approval>{
-        let row=|sequence,point:[f64;3]| Dwell{
-            context:C,sequence,standing:Pose{point,basis:I},
-            writer:Pose{point:[0.2-point[0],0.3-point[1],point[2]-0.1],
-                basis:[[-1.,0.,0.],[0.,-1.,0.],[0.,0.,1.]]}};
-        let map=Mapping::fit(&row(1,[0.,1.,0.]),&[row(2,[0.2,1.,0.]),row(3,[0.,1.2,0.]),row(4,[0.,1.,-0.2])])?;
+        let map=APPROVED.get()?.lock().ok()?.take()?;
         fn sign(body:&[u8;256])->Option<[u8;64]>{
             let mut out=[0;64];
             (unsafe{sign_lab(body.as_ptr(),out.as_mut_ptr())}==1).then_some(out)
@@ -208,6 +270,31 @@ pub(crate) fn offline_sender_lab()->bool{
         NAME.set(name.clone()).ok()?;
         let wide:Vec<_>=name.encode_utf16().chain([0]).collect();
         if unsafe{start_lab(wide.as_ptr())}!=1 || !set_enrolled_source(approval){return None;}
+        use crate::forearm_witness::{Activation,Witness,Session,LEFT};
+        let mut boot=[0.;12];
+        if unsafe{bootstrap_lab(boot.as_mut_ptr())}!=1 {
+            eprintln!("same-module physical mode did not complete and withdraw");return None;
+        }
+        let session=Session{context:C,server_creation:98,origin:1,serial:LEFT};
+        let rows=std::array::from_fn(|i|{
+            let p=[boot[3*i],boot[3*i+1],boot[3*i+2]];
+            Dwell{context:C,sequence:i as u64+1,writer:Pose{point:p,basis:I},
+                standing:Pose{point:[0.2-p[0],0.3-p[1],p[2]+0.1],
+                    basis:[[-1.,0.,0.],[0.,-1.,0.],[0.,0.,1.]]}}
+        });
+        let witness=Witness{session,run:[17;16],completed_qpc:now.now()?,windows:rows}.seal(|b|{
+            let mut sig=[0;64];
+            (unsafe{attest_lab(b.as_ptr(),b.len(),sig.as_mut_ptr())}==1).then_some(sig)
+        })?;
+        let verify=|b:&[u8;crate::forearm_witness::BODY],s:&[u8;64]|unsafe{check_lab(b.as_ptr(),b.len(),s.as_ptr())}==1;
+        let mut auth=Activation::default();
+        let mut forged=witness.clone();forged[511]^=1;
+        if auth.activate(&forged,session,now.now()?,verify) ||
+            auth.activate(&witness,Session{origin:99,..session},now.now()?,verify) ||
+            !auth.activate(&witness,session,now.now()?,verify){return None;}
+        APPROVED.set(std::sync::Mutex::new(auth.take())).ok()?;
+        auth.stop();
+        if auth.activate(&witness,session,now.now()?,verify){return None;}
         unsafe{step_lab();}
         let frame=|x: f64|->Option<Frame>{
             let at=now.now()?;
@@ -241,7 +328,7 @@ pub(crate) fn offline_sender_lab()->bool{
         while Instant::now()<until{
             tick();let mut pos=[0.;3];
             if unsafe{last_lab(pos.as_mut_ptr())}==0 {
-                println!("PASS exact Rust desktop sender, signed ACL pipe, 8 moving Valve host midpoint submissions, invalidated on source loss");
+                println!("PASS same DLL bootstrap withdrew; CNG witness activates exact Rust sender; 8 moving Forearm host submissions, then source-loss invalid");
                 return Some(());
             }
         }

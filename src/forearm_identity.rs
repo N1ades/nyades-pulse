@@ -18,7 +18,10 @@ unsafe extern "system"{
        reserved:H,prompt:H,flags:u32,out:*mut Blob)->i32;
 }
 #[link(name="kernel32")]
-unsafe extern "system"{fn LocalFree(h:H)->H;}
+unsafe extern "system"{
+    fn LocalFree(h:H)->H;
+    fn MoveFileExW(from:*const u16,to:*const u16,flags:u32)->i32;
+}
 #[link(name="bcrypt")]
 unsafe extern "system"{
     fn BCryptOpenAlgorithmProvider(out:*mut H,id:*const u16,imp:*const u16,flags:u32)->i32;
@@ -29,6 +32,7 @@ unsafe extern "system"{
     fn BCryptImportKeyPair(alg:H,import:H,kind:*const u16,out:*mut H,input:*const u8,n:u32,flags:u32)->i32;
     fn BCryptSignHash(key:H,padding:H,digest:*const u8,n:u32,sig:*mut u8,cap:u32,actual:*mut u32,flags:u32)->i32;
     fn BCryptDestroyKey(key:H)->i32;
+    fn BCryptVerifySignature(key:H,padding:H,digest:*const u8,n:u32,sig:*const u8,cap:u32,flags:u32)->i32;
 }
 fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain([0]).collect()}
 fn wipe(bytes:&mut[u8]){
@@ -45,6 +49,15 @@ impl Drop for Key{
     }}
 }
 impl Key {
+    fn public(blob:&[u8;72])->Option<Self>{
+        let mut result=Self{alg:ptr::null_mut(),key:ptr::null_mut()};
+        if unsafe{BCryptOpenAlgorithmProvider(&raw mut result.alg,wide("ECDSA_P256").as_ptr(),ptr::null(),0)}!=0{return None;}
+        (unsafe{BCryptImportKeyPair(result.alg,ptr::null_mut(),wide("ECCPUBLICBLOB").as_ptr(),&raw mut result.key,blob.as_ptr(),72,0)}==0).then_some(result)
+    }
+    fn sign_digest(&self,digest:&[u8;32])->Option<[u8;64]>{
+        let mut actual=0;let mut out=[0;64];
+        (unsafe{BCryptSignHash(self.key,ptr::null_mut(),digest.as_ptr(),32,out.as_mut_ptr(),64,&raw mut actual,0)}==0 && actual==64).then_some(out)
+    }
     fn new(secret:Option<&Secret>)->Option<Self>{
         let mut result=Self{alg:ptr::null_mut(),key:ptr::null_mut()};
         if unsafe{BCryptOpenAlgorithmProvider(&raw mut result.alg,wide("ECDSA_P256").as_ptr(),ptr::null(),0)}!=0{return None;}
@@ -86,6 +99,39 @@ fn dpapi(input:&[u8],context:&[u8],wrapping:bool)->Option<Vec<u8>> {
     content
 }
 
+/// The key is pinned in the private enrollment, never taken from the witness.
+pub(crate) fn verify_witness(key:&[u8;72],b:&[u8;crate::forearm_witness::BODY],sig:&[u8;64])->bool{
+    let Some(key)=Key::public(key) else{return false;};
+    let Ok(dig)=crate::crypto::sha256(b) else{return false;};
+    unsafe{BCryptVerifySignature(key.key,ptr::null_mut(),dig.as_ptr(),32,sig.as_ptr(),64,0)==0}
+}
+
+#[cfg(test)]
+mod witness_auth_tests {
+    use crate::forearm_witness::{Activation,Witness,Session,LEFT};
+    use crate::forearm_space::{Context,Dwell,Pose};
+    use super::*;
+    #[test] fn signed_dwell_activation(){
+        let key=Key::new(None);
+        let Some(key)=key else{unreachable!()};
+        let mut pin=[0;72];assert!(key.export("ECCPUBLICBLOB",&mut pin));
+        let c=Context{universe:5,basis_digest:[1;32],side:1,driver_digest:[2;32]};
+        let session=Session{context:c,server_creation:300,origin:77,serial:LEFT};
+        let basis=[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
+        let rows=std::array::from_fn(|i| Dwell{context:c,sequence:i as u64+1,
+            writer:Pose{point:[i as f64*0.2+0.3,1.,-0.1],basis},
+            standing:Pose{point:[i as f64*0.2,1.3,0.],basis}});
+        let signer=|b:&[u8;crate::forearm_witness::BODY]|key.sign_digest(&crate::crypto::sha256(b).ok()?);
+        let verify=|b:&[u8;crate::forearm_witness::BODY],s:&[u8;64]|verify_witness(&pin,b,s);
+        let Some(w)=(Witness{session,run:[7;16],completed_qpc:100,windows:rows}).seal(signer)else{unreachable!()};
+        let mut bad=w.clone();bad[200]^=1;
+        let mut a=Activation::default();
+        assert!(!a.activate(&bad,session,101,verify));
+        assert!(!a.activate(&w,Session{origin:78,..session},101,verify));
+        assert!(a.activate(&w,session,101,verify)); assert!(a.take().is_some());
+        a.stop();assert!(!a.activate(&w,session,102,verify));
+    }
+}
 fn normal(path:&std::path::Path,file:bool)->bool{
     path.is_absolute() && path.ancestors().all(|p|std::fs::symlink_metadata(p).is_ok_and(|m|
       m.file_attributes()&0x400==0 && if file && p==path{m.is_file()}else{m.is_dir()}))
@@ -152,6 +198,145 @@ pub(crate) fn prepare(base:&std::path::Path)->Option<serde_json::Value>{
     save(base,"identity-proof.json",serde_json::to_string_pretty(&proof).ok()?.as_bytes())?;
     Some(proof)
 }
+#[derive(serde::Serialize,serde::Deserialize)]
+pub(crate) struct LocalHost {
+    pub(crate) exact_app:[u8;32],
+    pub(crate) exact_driver:[u8;32],
+    pub(crate) side:u8,
+    exact_controller:String,
+}
+fn exact_file(path:&Path)->Option<[u8;32]>{
+    if !normal(path,true){return None;}
+    let f=OpenOptions::new().read(true).share_mode(1).custom_flags(0x20_0000).open(path).ok()?;
+    let size=f.metadata().ok()?.len();
+    if !(1..=16_777_216).contains(&size){return None;}
+    let mut b=Vec::new();f.take(size+1).read_to_end(&mut b).ok()?;
+    if b.len() as u64!=size{return None;}
+    crate::crypto::sha256(&b).ok()
+}
+pub(crate) fn root()->Option<std::path::PathBuf>{
+    let exe=std::env::current_exe().ok()?;
+    normal(&exe,true).then(||exe.parent().map(Path::to_owned)).flatten()
+}
+pub(crate) fn driver_path(dir:&Path)->std::path::PathBuf{
+    dir.join("nyades_pulse_forearm/bin/win64/driver_nyades_pulse_forearm.dll")
+}
+fn stage_local(side:u8,controller:&str)->Option<()>{
+    let dir=root()?;
+    let p=dir.join("private-policy");
+    if !normal(&p,false) || restore(&p.join("forearm-key/forearm-host.credential")).is_none(){return None;}
+    let b=std::fs::read(p.join("geometry-key/private-reference.credential")).ok()?;
+    if b.len()>8192 || *b.get(8)?!=side{return None;}
+    let key=std::fs::read(p.join("forearm-key/forearm-host.public")).ok()?;
+    if key.len()!=72 || b.get(61..133)?==key{return None;}
+    if controller.is_empty() || controller.len()>64 || !controller.bytes().all(|n|n.is_ascii_alphanumeric() || matches!(n,b'-'|b'_'|b'.'|b':')){return None;}
+    let mut scoped=b"nyades-reference-optical-serial/v1\0".to_vec();
+    scoped.extend_from_slice(controller.as_bytes());
+    if b.get(29..61)?!=crate::crypto::sha256(&scoped).ok()?{return None;}
+    let host=LocalHost{side,exact_controller:controller.into(),exact_app:app_digest()?,exact_driver:exact_file(&driver_path(&dir))?};
+    let encoded=serde_json::to_vec(&host).ok()?;
+    let sealed=dpapi(&encoded,&host.exact_app,true)?;
+    save(&p,"unified.forearm-host",&sealed)?;
+    Some(())
+}
+pub(crate) fn local_host()->Option<LocalHost>{
+    let dir=root()?;
+    let path=dir.join("private-policy/unified.forearm-host");
+    if !normal(&path,true){return None;}
+    let f=OpenOptions::new().read(true).share_mode(1).custom_flags(0x20_0000).open(path).ok()?;
+    let mut b=Vec::new();f.take(8193).read_to_end(&mut b).ok()?;
+    if b.len()>8192{return None;}
+    let exe=app_digest()?;
+    let decoded=dpapi(&b,&exe,false)?;
+    let host:LocalHost=serde_json::from_slice(&decoded).ok()?;
+    (host.exact_app==exe && exact_file(&driver_path(&dir))?==host.exact_driver && matches!(host.side,1|2)).then_some(host)
+}
+fn bounded_read(path:&Path,max:u64)->Option<Vec<u8>>{
+    if !normal(path,true){return None;}
+    let file=OpenOptions::new().read(true).share_mode(1).custom_flags(0x20_0000).open(path).ok()?;
+    let mut b=Vec::new();file.take(max+1).read_to_end(&mut b).ok()?;
+    ((b.len() as u64)<=max).then_some(b)
+}
+#[cfg(feature="forearm-bootstrap")]
+fn host_peer(pid:u32)->bool{
+    root().is_some_and(|p|crate::vr_source::exact_forearm_peer(pid,&driver_path(&p)))
+}
+#[cfg(not(feature="forearm-bootstrap"))]
+fn host_peer(_pid:u32)->bool{false}
+pub(crate) fn dynamic_enrollment()->Option<crate::forearm_output::HostEnrollment>{
+    use crate::{forearm_space::Context,forearm_witness::BODY};
+    let dir=root()?.join("private-policy");
+    let dir=root()?.join("private-policy");
+    let path=dir.join("forearm-live-witness.bin");
+    let witness=bounded_read(&path,(BODY+64) as u64)?;
+    let staged=local_host()?;
+    let b:&[u8;BODY]=witness.get(..BODY)?.try_into().ok()?;
+    let boot=bounded_read(&dir.join("geometry-key/private-reference.credential"),8192)?;
+    let public:[u8;72]=boot.get(61..133)?.try_into().ok()?;
+    if !verify_witness(&public,b,witness.get(BODY..)?.try_into().ok()?) ||
+       b[112..144]!=staged.exact_driver || b[46]!=staged.side{return None;}
+    let credential=dir.join("forearm-key/forearm-host.credential");
+    let output=bounded_read(&credential,8192)?;
+
+    // Name uses the numeric Windows logon session ID sealed in bootstrap metadata,
+    // not the display session name. Existing verifier also checks current SID.
+
+    let session=u32::from_le_bytes(boot.get(9..13)?.try_into().ok()?);
+    if session==0{return None;}
+    let pipe=format!(r"\\.\pipe\Nyades.Pulse.Forearm.v3.Local.{session}.{}",hex(output.get(8..24)?));
+    let cursor=dir.join(format!("consumed-{}.marker",hex(&b[8..24])));
+    let context=Context{universe:u64::from_le_bytes(b[72..80].try_into().ok()?),basis_digest:b[80..112].try_into().ok()?,
+        side:staged.side,driver_digest:staged.exact_driver};
+    Some(crate::forearm_output::HostEnrollment{context,bootstrap_key:public,
+        witness:Box::leak(path.into_boxed_path()),cursor:Box::leak(cursor.into_boxed_path()),
+        credential:Box::leak(credential.into_boxed_path()),pipe:Box::leak(pipe.into_boxed_str()),
+        reference:boot.get(29..61)?.try_into().ok()?,
+        endpoint_binding:crate::crypto::sha256(&witness).ok()?,peer:host_peer})
+}
+pub(crate) fn record_witness(value:&[u8])->Option<()>{
+    let root=root()?;
+    let host=local_host()?;
+    if value.len()!=crate::forearm_witness::BODY+64 || value.get(112..144)?!=host.exact_driver ||
+        *value.get(46)?!=host.side{return None;}
+    let parent=root.join("private-policy");
+    if !normal(&parent,false){return None;}
+    let current=parent.join("forearm-live-witness.bin");
+    if current.exists() && !normal(&current,true){return None;}
+    let mut tag=[0;12];crate::crypto::random_bytes(&mut tag).ok()?;
+    let name=format!("forearm-witness-pending-{}.bin",hex(&tag));
+    save(&parent,&name,value)?;
+    let temp=parent.join(&name);
+    let from=wide(temp.to_str()?);
+    let to=wide(current.to_str()?);
+    // Exact sibling paths only, no SteamVR folders or settings are moved.
+    if unsafe{MoveFileExW(from.as_ptr(),to.as_ptr(),1|8)}==0{return None;}
+    crate::forearm_output::forget_mapping();
+    Some(())
+}
+#[cfg(not(test))]
+pub(crate) fn auto_check(left:bool)->&'static str {
+    #[cfg(feature="forearm-bootstrap")]
+    if let Some(host)=local_host(){
+        if host.side!=if left{1}else{2}{return "This private Forearm package is for the other side.";}
+        let Some(dir)=root() else{return "Private Forearm package moved.";};
+        let staged=dir.join("private-policy");
+        let req=crate::optical_acceptance::Request{
+            side:if left{crate::optical_acceptance::Side::Left}else{crate::optical_acceptance::Side::Right},
+            serial:host.exact_controller,local_motion:false};
+        return match crate::vr_source::acceptance_probe(&req,
+            &staged.join("geometry-key/private-reference.credential"),&driver_path(&dir),&hex(&host.exact_driver)){
+            Ok(value) if value["signed_forearm_witness_staged"]==true => "Geometry checked. Forearm remains off until Start.",
+            Ok(value)=>match value["bootstrap_auto_check"].as_str(){
+                Some("PhysicalProbeWindowNotStill")=> "Could not verify still positions; Forearm stays off.",
+                Some("SameSerialHeldOutGeometryMismatch")=> "Forearm coordinates did not match; output stays off.",
+                Some("ProbeWithdrawalUnproven")=> "Probe withdrawal was not confirmed; output stays off.",
+                _=>"No complete Forearm geometry evidence. Output stays off.",
+            },
+            Err(why)=>why,
+        };
+    }
+    crate::vr_source::forearm_auto_check(left).unwrap_or_else(|e|e)
+}
 pub(crate) fn cli()->Option<i32>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     #[cfg(not(test))]
@@ -169,6 +354,11 @@ pub(crate) fn cli()->Option<i32>{
           "authorized_for_poses":false,"starts_vr":false,"role_writes":false});
         if file.write_all(value.to_string().as_bytes()).is_err() || file.sync_all().is_err(){return Some(65);}
         return Some(if observed.is_ok(){0}else{69});
+    }
+    if args.first()?==std::ffi::OsStr::new("--stage-unified-forearm-host"){
+        if args.len()!=3{return Some(64);}
+        let side=match args.get(1)?.to_str()?{"left"=>1,"right"=>2,_=>return Some(64)};
+        return Some(if stage_local(side,args.get(2)?.to_str()?).is_some(){0}else{65});
     }
     if args.first()?==std::ffi::OsStr::new("--check-forearm-host"){
         if args.len()!=2{return Some(64);}

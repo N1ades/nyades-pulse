@@ -1320,6 +1320,8 @@ mod win {
             len: *mut u32,
         ) -> i32;
         fn GetCurrentProcess() -> HandleValue;
+        #[cfg(feature="steamvr-forearm")]
+        fn GetProcessTimes(process:HandleValue,created:*mut u64,exited:*mut u64,kernel:*mut u64,user:*mut u64)->i32;
         fn WaitForSingleObject(handle: HandleValue, ms: u32) -> u32;
         fn CloseHandle(handle: isize) -> i32;
         fn GetDriveTypeW(root: *const u16) -> u32;
@@ -1363,7 +1365,15 @@ mod win {
         }
     }
 
-    pub(super) struct Process(Handle,#[cfg(feature="private-reference-probe")] u32);
+    pub(super) struct Process(Handle,#[cfg(any(feature="private-reference-probe",feature="steamvr-forearm"))] u32);
+    #[cfg(feature="steamvr-forearm")]
+    impl Process {
+        fn created(&self)->Option<u64>{
+            let (mut created,mut exited,mut kernel,mut user)=(0,0,0,0);
+            (unsafe{GetProcessTimes(self.0.0,&raw mut created,&raw mut exited,&raw mut kernel,&raw mut user)}!=0
+                 && created!=0).then_some(created)
+        }
+    }
     impl native::Server for Process {
         fn alive(&self) -> bool {
             // SAFETY: a retained SYNCHRONIZE handle identifies this incarnation,
@@ -1433,7 +1443,7 @@ mod win {
         {
             return None;
         }
-        let proc = Process(handle,#[cfg(feature="private-reference-probe")] pid);
+        let proc = Process(handle,#[cfg(any(feature="private-reference-probe",feature="steamvr-forearm"))] pid);
         proc.alive().then_some(proc)
     }
 
@@ -1614,6 +1624,10 @@ mod win {
     }
 
     #[cfg(feature="private-reference-probe")]
+    pub(super) fn verified_forearm_peer(pid:u32,path:&Path)->bool{
+        running_server().is_some_and(|p|p.1==pid && probe_module(&p,path))
+    }
+    #[cfg(feature="private-reference-probe")]
     fn probe_module(server:&Process,path:&Path)->bool{
         fn check(server:&Process,path:&Path)->Option<bool>{
             if !server.alive(){return None;}
@@ -1740,15 +1754,36 @@ mod win {
         {
             // Fixed slots chosen before the first send. Never pair dynamic
             // points or cherry-pick convenient dwell times after the run.
-            result["bootstrap_auto_check"]=json!(super::forearm_bootstrap::evaluate(&checks,
-                crate::forearm_space::Context{universe:initial.universe,basis_digest:basis,
-                   side:if request.side.is_left(){1}else{2},driver_digest:actual},withdrawn));
+            let context=crate::forearm_space::Context{universe:initial.universe,basis_digest:basis,
+                side:if request.side.is_left(){1}else{2},driver_digest:actual};
+            match super::forearm_bootstrap::windows(&checks,context,withdrawn) {
+                Err(reason)=>result["bootstrap_auto_check"]=json!(reason),
+                Ok(windows)=>{
+                    use crate::forearm_witness::{Witness,Session,LEFT,RIGHT};
+                    let session=Session{context,server_creation:server.created().ok_or("RuntimeIdentityUnavailable")?,
+                        origin:u64::from_le_bytes(basis[..8].try_into().map_err(|_|"OriginFingerprintUnavailable")?),
+                        serial:if request.side.is_left(){LEFT}else{RIGHT}};
+                    let witness=Witness{session,run,completed_qpc:space_qpc_ns().ok_or("ClockUnavailable")?,windows};
+                    let signed=witness.seal(|b|ticket.sign_mapping(b)).ok_or("ForearmWitnessSigningFailed")?;
+                    result["bootstrap_auto_check"]=json!("SameSerialWriterGeometryWitnessOnly");
+                    let recorded=crate::forearm_identity::record_witness(&signed).is_some();
+                    result["signed_forearm_witness_staged"]=json!(recorded);
+                    if request.local_motion{result["signed_forearm_witness"]=json!(crate::optical_acceptance::probe::hex(&signed));}
+                }
+            }
         }
         if request.local_motion{result["local_motion"]=json!(raw);}
         Ok(result)
     }
 
     #[cfg(any(feature="private-optical-acceptance",feature="steamvr-forearm"))]
+    #[cfg(feature="steamvr-forearm")]
+    pub(super) fn current_forearm_runtime()->Option<(u32,u64)>{
+        let server=running_server()?;
+        let _files=verify_acceptance_files()?;
+        Some((server.1,server.created()?))
+    }
+
     #[cfg(feature="steamvr-forearm")]
     pub(super) fn check_forearm(left:bool)->Result<&'static str,&'static str>{
         use super::native::Runtime as _;
@@ -1995,6 +2030,11 @@ impl SimAbi {
         Ok((s.standing, s.raw))
     }
 }
+
+#[cfg(all(windows,target_arch="x86_64",feature="steamvr-forearm",not(any(test,feature="study"))))]
+pub(crate) fn current_forearm_runtime()->Option<(u32,u64)>{win::current_forearm_runtime()}
+#[cfg(all(windows,target_arch="x86_64",feature="forearm-bootstrap",not(any(test,feature="study"))))]
+pub(crate) fn exact_forearm_peer(pid:u32,path:&std::path::Path)->bool{win::verified_forearm_peer(pid,path)}
 
 #[cfg(all(windows,target_arch="x86_64",feature="steamvr-forearm",not(any(test,feature="study"))))]
 pub(crate) fn forearm_auto_check(left:bool)->Result<&'static str,&'static str>{win::check_forearm(left)}

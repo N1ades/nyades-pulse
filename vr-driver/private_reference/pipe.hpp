@@ -14,6 +14,7 @@ struct LocalPolicy {
     elbow::win_channel::CheckPeer peer{};
     void* context{};
     Closed game_closed{};
+    wire::Scope scope{wire::default_scope};
 };
 class LocalFeed final:public Feed {
     struct Active {

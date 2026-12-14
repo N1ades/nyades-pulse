@@ -984,7 +984,7 @@ impl Auto {
                 let left=self.left==Some(true);
                 let (tx,rx)=std::sync::mpsc::sync_channel(1);
                 if std::thread::Builder::new().name("pulse-forearm-check".into()).spawn(move||{
-                    let report=crate::vr_source::forearm_auto_check(left).unwrap_or_else(|e|e);
+                    let report=crate::forearm_identity::auto_check(left);
                     let _=tx.send(report);
                 }).is_ok(){
                     self.forearm_check_label=Some("Checking existing SteamVR session.");

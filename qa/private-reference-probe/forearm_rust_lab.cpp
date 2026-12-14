@@ -1,4 +1,4 @@
-#include "../../vr-driver/private_reference/pipe.hpp"
+#include "../../vr-driver/private_reference/forearm_mux.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -105,18 +105,26 @@ namespace {
 auto clock_now() noexcept->Tick{return nyades::elbow::diag::qpc_now();}
 auto closed() noexcept->bool{return true;}
 auto self(void*,DWORD pid) noexcept->bool{return pid==GetCurrentProcessId();}
-wire::Key key;
+wire::Key key,bootstrap_key;
+std::wstring boot_name;
 Host host;
-std::unique_ptr<LocalFeed> feed;
+std::unique_ptr<ForearmMux> feed;
 std::unique_ptr<Provider> provider;
 }
 extern "C" __declspec(dllexport) int start_lab(const wchar_t* name_) noexcept{
     if(!name_ || !key.generate())return 0;
-    const auto pub=key.public_blob();if(!pub)return 0;
+    const auto pub=key.public_blob();if(!pub || !bootstrap_key.generate())return 0;
+    const auto bpub=bootstrap_key.public_blob();if(!bpub || *bpub==*pub)return 0;
+    boot_name=name_;
+    const auto located=boot_name.find(L"Forearm.v3");
+    if(located==std::wstring::npos)return 0;
+    boot_name.replace(located,10,L"ForearmBootstrap.v3");
     Digest reference{};reference.fill(15);
     host.hand="NYADES-PULSE-FOREARM-L";host.permission=true;host.universe=9;
-    const Rigid map{{0.2,0.3,-0.1},{0.,0.,1.,0.}};
-    feed=std::make_unique<LocalFeed>(LocalPolicy{name_,*pub,Hand::Left,reference,self,nullptr,closed});
+    const Rigid map{{0.,0.,0.},{0.,0.,0.,1.}};
+    feed=std::make_unique<ForearmMux>(
+        LocalPolicy{boot_name,*bpub,Hand::Left,reference,self,nullptr,closed,wire::Scope::ForearmBootstrap},
+        LocalPolicy{name_,*pub,Hand::Left,reference,self,nullptr,closed,wire::Scope::Forearm},closed);
     provider=std::make_unique<Provider>(*feed,Hand::Left,reference,map,clock_now,closed);
     return provider->Init(&host)==vr::VRInitError_None?1:0;
 }
@@ -125,6 +133,68 @@ extern "C" __declspec(dllexport) int sign_lab(const std::uint8_t* src,std::uint8
     std::copy_n(src,wire::body,raw.begin());
     if(!key.sign(raw))return 0;
     std::copy_n(raw.begin()+wire::body,wire::signature,out);return 1;
+}
+namespace {
+using nyades::elbow::win_channel::Handle;
+void step() {provider->RunFrame();std::this_thread::yield();}
+template<std::size_t N> auto io(HANDLE pipe,std::array<std::uint8_t,N>& b,bool write)->bool{
+    Handle event{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+    if(!event)return false;
+    OVERLAPPED o{};o.hEvent=event.value;DWORD moved{};
+    if(write?WriteFile(pipe,b.data(),N,&moved,&o):ReadFile(pipe,b.data(),N,&moved,&o))return moved==N;
+    if(GetLastError()!=ERROR_IO_PENDING)return false;
+    const auto stop=clock_now()+180*ms;
+    while(clock_now()<stop && WaitForSingleObject(event.value,0)==WAIT_TIMEOUT)step();
+    if(WaitForSingleObject(event.value,0)!=WAIT_OBJECT_0){
+        CancelIoEx(pipe,&o);GetOverlappedResult(pipe,&o,&moved,TRUE); return false;
+    }
+    return GetOverlappedResult(pipe,&o,&moved,FALSE) && moved==N;
+}
+}
+extern "C" __declspec(dllexport) int bootstrap_lab(double* result) noexcept {
+    if(!result || !provider || host.valid || host.attempts!=0)return 0;
+    HANDLE h=INVALID_HANDLE_VALUE;
+    const auto deadline=clock_now()+500*ms;
+    while(clock_now()<deadline && h==INVALID_HANDLE_VALUE){
+        step();
+        h=CreateFileW(boot_name.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr);
+    }
+    Handle channel{h};if(!channel)return 0;
+    DWORD mode=PIPE_READMODE_MESSAGE;
+    if(!SetNamedPipeHandleState(h,&mode,nullptr,nullptr))return 0;
+    wire::Challenge challenge{};
+    if(!io(h,challenge,false) || challenge[1]!='Y' || challenge[6]!=1)return 0;
+    Digest reference{},binding{};reference.fill(15);binding.fill(16);
+    const Id id{Hand::Left,clock_now(),host.universe,1,1,reference,binding};
+    auto arm=wire::command(challenge,id,wire::Kind::Arm,1,clock_now());
+    wire::Ack ack{};
+    if(!bootstrap_key.sign(arm) || !io(h,arm,true) || !io(h,ack,false))return 0;
+    for(unsigned i=0;i<25;++i){
+        const auto now=clock_now();
+        const auto x=0.2+static_cast<double>(i)*0.01;
+        const Captured f{id,2+i,now,now,now,{x,1.21,-.28},{0.,0.,0.,1.},{0.,1.6,0.}};
+        auto pose=wire::command(challenge,id,wire::Kind::PhysicalUpperArmProbe,f.sequence,now,f);
+        wire::Receipt receipt{};
+        if(!bootstrap_key.sign(pose) || !io(h,pose,true) || !io(h,receipt,false) ||
+           receipt[1]!='Y' || wire::num(receipt,40)!=f.sequence || wire::num(receipt,48)!=f.start ||
+           !host.last.poseIsValid || host.valid!=i+1 || host.attempts!=1)return 0;
+        if(i%8==0)std::copy_n(host.last.vecPosition,3,result+(i/8)*3);
+        Sleep(2);
+    }
+    auto stop=wire::command(challenge,id,wire::Kind::Stop,27,clock_now());
+    if(!bootstrap_key.sign(stop) || !io(h,stop,true))return 0;
+    CloseHandle(channel.value);channel.value=nullptr;
+    const auto until=clock_now()+100*ms;
+    while(host.last.poseIsValid && clock_now()<until)step();
+    return !host.last.poseIsValid && host.attempts==1 ? 1:0;
+}
+extern "C" __declspec(dllexport) int attest_lab(const std::uint8_t* b,std::size_t n,std::uint8_t* s) noexcept{
+    return b && s && n==944 && bootstrap_key.attest(std::span<const std::uint8_t>{b,n},std::span<std::uint8_t,64>{s,64})?1:0;
+}
+extern "C" __declspec(dllexport) int check_lab(const std::uint8_t* b,std::size_t n,const std::uint8_t* s) noexcept{
+    const auto pinned=bootstrap_key.public_blob();wire::Key public_only;
+    return pinned && public_only.import(*pinned) && b && s && n==944 &&
+      public_only.check_attestation(std::span<const std::uint8_t>{b,n},std::span<const std::uint8_t,64>{s,64})?1:0;
 }
 extern "C" __declspec(dllexport) unsigned step_lab() noexcept {
     provider->RunFrame();return host.valid;

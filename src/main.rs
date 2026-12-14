@@ -37,6 +37,8 @@ mod wrist_tracking;
 mod forearm_tracking;
 #[cfg(feature="steamvr-forearm")]
 mod forearm_space;
+#[cfg(feature="steamvr-forearm")]
+mod forearm_witness;
 #[cfg(all(windows,target_arch="x86_64",feature="steamvr-forearm"))]
 mod forearm_output;
 #[cfg(all(windows,target_arch="x86_64",feature="steamvr-forearm"))]

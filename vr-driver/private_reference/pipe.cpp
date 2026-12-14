@@ -6,23 +6,19 @@ namespace nyades::reference {
 namespace {
 using namespace elbow::win_channel;
 using elbow::diag::qpc_now;
-auto allowed(const std::wstring& name_) ->bool {
+auto allowed(const std::wstring& name_,wire::Scope scope) ->bool {
     std::wstring prefix;
-#if defined(NYADES_FOREARM_OUTPUT) && defined(NYADES_REF_OFFLINE_FIXTURE)
-    prefix=L"\\\\.\\pipe\\Nyades.Pulse.Forearm.v3.Offline.";
-#elif defined(NYADES_FOREARM_OUTPUT)
-    DWORD owner{}; if(!ProcessIdToSessionId(GetCurrentProcessId(),&owner) || !owner)return false;
-    prefix=L"\\\\.\\pipe\\Nyades.Pulse.Forearm.v3.Local."+std::to_wstring(owner)+L".";
-#elif defined(NYADES_FOREARM_BOOTSTRAP) && defined(NYADES_REF_OFFLINE_FIXTURE)
-    prefix=L"\\\\.\\pipe\\Nyades.Pulse.ForearmBootstrap.v3.Offline.";
-#elif defined(NYADES_FOREARM_BOOTSTRAP)
-    DWORD owner{}; if(!ProcessIdToSessionId(GetCurrentProcessId(),&owner) || !owner)return false;
-    prefix=L"\\\\.\\pipe\\Nyades.Pulse.ForearmBootstrap.v3.Local."+std::to_wstring(owner)+L".";
-#elif defined(NYADES_REF_OFFLINE_FIXTURE)
-    prefix=L"\\\\.\\pipe\\Nyades.Pulse.Reference.Probe.Offline.";
+    switch(scope){
+      case wire::Scope::Optical:prefix=L"\\\\.\\pipe\\Nyades.Pulse.Reference.Probe.";break;
+      case wire::Scope::Forearm:prefix=L"\\\\.\\pipe\\Nyades.Pulse.Forearm.v3.";break;
+      case wire::Scope::ForearmBootstrap:prefix=L"\\\\.\\pipe\\Nyades.Pulse.ForearmBootstrap.v3.";break;
+      default:return false;
+    }
+#ifdef NYADES_REF_OFFLINE_FIXTURE
+    prefix+=L"Offline.";
 #else
     DWORD owner{}; if(!ProcessIdToSessionId(GetCurrentProcessId(),&owner) || !owner)return false;
-    prefix=L"\\\\.\\pipe\\Nyades.Pulse.Reference.Probe.Local."+std::to_wstring(owner)+L".";
+    prefix+=L"Local."+std::to_wstring(owner)+L".";
 #endif
     const auto suffix=std::wstring_view{name_}.substr(std::min(name_.size(),prefix.size()));
     return name_.starts_with(prefix) && suffix.size()==32 &&
@@ -92,9 +88,9 @@ void LocalFeed::disconnect(std::uint64_t selected) noexcept {
 }
 void LocalFeed::work() noexcept {
     try{
-        wire::Verifier verifier{policy_.key,policy_.side,policy_.reference};
+        wire::Verifier verifier{policy_.key,policy_.side,policy_.reference,policy_.scope};
         Local sd{descriptor()};
-        if(!allowed(policy_.pipe) || !sd.value || !verifier.ready())return;
+        if(!allowed(policy_.pipe,policy_.scope) || !sd.value || !verifier.ready())return;
         SECURITY_ATTRIBUTES sa{sizeof(sa),sd.value,FALSE};
         for(;;){
             Tick selected{};

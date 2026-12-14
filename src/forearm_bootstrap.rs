@@ -17,27 +17,30 @@ fn rigid(p:Pose6)->Pose{
       [2.*(x*y-z*w),1.-2.*(x*x+z*z),2.*(y*z+x*w)],
       [2.*(x*z+y*w),2.*(y*z-x*w),1.-2.*(x*x+y*y)]]}
 }
-pub(crate) fn evaluate(checks:&[(u64,Option<Pose6>,Pose6)],c:Context,withdrawn:bool)->&'static str{
-    if !withdrawn{return "ProbeWithdrawalUnproven";}
-    if checks.windows(2).any(|p|p[1].0<=p[0].0 || p[1].0-p[0].0>=50_000_000){return "ProbeObservationGap";}
+pub(crate) fn windows(checks:&[(u64,Option<Pose6>,Pose6)],c:Context,withdrawn:bool)->Result<[Dwell;4],&'static str>{
+    if !withdrawn{return Err("ProbeWithdrawalUnproven");}
+    if checks.windows(2).any(|p|p[1].0<=p[0].0 || p[1].0-p[0].0>=50_000_000){return Err("ProbeObservationGap");}
     let mut fitted=Vec::new();
     for i in 0..4 {
         let start=i*SLOT+PAD;
         let end=(i+1)*SLOT-PAD;
         let mut slot=checks.iter().filter(|x|x.0>=start && x.0<end);
-        let Some((at,Some(echo),writer))=slot.next() else{return "MissingSameSerialEchoWindow";};
+        let Some((at,Some(echo),writer))=slot.next() else{return Err("MissingSameSerialEchoWindow");};
         let (mut last,mut count)=(*at,1usize);
         for (t,e,w) in slot {
-            let Some(e)=e else{return "SameSerialEchoLost";};
-            if !stable(*echo,*e) || !stable(*writer,*w){return "PhysicalProbeWindowNotStill";}
+            let Some(e)=e else{return Err("SameSerialEchoLost");};
+            if !stable(*echo,*e) || !stable(*writer,*w){return Err("PhysicalProbeWindowNotStill");}
             last=*t;count+=1;
         }
-        if count<12 || last-at<1_000_000_000{return "PhysicalProbeWindowTooShort";}
+        if count<12 || last-at<1_000_000_000{return Err("PhysicalProbeWindowTooShort");}
         fitted.push(Dwell{context:c,sequence:i+1,writer:rigid(*writer),standing:rigid(*echo)});
     }
-    let Some((anchor,holdout))=fitted.split_first() else{return "NoPhysicalDwellEvidence";};
-    if Mapping::fit(anchor,holdout).is_some() {"SameSerialWriterGeometryWitnessOnly"}
-    else {"SameSerialHeldOutGeometryMismatch"}
+    let Some((anchor,holdout))=fitted.split_first() else{return Err("NoPhysicalDwellEvidence");};
+    if Mapping::fit(anchor,holdout).is_some() {fitted.try_into().map_err(|_|"NoPhysicalDwellEvidence")}
+    else {Err("SameSerialHeldOutGeometryMismatch")}
+}
+pub(crate) fn evaluate(checks:&[(u64,Option<Pose6>,Pose6)],c:Context,withdrawn:bool)->&'static str{
+    windows(checks,c,withdrawn).map(|_|"SameSerialWriterGeometryWitnessOnly").unwrap_or_else(|e|e)
 }
 #[cfg(test)]
 mod tests{

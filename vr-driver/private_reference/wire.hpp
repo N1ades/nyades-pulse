@@ -11,6 +11,14 @@ using Ack=std::array<Byte,64>;
 using Receipt=std::array<Byte,176>;
 using Bytes=std::array<Byte,320>;
 inline constexpr std::size_t body=256, signature=64;
+enum class Scope:Byte { Optical=1, Forearm=2, ForearmBootstrap=3 };
+#if defined(NYADES_FOREARM_OUTPUT)
+inline constexpr auto default_scope=Scope::Forearm;
+#elif defined(NYADES_FOREARM_BOOTSTRAP)
+inline constexpr auto default_scope=Scope::ForearmBootstrap;
+#else
+inline constexpr auto default_scope=Scope::Optical;
+#endif
 enum class Kind:Byte {Arm=1, PhysicalUpperArmProbe=2, Stop=3};
 struct Message { Kind kind; Arm arm; std::optional<Captured> next; };
 inline auto num(std::span<const Byte> b,std::size_t o) noexcept -> Tick {
@@ -42,6 +50,8 @@ public:
     auto secret_blob(SecretKey&) const noexcept -> bool;
     auto sign(Bytes&) const noexcept -> bool;
     auto verify(const Bytes&) const noexcept -> bool;
+    auto attest(std::span<const Byte>,std::span<Byte,64>) const noexcept ->bool;
+    auto check_attestation(std::span<const Byte>,std::span<const Byte,64>) const noexcept ->bool;
     explicit operator bool() const noexcept {return key_!=nullptr;}
 };
 auto command(const Challenge&,const Id&,Kind,Tick seq,Tick emitted,
@@ -49,12 +59,13 @@ auto command(const Challenge&,const Id&,Kind,Tick seq,Tick emitted,
 class Verifier {
     Key key_;
     Hand side_;
+    Scope scope_;
     Digest reference_;
     Challenge challenge_{};
     std::optional<Id> id_;
     Tick first_{}, previous_{}, accepted_{},sequence_{},query_{};
 public:
-    Verifier(PublicKey,Hand,Digest) noexcept;
+    Verifier(PublicKey,Hand,Digest,Scope=default_scope) noexcept;
     auto ready() const noexcept ->bool{return key_ && valid_side(side_) && present(reference_);}
     auto begin(Tick now) noexcept ->std::optional<Challenge>;
     auto accept(const Bytes&,Tick now) noexcept ->std::optional<Message>;

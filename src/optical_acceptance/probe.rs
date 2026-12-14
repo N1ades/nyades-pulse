@@ -185,6 +185,13 @@ pub(super) fn prepare(req:&Request,base:&Path)->Option<serde_json::Value>{
 pub(crate) struct Credential {trial:[u8;16], owner:u32, reference:[u8;32],key:Key}
 impl Credential{
     pub(crate) fn reference_identity(&self)->[u8;32]{self.reference}
+    #[cfg(feature="forearm-bootstrap")]
+    pub(crate) fn sign_mapping(&self,b:&[u8;crate::forearm_witness::BODY])->Option<[u8;64]>{
+        let d=crate::crypto::sha256(b).ok()?;
+        let mut signature=[0u8;64];let mut actual=0;
+        (unsafe{BCryptSignHash(self.key.key,ptr::null_mut(),d.as_ptr(),32,signature.as_mut_ptr(),64,&raw mut actual,0)}==0
+           && actual==64).then_some(signature)
+    }
     pub(crate) fn capture_binding(&self,side_:Side,run:&[u8;16],basis:&[u8;32],universe:u64)->Option<[u8;32]>{
         let mut b=b"nyades-optical-geometry-capture/v3\0".to_vec();
         b.extend(run);b.extend(basis);b.extend(universe.to_le_bytes());b.push(side(side_));
