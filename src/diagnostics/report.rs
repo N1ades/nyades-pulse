@@ -95,15 +95,19 @@ fn records(blob: &[u8]) -> impl Iterator<Item=Value> + '_ {
         serde_json::from_slice::<Value>(line).ok()
     })
 }
-fn motion_row(v: &Value) -> Option<(u64, u64, String, Value)> {
-    if num(v,"schema")? != 1 { return None; }
-    let time=num(v,"logged_utc_ms")?;
-    let mono=num(v,"session_us")?;
+const MOTION_KINDS: &[&str]=&["d3_batch","d3_paired","optical"];
+fn motion_session(v: &Value) -> Option<&str> {
     let session=v.get("session")?.as_str()?;
     let (a,b)=session.split_once('-')?;
     if a.is_empty() || b.is_empty() || session.len()>32
         || ![a,b].iter().all(|s| s.bytes().all(|c|c.is_ascii_digit())) { return None; }
-    let kind=allow(v,"kind",&["d3_batch","d3_paired","optical"])?;
+    Some(session)
+}
+
+fn motion_row(v: &Value) -> Option<(u64,u64,Value)> {
+    let time=num(v,"logged_utc_ms")?;
+    let mono=num(v,"session_us")?;
+    let kind=allow(v,"kind",MOTION_KINDS)?;
     let qpc=v.get("qpc_ns").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
     let payload=match kind {
         "d3_batch" => {
@@ -130,7 +134,7 @@ fn motion_row(v: &Value) -> Option<(u64, u64, String, Value)> {
     entry["logged_utc_ms"]=json!(time);
     entry["qpc_ns"]=json!(qpc.map(|n| n.to_string()));
     entry["session_us"]=json!(mono);
-    Some((time,mono,session.to_owned(),entry))
+    Some((time,mono,entry))
 }
 
 fn motion(dir: &Path) -> String {
@@ -147,13 +151,29 @@ fn motion(dir: &Path) -> String {
     let mut session=None;
     let mut output=Vec::new();
     let mut truncated=false;
-    'files: for name in names {
-        let Some(blob)=input(&dir.join(name),file_limit) else { continue; };
-        for row in blob.rsplit(|x|*x==b'\n')
-            .filter(|s|s.len()<=4096).filter_map(|s|serde_json::from_slice::<Value>(s).ok()) {
-            let Some((at,mono,id,row))=motion_row(&row) else {continue;};
-            let target=session.get_or_insert(id.clone());
-            if *target!=id {continue;}
+    let mut capture_incomplete=false;
+    'files: for (i,name) in names.into_iter().enumerate() {
+        let path=dir.join(name);
+        let Some(blob)=input(&path,file_limit) else {
+            if i == 0 { capture_incomplete=std::fs::symlink_metadata(path).is_ok(); break; }
+            continue;
+        };
+        let mut malformed=false;
+        for line in blob.rsplit(|x|*x==b'\n').filter(|s|!s.iter().all(u8::is_ascii_whitespace)) {
+            let Some(v)= (line.len()<=4096).then(||serde_json::from_slice::<Value>(line).ok()).flatten() else {
+                malformed=true;
+                continue;
+            };
+            if allow(&v,"kind",MOTION_KINDS).is_none() {continue;}
+            if num(&v,"schema") != Some(1) {capture_incomplete=true; break 'files;}
+            let Some(id)=motion_session(&v) else {
+                capture_incomplete=true;
+                if session.is_none() {break 'files;}
+                continue;
+            };
+            let target=session.get_or_insert_with(||id.to_owned());
+            if target!=id {continue;}
+            let Some((at,mono,row))=motion_row(&v) else {capture_incomplete=true;continue;};
             let (end,_)=*latest.get_or_insert((mono,at));
             // File order can differ slightly across producers. Never admit future or old samples.
             if !end.checked_sub(mono).is_some_and(|age_us| age_us<=WINDOW_MS*1000) {continue;}
@@ -166,6 +186,11 @@ fn motion(dir: &Path) -> String {
             bytes+=1+row.len();
             output.push((mono,row));
         }
+        // No recovery from older runs when current data are damaged without a run ID.
+        if i==0 && malformed {
+            capture_incomplete=true;
+            if session.is_none(){break;}
+        }
     }
     output.sort_by_key(|(mono,_)| *mono);
     let span=latest.zip(min).map_or(0,|((b,_),(a,_))|b.saturating_sub(a)/1000);
@@ -173,7 +198,7 @@ fn motion(dir: &Path) -> String {
     let end_wall=latest.map(|(_,utc)|utc);
     let changed=end_wall.zip(start_wall).is_some_and(|(b,a)| b.checked_sub(a).is_none_or(|d| d.abs_diff(span)>2000));
     let mut metadata=json!({"start_utc_ms":start_wall,"end_utc_ms":end_wall,"window_ms":span,"wall_clock_jump_observed":changed,
-        "max_window_ms":WINDOW_MS,"export_limit_reached":truncated,"count":output.len()}).to_string();
+        "max_window_ms":WINDOW_MS,"export_limit_reached":truncated,"capture_incomplete":capture_incomplete,"count":output.len()}).to_string();
     let _=metadata.pop(); // Remove the canonical object's closing brace.
     format!("{metadata},\"records\":[{}]}}",output.into_iter().map(|(_,row)|row).collect::<Vec<_>>().join(","))
 }
@@ -300,5 +325,26 @@ fn raw_movement_window_ignores_backward_wall_clock_jump() {
     assert_eq!(detail["motion"]["count"],2);
     assert_eq!(detail["motion"]["window_ms"],10_000);
     assert_eq!(detail["motion"]["records"][0]["samples"][0],json!([10,20,30]));
+}
+
+
+#[cfg(test)]
+#[test]
+fn damaged_latest_motion_never_falls_back_to_older_session() {
+    let dir = std::env::temp_dir().join(format!("pulse-motion-damaged-{}-{}",
+        std::process::id(), super::utc().unwrap()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = r#"{"schema":1,"kind":"d3_batch","session":"123-45","sensor":"acc","session_us":100,"logged_utc_ms":700000,"samples":[[99,99,99]]}"#;
+    std::fs::write(dir.join("motion-replay.jsonl.1"),old).unwrap();
+    for current in [
+        r#"{"schema":1,"kind":"d3_batch","session":"124-46","sensor":"acc","logged_utc_ms":700100,"samples":[[1,2,3]]}"#,
+        r#"{"schema":1,"kind":"d3_batch","session":"124-46","logg"#,
+    ] {
+        std::fs::write(dir.join("motion-replay.jsonl"),current).unwrap();
+        let data:Value=serde_json::from_str(&gather_report(&dir,true).unwrap()).unwrap();
+        assert_eq!(data["motion"]["capture_incomplete"],true);
+        assert_eq!(data["motion"]["count"],0);
+        assert!(!data.to_string().contains("[99,99,99]"));
+    }
 }
 
