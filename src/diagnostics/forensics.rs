@@ -47,7 +47,7 @@ mod capture {
         let kind = if line.is_some() { "rust_panic" } else { "capture_start" };
         super::super::enqueue_replay(json!({"schema":1,"kind":kind,
             "app_version":env!("CARGO_PKG_VERSION"),"source_line":line,"source_column":column,
-            "dashboard_feature":cfg!(feature="vr-dashboard"),"motion_capture":true}).to_string());
+            "dashboard_feature":cfg!(feature="vr-dashboard"),"motion_capture":true,"elbow_diagnostic_transport":cfg!(feature="elbow-diagnostic-transport")}).to_string());
     }
 
     #[derive(Debug)]
