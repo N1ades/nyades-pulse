@@ -459,6 +459,16 @@ pub struct TrackerSettings {
     pub smoothing_pct: u8,
     /// IK estimation weight vs Watch D3 sensor (0..=100, default 35).
     pub estimate_pct: u8,
+    /// Measured shoulder-to-shoulder width in mm (default 350).
+    pub shoulder_width_mm: u16,
+    /// Measured upper arm length in mm (default 290).
+    pub upper_arm_mm: u16,
+    /// Measured forearm length in mm (default 260).
+    pub forearm_mm: u16,
+    /// Persisted verified Watch D3 forearm axis (unit vector * 10000).
+    pub watch_axis_q14: Option<[i16; 3]>,
+    /// Persisted Waist Vive tracker local forward vector (unit vector * 10000).
+    pub waist_fwd_q14: Option<[i16; 3]>,
 }
 
 impl Default for TrackerSettings {
@@ -471,8 +481,42 @@ impl Default for TrackerSettings {
             arm_scale_pct: 100,
             smoothing_pct: 30,
             estimate_pct: 35,
+            shoulder_width_mm: 350,
+            upper_arm_mm: 290,
+            forearm_mm: 260,
+            watch_axis_q14: None,
+            waist_fwd_q14: None,
         }
     }
+}
+
+pub(crate) fn encode_unit_q14(v: [f64; 3]) -> Option<[i16; 3]> {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if !n.is_finite() || n < 1e-6 {
+        return None;
+    }
+    Some([
+        ((v[0] / n) * 10_000.0).round().clamp(-10_000.0, 10_000.0) as i16,
+        ((v[1] / n) * 10_000.0).round().clamp(-10_000.0, 10_000.0) as i16,
+        ((v[2] / n) * 10_000.0).round().clamp(-10_000.0, 10_000.0) as i16,
+    ])
+}
+
+pub(crate) fn decode_unit_q14(q: [i16; 3]) -> Option<[f64; 3]> {
+    let v = [f64::from(q[0]) / 10_000.0, f64::from(q[1]) / 10_000.0, f64::from(q[2]) / 10_000.0];
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (n.is_finite() && n > 0.5).then_some([v[0] / n, v[1] / n, v[2] / n])
+}
+
+fn parse_q14_csv(raw: &str) -> Option<[i16; 3]> {
+    let mut parts = raw.split(',');
+    let x = parts.next()?.trim().parse::<i16>().ok()?;
+    let y = parts.next()?.trim().parse::<i16>().ok()?;
+    let z = parts.next()?.trim().parse::<i16>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    decode_unit_q14([x, y, z]).and_then(encode_unit_q14)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -626,7 +670,7 @@ impl Settings {
         let t = &self.tracker;
         let _ = writeln!(
             s,
-            "tracker_enabled={}\ntracker_arm={}\ntracker_pos_pct={}\ntracker_watch_imu={}\ntracker_arm_scale={}\ntracker_smoothing={}\ntracker_estimate={}",
+            "tracker_enabled={}\ntracker_arm={}\ntracker_pos_pct={}\ntracker_watch_imu={}\ntracker_arm_scale={}\ntracker_smoothing={}\ntracker_estimate={}\ntracker_shoulder_mm={}\ntracker_upper_mm={}\ntracker_forearm_mm={}",
             u8::from(t.enabled),
             t.arm.as_str(),
             t.position_pct,
@@ -634,7 +678,16 @@ impl Settings {
             t.arm_scale_pct,
             t.smoothing_pct,
             t.estimate_pct,
+            t.shoulder_width_mm,
+            t.upper_arm_mm,
+            t.forearm_mm,
         );
+        if let Some([x, y, z]) = t.watch_axis_q14 {
+            let _ = writeln!(s, "tracker_watch_axis={x},{y},{z}");
+        }
+        if let Some([x, y, z]) = t.waist_fwd_q14 {
+            let _ = writeln!(s, "tracker_waist_fwd={x},{y},{z}");
+        }
         s
     }
 
@@ -739,6 +792,11 @@ impl Settings {
             "tracker_arm_scale" => if let Ok(n) = v.parse::<u8>() { self.tracker.arm_scale_pct = n.clamp(80, 120); },
             "tracker_smoothing" => if let Ok(n) = v.parse::<u8>() { self.tracker.smoothing_pct = n.min(100); },
             "tracker_estimate" => if let Ok(n) = v.parse::<u8>() { self.tracker.estimate_pct = n.min(100); },
+            "tracker_shoulder_mm" => if let Ok(n) = v.parse::<u16>() { self.tracker.shoulder_width_mm = n.clamp(240, 520); },
+            "tracker_upper_mm" => if let Ok(n) = v.parse::<u16>() { self.tracker.upper_arm_mm = n.clamp(200, 400); },
+            "tracker_forearm_mm" => if let Ok(n) = v.parse::<u16>() { self.tracker.forearm_mm = n.clamp(180, 360); },
+            "tracker_watch_axis" => self.tracker.watch_axis_q14 = parse_q14_csv(v),
+            "tracker_waist_fwd" => self.tracker.waist_fwd_q14 = parse_q14_csv(v),
             _ => {}
         }
     }

@@ -734,7 +734,11 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
         },
         UiAction::ZeroTrackerWatch => {
             rt.zero_tracker_watch();
-            ui.set_info("Watch alignment reset — move your arm naturally for 2 seconds to re-align.");
+            ui.set_info("Watch alignment reset — move your arm up & down once to re-lock.");
+        }
+        UiAction::CalibrateTrackerTpose => {
+            rt.start_tracker_tpose();
+            ui.set_info("Stand in a T-pose looking straight ahead (3 s)...");
         }
         UiAction::InstallVrDriver => match rt.install_vr_driver() {
             Ok(msg) => ui.set_ok(msg),

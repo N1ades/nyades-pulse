@@ -5,11 +5,12 @@ use crate::watch::arm_api::{ArmPhase, MAX_QUEUED, Pair, Submission};
 
 use super::be64;
 use std::collections::VecDeque;
-fn slots(list: &List) -> Option<[u8; 2]> {
+fn slots(list: &List) -> Option<([u8; 2], f32)> {
     if !list.complete() || list.seen != list.rows.len() || list.seen > 125 {
         return None;
     }
     let mut slots = [0u8; 2];
+    let mut gyro_res = 0.0_f32;
     let mut seen = [false; 126];
     for row in &list.rows {
         if !(1..=125).contains(&row.id) || std::mem::replace(&mut seen[usize::from(row.id)], true) {
@@ -29,8 +30,11 @@ fn slots(list: &List) -> Option<[u8; 2]> {
             return None;
         }
         slots[idx] = row.id;
+        if idx == 1 {
+            gyro_res = row.res as f32;
+        }
     }
-    (!slots.contains(&0)).then_some(slots)
+    (!slots.contains(&0)).then_some((slots, gyro_res))
 }
 
 // DMSDP dual mode can also envelope two complete records in one TLV.
@@ -110,12 +114,13 @@ impl Join {
         let Some(records) = records(ids, bytes) else {
             return false;
         };
-        self.merge(s, records, at).is_ok()
+        self.merge(s, records, 0, at).is_ok()
     }
     fn merge(
         &mut self,
         s: &Submission,
         records: [Option<&[u8]>; 2],
+        gyro_res_bits: u32,
         at: Instant,
     ) -> Result<(), &'static str> {
         for (i, p) in records.into_iter().enumerate() {
@@ -176,6 +181,7 @@ impl Join {
                     batch_count: count as u16,
                     acc: *acc,
                     gyro: *gyro,
+                    gyro_res_bits,
                 });
             }
             if !s.push(&data) {
@@ -220,6 +226,7 @@ pub(in crate::watch) struct Engine {
     phase: ArmPhase,
     list: List,
     ids: [u8; 2],
+    gyro_res_bits: u32,
     seq: u16,
     deadline: Option<Instant>,
     quiet: Option<Instant>,
@@ -478,13 +485,14 @@ impl Engine {
             && self.quiet.is_some_and(|due| now >= due)
             && allow_open
         {
-            let Some(ids) = slots(&self.list) else {
+            let Some((ids, gyro_res)) = slots(&self.list) else {
                 // This complete, quiet catalogue can still be valid for
                 // single-sensor diagnostics. No ENABLE was attempted.
                 self.close(now, "No unique ACC and GYRO pair in this catalogue.");
                 return None;
             };
             self.ids = ids;
+            self.gyro_res_bits = gyro_res.to_bits();
             self.list = List::default();
             self.deadline = Some(now + START_BUDGET);
             self.publish(ArmPhase::Starting);
@@ -687,7 +695,7 @@ impl Engine {
                 if filtered.iter().all(Option::is_none) {
                     return;
                 }
-                if let Err(why) = self.join.merge(s, filtered, now) {
+                if let Err(why) = self.join.merge(s, filtered, self.gyro_res_bits, now) {
                     self.close(now, why);
                 } else if self.join.last_pair.is_some() {
                     self.deadline = None;

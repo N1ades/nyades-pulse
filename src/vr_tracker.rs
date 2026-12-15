@@ -25,6 +25,9 @@ type Q4 = [f64; 4]; // [x, y, z, w]
 const SHM_NAME: &str = "Local\\NyadesPulseForearmPoseV1";
 const SHM_MAGIC: u32 = 0x4E50_4631; // "NPF1"
 const SHM_VERSION: u32 = 1;
+const SHM_V2_NAME: &str = "Local\\NyadesPulseForearmPoseV2";
+const SHM_V2_MAGIC: u32 = 0x4E50_4632; // "NPF2"
+const SHM_V2_VERSION: u32 = 2;
 const DRIVER_HEARTBEAT_TIMEOUT_MS: u64 = 2000;
 
 #[repr(C)]
@@ -47,8 +50,32 @@ struct SharedState {
     slot: [TrackerSlot; 2],
 }
 
+#[repr(C)]
+struct TrackerSlotV2 {
+    seq: AtomicU32,
+    active: u32,
+    updated_qpc: u64,
+    lead_s: f64,
+    pos: [f64; 3],
+    rot: [f64; 4], // x, y, z, w
+    vel: [f64; 3],
+}
+
+#[repr(C)]
+struct SharedStateV2 {
+    magic: u32,
+    version: u32,
+    qpc_freq: u64,
+    driver_heartbeat_qpc: AtomicU64,
+    driver_active_mask: AtomicU32,
+    reserved: u32,
+    slot: [TrackerSlotV2; 2],
+}
+
 const _: () = assert!(size_of::<TrackerSlot>() == 96);
 const _: () = assert!(size_of::<SharedState>() == 216);
+const _: () = assert!(size_of::<TrackerSlotV2>() == 104);
+const _: () = assert!(size_of::<SharedStateV2>() == 240);
 
 // ---------------------------------------------------------------------------
 // Vector / Quaternion / Rigid transform math
@@ -222,15 +249,53 @@ impl Rigid {
     }
 }
 
+fn rotate_axis_angle(v: V3, axis: V3, angle: f64) -> V3 {
+    let (s, c) = angle.sin_cos();
+    let k_dot_v = dot(axis, v);
+    let k_cross_v = cross(axis, v);
+    add(
+        add(mul(v, c), mul(k_cross_v, s)),
+        mul(axis, k_dot_v * (1.0 - c)),
+    )
+}
+
+fn rotate_by_omega(v: V3, rot_vec: V3) -> V3 {
+    let angle = len(rot_vec);
+    if !angle.is_finite() || angle < 1e-8 {
+        return v;
+    }
+    let axis = mul(rot_vec, 1.0 / angle);
+    rotate_axis_angle(v, axis, angle)
+}
+
 // ---------------------------------------------------------------------------
-// Watch D3 IMU elevation filter (auto-aligns online or on 1-click Zero)
+// 6-DOF Watch D3 IMU fusion (Gyro + Acc complementary + strap axis learner)
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WatchCue {
+    pub elev: f64,
+    pub yaw_rate: f64,
+}
 
 #[derive(Default)]
 struct WatchImuFilter {
     gravity: Option<V3>,
     acc_norm_ema: f64,
     last_sample: Option<Instant>,
+    last_utc_ms: Option<u64>,
+    gyro_bias: V3,
+    gyro_scale: f64,
+    gyro_scale_seeded: bool,
+    scale_num: f64,
+    scale_den: f64,
+    gyro_verified: bool,
+    // Kinematic gyro-to-gravity scale/sign calibration window (dg/dt = -omega x g)
+    cal_prev_g: Option<V3>,
+    cal_omega_sum: V3,
+    cal_dt: f64,
+    // Filtered horizontal bone yaw rate (rad/s, immune to wrist pronation/supination)
+    yaw_rate_ema: f64,
     // Online 3x3 Ridge normal equations A * axis = b fitting dot(axis, g) = h
     ata: [[f64; 3]; 3],
     atb: V3,
@@ -240,13 +305,26 @@ struct WatchImuFilter {
     samples: u32,
     axis: Option<V3>,
     axis_locked: bool,
+    axis_saved_q14: Option<[i16; 3]>,
     smooth_elev: Option<f64>,
     last_eval: Option<Instant>,
 }
 
 impl WatchImuFilter {
     fn reset(&mut self) {
+        let saved = self.axis_saved_q14;
         *self = Self::default();
+        if let Some(q14) = saved {
+            self.seed_saved_axis(q14);
+        }
+    }
+
+    fn seed_saved_axis(&mut self, q14: [i16; 3]) {
+        if let Some(ax) = crate::config::decode_unit_q14(q14) {
+            self.axis = Some(ax);
+            self.axis_locked = true;
+            self.axis_saved_q14 = Some(q14);
+        }
     }
 
     fn reset_alignment(&mut self) {
@@ -258,15 +336,44 @@ impl WatchImuFilter {
         self.samples = 0;
         self.axis = None;
         self.axis_locked = false;
+        self.axis_saved_q14 = None;
         self.smooth_elev = None;
         self.last_eval = None;
     }
 
     fn ingest(&mut self, pairs: &[Pair], smoothing_pct: u8, now: Instant) {
+        if pairs.is_empty() {
+            return;
+        }
         let s = f64::from(smoothing_pct.min(100)) / 100.0;
-        let g_alpha = 0.06 + 0.28 * (1.0 - s) * (1.0 - s);
+        // Complementary gravity correction gain: low during motion so gyro dominates smoothly.
+        let acc_beta = 0.035 + 0.14 * (1.0 - s) * (1.0 - s);
+
+        let batch_utc = pairs.last().map_or(0, |p| p.utc_ms);
+        let dt_sample = match self.last_utc_ms {
+            Some(prev) if batch_utc > prev => {
+                let total_s = (batch_utc - prev) as f64 * 0.001;
+                (total_s / pairs.len() as f64).clamp(0.004, 0.025)
+            }
+            _ => 0.0102, // ~98 Hz nominal Watch D3 IMU rate
+        };
+        if batch_utc > 0 {
+            self.last_utc_ms = Some(batch_utc);
+        }
+
         for p in pairs {
+            if !self.gyro_scale_seeded {
+                let res = f64::from(f32::from_bits(p.gyro_res_bits));
+                self.gyro_scale = if res.is_finite() && (1e-5..=5e-2).contains(&res) {
+                    res
+                } else {
+                    0.001_065 // ±2000 dps 16-bit fallback (rad/s per LSB)
+                };
+                self.gyro_scale_seeded = true;
+            }
+
             let acc = [f64::from(p.acc[0]), f64::from(p.acc[1]), f64::from(p.acc[2])];
+            let gyro_raw = [f64::from(p.gyro[0]), f64::from(p.gyro[1]), f64::from(p.gyro[2])];
             let mag = len(acc);
             if !mag.is_finite() || mag < 100.0 {
                 continue;
@@ -275,14 +382,94 @@ impl WatchImuFilter {
                 self.acc_norm_ema = mag;
             }
             let ratio = mag / self.acc_norm_ema;
-            // Only trust gravity direction when acceleration is near 1g.
-            if (0.80..=1.22).contains(&ratio) {
-                self.acc_norm_ema = self.acc_norm_ema * 0.995 + mag * 0.005;
-                if let Some(g_new) = unit(acc) {
-                    self.gravity = Some(match self.gravity {
-                        Some(prev) => unit(lerp3(prev, g_new, g_alpha)).unwrap_or(g_new),
-                        None => g_new,
-                    });
+            let near_1g = (0.84..=1.16).contains(&ratio);
+            let quiet_1g = (0.94..=1.06).contains(&ratio);
+
+            // 1. Online gyro zero-rate bias estimation when stationary near 1g.
+            let gyro_centered = sub(gyro_raw, self.gyro_bias);
+            if quiet_1g && len(gyro_centered) < 120.0 {
+                self.gyro_bias = lerp3(self.gyro_bias, gyro_raw, 0.008);
+            }
+            let gyro_lsb = sub(gyro_raw, self.gyro_bias);
+
+            // 2. Online kinematic verification of gyro scale & sign from dg/dt = -omega x g.
+            if let Some(g_acc) = unit(acc) {
+                if quiet_1g {
+                    self.acc_norm_ema = self.acc_norm_ema * 0.995 + mag * 0.005;
+                    if let Some(g0) = self.cal_prev_g {
+                        if self.cal_dt >= 0.08 && self.cal_dt <= 0.45 {
+                            let dg = sub(g_acc, g0);
+                            let u = mul(cross(self.cal_omega_sum, g0), -1.0);
+                            let uu = dot(u, u);
+                            if len(dg) > 0.045 && uu > 400.0 {
+                                let k = dot(dg, u) / uu;
+                                if k.is_finite() && k.abs() > 1e-5 && k.abs() < 0.06 {
+                                    // Verify residual quality of this turn before accepting scale.
+                                    let pred = mul(u, k);
+                                    if len(sub(dg, pred)) < 0.45 * len(dg) {
+                                        self.scale_num = self.scale_num * 0.92 + k * uu;
+                                        self.scale_den = self.scale_den * 0.92 + uu;
+                                        if self.scale_den > 1000.0 {
+                                            self.gyro_scale = self.scale_num / self.scale_den;
+                                            self.gyro_verified = true;
+                                        }
+                                    }
+                                }
+                            }
+                            self.cal_prev_g = Some(g_acc);
+                            self.cal_omega_sum = [0.0; 3];
+                            self.cal_dt = 0.0;
+                        } else if self.cal_dt > 0.45 {
+                            self.cal_prev_g = Some(g_acc);
+                            self.cal_omega_sum = [0.0; 3];
+                            self.cal_dt = 0.0;
+                        }
+                    } else {
+                        self.cal_prev_g = Some(g_acc);
+                        self.cal_omega_sum = [0.0; 3];
+                        self.cal_dt = 0.0;
+                    }
+                }
+                if self.cal_prev_g.is_some() {
+                    self.cal_omega_sum = add(self.cal_omega_sum, mul(gyro_lsb, dt_sample));
+                    self.cal_dt += dt_sample;
+                }
+
+                // 3. 6-DOF complementary gravity step: rotate by gyro, gently anchor to acc near 1g.
+                let mut omega = mul(gyro_lsb, self.gyro_scale);
+                let w_mag = len(omega);
+                if w_mag > 18.0 {
+                    omega = mul(omega, 18.0 / w_mag);
+                }
+
+                let next_g = match self.gravity {
+                    Some(prev_g) => {
+                        let g_pred = if self.gyro_verified || self.gyro_scale_seeded {
+                            unit(rotate_by_omega(prev_g, mul(omega, -dt_sample))).unwrap_or(prev_g)
+                        } else {
+                            prev_g
+                        };
+                        if near_1g {
+                            unit(lerp3(g_pred, g_acc, acc_beta)).unwrap_or(g_pred)
+                        } else {
+                            // Fast arm swing: trust gyro completely (no linear-acc distortion!).
+                            g_pred
+                        }
+                    }
+                    None => g_acc,
+                };
+                self.gravity = Some(next_g);
+
+                // 4. Horizontal forearm bone yaw rate (subtract wrist pronation/supination along `ax`).
+                if let Some(ax) = self.axis
+                    && self.gyro_verified
+                {
+                    let omega_bone = sub(omega, mul(ax, dot(omega, ax)));
+                    let g_perp = unit(sub(next_g, mul(ax, dot(next_g, ax))));
+                    let raw_yaw = g_perp.map_or(0.0, |gp| dot(omega_bone, gp)).clamp(-6.0, 6.0);
+                    self.yaw_rate_ema = self.yaw_rate_ema * 0.78 + raw_yaw * 0.22;
+                } else {
+                    self.yaw_rate_ema *= 0.85;
                 }
             }
             self.last_sample = Some(now);
@@ -297,18 +484,14 @@ impl WatchImuFilter {
 
     /// Feeds watch-free forearm elevation `h_geom = (wrist.y - elbow_geom.y) / L2`
     /// with geometric confidence `weight` to align the watch strap axis along the forearm.
-    /// Rejects axes with high fit residual so wrist pronation/roll never hijacks the elbow.
-    fn learn(&mut self, h_geom: f64, weight: f64, now: Instant) {
-        let Some(g) = self.gravity.filter(|_| self.is_fresh(now)) else {
-            return;
-        };
+    /// Returns `Some([i16; 3])` when a newly verified axis is ready to persist.
+    fn learn(&mut self, h_geom: f64, weight: f64, now: Instant) -> Option<[i16; 3]> {
+        let g = self.gravity.filter(|_| self.is_fresh(now))?;
         if !h_geom.is_finite() || !weight.is_finite() || weight <= 0.0 {
-            return;
+            return None;
         }
-        // Once verified & locked, only gently refine during extended-arm poses where
-        // shoulder->wrist geometry pins forearm elevation independently of wrist bend.
         if self.axis_locked && weight < 1.5 {
-            return;
+            return None;
         }
         let h = h_geom.clamp(-0.98, 0.98);
         let decay = if self.samples < 400 { 0.997 } else { 0.9996 };
@@ -335,18 +518,24 @@ impl WatchImuFilter {
                     self.axis = Some(ax);
                     if var_h >= 0.025 && self.samples >= 80 && rms < 0.20 {
                         self.axis_locked = true;
+                        let q14 = crate::config::encode_unit_q14(ax);
+                        if q14.is_some() && self.axis_saved_q14 != q14 {
+                            self.axis_saved_q14 = q14;
+                            return q14;
+                        }
                     }
                 }
             }
         }
+        None
     }
 
-    /// Returns smoothly interpolated watch-estimated forearm elevation `(W.y - E.y) / L2`,
-    /// eliminating 10 Hz RFCOMM batch stair-stepping.
-    fn forearm_elevation(&mut self, smoothing_pct: u8, now: Instant) -> Option<f64> {
+    /// Returns smoothly interpolated 6-DOF watch cue `(elevation, horizontal_yaw_rate)`.
+    fn cue(&mut self, smoothing_pct: u8, now: Instant) -> Option<WatchCue> {
         if !self.is_fresh(now) {
             self.smooth_elev = None;
             self.last_eval = None;
+            self.yaw_rate_ema = 0.0;
             return None;
         }
         let g = self.gravity?;
@@ -358,18 +547,30 @@ impl WatchImuFilter {
             .clamp(0.001, 0.1);
         self.last_eval = Some(now);
         let s = f64::from(smoothing_pct.min(100)) / 100.0;
-        let tau = 0.020 + 0.060 * s + 0.120 * s * s;
+        // Shorter filter tau now that gyro eliminates 10 Hz staircase lag!
+        let tau = if self.gyro_verified {
+            0.010 + 0.045 * s + 0.110 * s * s
+        } else {
+            0.020 + 0.060 * s + 0.120 * s * s
+        };
         let alpha = 1.0 - (-dt / tau).exp();
         let next = match self.smooth_elev {
             Some(prev) => prev + (raw_h - prev) * alpha,
             None => raw_h,
         };
         self.smooth_elev = Some(next);
-        Some(next)
+        Some(WatchCue {
+            elev: next,
+            yaw_rate: if self.gyro_verified { self.yaw_rate_ema } else { 0.0 },
+        })
     }
 
     fn aligned(&self, now: Instant) -> bool {
         self.is_fresh(now) && self.axis.is_some()
+    }
+
+    fn gyro_active(&self, now: Instant) -> bool {
+        self.is_fresh(now) && self.gyro_verified
     }
 }
 
@@ -484,6 +685,14 @@ pub(crate) fn wrist_and_forearm(left: bool, ctrl: Rigid, kind: ControllerKind, s
     }
 }
 
+fn hand_up_dir(ctrl: Rigid, kind: ControllerKind) -> V3 {
+    match kind {
+        // openxr_handmodel +Y = Rx(-40 deg) * (0, 1, 0) = (0, cos 40, -sin 40)
+        ControllerKind::Knuckles => ctrl_local_dir(ctrl, [0.0, 0.7660, -0.6428]),
+        ControllerKind::Generic => ctrl_local_dir(ctrl, [0.0, 0.940, -0.342]),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SolvedPose {
     pub pos: V3,
@@ -503,6 +712,8 @@ pub(crate) struct ArmSolver {
     prev_pos: Option<V3>,
     smooth_vel: V3,
     smooth_rot: Option<Q4>,
+    smooth_twist: f64,
+    gyro_swivel_offset: f64,
     last_time: Option<Instant>,
 }
 
@@ -520,22 +731,22 @@ impl ArmSolver {
         ctrl_kind: ControllerKind,
         other_wrist: Option<V3>,
         waist: Option<Rigid>,
-        watch_elev: Option<f64>,
+        watch_cue: Option<WatchCue>,
         cfg: TrackerSettings,
         now: Instant,
     ) -> SolvedPose {
         const Y: V3 = [0.0, 1.0, 0.0];
         let dt = self
             .last_time
-            .map_or(0.011, |prev| now.saturating_duration_since(prev).as_secs_f64())
-            .clamp(0.002, 0.1);
+            .map_or(0.006, |prev| now.saturating_duration_since(prev).as_secs_f64())
+            .clamp(0.001, 0.1);
         self.last_time = Some(now);
 
         let scale = f64::from(cfg.arm_scale_pct.clamp(80, 120)) / 100.0;
-        let shoulder_side = 0.175 * scale;
+        let shoulder_side = (f64::from(cfg.shoulder_width_mm.clamp(240, 520)) * 0.0005) * scale;
         let shoulder_drop_from_neck = 0.125 * scale;
-        let upper_len = 0.29 * scale;
-        let forearm_len = 0.26 * scale;
+        let upper_len = (f64::from(cfg.upper_arm_mm.clamp(200, 400)) * 0.001) * scale;
+        let forearm_len = (f64::from(cfg.forearm_mm.clamp(180, 360)) * 0.001) * scale;
         let side_sign = if left { -1.0 } else { 1.0 };
 
         // 1. Anatomical wrist & forearm-back direction from controller
@@ -547,7 +758,7 @@ impl ArmSolver {
             add(mul(head.cols[2], 0.08 * scale), mul(head.cols[1], -0.09 * scale)),
         );
 
-        // 3. Torso heading & spine from HMD (+ optional Waist tracker + optional opposite hand)
+        // 3. Torso heading & spine from HMD (+ calibrated Waist tracker + optional opposite hand)
         let head_fwd_3d = mul(head.cols[2], -1.0);
         let head_fwd = horiz(head_fwd_3d).unwrap_or([0.0, 0.0, -1.0]);
         let head_right = horiz(head.cols[0]).unwrap_or([1.0, 0.0, 0.0]);
@@ -555,20 +766,27 @@ impl ArmSolver {
         let (torso_right, torso_up, torso_fwd) = if let Some(w) = waist {
             let spine = sub(neck, w.pos);
             let spine_len = len(spine);
-            let up = if spine[1] > 0.20 && (0.25..=1.20).contains(&spine_len) {
-                unit(lerp3(Y, unit(spine).unwrap_or(Y), 0.55)).unwrap_or(Y)
+            let up = if (0.25..=1.25).contains(&spine_len) {
+                unit(lerp3(Y, unit(spine).unwrap_or(Y), 0.70)).unwrap_or(Y)
             } else {
                 Y
             };
-            let waist_fwd = horiz(mul(w.cols[2], -1.0))
-                .or_else(|| horiz(w.cols[2]))
-                .unwrap_or(head_fwd);
-            let aligned_waist_fwd = if dot(waist_fwd, head_fwd) >= 0.0 {
-                waist_fwd
+            let fwd = if let Some(local_fwd) = cfg.waist_fwd_q14.and_then(crate::config::decode_unit_q14) {
+                // Calibrated Waist Vive tracker: trust its exact mounting forward even when lying down or looking back!
+                let wf_world = ctrl_local_dir(w, local_fwd);
+                let wf_perp = sub(wf_world, mul(up, dot(wf_world, up)));
+                unit(wf_perp).or_else(|| horiz(wf_world)).unwrap_or(head_fwd)
             } else {
-                mul(waist_fwd, -1.0)
+                let waist_fwd = horiz(mul(w.cols[2], -1.0))
+                    .or_else(|| horiz(w.cols[2]))
+                    .unwrap_or(head_fwd);
+                let aligned_waist_fwd = if dot(waist_fwd, head_fwd) >= 0.0 {
+                    waist_fwd
+                } else {
+                    mul(waist_fwd, -1.0)
+                };
+                horiz(lerp3(head_fwd, aligned_waist_fwd, 0.65)).unwrap_or(head_fwd)
             };
-            let fwd = horiz(lerp3(head_fwd, aligned_waist_fwd, 0.65)).unwrap_or(head_fwd);
             self.torso_fwd = Some(fwd);
             let right = unit(cross(fwd, up)).unwrap_or(head_right);
             (right, up, fwd)
@@ -587,8 +805,6 @@ impl ArmSolver {
                 Some(hf) => horiz(lerp3(head_fwd, hf, 0.45)).unwrap_or(head_fwd),
                 None => head_fwd,
             };
-            // Keep torso heading responsive during normal VR posture; only slow yaw when
-            // staring sharply down (>38 deg) directly at your arm or feet.
             let looking_straight_down = head_fwd_3d[1] < -0.62;
             let tau = if looking_straight_down { 0.45 } else { 0.08 };
             let yaw_alpha = 1.0 - (-dt / tau).exp();
@@ -619,7 +835,6 @@ impl ArmSolver {
         let d = raw_d.clamp(min_d, max_d);
         let along = (upper_len * upper_len - forearm_len * forearm_len + d * d) / (2.0 * d);
         let r = (upper_len * upper_len - along * along).max(0.0).sqrt();
-        // Anchor circle from wrist back along -n so forearm length matches wrist closely
         let center = sub(wrist, mul(n, d - along));
 
         let u1 = unit(sub(Y, mul(n, dot(Y, n))))
@@ -628,7 +843,7 @@ impl ArmSolver {
             .unwrap_or([0.0, 1.0, 0.0]);
         let u2 = unit(cross(n, u1)).unwrap_or([1.0, 0.0, 0.0]);
 
-        // 6. Pole cues: true forearm direction + ergonomic prior + Watch D3 elevation + continuity
+        // 6. Pole cues: true forearm direction + ergonomic prior + 6-DOF Watch D3 + continuity
         let ergo_pole = unit(add(
             mul(torso_right, 0.65 * side_sign),
             add(mul(Y, -1.0), mul(torso_fwd, -0.35)),
@@ -647,14 +862,24 @@ impl ArmSolver {
 
         let s = f64::from(cfg.smoothing_pct.min(100)) / 100.0;
         let e = f64::from(cfg.estimate_pct.min(100)) / 100.0;
-        // Mild anti-branch-flip tiebreaker only (actual smoothing happens cleanly on the circle below).
+        let watch_elev = watch_cue.map(|c| c.elev);
+
+        // Integrate horizontal Watch D3 gyro yaw rate with gentle leak (0.9 s) so horizontal
+        // elbow swings move responsively even when forearm is vertical without long-term drift.
+        let leak = (-dt / 0.90).exp();
+        if let Some(cue) = watch_cue {
+            let yaw_gain = (1.0 - e) * 0.75;
+            self.gyro_swivel_offset =
+                (self.gyro_swivel_offset * leak + cue.yaw_rate * dt * yaw_gain).clamp(-0.50, 0.50);
+        } else {
+            self.gyro_swivel_offset *= leak;
+        }
+
         let prev_w = 0.18;
         let (ergo_w, ctrl_w, watch_w) = if watch_elev.is_some() {
-            // 0% estimate = Watch D3 leads strongly; 100% = strong IK estimation + gentle watch nudge
             let ww = 1.5 + 16.5 * (1.0 - e).powf(1.35);
             (0.35 + 1.00 * e, 0.10 + 1.45 * e, ww)
         } else {
-            // Without Watch D3: 0% = direct controller forearm cue, 100% = ergonomic arm estimation
             (0.25 + 1.40 * e, 2.00 - 1.40 * e, 0.0)
         };
 
@@ -676,7 +901,6 @@ impl ArmSolver {
             (cost, dir, elbow)
         };
 
-        // Coarse search (36 samples) + local refinement (6 steps)
         const SAMPLES: usize = 36;
         let step = std::f64::consts::TAU / SAMPLES as f64;
         let mut best_theta = 0.0;
@@ -705,8 +929,18 @@ impl ArmSolver {
             delta *= 0.5;
         }
 
+        // Apply leaky horizontal gyro swivel around world Y projected onto the IK circle
+        if self.gyro_swivel_offset.abs() > 1e-4 {
+            let rotated = rotate_axis_angle(best_dir, Y, self.gyro_swivel_offset);
+            let p1 = dot(rotated, u1);
+            let p2 = dot(rotated, u2);
+            let pn = p1.hypot(p2);
+            if pn > 1e-6 {
+                best_dir = add(mul(u1, p1 / pn), mul(u2, p2 / pn));
+            }
+        }
+
         // 7. Smooth ONLY the elbow swivel direction on the (u1, u2) circle — NEVER lag the Lighthouse wrist!
-        // This locks forearm length identically to `forearm_len` and eliminates rubber-band hand lag.
         let tau_swivel = 0.004 + 0.036 * s + 0.140 * s * s;
         let alpha = 1.0 - (-dt / tau_swivel).exp();
         let smooth_dir = match self.prev_elbow_dir {
@@ -729,7 +963,7 @@ impl ArmSolver {
         let t = f64::from(cfg.position_pct.min(100)) / 100.0;
         let pos = lerp3(wrist, smooth_elbow, t);
 
-        // 8. Flip-free forearm orientation (Z = wrist -> elbow, Y = bend outward / parallel transport)
+        // 8. Flip-free forearm orientation + linear anatomical forearm twist (pronation/supination)
         let z_axis = unit(sub(smooth_elbow, wrist)).unwrap_or(forearm_back);
         let bend_hint = unit(add(mul(smooth_dir, 0.75), mul(Y, 0.25))).unwrap_or(Y);
         let up_seed = match self.prev_up {
@@ -737,16 +971,33 @@ impl ArmSolver {
             None => bend_hint,
         };
         let up_perp = sub(up_seed, mul(z_axis, dot(up_seed, z_axis)));
-        let y_axis = unit(up_perp)
+        let base_y = unit(up_perp)
             .or_else(|| unit(cross(z_axis, torso_right)))
             .or_else(|| unit(cross(z_axis, [1.0, 0.0, 0.0])))
             .unwrap_or(Y);
-        let x_axis = unit(cross(y_axis, z_axis)).unwrap_or([1.0, 0.0, 0.0]);
-        let y_axis = unit(cross(z_axis, x_axis)).unwrap_or(y_axis);
-        self.prev_up = Some(y_axis);
+        let base_x = unit(cross(base_y, z_axis)).unwrap_or([1.0, 0.0, 0.0]);
+        let base_y = unit(cross(z_axis, base_x)).unwrap_or(base_y);
+        self.prev_up = Some(base_y);
+
+        // Extract natural wrist pronation/supination roll relative to hinge plane and scale linearly
+        // along the forearm: ~85% at wrist (0%), ~42% at midpoint (50%), 0% at elbow (100%).
+        let h_up = hand_up_dir(ctrl, ctrl_kind);
+        let wrist_up = unit(sub(h_up, mul(z_axis, dot(h_up, z_axis))));
+        let twist_factor = (1.0 - t) * 0.85;
+        let target_twist = if let Some(wu) = wrist_up {
+            let sin_r = dot(cross(base_y, wu), z_axis);
+            let cos_r = dot(base_y, wu);
+            sin_r.atan2(cos_r).clamp(-2.2, 2.2) * twist_factor
+        } else {
+            0.0
+        };
+        self.smooth_twist += (target_twist - self.smooth_twist) * alpha;
+        let (ts, tc) = self.smooth_twist.sin_cos();
+        let x_axis = add(mul(base_x, tc), mul(base_y, ts));
+        let y_axis = sub(mul(base_y, tc), mul(base_x, ts));
         let target_rot = basis_to_quat([x_axis, y_axis, z_axis]);
 
-        // 9. Smooth orientation slerp & filtered velocity (no raw finite-diff jitter spikes to SteamVR)
+        // 9. Smooth orientation slerp & filtered velocity
         let rot = match self.smooth_rot {
             Some(prev_rot) => qslerp(prev_rot, target_rot, alpha),
             None => target_rot,
@@ -775,6 +1026,103 @@ impl ArmSolver {
             h_geom,
             geom_weight,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1-Click T-Pose Calibrator (measures real arm span + Waist mounting forward)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct TposeCalibrator {
+    started_at: Option<Instant>,
+    samples: u32,
+    shoulder_mm_sum: f64,
+    upper_mm_sum: f64,
+    forearm_mm_sum: f64,
+    waist_fwd_sum: V3,
+    waist_samples: u32,
+}
+
+impl TposeCalibrator {
+    fn start(&mut self, now: Instant) {
+        *self = Self {
+            started_at: Some(now),
+            ..Self::default()
+        };
+    }
+
+    fn countdown(&self, now: Instant) -> Option<u8> {
+        let start = self.started_at?;
+        let elapsed = now.saturating_duration_since(start).as_secs_f64();
+        if elapsed < 3.0 {
+            Some((3.0 - elapsed).ceil().clamp(1.0, 3.0) as u8)
+        } else {
+            Some(0)
+        }
+    }
+
+    /// Feeds live frame during T-pose capture. Returns `Some((shoulder_mm, upper_mm, forearm_mm, waist_fwd_q14))`
+    /// once complete, or cancels if elapsed > 4.2s with insufficient devices.
+    fn tick(
+        &mut self,
+        head: Option<Rigid>,
+        left_wrist: Option<V3>,
+        right_wrist: Option<V3>,
+        waist: Option<Rigid>,
+        now: Instant,
+    ) -> Option<Result<(u16, u16, u16, Option<[i16; 3]>), &'static str>> {
+        let start = self.started_at?;
+        let elapsed = now.saturating_duration_since(start).as_secs_f64();
+        if elapsed < 3.0 {
+            return None;
+        }
+        if let Some(h) = head {
+            let neck = add(h.pos, add(mul(h.cols[2], 0.08), mul(h.cols[1], -0.09)));
+            let head_fwd = horiz(mul(h.cols[2], -1.0));
+            if let (Some(lw), Some(rw)) = (left_wrist, right_wrist) {
+                let span = len(sub(rw, lw));
+                if (0.95..=2.05).contains(&span) {
+                    let sh = (span * 0.24 * 1000.0).clamp(240.0, 520.0);
+                    let single_arm = span * 0.38 * 1000.0;
+                    self.shoulder_mm_sum += sh;
+                    self.upper_mm_sum += (single_arm * 0.525).clamp(200.0, 400.0);
+                    self.forearm_mm_sum += (single_arm * 0.475).clamp(180.0, 360.0);
+                    self.samples += 1;
+                }
+            } else if let Some(w_pos) = left_wrist.or(right_wrist) {
+                let d_vec = sub(w_pos, neck);
+                let reach = (d_vec[0].hypot(d_vec[2]) - 0.175).clamp(0.38, 0.78) * 1000.0;
+                self.shoulder_mm_sum += 350.0;
+                self.upper_mm_sum += (reach * 0.525).clamp(200.0, 400.0);
+                self.forearm_mm_sum += (reach * 0.475).clamp(180.0, 360.0);
+                self.samples += 1;
+            }
+            if let (Some(w), Some(hf)) = (waist, head_fwd) {
+                let local_fwd = [dot(w.cols[0], hf), dot(w.cols[1], hf), dot(w.cols[2], hf)];
+                if let Some(u) = unit(local_fwd) {
+                    self.waist_fwd_sum = add(self.waist_fwd_sum, u);
+                    self.waist_samples += 1;
+                }
+            }
+        }
+        if elapsed >= 3.35 {
+            let res = if self.samples >= 5 {
+                let n = f64::from(self.samples);
+                let sh = (self.shoulder_mm_sum / n).round().clamp(240.0, 520.0) as u16;
+                let up = (self.upper_mm_sum / n).round().clamp(200.0, 400.0) as u16;
+                let fa = (self.forearm_mm_sum / n).round().clamp(180.0, 360.0) as u16;
+                let wf = (self.waist_samples >= 5)
+                    .then(|| crate::config::encode_unit_q14(self.waist_fwd_sum))
+                    .flatten();
+                Ok((sh, up, fa, wf))
+            } else {
+                Err("T-pose failed: stretch arms out straight while SteamVR tracks head & controller.")
+            };
+            *self = Self::default();
+            return Some(res);
+        }
+        None
     }
 }
 
@@ -811,54 +1159,99 @@ mod shm {
         fn CloseHandle(h: isize) -> i32;
         fn GetLastError() -> u32;
         pub(super) fn GetTickCount64() -> u64;
+        fn QueryPerformanceCounter(out: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(out: *mut i64) -> i32;
+    }
+
+    fn qpc_now() -> u64 {
+        let mut v = 0_i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&raw mut v);
+        }
+        v.max(0) as u64
+    }
+
+    fn qpc_freq() -> u64 {
+        let mut f = 0_i64;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&raw mut f);
+        }
+        f.max(1) as u64
     }
 
     pub(super) struct ShmWriter {
-        handle: isize,
-        ptr: *mut SharedState,
+        h1: isize,
+        p1: *mut SharedState,
+        h2: isize,
+        p2: *mut SharedStateV2,
+        freq: u64,
     }
 
-    // SAFETY: `ptr` points to a mapped Windows pagefile section owned for the lifetime of `ShmWriter`.
+    // SAFETY: `p1`/`p2` point to mapped Windows pagefile sections owned for the lifetime of `ShmWriter`.
     unsafe impl Send for ShmWriter {}
 
     impl ShmWriter {
-        pub(super) fn open() -> Option<Self> {
-            let name: Vec<u16> = SHM_NAME.encode_utf16().chain([0]).collect();
+        fn map_named<T>(name: &str) -> Option<(isize, *mut T, bool)> {
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
             let handle = unsafe {
-                CreateFileMappingW(
-                    -1,
-                    ptr::null(),
-                    PAGE_READWRITE,
-                    0,
-                    size_of::<SharedState>() as u32,
-                    name.as_ptr(),
-                )
+                CreateFileMappingW(-1, ptr::null(), PAGE_READWRITE, 0, size_of::<T>() as u32, wide.as_ptr())
             };
             if handle == 0 {
                 return None;
             }
             let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-            let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<SharedState>()) };
+            let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<T>()) };
             if view.is_null() {
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
                 return None;
             }
-            let state = view.cast::<SharedState>();
+            Some((handle, view.cast::<T>(), already))
+        }
+
+        pub(super) fn open() -> Option<Self> {
+            let freq = qpc_freq();
+            let (h1, p1, a1) = Self::map_named::<SharedState>(SHM_NAME)?;
             unsafe {
-                if !already || (*state).magic != SHM_MAGIC || (*state).version != SHM_VERSION {
-                    ptr::write_bytes(view, 0, size_of::<SharedState>());
-                    (*state).magic = SHM_MAGIC;
-                    (*state).version = SHM_VERSION;
+                if !a1 || (*p1).magic != SHM_MAGIC || (*p1).version != SHM_VERSION {
+                    ptr::write_bytes(p1.cast::<u8>(), 0, size_of::<SharedState>());
+                    (*p1).magic = SHM_MAGIC;
+                    (*p1).version = SHM_VERSION;
                 }
             }
-            Some(Self { handle, ptr: state })
+            let (h2, p2) = if let Some((h2, p2, a2)) = Self::map_named::<SharedStateV2>(SHM_V2_NAME) {
+                unsafe {
+                    if !a2 || (*p2).magic != SHM_V2_MAGIC || (*p2).version != SHM_V2_VERSION {
+                        ptr::write_bytes(p2.cast::<u8>(), 0, size_of::<SharedStateV2>());
+                        (*p2).magic = SHM_V2_MAGIC;
+                        (*p2).version = SHM_V2_VERSION;
+                    }
+                    (*p2).qpc_freq = freq;
+                }
+                (h2, p2)
+            } else {
+                (0, ptr::null_mut())
+            };
+            Some(Self { h1, p1, h2, p2, freq })
+        }
+
+        pub(super) fn driver_v2_alive(&self) -> bool {
+            if self.p2.is_null() {
+                return false;
+            }
+            let now = qpc_now();
+            let beat = unsafe { (*self.p2).driver_heartbeat_qpc.load(Ordering::Acquire) };
+            let max_ticks = self.freq.saturating_mul(DRIVER_HEARTBEAT_TIMEOUT_MS) / 1000;
+            beat > 0 && now.saturating_sub(beat) <= max_ticks
         }
 
         pub(super) fn driver_alive(&self) -> bool {
+            if self.driver_v2_alive() {
+                return true;
+            }
             let now = unsafe { GetTickCount64() };
-            let beat = unsafe { (*self.ptr).driver_heartbeat_ms.load(Ordering::Acquire) };
+            let beat = unsafe { (*self.p1).driver_heartbeat_ms.load(Ordering::Acquire) };
             beat > 0 && now.saturating_sub(beat) <= DRIVER_HEARTBEAT_TIMEOUT_MS
         }
 
@@ -866,19 +1259,36 @@ mod shm {
             if side >= 2 {
                 return;
             }
-            let now = unsafe { GetTickCount64() };
+            let now_ms = unsafe { GetTickCount64() };
             unsafe {
-                let slot = &mut (*self.ptr).slot[side];
+                let slot = &mut (*self.p1).slot[side];
                 let seq = slot.seq.load(Ordering::Relaxed);
                 slot.seq.store(seq.wrapping_add(1) | 1, Ordering::Release);
                 fence(Ordering::Release);
                 slot.active = u32::from(active);
-                slot.updated_ms = now;
+                slot.updated_ms = now_ms;
                 slot.pos = pos;
                 slot.rot = rot;
                 slot.vel = vel;
                 fence(Ordering::Release);
                 slot.seq.store((seq.wrapping_add(1) | 1).wrapping_add(1), Ordering::Release);
+            }
+            if !self.p2.is_null() {
+                let now_qpc = qpc_now();
+                unsafe {
+                    let slot = &mut (*self.p2).slot[side];
+                    let seq = slot.seq.load(Ordering::Relaxed);
+                    slot.seq.store(seq.wrapping_add(1) | 1, Ordering::Release);
+                    fence(Ordering::Release);
+                    slot.active = u32::from(active);
+                    slot.updated_qpc = now_qpc;
+                    slot.lead_s = 0.0;
+                    slot.pos = pos;
+                    slot.rot = rot;
+                    slot.vel = vel;
+                    fence(Ordering::Release);
+                    slot.seq.store((seq.wrapping_add(1) | 1).wrapping_add(1), Ordering::Release);
+                }
             }
         }
 
@@ -893,8 +1303,14 @@ mod shm {
         fn drop(&mut self) {
             self.clear_all();
             unsafe {
-                let _ = UnmapViewOfFile(self.ptr.cast());
-                let _ = CloseHandle(self.handle);
+                let _ = UnmapViewOfFile(self.p1.cast());
+                let _ = CloseHandle(self.h1);
+                if !self.p2.is_null() {
+                    let _ = UnmapViewOfFile(self.p2.cast());
+                }
+                if self.h2 != 0 {
+                    let _ = CloseHandle(self.h2);
+                }
             }
         }
     }
@@ -1426,6 +1842,7 @@ pub(crate) struct Service {
     cfg: Arc<Mutex<TrackerSettings>>,
     snap: Arc<Mutex<TrackerSnapshot>>,
     zero_req: Arc<AtomicBool>,
+    tpose_req: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
 }
 
@@ -1442,23 +1859,26 @@ impl Service {
             ..TrackerSnapshot::default()
         }));
         let zero_req = Arc::new(AtomicBool::new(false));
+        let tpose_req = Arc::new(AtomicBool::new(false));
         let stopping = Arc::new(AtomicBool::new(false));
 
         let c2 = Arc::clone(&cfg);
         let s2 = Arc::clone(&snap);
         let z2 = Arc::clone(&zero_req);
+        let t2 = Arc::clone(&tpose_req);
         let stop2 = Arc::clone(&stopping);
 
         let _ = std::thread::Builder::new()
             .name("vr-elbow-tracker".into())
             .spawn(move || {
-                run_loop(&c2, &s2, &z2, &stop2, &*watch_session, &*start_arm);
+                run_loop(&c2, &s2, &z2, &t2, &stop2, &*watch_session, &*start_arm);
             });
 
         Self {
             cfg,
             snap,
             zero_req,
+            tpose_req,
             stopping,
         }
     }
@@ -1471,6 +1891,10 @@ impl Service {
 
     pub(crate) fn zero_watch(&self) {
         self.zero_req.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn start_tpose(&self) {
+        self.tpose_req.store(true, Ordering::Release);
     }
 
     pub(crate) fn snapshot(&self) -> TrackerSnapshot {
@@ -1493,6 +1917,7 @@ fn run_loop(
     _cfg: &Mutex<TrackerSettings>,
     _snap: &Mutex<TrackerSnapshot>,
     _zero: &AtomicBool,
+    _tpose: &AtomicBool,
     _stopping: &AtomicBool,
     _watch_session: &(dyn Fn() -> Option<u64> + Send + Sync),
     _start_arm: &(dyn Fn(u64) -> Option<crate::watch::arm_api::ArmRequest> + Send + Sync),
@@ -1534,6 +1959,7 @@ fn run_loop(
     cfg_lock: &Mutex<TrackerSettings>,
     snap_lock: &Mutex<TrackerSnapshot>,
     zero_req: &AtomicBool,
+    tpose_req: &AtomicBool,
     stopping: &AtomicBool,
     watch_session: &(dyn Fn() -> Option<u64> + Send + Sync),
     start_arm: &(dyn Fn(u64) -> Option<crate::watch::arm_api::ArmRequest> + Send + Sync),
@@ -1548,13 +1974,23 @@ fn run_loop(
     let mut left_solver = ArmSolver::default();
     let mut right_solver = ArmSolver::default();
     let mut watch_imu = WatchImuFilter::default();
+    let mut tpose = TposeCalibrator::default();
+    if let Ok(g) = cfg_lock.lock()
+        && let Some(ax) = g.watch_axis_q14
+    {
+        watch_imu.seed_saved_axis(ax);
+    }
+    let mut learned_watch_axis: Option<[i16; 3]> = None;
+    let mut calibrated_arm: Option<(u16, u16, u16, Option<[i16; 3]>)> = None;
+    let mut calibration_seq: u64 = 0;
+    let mut cal_note = String::new();
     let mut arm_req: Option<(u64, crate::watch::arm_api::ArmRequest)> = None;
     let mut last_arm_try = Instant::now() - Duration::from_secs(10);
     let mut was_enabled = false;
 
     while !stopping.load(Ordering::Acquire) {
         let now = Instant::now();
-        let cfg = cfg_lock.lock().map(|g| *g).unwrap_or_default();
+        let mut cfg = cfg_lock.lock().map(|g| *g).unwrap_or_default();
 
         if shm.is_none() {
             shm = shm::ShmWriter::open();
@@ -1563,10 +1999,22 @@ fn run_loop(
             last_install_check = now;
             driver_installed = is_driver_installed();
         }
+        let driver_v2_qpc = shm.as_ref().is_some_and(shm::ShmWriter::driver_v2_alive);
         let driver_active = shm.as_ref().is_some_and(shm::ShmWriter::driver_alive);
 
         if zero_req.swap(false, Ordering::AcqRel) {
             watch_imu.reset_alignment();
+            learned_watch_axis = None;
+            if let Ok(mut g) = cfg_lock.lock() {
+                g.watch_axis_q14 = None;
+            }
+            cfg.watch_axis_q14 = None;
+            cal_note = "Watch strap axis cleared — move arm up & down once to re-lock.".into();
+            calibration_seq = calibration_seq.wrapping_add(1);
+        }
+        if tpose_req.swap(false, Ordering::AcqRel) {
+            tpose.start(now);
+            cal_note = "Stand straight in a T-pose looking forward...".into();
         }
 
         if !cfg.enabled {
@@ -1580,6 +2028,7 @@ fn run_loop(
                 left_solver.reset();
                 right_solver.reset();
                 watch_imu.reset();
+                tpose = TposeCalibrator::default();
             }
             if let Ok(mut s) = snap_lock.lock() {
                 *s = TrackerSnapshot {
@@ -1587,6 +2036,7 @@ fn run_loop(
                     steamvr_connected: driver_active,
                     driver_installed,
                     driver_active,
+                    driver_v2_qpc,
                     ..TrackerSnapshot::default()
                 };
             }
@@ -1640,8 +2090,15 @@ fn run_loop(
             steamvr_connected: vr.is_some(),
             driver_installed,
             driver_active,
+            driver_v2_qpc,
             watch_imu_active: watch_imu.is_fresh(now),
             watch_imu_aligned: watch_imu.aligned(now),
+            watch_gyro_active: watch_imu.gyro_active(now),
+            tpose_countdown: tpose.countdown(now),
+            learned_watch_axis,
+            calibrated_arm,
+            calibration_seq,
+            note: cal_note.clone(),
             ..TrackerSnapshot::default()
         };
 
@@ -1653,19 +2110,65 @@ fn run_loop(
                 next_snap.has_waist = frame.waist.is_some();
 
                 let t_raw = frame.standing_from_raw;
-                let watch_elev = watch_imu.forearm_elevation(cfg.smoothing_pct, now);
+                let watch_cue = watch_imu.cue(cfg.smoothing_pct, now);
                 let scale = f64::from(cfg.arm_scale_pct.clamp(80, 120)) / 100.0;
                 let left_wrist = frame.left.map(|(c, k)| wrist_and_forearm(true, c, k, scale).0);
                 let right_wrist = frame.right.map(|(c, k)| wrist_and_forearm(false, c, k, scale).0);
+
+                // Tick 1-click T-pose & Waist mounting calibrator if active
+                if let Some(result) = tpose.tick(frame.head, left_wrist, right_wrist, frame.waist, now) {
+                    match result {
+                        Ok((sh, up, fa, wf)) => {
+                            cfg.shoulder_width_mm = sh;
+                            cfg.upper_arm_mm = up;
+                            cfg.forearm_mm = fa;
+                            if wf.is_some() {
+                                cfg.waist_fwd_q14 = wf;
+                            }
+                            if let Ok(mut g) = cfg_lock.lock() {
+                                g.shoulder_width_mm = sh;
+                                g.upper_arm_mm = up;
+                                g.forearm_mm = fa;
+                                if wf.is_some() {
+                                    g.waist_fwd_q14 = wf;
+                                }
+                            }
+                            calibrated_arm = Some((sh, up, fa, wf));
+                            calibration_seq = calibration_seq.wrapping_add(1);
+                            cal_note = if wf.is_some() {
+                                format!("T-pose calibrated: upper {} cm · forearm {} cm · waist locked.", up / 10, fa / 10)
+                            } else {
+                                format!("T-pose calibrated: upper {} cm · forearm {} cm.", up / 10, fa / 10)
+                            };
+                        }
+                        Err(msg) => {
+                            cal_note = msg.to_owned();
+                            calibration_seq = calibration_seq.wrapping_add(1);
+                        }
+                    }
+                    next_snap.tpose_countdown = None;
+                    next_snap.calibrated_arm = calibrated_arm;
+                    next_snap.calibration_seq = calibration_seq;
+                    next_snap.note = cal_note.clone();
+                }
 
                 // Left tracker (slot 0)
                 if cfg.arm.has_left()
                     && let (Some(head), Some((ctrl, kind))) = (frame.head, frame.left)
                 {
                     let solved =
-                        left_solver.solve(true, head, ctrl, kind, right_wrist, frame.waist, watch_elev, cfg, now);
-                    if cfg.use_watch_imu && watch_imu.is_fresh(now) {
-                        watch_imu.learn(solved.h_geom, solved.geom_weight, now);
+                        left_solver.solve(true, head, ctrl, kind, right_wrist, frame.waist, watch_cue, cfg, now);
+                    if cfg.use_watch_imu
+                        && watch_imu.is_fresh(now)
+                        && let Some(q14) = watch_imu.learn(solved.h_geom, solved.geom_weight, now)
+                    {
+                        learned_watch_axis = Some(q14);
+                        calibration_seq = calibration_seq.wrapping_add(1);
+                        if let Ok(mut g) = cfg_lock.lock() {
+                            g.watch_axis_q14 = Some(q14);
+                        }
+                        next_snap.learned_watch_axis = learned_watch_axis;
+                        next_snap.calibration_seq = calibration_seq;
                     }
                     if let Some(w) = &shm {
                         w.write_slot(
@@ -1696,12 +2199,22 @@ fn run_loop(
                         kind,
                         left_wrist,
                         frame.waist,
-                        if use_watch_here { watch_elev } else { None },
+                        if use_watch_here { watch_cue } else { None },
                         cfg,
                         now,
                     );
-                    if use_watch_here && cfg.use_watch_imu && watch_imu.is_fresh(now) {
-                        watch_imu.learn(solved.h_geom, solved.geom_weight, now);
+                    if use_watch_here
+                        && cfg.use_watch_imu
+                        && watch_imu.is_fresh(now)
+                        && let Some(q14) = watch_imu.learn(solved.h_geom, solved.geom_weight, now)
+                    {
+                        learned_watch_axis = Some(q14);
+                        calibration_seq = calibration_seq.wrapping_add(1);
+                        if let Ok(mut g) = cfg_lock.lock() {
+                            g.watch_axis_q14 = Some(q14);
+                        }
+                        next_snap.learned_watch_axis = learned_watch_axis;
+                        next_snap.calibration_seq = calibration_seq;
                     }
                     if let Some(w) = &shm {
                         w.write_slot(
@@ -1819,7 +2332,7 @@ mod tests {
             ControllerKind::Knuckles,
             None,
             None,
-            Some(-0.95),
+            Some(WatchCue { elev: -0.95, yaw_rate: 0.0 }),
             TrackerSettings::default(),
             now + Duration::from_millis(16),
         );
@@ -1884,9 +2397,29 @@ mod tests {
         };
         let now = Instant::now();
         let mut s_low = ArmSolver::default();
-        let low = s_low.solve(true, head, ctrl, ControllerKind::Knuckles, None, None, Some(0.65), cfg, now);
+        let low = s_low.solve(
+            true,
+            head,
+            ctrl,
+            ControllerKind::Knuckles,
+            None,
+            None,
+            Some(WatchCue { elev: 0.65, yaw_rate: 0.0 }),
+            cfg,
+            now,
+        );
         let mut s_high = ArmSolver::default();
-        let high = s_high.solve(true, head, ctrl, ControllerKind::Knuckles, None, None, Some(-0.55), cfg, now);
+        let high = s_high.solve(
+            true,
+            head,
+            ctrl,
+            ControllerKind::Knuckles,
+            None,
+            None,
+            Some(WatchCue { elev: -0.55, yaw_rate: 0.0 }),
+            cfg,
+            now,
+        );
         // Raising elbow via Watch D3 (negative h = elbow above wrist) must lift tracker > 10 cm
         assert!(
             high.pos[1] - low.pos[1] > 0.10,
@@ -1895,5 +2428,85 @@ mod tests {
             low.pos[1],
             high.pos[1] - low.pos[1]
         );
+    }
+
+    #[test]
+    fn tpose_calibrator_measures_arm_span_and_waist_forward() {
+        let mut cal = TposeCalibrator::default();
+        let t0 = Instant::now();
+        cal.start(t0);
+        let head = Rigid {
+            pos: [0.0, 1.70, 0.0],
+            ..Rigid::default()
+        };
+        // Waist tracker mounted sideways (90 deg yaw): local +X faces world -Z (forward)
+        let waist = Rigid {
+            cols: [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
+            pos: [0.0, 1.00, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let lw = [-0.75, 1.48, 0.0];
+        let rw = [0.75, 1.48, 0.0]; // 1.50 m wrist-to-wrist span
+        let mut out = None;
+        for step in 0..8 {
+            let t = t0 + Duration::from_millis(3020 + step * 50);
+            if let Some(res) = cal.tick(Some(head), Some(lw), Some(rw), Some(waist), t) {
+                out = Some(res);
+                break;
+            }
+        }
+        assert!(out.is_some());
+        if let Some(Ok((sh, up, fa, wf))) = out {
+            assert!((350..=370).contains(&sh), "sh={sh}");
+            assert!((290..=310).contains(&up), "up={up}");
+            assert!((260..=280).contains(&fa), "fa={fa}");
+            assert!(wf.is_some());
+            if let Some(q14) = wf {
+                // Local +X should be captured as waist forward ([10000, 0, 0])
+                assert!(q14[0] > 9500 && q14[1].abs() < 500 && q14[2].abs() < 500, "wf={q14:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn six_dof_gyro_integrates_gravity_during_high_g_swing() {
+        let mut imu = WatchImuFilter::default();
+        let t0 = Instant::now();
+        let gyro_res = 0.001_f32;
+        // Seed initial gravity along +Y at rest (1g = 4096 counts)
+        let rest = Pair {
+            session: 1,
+            stream: 1,
+            sequence: 1,
+            received: t0,
+            tick: 1,
+            utc_ms: 1000,
+            gyro_tick: 1,
+            gyro_utc_ms: 1000,
+            batch_index: 0,
+            batch_count: 1,
+            acc: [0, 4096, 0],
+            gyro: [0, 0, 0],
+            gyro_res_bits: gyro_res.to_bits(),
+        };
+        imu.ingest(&[rest], 20, t0);
+        // High-g linear swing (acc = 2.5g, ignored by acc gate!) with 2 rad/s gyro around X for 0.2 s
+        let mut rows = Vec::new();
+        for i in 0..20 {
+            rows.push(Pair {
+                sequence: 2 + i,
+                utc_ms: 1200,
+                gyro_utc_ms: 1200,
+                batch_index: i as u16,
+                batch_count: 20,
+                acc: [0, 10240, 0], // > 2g swing!
+                gyro: [2000, 0, 0], // 2.0 rad/s around +X
+                ..rest
+            });
+        }
+        imu.ingest(&rows, 20, t0 + Duration::from_millis(200));
+        let g = imu.gravity.unwrap_or([0.0, 1.0, 0.0]);
+        // Gyro must have rotated gravity away from +Y toward -Z by ~0.4 rad (sin 0.4 ~= 0.39)
+        assert!(g[2].abs() > 0.30, "gravity did not integrate gyro during high-g swing: {g:?}");
     }
 }

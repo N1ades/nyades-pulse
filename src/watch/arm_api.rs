@@ -51,6 +51,7 @@ pub struct Pair {
     pub batch_count: u16,
     pub acc: [i16; 3],
     pub gyro: [i16; 3],
+    pub gyro_res_bits: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ArmPhase {

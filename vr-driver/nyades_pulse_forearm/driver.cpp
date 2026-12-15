@@ -2,6 +2,7 @@
 #include <windows.h>
 #include "../vendor/openvr-2.18.4/openvr_driver.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -10,41 +11,56 @@
 
 namespace nyades::forearm {
 
-constexpr wchar_t kShmName[] = L"Local\\NyadesPulseForearmPoseV1";
-constexpr uint32_t kShmMagic = 0x4E504631u; // "NPF1"
-constexpr uint32_t kShmVersion = 1u;
-constexpr uint64_t kStaleTimeoutMs = 500u;
+constexpr wchar_t kShmName[] = L"Local\\NyadesPulseForearmPoseV2";
+constexpr uint32_t kShmMagic = 0x4E504632u; // "NPF2"
+constexpr uint32_t kShmVersion = 2u;
+constexpr double kStaleTimeoutSec = 0.50;
 
-struct TrackerSlot {
+struct TrackerSlotV2 {
     std::atomic<uint32_t> seq;
     uint32_t active;
-    uint64_t updated_ms;
+    uint64_t updated_qpc;
+    double lead_s;
     double pos[3];
     double rot[4]; // x, y, z, w
     double vel[3];
 };
 
-struct SharedState {
+struct SharedStateV2 {
     uint32_t magic;
     uint32_t version;
-    std::atomic<uint64_t> driver_heartbeat_ms;
+    uint64_t qpc_freq;
+    std::atomic<uint64_t> driver_heartbeat_qpc;
     std::atomic<uint32_t> driver_active_mask;
     uint32_t reserved;
-    TrackerSlot slot[2]; // 0 = Left, 1 = Right
+    TrackerSlotV2 slot[2]; // 0 = Left, 1 = Right
 };
 
-static_assert(sizeof(TrackerSlot) == 96, "TrackerSlot ABI mismatch");
-static_assert(sizeof(SharedState) == 216, "SharedState ABI mismatch");
+static_assert(sizeof(TrackerSlotV2) == 104, "TrackerSlotV2 ABI mismatch");
+static_assert(sizeof(SharedStateV2) == 240, "SharedStateV2 ABI mismatch");
+
+static uint64_t QpcNow() noexcept {
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return (li.QuadPart > 0) ? static_cast<uint64_t>(li.QuadPart) : 0u;
+}
+
+static uint64_t QpcFreq() noexcept {
+    LARGE_INTEGER li{};
+    QueryPerformanceFrequency(&li);
+    return (li.QuadPart > 0) ? static_cast<uint64_t>(li.QuadPart) : 1u;
+}
 
 struct SlotSnapshot {
     bool active = false;
-    uint64_t updated_ms = 0;
+    uint64_t updated_qpc = 0;
+    double lead_s = 0.0;
     double pos[3] = {0.0, 0.0, 0.0};
     double rot[4] = {0.0, 0.0, 0.0, 1.0};
     double vel[3] = {0.0, 0.0, 0.0};
 };
 
-static bool ReadSlot(const TrackerSlot& src, SlotSnapshot& out) noexcept {
+static bool ReadSlot(const TrackerSlotV2& src, SlotSnapshot& out) noexcept {
     for (int attempt = 0; attempt < 4; ++attempt) {
         const uint32_t s1 = src.seq.load(std::memory_order_acquire);
         if ((s1 & 1u) != 0u) {
@@ -52,7 +68,8 @@ static bool ReadSlot(const TrackerSlot& src, SlotSnapshot& out) noexcept {
         }
         SlotSnapshot tmp{};
         tmp.active = src.active != 0u;
-        tmp.updated_ms = src.updated_ms;
+        tmp.updated_qpc = src.updated_qpc;
+        tmp.lead_s = src.lead_s;
         std::memcpy(tmp.pos, src.pos, sizeof(tmp.pos));
         std::memcpy(tmp.rot, src.rot, sizeof(tmp.rot));
         std::memcpy(tmp.vel, src.vel, sizeof(tmp.vel));
@@ -82,7 +99,7 @@ static bool IsFinite3(const double v[3]) noexcept {
            std::abs(v[0]) < 100.0 && std::abs(v[1]) < 100.0 && std::abs(v[2]) < 100.0;
 }
 
-static bool BuildPose(const SlotSnapshot& snap, vr::DriverPose_t& out) noexcept {
+static bool BuildPose(const SlotSnapshot& snap, double age_s, vr::DriverPose_t& out) noexcept {
     if (!IsFinite3(snap.pos)) {
         return false;
     }
@@ -99,7 +116,8 @@ static bool BuildPose(const SlotSnapshot& snap, vr::DriverPose_t& out) noexcept 
     out.deviceIsConnected = true;
     out.poseIsValid = true;
     out.result = vr::TrackingResult_Running_OK;
-    out.poseTimeOffset = 0.0;
+    const double lead = std::isfinite(snap.lead_s) ? snap.lead_s : 0.0;
+    out.poseTimeOffset = std::clamp(-age_s + lead, -0.050, 0.025);
     out.vecPosition[0] = snap.pos[0];
     out.vecPosition[1] = snap.pos[1];
     out.vecPosition[2] = snap.pos[2];
@@ -251,6 +269,8 @@ public:
         if (!host_ || !props_ || !settings_) {
             return vr::VRInitError_Init_InterfaceNotFound;
         }
+        qpc_freq_ = QpcFreq();
+        heartbeat_interval_qpc_ = (qpc_freq_ * 150u) / 1000u;
 
         for (auto& tracker : trackers_) {
             tracker.BindHost(host_, props_, settings_);
@@ -268,7 +288,7 @@ public:
         }
         if (shm_) {
             shm_->driver_active_mask.store(0u, std::memory_order_release);
-            shm_->driver_heartbeat_ms.store(0u, std::memory_order_release);
+            shm_->driver_heartbeat_qpc.store(0u, std::memory_order_release);
             UnmapViewOfFile(shm_);
             shm_ = nullptr;
         }
@@ -298,24 +318,30 @@ public:
             if (!shm_) return;
         }
 
-        const uint64_t now_ms = GetTickCount64();
-        if (now_ms - last_heartbeat_ms_ >= 150u) {
-            last_heartbeat_ms_ = now_ms;
-            shm_->driver_heartbeat_ms.store(now_ms, std::memory_order_release);
+        const uint64_t now_qpc = QpcNow();
+        if (now_qpc - last_heartbeat_qpc_ >= heartbeat_interval_qpc_) {
+            last_heartbeat_qpc_ = now_qpc;
+            shm_->driver_heartbeat_qpc.store(now_qpc, std::memory_order_release);
         }
 
+        const double inv_freq = 1.0 / static_cast<double>(qpc_freq_ > 0 ? qpc_freq_ : 1u);
         uint32_t mask = 0u;
         for (size_t i = 0; i < 2; ++i) {
             SlotSnapshot snap{};
             const bool read_ok = ReadSlot(shm_->slot[i], snap);
-            const uint64_t age_ms = (now_ms >= snap.updated_ms)
-                                        ? (now_ms - snap.updated_ms)
-                                        : (snap.updated_ms - now_ms);
-            const bool fresh = read_ok && snap.active && snap.updated_ms > 0 && age_ms <= kStaleTimeoutMs;
+            double age_s = 999.0;
+            if (read_ok && snap.active && snap.updated_qpc > 0) {
+                const uint64_t diff = (now_qpc >= snap.updated_qpc)
+                                          ? (now_qpc - snap.updated_qpc)
+                                          : (snap.updated_qpc - now_qpc);
+                age_s = static_cast<double>(diff) * inv_freq;
+            }
+            const bool fresh = read_ok && snap.active && snap.updated_qpc > 0 && age_s <= kStaleTimeoutSec;
 
             if (fresh) {
+                const double signed_age = (now_qpc >= snap.updated_qpc) ? age_s : 0.0;
                 vr::DriverPose_t pose{};
-                if (BuildPose(snap, pose)) {
+                if (BuildPose(snap, signed_age, pose)) {
                     if (trackers_[i].EnsureAdded() && trackers_[i].Active()) {
                         trackers_[i].SubmitPose(pose);
                         mask |= (1u << static_cast<uint32_t>(i));
@@ -346,25 +372,26 @@ private:
             nullptr,
             PAGE_READWRITE,
             0,
-            static_cast<DWORD>(sizeof(SharedState)),
+            static_cast<DWORD>(sizeof(SharedStateV2)),
             kShmName);
         if (!shm_handle_) return;
         const bool created = (GetLastError() != ERROR_ALREADY_EXISTS);
-        void* view = MapViewOfFile(shm_handle_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedState));
+        void* view = MapViewOfFile(shm_handle_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedStateV2));
         if (!view) {
             CloseHandle(shm_handle_);
             shm_handle_ = nullptr;
             return;
         }
-        shm_ = static_cast<SharedState*>(view);
+        shm_ = static_cast<SharedStateV2*>(view);
         if (created || shm_->magic != kShmMagic || shm_->version != kShmVersion) {
-            std::memset(view, 0, sizeof(SharedState));
+            std::memset(view, 0, sizeof(SharedStateV2));
             shm_->magic = kShmMagic;
             shm_->version = kShmVersion;
         }
-        const uint64_t now_ms = GetTickCount64();
-        last_heartbeat_ms_ = now_ms;
-        shm_->driver_heartbeat_ms.store(now_ms, std::memory_order_release);
+        shm_->qpc_freq = qpc_freq_;
+        const uint64_t now_qpc = QpcNow();
+        last_heartbeat_qpc_ = now_qpc;
+        shm_->driver_heartbeat_qpc.store(now_qpc, std::memory_order_release);
     }
 
     std::array<ForearmTracker, 2> trackers_;
@@ -372,8 +399,10 @@ private:
     vr::IVRProperties* props_ = nullptr;
     vr::IVRSettings* settings_ = nullptr;
     HANDLE shm_handle_ = nullptr;
-    SharedState* shm_ = nullptr;
-    uint64_t last_heartbeat_ms_ = 0;
+    SharedStateV2* shm_ = nullptr;
+    uint64_t qpc_freq_ = 1;
+    uint64_t heartbeat_interval_qpc_ = 1;
+    uint64_t last_heartbeat_qpc_ = 0;
 };
 
 } // namespace nyades::forearm

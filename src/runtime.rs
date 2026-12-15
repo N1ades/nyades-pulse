@@ -332,6 +332,10 @@ impl Runtime {
         self.tracker.zero_watch();
     }
 
+    pub fn start_tracker_tpose(&self) {
+        self.tracker.start_tpose();
+    }
+
     pub fn install_vr_driver(&self) -> Result<String, String> {
         crate::vr_tracker::install_driver()
     }

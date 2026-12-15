@@ -31,11 +31,18 @@ New-Item -ItemType Directory -Force -Path (Join-Path $driverDst "bin\win64") | O
 New-Item -ItemType Directory -Force -Path (Join-Path $driverDst "resources\settings") | Out-Null
 Copy-Item -LiteralPath (Join-Path $driverSrc "driver.vrdrivermanifest") -Destination (Join-Path $driverDst "driver.vrdrivermanifest") -Force
 if (Test-Path $dllSrc) {
+    $dllOld = "$dllDst.old"
+    if (Test-Path $dllOld) {
+        Remove-Item -LiteralPath $dllOld -Force -ErrorAction SilentlyContinue
+    }
     try {
         Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force -ErrorAction Stop
     } catch {
         if (Test-Path $dllDst) {
-            Write-Host "SteamVR currently has driver DLL loaded; keeping active DLL at $dllDst"
+            # Windows allows renaming an in-use DLL so the next SteamVR start loads the new V2 QPC DLL cleanly.
+            Move-Item -LiteralPath $dllDst -Destination $dllOld -Force
+            Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
+            Write-Host "Staged updated V2 QPC driver DLL (will activate automatically on next SteamVR restart)"
         } else {
             throw
         }

@@ -110,6 +110,7 @@ pub enum FaceTab {
 pub enum UiAction {
     None,
     ZeroTrackerWatch,
+    CalibrateTrackerTpose,
     InstallVrDriver,
     DragWindow,
     Minimize,
@@ -481,6 +482,30 @@ impl UiState {
     pub fn sync(&mut self, snap: &AppSnapshot) {
         self.interval.sync(snap);
         self.motion.sync(snap);
+        if snap.tracker.calibration_seq != self.motion.last_cal_seq {
+            self.motion.last_cal_seq = snap.tracker.calibration_seq;
+            if snap.tracker.learned_watch_axis.is_some() || snap.tracker.note.contains("cleared") {
+                self.settings.tracker.watch_axis_q14 = snap.tracker.learned_watch_axis;
+            }
+            if let Some((sh, up, fa, wf)) = snap.tracker.calibrated_arm {
+                self.settings.tracker.shoulder_width_mm = sh;
+                self.settings.tracker.upper_arm_mm = up;
+                self.settings.tracker.forearm_mm = fa;
+                if wf.is_some() {
+                    self.settings.tracker.waist_fwd_q14 = wf;
+                }
+            }
+            if !snap.tracker.note.is_empty() {
+                let msg = snap.tracker.note.clone();
+                self.notice = if msg.contains("failed") {
+                    Notice::Err(msg)
+                } else if msg.contains("calibrated") {
+                    Notice::Ok(msg)
+                } else {
+                    Notice::Info(msg)
+                };
+            }
+        }
         if snap.notice_seq != self.last_notice_seq && !snap.notice.is_empty() {
             self.last_notice_seq = snap.notice_seq;
             self.notice = if snap.notice.contains("error") || snap.notice.contains("failed") {

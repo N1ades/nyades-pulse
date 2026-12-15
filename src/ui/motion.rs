@@ -7,7 +7,9 @@ use crate::config::TrackerArm;
 use Font::{Regular as R, Semibold as B};
 
 #[derive(Default)]
-pub(crate) struct Panel;
+pub(crate) struct Panel {
+    pub(super) last_cal_seq: u64,
+}
 
 impl Panel {
     pub(super) fn sync(&mut self, _snap: &AppSnapshot) {}
@@ -63,7 +65,13 @@ fn active_inputs_summary(t: &crate::runtime::TrackerSnapshot) -> String {
         parts.push("Waist");
     }
     if t.watch_imu_active {
-        parts.push(if t.watch_imu_aligned { "Watch D3" } else { "D3 syncing" });
+        parts.push(if t.watch_imu_aligned && t.watch_gyro_active {
+            "D3 6DoF"
+        } else if t.watch_imu_aligned {
+            "Watch D3"
+        } else {
+            "D3 syncing"
+        });
     }
     if parts.is_empty() {
         "—".into()
@@ -278,11 +286,11 @@ impl UiState {
 
         cv.line(58., 440., 900., 440., 1., p.line);
 
-        // Row 4: Watch D3 IMU toggle + optional Zero + Arm scale stepper
+        // Row 4: Watch D3 IMU toggle + optional Zero + 1-click T-pose + Arm scale stepper
         if liquid::toggle(
             cv,
             p,
-            Rect::new(58., 454., 265., 34.),
+            Rect::new(58., 454., 242., 34.),
             "Use Watch D3 sensor",
             cfg.use_watch_imu,
             inp,
@@ -290,11 +298,30 @@ impl UiState {
             cfg.use_watch_imu = !cfg.use_watch_imu;
         }
         if cfg.use_watch_imu && t.watch_imu_active {
-            if draw_btn(cv, p, Rect::new(340., 455., 112., 32.), "Zero watch", false, false, inp) {
+            if draw_btn(cv, p, Rect::new(312., 455., 104., 32.), "Zero watch", false, false, inp) {
                 action = UiAction::ZeroTrackerWatch;
             }
         } else if cfg.use_watch_imu && snap.watch.link.connected().is_none() {
-            cv.text(R, 13., 342., 463., p.muted, "Watch offline · using VR IK");
+            cv.text(R, 12.5, 312., 463., p.muted, "Watch offline");
+        }
+        if t.steamvr_connected {
+            let tpose_label = match t.tpose_countdown {
+                Some(n) if n > 0 => format!("T-pose ({n}s)..."),
+                Some(_) => "Capturing...".into(),
+                None => "Calibrate T-pose".into(),
+            };
+            if draw_btn(
+                cv,
+                p,
+                Rect::new(428., 455., 148., 32.),
+                &tpose_label,
+                t.tpose_countdown.is_some(),
+                false,
+                inp,
+            ) && t.tpose_countdown.is_none()
+            {
+                action = UiAction::CalibrateTrackerTpose;
+            }
         }
 
         cv.text(B, 14., 626., 463., p.fg, "Arm scale");
@@ -340,7 +367,9 @@ impl UiState {
 
         // Col 2: Virtual driver
         cv.text(R, 13., 342., 533., p.muted, "Virtual driver");
-        let (drv_color, drv_text) = if t.driver_active {
+        let (drv_color, drv_text) = if t.driver_v2_qpc {
+            (p.ok, "Active · QPC")
+        } else if t.driver_active {
             (p.ok, "Active")
         } else if t.driver_installed {
             (p.warn, "Restart SteamVR")

@@ -36,8 +36,14 @@ pub struct TrackerSnapshot {
     pub has_waist: bool,
     pub watch_imu_active: bool,
     pub watch_imu_aligned: bool,
+    pub watch_gyro_active: bool,
     pub publishing_left: bool,
     pub publishing_right: bool,
+    pub tpose_countdown: Option<u8>,
+    pub driver_v2_qpc: bool,
+    pub learned_watch_axis: Option<[i16; 3]>,
+    pub calibrated_arm: Option<(u16, u16, u16, Option<[i16; 3]>)>,
+    pub calibration_seq: u64,
     pub note: String,
 }
 
