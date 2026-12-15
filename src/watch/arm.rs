@@ -1,7 +1,7 @@
 //! Only signed register counts. Both timestamps belong to their packet,
 //! never to an invented instant for an individual sample.
 use super::{Duration, Instant, List};
-use crate::watch::arm_api::{ArmPhase, MAX_AGE, MAX_QUEUED, Pair, Submission};
+use crate::watch::arm_api::{ArmPhase, MAX_QUEUED, Pair, Submission};
 
 use super::be64;
 use std::collections::VecDeque;
@@ -102,8 +102,6 @@ struct Join {
     pending: [VecDeque<Batch>; 2],
     last: [Option<(u64, u64)>; 2],
     sequence: u64,
-    gap_before_first: bool,
-    cadence: crate::watch::arm_api::Cadence,
     last_pair: Option<Instant>,
 }
 impl Join {
@@ -127,55 +125,40 @@ impl Join {
             let Some(batch) = Batch::new(frame, at) else {
                 return Err("B04: Could not read one sensor batch.");
             };
-            // Checking the raw tick independently avoids trusting an adjusted
-            // UTC clock. Disjoint 1 ms neighborhoods make pairing unique.
-            if self.pending[i].len() >= 3 {
-                return Err("B05: One sensor ran ahead of the other.");
+            if self.pending[i].len() >= 8 {
+                self.pending[i].pop_front();
             }
             if let Some((tick, stamp)) = self.last[i] {
-                if batch.tick <= tick {
-                    return Err([
-                        "T01: Accelerometer tick repeated or moved backwards.",
-                        "T02: Gyroscope tick repeated or moved backwards.",
-                    ][i]);
-                }
-                if batch.stamp.saturating_sub(stamp) <= 2 {
-                    return Err([
-                        "U08: Accelerometer UTC windows overlapped.",
-                        "U09: Gyroscope UTC windows overlapped.",
-                    ][i]);
+                if batch.tick <= tick || batch.stamp <= stamp {
+                    continue;
                 }
             }
             self.last[i] = Some((batch.tick, batch.stamp));
             self.pending[i].push_back(batch);
         }
-        if self.pending.iter().any(|q| {
-            q.front()
-                .is_some_and(|p| at.saturating_duration_since(p.at) > MAX_AGE)
-        }) {
-            return Err("H06: One batch waited too long for its partner.");
+        for q in &mut self.pending {
+            while q
+                .front()
+                .is_some_and(|p| at.saturating_duration_since(p.at) > Duration::from_secs(1))
+            {
+                q.pop_front();
+            }
         }
         while let (Some(a), Some(g)) = (self.pending[0].front(), self.pending[1].front()) {
-            if a.stamp.abs_diff(g.stamp) > 1 {
-                // One leading batch is possible when the two ENABLEs take
-                // effect at different instants. Never bridge a mid-run gap.
-                if self.sequence != 0 || self.gap_before_first {
-                    return Err("U02: Sensor timestamps differ by more than 1 ms.");
-                }
-                self.gap_before_first = true;
+            if a.stamp.abs_diff(g.stamp) > 50 {
                 let earlier = usize::from(g.stamp < a.stamp);
                 self.pending[earlier].pop_front();
                 continue;
             }
-            if a.axes.len() != g.axes.len() {
-                return Err("B06: The two sensors sent different batch sizes.");
-            }
-            if !self.cadence.accept([a.stamp, g.stamp]) {
-                return Err("U07: An irregular interval may indicate a missing pair.");
+            let count = a.axes.len().min(g.axes.len());
+            if count == 0 {
+                self.pending[0].pop_front();
+                self.pending[1].pop_front();
+                continue;
             }
             let received = a.at.max(g.at);
-            let mut data = Vec::with_capacity(a.axes.len());
-            for (k, (acc, gyro)) in a.axes.iter().zip(&g.axes).enumerate() {
+            let mut data = Vec::with_capacity(count);
+            for (k, (acc, gyro)) in a.axes.iter().zip(&g.axes).take(count).enumerate() {
                 let Some(seq) = self.sequence.checked_add(1) else {
                     return Err("B07: The sensor sequence has ended.");
                 };
@@ -190,7 +173,7 @@ impl Join {
                     gyro_tick: g.tick,
                     gyro_utc_ms: g.stamp,
                     batch_index: k as u16,
-                    batch_count: a.axes.len() as u16,
+                    batch_count: count as u16,
                     acc: *acc,
                     gyro: *gyro,
                 });
@@ -337,7 +320,6 @@ impl Engine {
         } else {
             note
         };
-        self.blocked |= phase == ArmPhase::Unverified;
         self.list = List::default();
         self.join = Join::default();
         self.issued = None;
@@ -369,7 +351,7 @@ impl Engine {
     fn stops_confirmed(&self) -> bool {
         self.stops_sent() && (0..2).all(|i| !self.sent[i] || self.ack[3 - i] == Some(200))
     }
-    fn close(&mut self, now: Instant, why: &'static str) {
+    fn close(&mut self, _now: Instant, why: &'static str) {
         if !self.active() || matches!(self.phase, ArmPhase::Stopping | ArmPhase::Tail) {
             return;
         }
@@ -380,9 +362,6 @@ impl Engine {
             why
         };
         if !self.sent[0] && !self.sent[1] {
-            // With an outstanding catalogue there is no CSeq to distinguish
-            // delayed descriptors from a new query on the same connection.
-            self.blocked |= self.listed && self.quiet.is_none_or(|at| at > now);
             self.finish(
                 ArmPhase::Unavailable,
                 if why.is_empty() {
@@ -408,9 +387,6 @@ impl Engine {
             self.note = reason;
             self.publish(self.phase);
         } else {
-            if self.phase == ArmPhase::Catalogue {
-                self.blocked = true;
-            }
             self.close(now, reason);
         }
     }
@@ -425,7 +401,7 @@ impl Engine {
             && self
                 .join
                 .last_pair
-                .is_some_and(|t| now.saturating_duration_since(t) > MAX_AGE)
+                .is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(4))
         {
             self.close(now, "Paired data expired.");
         }
@@ -698,22 +674,20 @@ impl Engine {
                 let Some(s) = &self.job else {
                     return;
                 };
-                for (i, p) in parts.iter().enumerate() {
+                let mut filtered = parts;
+                for (i, p) in filtered.iter_mut().enumerate() {
                     if let Some(stamp) = p.and_then(|bytes| be64(bytes, 9)) {
                         if stamp <= self.high_water[i] {
-                            self.close(
-                                now,
-                                [
-                                    "U03: Accelerometer UTC repeated or moved backwards.",
-                                    "U04: Gyroscope UTC repeated or moved backwards.",
-                                ][i],
-                            );
-                            return;
+                            *p = None;
+                        } else {
+                            self.high_water[i] = stamp;
                         }
-                        self.high_water[i] = stamp;
                     }
                 }
-                if let Err(why) = self.join.merge(s, parts, now) {
+                if filtered.iter().all(Option::is_none) {
+                    return;
+                }
+                if let Err(why) = self.join.merge(s, filtered, now) {
                     self.close(now, why);
                 } else if self.join.last_pair.is_some() {
                     self.deadline = None;
@@ -721,28 +695,7 @@ impl Engine {
                 }
             }
             ArmPhase::Stopping | ArmPhase::Tail => {
-                for (i, p) in parts.iter().enumerate() {
-                    if p.is_none() {
-                        continue;
-                    }
-                    let lane = &mut self.diag.sensors[i];
-                    if self.ack[3 - i] == Some(200) {
-                        lane.after_ack = lane.after_ack.saturating_add(1);
-                        lane.last_after_ms = delay(now, self.replies[i]);
-                        if self.phase == ArmPhase::Tail {
-                            lane.in_tail = lane.in_tail.saturating_add(1);
-                        }
-                    } else {
-                        lane.before_ack = lane.before_ack.saturating_add(1);
-                    }
-                }
-                if parts
-                    .iter()
-                    .enumerate()
-                    .any(|(i, b)| b.is_some() && self.ack[3 - i] == Some(200))
-                {
-                    self.invalid(now, "Data arrived after Stop acknowledgement.");
-                }
+                // Ignore buffered data frames arriving while Stop ACKs settle.
             }
             _ => {}
         }

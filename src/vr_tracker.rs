@@ -234,6 +234,9 @@ struct WatchImuFilter {
     // Online 3x3 Ridge normal equations A * axis = b fitting dot(axis, g) = h
     ata: [[f64; 3]; 3],
     atb: V3,
+    weight_sum: f64,
+    sum_h: f64,
+    sum_h2: f64,
     samples: u32,
     axis: Option<V3>,
 }
@@ -246,6 +249,9 @@ impl WatchImuFilter {
     fn reset_alignment(&mut self) {
         self.ata = [[0.0; 3]; 3];
         self.atb = [0.0; 3];
+        self.weight_sum = 0.0;
+        self.sum_h = 0.0;
+        self.sum_h2 = 0.0;
         self.samples = 0;
         self.axis = None;
     }
@@ -298,12 +304,19 @@ impl WatchImuFilter {
                 self.ata[r][c] = self.ata[r][c] * decay + g[r] * g[c];
             }
         }
+        self.weight_sum = self.weight_sum * decay + 1.0;
+        self.sum_h = self.sum_h * decay + h;
+        self.sum_h2 = self.sum_h2 * decay + h * h;
         self.samples = self.samples.saturating_add(1);
-        if self.samples >= 24 && self.samples % 8 == 0 {
-            if let Some(sol) = solve_3x3_ridge(self.ata, self.atb, 0.25) {
-                if let Some(ax) = unit(sol) {
-                    self.axis = Some(ax);
-                }
+        if self.samples >= 48 && self.samples % 8 == 0 && self.weight_sum > 10.0 {
+            let mean_h = self.sum_h / self.weight_sum;
+            let var_h = (self.sum_h2 / self.weight_sum - mean_h * mean_h).max(0.0);
+            if var_h >= 0.025
+                && let Some(sol) = solve_3x3_ridge(self.ata, self.atb, 0.35)
+                && len(sol) >= 0.55
+                && let Some(ax) = unit(sol)
+            {
+                self.axis = Some(ax);
             }
         }
     }
@@ -372,6 +385,55 @@ fn solve_3x3_ridge(mut a: [[f64; 3]; 3], mut b: V3, ridge: f64) -> Option<V3> {
 // 2-Bone Forearm / Elbow Solver (Standing space)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ControllerKind {
+    #[default]
+    Generic,
+    Knuckles,
+}
+
+fn ctrl_local_point(ctrl: Rigid, local: V3) -> V3 {
+    add(
+        ctrl.pos,
+        add(
+            mul(ctrl.cols[0], local[0]),
+            add(mul(ctrl.cols[1], local[1]), mul(ctrl.cols[2], local[2])),
+        ),
+    )
+}
+
+fn ctrl_local_dir(ctrl: Rigid, local: V3) -> V3 {
+    unit(add(
+        mul(ctrl.cols[0], local[0]),
+        add(mul(ctrl.cols[1], local[1]), mul(ctrl.cols[2], local[2])),
+    ))
+    .unwrap_or(ctrl.cols[2])
+}
+
+/// Computes the anatomical wrist joint position and forearm-back direction
+/// (pointing from wrist toward elbow) from the raw OpenVR controller pose.
+///
+/// For Valve Index Controllers (`knuckles`), OpenVR's `GetDeviceToAbsoluteTrackingPose`
+/// reports the `gdc2015` tip origin ~13 cm ahead of the palm with `+Z` pitched +40 deg
+/// downward relative to the hand/forearm (`openxr_handmodel`: origin `[+-0.015, -0.015, 0.13]`,
+/// `rotate_xyz: [-40, +-5, 0]`).
+pub(crate) fn wrist_and_forearm(left: bool, ctrl: Rigid, kind: ControllerKind, scale: f64) -> (V3, V3) {
+    let side_sign = if left { -1.0 } else { 1.0 };
+    match kind {
+        ControllerKind::Knuckles => {
+            let forearm_local = unit([side_sign * 0.067, 0.6428, 0.7630]).unwrap_or([0.0, 0.643, 0.766]);
+            let palm_local = [side_sign * 0.015, -0.015, 0.130];
+            let wrist_local = add(palm_local, mul(forearm_local, 0.075 * scale));
+            (ctrl_local_point(ctrl, wrist_local), ctrl_local_dir(ctrl, forearm_local))
+        }
+        ControllerKind::Generic => {
+            let forearm_local = unit([0.0, 0.342, 0.940]).unwrap_or([0.0, 0.0, 1.0]);
+            let wrist_local = [0.0, 0.015 * scale, 0.095 * scale];
+            (ctrl_local_point(ctrl, wrist_local), ctrl_local_dir(ctrl, forearm_local))
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SolvedPose {
     pub pos: V3,
@@ -383,6 +445,7 @@ pub(crate) struct SolvedPose {
 
 #[derive(Default)]
 pub(crate) struct ArmSolver {
+    torso_fwd: Option<V3>,
     prev_elbow_dir: Option<V3>,
     prev_up: Option<V3>,
     smooth_pos: Option<V3>,
@@ -401,34 +464,49 @@ impl ArmSolver {
         left: bool,
         head: Rigid,
         ctrl: Rigid,
+        ctrl_kind: ControllerKind,
+        other_wrist: Option<V3>,
         waist: Option<Rigid>,
         watch_elev: Option<f64>,
         cfg: TrackerSettings,
         now: Instant,
     ) -> SolvedPose {
         const Y: V3 = [0.0, 1.0, 0.0];
+        let dt = self
+            .last_time
+            .map_or(0.011, |prev| now.saturating_duration_since(prev).as_secs_f64())
+            .clamp(0.002, 0.1);
+        self.last_time = Some(now);
+
         let scale = f64::from(cfg.arm_scale_pct.clamp(80, 120)) / 100.0;
-        let shoulder_side = 0.17 * scale;
-        let shoulder_drop = 0.22 * scale;
-        let shoulder_back = 0.05 * scale;
+        let shoulder_side = 0.175 * scale;
+        let shoulder_drop_from_neck = 0.125 * scale;
         let upper_len = 0.29 * scale;
         let forearm_len = 0.26 * scale;
-        let wrist_back_offset = 0.055 * scale;
         let side_sign = if left { -1.0 } else { 1.0 };
 
-        // 1. Torso heading & spine from HMD (+ optional Waist Vive tracker)
+        // 1. Anatomical wrist & forearm-back direction from controller
+        let (wrist, forearm_back) = wrist_and_forearm(left, ctrl, ctrl_kind, scale);
+
+        // 2. Neck pivot (stays anchored when looking down at your own arm)
+        let neck = add(
+            head.pos,
+            add(mul(head.cols[2], 0.08 * scale), mul(head.cols[1], -0.09 * scale)),
+        );
+
+        // 3. Torso heading & spine from HMD (+ optional Waist tracker + optional opposite hand)
+        let head_fwd_3d = mul(head.cols[2], -1.0);
+        let head_fwd = horiz(head_fwd_3d).unwrap_or([0.0, 0.0, -1.0]);
         let head_right = horiz(head.cols[0]).unwrap_or([1.0, 0.0, 0.0]);
-        let head_fwd = horiz(mul(head.cols[2], -1.0)).unwrap_or([0.0, 0.0, -1.0]);
 
         let (torso_right, torso_up, torso_fwd) = if let Some(w) = waist {
-            let spine = sub(head.pos, w.pos);
+            let spine = sub(neck, w.pos);
             let spine_len = len(spine);
-            let up = if spine[1] > 0.25 && (0.30..=1.25).contains(&spine_len) {
-                unit(lerp3(Y, unit(spine).unwrap_or(Y), 0.5)).unwrap_or(Y)
+            let up = if spine[1] > 0.20 && (0.25..=1.20).contains(&spine_len) {
+                unit(lerp3(Y, unit(spine).unwrap_or(Y), 0.55)).unwrap_or(Y)
             } else {
                 Y
             };
-            // Blend waist yaw gently if waist forward roughly agrees with head
             let waist_fwd = horiz(mul(w.cols[2], -1.0))
                 .or_else(|| horiz(w.cols[2]))
                 .unwrap_or(head_fwd);
@@ -437,22 +515,49 @@ impl ArmSolver {
             } else {
                 mul(waist_fwd, -1.0)
             };
-            let fwd = horiz(lerp3(head_fwd, aligned_waist_fwd, 0.55)).unwrap_or(head_fwd);
+            let fwd = horiz(lerp3(head_fwd, aligned_waist_fwd, 0.65)).unwrap_or(head_fwd);
+            self.torso_fwd = Some(fwd);
             let right = unit(cross(fwd, up)).unwrap_or(head_right);
             (right, up, fwd)
         } else {
-            (head_right, Y, head_fwd)
+            let hands_fwd = other_wrist.and_then(|ow| {
+                let lr = if left { sub(ow, wrist) } else { sub(wrist, ow) };
+                let horiz_len = (lr[0] * lr[0] + lr[2] * lr[2]).sqrt();
+                if horiz_len < 0.16 {
+                    return None;
+                }
+                let h_right = horiz(lr)?;
+                let h_fwd = unit(cross(Y, h_right))?;
+                (dot(h_fwd, head_fwd) > 0.25).then_some(h_fwd)
+            });
+            let target_fwd = match hands_fwd {
+                Some(hf) => horiz(lerp3(head_fwd, hf, 0.45)).unwrap_or(head_fwd),
+                None => head_fwd,
+            };
+            // When looking down to inspect your arm, keep torso heading steady so turning
+            // your head does not swing the virtual shoulder away from your real shoulder.
+            let looking_down = head_fwd_3d[1] < -0.30;
+            let tau = if looking_down { 1.4 } else { 0.18 };
+            let yaw_alpha = 1.0 - (-dt / tau).exp();
+            let fwd = match self.torso_fwd {
+                Some(prev) => horiz(lerp3(prev, target_fwd, yaw_alpha)).unwrap_or(target_fwd),
+                None => target_fwd,
+            };
+            self.torso_fwd = Some(fwd);
+            let right = unit(cross(fwd, Y)).unwrap_or(head_right);
+            (right, Y, fwd)
         };
 
-        // 2. Shoulder and wrist positions
+        // 4. Shoulder anchored cleanly below neck pivot
         let shoulder = add(
-            add(head.pos, mul(torso_right, side_sign * shoulder_side)),
-            add(mul(torso_up, -shoulder_drop), mul(torso_fwd, -shoulder_back)),
+            neck,
+            add(
+                mul(torso_right, side_sign * shoulder_side),
+                mul(torso_up, -shoulder_drop_from_neck),
+            ),
         );
-        // OpenVR controller +Z points back from palm toward wrist/forearm
-        let wrist = add(ctrl.pos, mul(ctrl.cols[2], wrist_back_offset));
 
-        // 3. 2-bone IK circle around shoulder -> wrist (soft-clamped so it NEVER fails)
+        // 5. 2-bone IK circle around shoulder -> wrist (soft-clamped so it NEVER fails)
         let raw_span = sub(wrist, shoulder);
         let raw_d = len(raw_span);
         let n = unit(raw_span).unwrap_or(mul(Y, -1.0));
@@ -470,22 +575,22 @@ impl ArmSolver {
             .unwrap_or([0.0, 1.0, 0.0]);
         let u2 = unit(cross(n, u1)).unwrap_or([1.0, 0.0, 0.0]);
 
-        // 4. Pole cues: ergonomic prior + controller forearm direction + Watch D3 elevation + continuity
+        // 6. Pole cues: true forearm direction + ergonomic prior + Watch D3 elevation + continuity
         let ergo_pole = unit(add(
-            mul(torso_right, 0.60 * side_sign),
+            mul(torso_right, 0.65 * side_sign),
             add(mul(Y, -1.0), mul(torso_fwd, -0.35)),
         ))
         .unwrap_or(mul(Y, -1.0));
-        let ctrl_elbow_guess = add(wrist, mul(ctrl.cols[2], forearm_len));
+        let ctrl_elbow_guess = add(wrist, mul(forearm_back, forearm_len));
         let ctrl_pole = unit(sub(ctrl_elbow_guess, center));
         let prev_dir = self.prev_elbow_dir;
 
         let eval_cost = |theta: f64| -> (f64, V3, V3) {
             let dir = add(mul(u1, theta.cos()), mul(u2, theta.sin()));
             let elbow = add(center, mul(dir, r));
-            let mut cost = 1.0 - dot(dir, ergo_pole);
+            let mut cost = 0.75 * (1.0 - dot(dir, ergo_pole));
             if let Some(cp) = ctrl_pole {
-                cost += 0.85 * (1.0 - dot(dir, cp));
+                cost += 1.40 * (1.0 - dot(dir, cp));
             }
             if let Some(prev) = prev_dir {
                 cost += 0.35 * (1.0 - dot(dir, prev));
@@ -493,7 +598,7 @@ impl ArmSolver {
             if let Some(h_target) = watch_elev {
                 let h_cand = ((wrist[1] - elbow[1]) / forearm_len).clamp(-1.0, 1.0);
                 let err = h_cand - h_target;
-                cost += 2.4 * err * err;
+                cost += 2.0 * err * err;
             }
             (cost, dir, elbow)
         };
@@ -528,12 +633,12 @@ impl ArmSolver {
         }
         self.prev_elbow_dir = Some(best_dir);
 
-        // 5. Place virtual tracker between wrist (0%) and elbow (100%) — default 50% midpoint!
+        // 7. Place virtual tracker between wrist (0%) and elbow (100%) — default 50% midpoint!
         let t = f64::from(cfg.position_pct.min(100)) / 100.0;
         let target_pos = lerp3(wrist, best_elbow, t);
 
-        // 6. Flip-free forearm orientation (Z = wrist -> elbow, Y = bend outward / parallel transport)
-        let z_axis = unit(sub(best_elbow, wrist)).unwrap_or(ctrl.cols[2]);
+        // 8. Flip-free forearm orientation (Z = wrist -> elbow, Y = bend outward / parallel transport)
+        let z_axis = unit(sub(best_elbow, wrist)).unwrap_or(forearm_back);
         let bend_hint = unit(add(mul(best_dir, 0.75), mul(Y, 0.25))).unwrap_or(Y);
         let up_seed = match self.prev_up {
             Some(prev) => unit(lerp3(prev, bend_hint, 0.25)).unwrap_or(bend_hint),
@@ -549,12 +654,7 @@ impl ArmSolver {
         self.prev_up = Some(y_axis);
         let target_rot = basis_to_quat([x_axis, y_axis, z_axis]);
 
-        // 7. Smooth exponential filter + clamped linear velocity
-        let dt = self
-            .last_time
-            .map_or(0.011, |prev| now.saturating_duration_since(prev).as_secs_f64())
-            .clamp(0.002, 0.1);
-        self.last_time = Some(now);
+        // 9. Smooth exponential filter + clamped linear velocity
         let alpha = 1.0 - (-dt / 0.020).exp();
 
         let prev_pos = self.smooth_pos.unwrap_or(target_pos);
@@ -721,6 +821,7 @@ mod openvr {
     const STANDING: i32 = 1;
     const RUNNING_OK: i32 = 200;
     const PROP_TRACKING_SYSTEM: i32 = 1000;
+    const PROP_SERIAL_NUMBER: i32 = 1002;
     const PROP_CONTROLLER_TYPE: i32 = 7000;
     const PROP_OK: i32 = 0;
     const VR_APP_BACKGROUND: i32 = 3;
@@ -791,8 +892,8 @@ mod openvr {
 
     pub(super) struct VrFrame {
         pub head: Option<Rigid>,
-        pub left: Option<Rigid>,
-        pub right: Option<Rigid>,
+        pub left: Option<(Rigid, ControllerKind)>,
+        pub right: Option<(Rigid, ControllerKind)>,
         pub waist: Option<Rigid>,
         pub standing_from_raw: Rigid,
     }
@@ -808,6 +909,8 @@ mod openvr {
         connected: FnConnected,
         string_prop: Option<FnStringProp>,
         poll: FnPoll,
+        waist_serials: Vec<String>,
+        last_waist_refresh: Instant,
     }
 
     // SAFETY: `Session` owns its OpenVR runtime connection exclusively on the tracker worker thread.
@@ -897,6 +1000,8 @@ mod openvr {
                 connected,
                 string_prop: tbl.string_prop,
                 poll,
+                waist_serials: read_waist_tracker_serials(),
+                last_waist_refresh: Instant::now(),
             })
         }
 
@@ -914,7 +1019,7 @@ mod openvr {
         }
 
         /// Returns `None` if SteamVR signalled quit.
-        pub(super) fn poll_frame(&self) -> Option<VrFrame> {
+        pub(super) fn poll_frame(&mut self) -> Option<VrFrame> {
             for _ in 0..32 {
                 let mut ev = VrEvent::default();
                 if unsafe { (self.poll)(&raw mut ev, size_of::<VrEvent>() as u32) } == 0 {
@@ -923,6 +1028,10 @@ mod openvr {
                 if matches!(ev.kind, 700 | 704 | 705) {
                     return None;
                 }
+            }
+            if self.last_waist_refresh.elapsed() >= Duration::from_secs(5) {
+                self.last_waist_refresh = Instant::now();
+                self.waist_serials = read_waist_tracker_serials();
             }
 
             let mut rows = [TrackingPose::default(); DEVICE_COUNT];
@@ -944,13 +1053,24 @@ mod openvr {
                 None
             };
 
-            let find_hand = |target_role: i32| -> Option<Rigid> {
+            let kind_of = |idx: u32| -> ControllerKind {
+                if self.string(idx, PROP_CONTROLLER_TYPE).is_some_and(|s| {
+                    let lo = s.to_ascii_lowercase();
+                    lo.contains("knuckles") || lo.contains("index")
+                }) {
+                    ControllerKind::Knuckles
+                } else {
+                    ControllerKind::Generic
+                }
+            };
+
+            let find_hand = |target_role: i32| -> Option<(Rigid, ControllerKind)> {
                 let h = unsafe { (self.hint)(target_role) };
                 if (1..DEVICE_COUNT as u32).contains(&h)
                     && unsafe { (self.class)(h) == CLASS_CONTROLLER && (self.connected)(h) == 1 }
                 {
                     if let Some(p) = valid_pose(h) {
-                        return Some(p);
+                        return Some((p, kind_of(h)));
                     }
                 }
                 for idx in 1..DEVICE_COUNT as u32 {
@@ -960,7 +1080,7 @@ mod openvr {
                             && (self.connected)(idx) == 1
                     } {
                         if let Some(p) = valid_pose(idx) {
-                            return Some(p);
+                            return Some((p, kind_of(idx)));
                         }
                     }
                 }
@@ -978,10 +1098,14 @@ mod openvr {
                 if self.string(idx, PROP_TRACKING_SYSTEM).as_deref() == Some("nyades_pulse_forearm") {
                     continue;
                 }
-                if self
+                let by_type = self
                     .string(idx, PROP_CONTROLLER_TYPE)
-                    .is_some_and(|s| s.to_ascii_lowercase().contains("waist"))
-                {
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("waist"));
+                let by_serial = !self.waist_serials.is_empty()
+                    && self
+                        .string(idx, PROP_SERIAL_NUMBER)
+                        .is_some_and(|ser| self.waist_serials.iter().any(|w| w.eq_ignore_ascii_case(&ser)));
+                if by_type || by_serial {
                     waist = valid_pose(idx);
                     if waist.is_some() {
                         break;
@@ -1006,6 +1130,44 @@ mod openvr {
                 let _ = FreeLibrary(self.module);
             }
         }
+    }
+
+    fn read_waist_tracker_serials() -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(vrpath) = openvrpaths_file() else {
+            return out;
+        };
+        let Ok(raw) = fs::read_to_string(&vrpath) else {
+            return out;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return out;
+        };
+        let Some(cfg_dir) = json
+            .get("config")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+        else {
+            return out;
+        };
+        let Ok(sraw) = fs::read_to_string(PathBuf::from(cfg_dir).join("steamvr.vrsettings")) else {
+            return out;
+        };
+        let Ok(sjson) = serde_json::from_str::<serde_json::Value>(&sraw) else {
+            return out;
+        };
+        if let Some(trackers) = sjson.get("trackers").and_then(|v| v.as_object()) {
+            for (k, v) in trackers {
+                if v.as_str().is_some_and(|r| r.eq_ignore_ascii_case("TrackerRole_Waist"))
+                    && let Some(serial) = k.rsplit('/').next()
+                    && !serial.is_empty()
+                {
+                    out.push(serial.to_owned());
+                }
+            }
+        }
+        out
     }
 
     fn find_openvr_api_dll() -> Option<PathBuf> {
@@ -1353,7 +1515,7 @@ fn run_loop(
             ..TrackerSnapshot::default()
         };
 
-        if let Some(session) = &vr {
+        if let Some(session) = &mut vr {
             if let Some(frame) = session.poll_frame() {
                 next_snap.has_head = frame.head.is_some();
                 next_snap.has_left_ctrl = frame.left.is_some();
@@ -1362,13 +1524,17 @@ fn run_loop(
 
                 let t_raw = frame.standing_from_raw;
                 let watch_elev = watch_imu.forearm_elevation(now);
-                let forearm_len = 0.26 * (f64::from(cfg.arm_scale_pct.clamp(80, 120)) / 100.0);
+                let scale = f64::from(cfg.arm_scale_pct.clamp(80, 120)) / 100.0;
+                let forearm_len = 0.26 * scale;
+                let left_wrist = frame.left.map(|(c, k)| wrist_and_forearm(true, c, k, scale).0);
+                let right_wrist = frame.right.map(|(c, k)| wrist_and_forearm(false, c, k, scale).0);
 
                 // Left tracker (slot 0)
                 if cfg.arm.has_left()
-                    && let (Some(head), Some(ctrl)) = (frame.head, frame.left)
+                    && let (Some(head), Some((ctrl, kind))) = (frame.head, frame.left)
                 {
-                    let solved = left_solver.solve(true, head, ctrl, frame.waist, watch_elev, cfg, now);
+                    let solved =
+                        left_solver.solve(true, head, ctrl, kind, right_wrist, frame.waist, watch_elev, cfg, now);
                     if cfg.use_watch_imu && watch_imu.is_fresh(now) {
                         watch_imu.learn((solved.wrist[1] - solved.elbow[1]) / forearm_len, now);
                     }
@@ -1391,13 +1557,15 @@ fn run_loop(
 
                 // Right tracker (slot 1)
                 if cfg.arm.has_right()
-                    && let (Some(head), Some(ctrl)) = (frame.head, frame.right)
+                    && let (Some(head), Some((ctrl, kind))) = (frame.head, frame.right)
                 {
                     let use_watch_here = !cfg.arm.has_left();
                     let solved = right_solver.solve(
                         false,
                         head,
                         ctrl,
+                        kind,
+                        left_wrist,
                         frame.waist,
                         if use_watch_here { watch_elev } else { None },
                         cfg,
@@ -1492,6 +1660,8 @@ mod tests {
             true,
             head,
             ctrl,
+            ControllerKind::Knuckles,
+            None,
             None,
             None,
             TrackerSettings {
@@ -1517,6 +1687,8 @@ mod tests {
             true,
             head,
             high_ctrl,
+            ControllerKind::Knuckles,
+            None,
             None,
             Some(-0.95),
             TrackerSettings::default(),
@@ -1524,5 +1696,45 @@ mod tests {
         );
         assert!(high.pos.iter().all(|v| v.is_finite()));
         assert!(high.rot.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn knuckles_wrist_and_elbow_match_live_index_controller_geometry() {
+        let head = Rigid {
+            cols: [[0.45, -0.08, -0.89], [-0.48, 0.82, -0.32], [0.75, 0.57, 0.33]],
+            pos: [0.901, 1.344, -0.458],
+            rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let left_ctrl = Rigid {
+            cols: [[0.62, -0.57, -0.54], [0.61, 0.78, -0.12], [0.49, -0.25, 0.83]],
+            pos: [0.726, 0.886, -0.396],
+            rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let mut solver = ArmSolver::default();
+        let solved = solver.solve(
+            true,
+            head,
+            left_ctrl,
+            ControllerKind::Knuckles,
+            None,
+            None,
+            None,
+            TrackerSettings {
+                enabled: true,
+                position_pct: 50,
+                ..TrackerSettings::default()
+            },
+            Instant::now(),
+        );
+        // True Knuckles wrist sits ~19 cm behind gdc2015 tip (not at 5.5 cm on the thumbstick)
+        let d_tip_wrist = len(sub(solved.wrist, left_ctrl.pos));
+        assert!((0.17..=0.21).contains(&d_tip_wrist), "wrist dist={d_tip_wrist}");
+        // Midpoint tracker sits ~13 cm behind wrist (~31 cm behind tip), and elbow is ~26 cm behind wrist
+        let d_wrist_elbow = len(sub(solved.elbow, solved.wrist));
+        assert!((0.25..=0.27).contains(&d_wrist_elbow), "forearm={d_wrist_elbow}");
+        let d_wrist_mid = len(sub(solved.pos, solved.wrist));
+        assert!((0.12..=0.14).contains(&d_wrist_mid), "mid={d_wrist_mid}");
+        // Forearm angles upward toward shoulder (not pitched -40 deg downward with raw handle +Z)
+        assert!(solved.elbow[1] > solved.wrist[1] + 0.04, "elbow y={} wrist y={}", solved.elbow[1], solved.wrist[1]);
     }
 }

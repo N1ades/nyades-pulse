@@ -7,8 +7,11 @@ $exeSrc = Join-Path $repoRoot "target\release\nyades-pulse.exe"
 $exeDst = Join-Path $installDir "Nyades Pulse.exe"
 
 if (-not (Test-Path $exeSrc)) { throw "Release exe not found: $exeSrc" }
-if (-not (Test-Path (Join-Path $driverSrc "bin\win64\driver_nyades_pulse_forearm.dll"))) {
-    throw "Driver DLL not found in $driverSrc"
+$dllSrc = Join-Path $driverSrc "bin\win64\driver_nyades_pulse_forearm.dll"
+$dllDst = Join-Path $driverDst "bin\win64\driver_nyades_pulse_forearm.dll"
+if (-not (Test-Path $dllSrc) -and -not (Test-Path $dllDst)) {
+    & (Join-Path $driverSrc "build.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "Driver DLL build failed" }
 }
 
 # Stop old Nyades Pulse processes only (never SteamVR or VRChat)
@@ -27,7 +30,17 @@ Copy-Item -LiteralPath $exeSrc -Destination $exeDst -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $driverDst "bin\win64") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $driverDst "resources\settings") | Out-Null
 Copy-Item -LiteralPath (Join-Path $driverSrc "driver.vrdrivermanifest") -Destination (Join-Path $driverDst "driver.vrdrivermanifest") -Force
-Copy-Item -LiteralPath (Join-Path $driverSrc "bin\win64\driver_nyades_pulse_forearm.dll") -Destination (Join-Path $driverDst "bin\win64\driver_nyades_pulse_forearm.dll") -Force
+if (Test-Path $dllSrc) {
+    try {
+        Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force -ErrorAction Stop
+    } catch {
+        if (Test-Path $dllDst) {
+            Write-Host "SteamVR currently has driver DLL loaded; keeping active DLL at $dllDst"
+        } else {
+            throw
+        }
+    }
+}
 Copy-Item -LiteralPath (Join-Path $driverSrc "resources\settings\default.vrsettings") -Destination (Join-Path $driverDst "resources\settings\default.vrsettings") -Force
 
 # Update SteamVR openvrpaths.vrpath (replace any stale Nyades Pulse driver path with clean install)
