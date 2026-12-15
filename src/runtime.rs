@@ -191,7 +191,7 @@ impl Runtime {
                 Arc::new(move || {
                     let this = weak_sess.upgrade()?;
                     let g = this.watch_snap.lock().ok()?;
-                    g.0.link.connected().filter(|w| w.motion.can_start()).map(|w| w.layout_session)
+                    g.0.link.connected().map(|w| w.layout_session)
                 }),
                 Arc::new(move |sess| {
                     let this = weak_arm.upgrade()?;

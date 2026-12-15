@@ -239,6 +239,7 @@ struct WatchImuFilter {
     sum_h2: f64,
     samples: u32,
     axis: Option<V3>,
+    axis_locked: bool,
 }
 
 impl WatchImuFilter {
@@ -254,6 +255,7 @@ impl WatchImuFilter {
         self.sum_h2 = 0.0;
         self.samples = 0;
         self.axis = None;
+        self.axis_locked = false;
     }
 
     fn ingest(&mut self, pairs: &[Pair], now: Instant) {
@@ -287,36 +289,67 @@ impl WatchImuFilter {
             && self.gravity.is_some()
     }
 
-    /// Feeds the current IK forearm vertical component `h = (wrist.y - elbow.y) / L2`
-    /// to gently learn which watch axis points along the user's forearm.
-    fn learn(&mut self, h_ik: f64, now: Instant) {
+    /// Feeds watch-free forearm elevation `h_geom = (wrist.y - elbow_geom.y) / L2`
+    /// with geometric confidence `weight` to align the watch strap axis along the forearm.
+    fn learn(&mut self, h_geom: f64, weight: f64, now: Instant) {
         let Some(g) = self.gravity.filter(|_| self.is_fresh(now)) else {
             return;
         };
-        if !h_ik.is_finite() {
+        if !h_geom.is_finite() || !weight.is_finite() || weight <= 0.0 {
             return;
         }
-        let h = h_ik.clamp(-0.98, 0.98);
-        let decay = if self.samples < 400 { 0.998 } else { 0.9995 };
+        // Once locked by full 3D motion, only gently refine during well-constrained
+        // (extended-arm) moments so bending/raising your elbow freely never un-learns the watch.
+        if self.axis_locked && weight < 1.4 {
+            return;
+        }
+        let h = h_geom.clamp(-0.98, 0.98);
+        let decay = if self.samples < 300 { 0.996 } else { 0.9995 };
         for r in 0..3 {
-            self.atb[r] = self.atb[r] * decay + g[r] * h;
+            self.atb[r] = self.atb[r] * decay + weight * g[r] * h;
             for c in 0..3 {
-                self.ata[r][c] = self.ata[r][c] * decay + g[r] * g[c];
+                self.ata[r][c] = self.ata[r][c] * decay + weight * g[r] * g[c];
             }
         }
-        self.weight_sum = self.weight_sum * decay + 1.0;
-        self.sum_h = self.sum_h * decay + h;
-        self.sum_h2 = self.sum_h2 * decay + h * h;
+        self.weight_sum = self.weight_sum * decay + weight;
+        self.sum_h = self.sum_h * decay + weight * h;
+        self.sum_h2 = self.sum_h2 * decay + weight * h * h;
         self.samples = self.samples.saturating_add(1);
-        if self.samples >= 48 && self.samples % 8 == 0 && self.weight_sum > 10.0 {
+        if self.samples >= 20 && self.samples % 4 == 0 && self.weight_sum > 4.0 {
             let mean_h = self.sum_h / self.weight_sum;
             let var_h = (self.sum_h2 / self.weight_sum - mean_h * mean_h).max(0.0);
-            if var_h >= 0.025
-                && let Some(sol) = solve_3x3_ridge(self.ata, self.atb, 0.35)
-                && len(sol) >= 0.55
+            if var_h >= 0.010
+                && let Some(sol) = solve_3x3_ridge(self.ata, self.atb, 0.25)
+                && len(sol) >= 0.40
                 && let Some(ax) = unit(sol)
             {
                 self.axis = Some(ax);
+                if var_h >= 0.025 && self.samples >= 60 {
+                    self.axis_locked = true;
+                }
+            } else if self.axis.is_none() && mean_h.abs() >= 0.30 {
+                // Immediate bootstrap to the best matching cardinal watch PCB axis
+                // until the user moves their arm vertically for full 3D strap refinement.
+                const CARDINALS: [V3; 6] = [
+                    [1.0, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.0, 0.0, -1.0],
+                ];
+                let mut best_ax = None;
+                let mut best_err = 0.28;
+                for c in CARDINALS {
+                    let err = (dot(c, g) - mean_h).abs();
+                    if err < best_err {
+                        best_err = err;
+                        best_ax = Some(c);
+                    }
+                }
+                if let Some(ax) = best_ax {
+                    self.axis = Some(ax);
+                }
             }
         }
     }
@@ -441,6 +474,8 @@ pub(crate) struct SolvedPose {
     pub vel: V3,
     pub elbow: V3,
     pub wrist: V3,
+    pub h_geom: f64,
+    pub geom_weight: f64,
 }
 
 #[derive(Default)]
@@ -585,20 +620,33 @@ impl ArmSolver {
         let ctrl_pole = unit(sub(ctrl_elbow_guess, center));
         let prev_dir = self.prev_elbow_dir;
 
+        let span_h = (r * u1[1].abs()) / forearm_len;
+        let h_center = ((wrist[1] - center[1]) / forearm_len).clamp(-0.98, 0.98);
+        let h_ctrl = (-forearm_back[1]).clamp(-0.98, 0.98);
+        let center_w = (1.0 - span_h).clamp(0.15, 1.0);
+        let h_geom = (h_center * center_w + h_ctrl * (1.0 - center_w)).clamp(-0.98, 0.98);
+        let geom_weight = (1.0 / (0.20 + span_h)).clamp(0.4, 5.0);
+
+        let (ergo_w, ctrl_w, prev_w) = if watch_elev.is_some() {
+            (0.45, 0.25, 0.30)
+        } else {
+            (0.75, 1.40, 0.35)
+        };
+
         let eval_cost = |theta: f64| -> (f64, V3, V3) {
             let dir = add(mul(u1, theta.cos()), mul(u2, theta.sin()));
             let elbow = add(center, mul(dir, r));
-            let mut cost = 0.75 * (1.0 - dot(dir, ergo_pole));
+            let mut cost = ergo_w * (1.0 - dot(dir, ergo_pole));
             if let Some(cp) = ctrl_pole {
-                cost += 1.40 * (1.0 - dot(dir, cp));
+                cost += ctrl_w * (1.0 - dot(dir, cp));
             }
             if let Some(prev) = prev_dir {
-                cost += 0.35 * (1.0 - dot(dir, prev));
+                cost += prev_w * (1.0 - dot(dir, prev));
             }
             if let Some(h_target) = watch_elev {
                 let h_cand = ((wrist[1] - elbow[1]) / forearm_len).clamp(-1.0, 1.0);
                 let err = h_cand - h_target;
-                cost += 2.0 * err * err;
+                cost += 14.0 * err * err;
             }
             (cost, dir, elbow)
         };
@@ -677,6 +725,8 @@ impl ArmSolver {
             vel,
             elbow: best_elbow,
             wrist,
+            h_geom,
+            geom_weight,
         }
     }
 }
@@ -1487,7 +1537,7 @@ fn run_loop(
                     }
                 }
             } else if let Some(sess) = current_sess
-                && now.saturating_duration_since(last_arm_try) >= Duration::from_secs(3)
+                && now.saturating_duration_since(last_arm_try) >= Duration::from_secs(1)
             {
                 last_arm_try = now;
                 if let Some(req) = start_arm(sess) {
@@ -1525,7 +1575,6 @@ fn run_loop(
                 let t_raw = frame.standing_from_raw;
                 let watch_elev = watch_imu.forearm_elevation(now);
                 let scale = f64::from(cfg.arm_scale_pct.clamp(80, 120)) / 100.0;
-                let forearm_len = 0.26 * scale;
                 let left_wrist = frame.left.map(|(c, k)| wrist_and_forearm(true, c, k, scale).0);
                 let right_wrist = frame.right.map(|(c, k)| wrist_and_forearm(false, c, k, scale).0);
 
@@ -1536,7 +1585,7 @@ fn run_loop(
                     let solved =
                         left_solver.solve(true, head, ctrl, kind, right_wrist, frame.waist, watch_elev, cfg, now);
                     if cfg.use_watch_imu && watch_imu.is_fresh(now) {
-                        watch_imu.learn((solved.wrist[1] - solved.elbow[1]) / forearm_len, now);
+                        watch_imu.learn(solved.h_geom, solved.geom_weight, now);
                     }
                     if let Some(w) = &shm {
                         w.write_slot(
@@ -1572,7 +1621,7 @@ fn run_loop(
                         now,
                     );
                     if use_watch_here && cfg.use_watch_imu && watch_imu.is_fresh(now) {
-                        watch_imu.learn((solved.wrist[1] - solved.elbow[1]) / forearm_len, now);
+                        watch_imu.learn(solved.h_geom, solved.geom_weight, now);
                     }
                     if let Some(w) = &shm {
                         w.write_slot(
@@ -1736,5 +1785,35 @@ mod tests {
         assert!((0.12..=0.14).contains(&d_wrist_mid), "mid={d_wrist_mid}");
         // Forearm angles upward toward shoulder (not pitched -40 deg downward with raw handle +Z)
         assert!(solved.elbow[1] > solved.wrist[1] + 0.04, "elbow y={} wrist y={}", solved.elbow[1], solved.wrist[1]);
+    }
+
+    #[test]
+    fn watch_elevation_visibly_drives_elbow_with_stationary_controller() {
+        let head = Rigid {
+            pos: [0.0, 1.65, 0.0],
+            ..Rigid::default()
+        };
+        let ctrl = Rigid {
+            pos: [-0.20, 1.32, -0.45],
+            ..Rigid::default()
+        };
+        let cfg = TrackerSettings {
+            enabled: true,
+            position_pct: 50,
+            ..TrackerSettings::default()
+        };
+        let now = Instant::now();
+        let mut s_low = ArmSolver::default();
+        let low = s_low.solve(true, head, ctrl, ControllerKind::Knuckles, None, None, Some(0.65), cfg, now);
+        let mut s_high = ArmSolver::default();
+        let high = s_high.solve(true, head, ctrl, ControllerKind::Knuckles, None, None, Some(-0.55), cfg, now);
+        // Raising elbow via Watch D3 (negative h = elbow above wrist) must lift tracker > 10 cm
+        assert!(
+            high.pos[1] - low.pos[1] > 0.10,
+            "high.y={} low.y={} delta={}",
+            high.pos[1],
+            low.pos[1],
+            high.pos[1] - low.pos[1]
+        );
     }
 }
