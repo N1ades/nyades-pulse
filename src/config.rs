@@ -455,6 +455,10 @@ pub struct TrackerSettings {
     pub use_watch_imu: bool,
     /// Arm proportion scale in percent (80..=120, default 100).
     pub arm_scale_pct: u8,
+    /// Pose & sensor smoothing strength (0..=100, default 30).
+    pub smoothing_pct: u8,
+    /// IK estimation weight vs Watch D3 sensor (0..=100, default 35).
+    pub estimate_pct: u8,
 }
 
 impl Default for TrackerSettings {
@@ -465,6 +469,8 @@ impl Default for TrackerSettings {
             position_pct: 50,
             use_watch_imu: true,
             arm_scale_pct: 100,
+            smoothing_pct: 30,
+            estimate_pct: 35,
         }
     }
 }
@@ -620,12 +626,14 @@ impl Settings {
         let t = &self.tracker;
         let _ = writeln!(
             s,
-            "tracker_enabled={}\ntracker_arm={}\ntracker_pos_pct={}\ntracker_watch_imu={}\ntracker_arm_scale={}",
+            "tracker_enabled={}\ntracker_arm={}\ntracker_pos_pct={}\ntracker_watch_imu={}\ntracker_arm_scale={}\ntracker_smoothing={}\ntracker_estimate={}",
             u8::from(t.enabled),
             t.arm.as_str(),
             t.position_pct,
             u8::from(t.use_watch_imu),
             t.arm_scale_pct,
+            t.smoothing_pct,
+            t.estimate_pct,
         );
         s
     }
@@ -729,6 +737,8 @@ impl Settings {
             "tracker_pos_pct" => if let Ok(n) = v.parse::<u8>() { self.tracker.position_pct = n.min(100); },
             "tracker_watch_imu" => self.tracker.use_watch_imu = v == "1",
             "tracker_arm_scale" => if let Ok(n) = v.parse::<u8>() { self.tracker.arm_scale_pct = n.clamp(80, 120); },
+            "tracker_smoothing" => if let Ok(n) = v.parse::<u8>() { self.tracker.smoothing_pct = n.min(100); },
+            "tracker_estimate" => if let Ok(n) = v.parse::<u8>() { self.tracker.estimate_pct = n.min(100); },
             _ => {}
         }
     }

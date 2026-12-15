@@ -27,6 +27,26 @@ fn position_caption(pct: u8) -> String {
     format!("{pct}% · {label}")
 }
 
+fn estimate_caption(pct: u8) -> String {
+    let label = match pct {
+        0..=15 => "Watch priority",
+        16..=45 => "Watch + IK",
+        46..=79 => "Balanced",
+        _ => "Strong IK",
+    };
+    format!("{pct}% · {label}")
+}
+
+fn smoothing_caption(pct: u8) -> String {
+    let label = match pct {
+        0..=10 => "Raw",
+        11..=45 => "Responsive",
+        46..=79 => "Smooth",
+        _ => "Heavy",
+    };
+    format!("{pct}% · {label}")
+}
+
 fn active_inputs_summary(t: &crate::runtime::TrackerSnapshot) -> String {
     let mut parts = Vec::with_capacity(4);
     if t.has_head {
@@ -66,7 +86,7 @@ impl UiState {
         let live = t.publishing_left || t.publishing_right;
 
         // ── 1. Hero status & primary toggle ────────────────────────────────
-        cv.surface(Rect::new(32., 114., 896., 104.), p.panel, p.line);
+        cv.surface(Rect::new(32., 112., 896., 92.), p.panel, p.line);
         let (headline, detail, dot_color) = if !cfg.enabled {
             (
                 "Tracker off",
@@ -110,18 +130,18 @@ impl UiState {
             )
         };
 
-        cv.dot(60., 151., 5., dot_color);
-        cv.text(B, 20., 78., 138., p.fg, headline);
+        cv.dot(60., 145., 5., dot_color);
+        cv.text(B, 20., 78., 132., p.fg, headline);
         cv.text_clip(
             R,
             14.,
-            Rect::new(78., 166., 615., 32.),
+            Rect::new(78., 160., 615., 30.),
             p.muted,
             detail,
             false,
         );
 
-        let toggle_btn = Rect::new(714., 143., 186., 44.);
+        let toggle_btn = Rect::new(714., 136., 186., 44.);
         if cfg.enabled {
             if draw_btn(cv, p, toggle_btn, "Stop tracker", false, true, inp) {
                 cfg.enabled = false;
@@ -131,14 +151,14 @@ impl UiState {
         }
 
         // ── 2. Placement & tracking settings ───────────────────────────────
-        cv.surface(Rect::new(32., 236., 896., 246.), p.panel, p.line);
+        cv.surface(Rect::new(32., 220., 896., 282.), p.panel, p.line);
 
         // Row 1: Arm selector
-        cv.text(B, 15., 58., 266., p.fg, "Tracked arm");
+        cv.text(B, 15., 58., 243., p.fg, "Tracked arm");
         if let Some(choice) = liquid::segment(
             cv,
             p,
-            Rect::new(560., 256., 340., 36.),
+            Rect::new(560., 234., 340., 34.),
             &["Left", "Right", "Both"],
             cfg.arm.index(),
             inp,
@@ -146,24 +166,24 @@ impl UiState {
             cfg.arm = TrackerArm::from_index(choice);
         }
 
-        cv.line(58., 308., 900., 308., 1., p.line);
+        cv.line(58., 280., 900., 280., 1., p.line);
 
         // Row 2: Wrist <-> Elbow slider
-        cv.text(B, 15., 58., 323., p.fg, "Tracker position");
+        cv.text(B, 15., 58., 292., p.fg, "Tracker position");
         let pos_label = position_caption(cfg.position_pct);
         let pos_w = cv.measure(B, 14., &pos_label);
         cv.text(
             B,
             14.,
             (900. - pos_w).max(260.),
-            323.,
+            292.,
             theme::legible(p.accent, &[p.panel]),
             &pos_label,
         );
 
-        let rail = Rect::new(58., 349., 842., 26.);
+        let rail = Rect::new(58., 316., 842., 24.);
         cv.register(rail);
-        let track_y = rail.y + 10.;
+        let track_y = rail.y + 9.;
         cv.rounded(Rect::new(rail.x, track_y, rail.w, 6.), 3., p.edge, 90);
         let frac = f32::from(cfg.position_pct.min(100)) / 100.;
         let fill_w = (rail.w * frac).max(6.);
@@ -187,8 +207,8 @@ impl UiState {
             cfg.position_pct = next.clamp(0, 100) as u8;
         }
 
-        cv.text(R, 12., 58., 378., p.muted, "Wrist (0%)");
-        let mid_btn = Rect::new(mid_x - 54., 374., 108., 22.);
+        cv.text(R, 12., 58., 344., p.muted, "Wrist (0%)");
+        let mid_btn = Rect::new(mid_x - 54., 340., 108., 22.);
         cv.register(mid_btn);
         let mid_hover = mid_btn.contains(inp.mx, inp.my);
         cv.text_clip(
@@ -203,15 +223,66 @@ impl UiState {
             cfg.position_pct = 50;
         }
         let elbow_w = cv.measure(R, 12., "Elbow (100%)");
-        cv.text(R, 12., 900. - elbow_w, 378., p.muted, "Elbow (100%)");
+        cv.text(R, 12., 900. - elbow_w, 344., p.muted, "Elbow (100%)");
 
-        cv.line(58., 408., 900., 408., 1., p.line);
+        cv.line(58., 368., 900., 368., 1., p.line);
 
-        // Row 3: Watch D3 IMU toggle + optional Zero + Arm scale stepper
+        // Row 3: Smoothing & Estimate sliders side by side
+        let accent_legible = theme::legible(p.accent, &[p.panel]);
+        for (id, title, caption, rail_rect, value) in [
+            (
+                "tracker_smooth",
+                "Smoothing",
+                smoothing_caption(cfg.smoothing_pct),
+                Rect::new(58., 404., 398., 24.),
+                &mut cfg.smoothing_pct,
+            ),
+            (
+                "tracker_estimate",
+                "Estimate",
+                estimate_caption(cfg.estimate_pct),
+                Rect::new(502., 404., 398., 24.),
+                &mut cfg.estimate_pct,
+            ),
+        ] {
+            cv.text(B, 14.5, rail_rect.x, 380., p.fg, title);
+            let cap_w = cv.measure(B, 13.5, &caption);
+            cv.text(
+                B,
+                13.5,
+                (rail_rect.x + rail_rect.w - cap_w).max(rail_rect.x + 110.),
+                380.,
+                accent_legible,
+                &caption,
+            );
+            cv.register(rail_rect);
+            let ty = rail_rect.y + 9.;
+            cv.rounded(Rect::new(rail_rect.x, ty, rail_rect.w, 6.), 3., p.edge, 90);
+            let f = f32::from((*value).min(100)) / 100.;
+            let fw = (rail_rect.w * f).max(6.);
+            cv.rounded(Rect::new(rail_rect.x, ty, fw, 6.), 3., p.accent, 235);
+            let kx = rail_rect.x + rail_rect.w * f;
+            cv.dot(kx, ty + 3., 8.5, p.fg);
+            cv.dot(kx, ty + 3., 5.5, p.accent);
+            if inp.pressed && rail_rect.contains(inp.mx, inp.my) {
+                self.drag_slider = Some(id);
+            }
+            if self.drag_slider == Some(id) && inp.down {
+                *value = (((inp.mx - rail_rect.x) / rail_rect.w).clamp(0., 1.) * 100.).round() as u8;
+            }
+            if self.focus.focused(rail_rect) && self.focus.nudge != 0 {
+                let next = i16::from(*value) + i16::from(self.focus.nudge) * 5;
+                *value = next.clamp(0, 100) as u8;
+            }
+        }
+
+        cv.line(58., 440., 900., 440., 1., p.line);
+
+        // Row 4: Watch D3 IMU toggle + optional Zero + Arm scale stepper
         if liquid::toggle(
             cv,
             p,
-            Rect::new(58., 425., 265., 34.),
+            Rect::new(58., 454., 265., 34.),
             "Use Watch D3 sensor",
             cfg.use_watch_imu,
             inp,
@@ -219,23 +290,23 @@ impl UiState {
             cfg.use_watch_imu = !cfg.use_watch_imu;
         }
         if cfg.use_watch_imu && t.watch_imu_active {
-            if draw_btn(cv, p, Rect::new(340., 426., 112., 32.), "Zero watch", false, false, inp) {
+            if draw_btn(cv, p, Rect::new(340., 455., 112., 32.), "Zero watch", false, false, inp) {
                 action = UiAction::ZeroTrackerWatch;
             }
         } else if cfg.use_watch_imu && snap.watch.link.connected().is_none() {
-            cv.text(R, 13., 342., 434., p.muted, "Watch offline · using VR IK");
+            cv.text(R, 13., 342., 463., p.muted, "Watch offline · using VR IK");
         }
 
-        cv.text(B, 14., 626., 434., p.fg, "Arm scale");
-        let minus = Rect::new(724., 426., 36., 32.);
-        let plus = Rect::new(864., 426., 36., 32.);
+        cv.text(B, 14., 626., 463., p.fg, "Arm scale");
+        let minus = Rect::new(724., 455., 36., 32.);
+        let plus = Rect::new(864., 455., 36., 32.);
         if draw_btn(cv, p, minus, "-", false, false, inp) {
             cfg.arm_scale_pct = cfg.arm_scale_pct.saturating_sub(5).clamp(80, 120);
         }
         cv.text_clip(
             B,
             14.,
-            Rect::new(762., 426., 100., 32.),
+            Rect::new(762., 455., 100., 32.),
             p.fg,
             &format!("{}%", cfg.arm_scale_pct),
             true,
@@ -245,16 +316,16 @@ impl UiState {
         }
 
         // ── 3. SteamVR & input readiness ───────────────────────────────────
-        cv.surface(Rect::new(32., 500., 896., 112.), p.panel, p.line);
+        cv.surface(Rect::new(32., 518., 896., 96.), p.panel, p.line);
 
         // Col 1: SteamVR
-        cv.text(R, 13., 58., 518., p.muted, "SteamVR");
-        cv.dot(64., 560., 4.5, if t.steamvr_connected { p.ok } else { p.muted });
+        cv.text(R, 13., 58., 533., p.muted, "SteamVR");
+        cv.dot(64., 572., 4.5, if t.steamvr_connected { p.ok } else { p.muted });
         cv.text(
             B,
             16.,
             78.,
-            550.,
+            562.,
             p.fg,
             if t.steamvr_connected {
                 "Connected"
@@ -265,10 +336,10 @@ impl UiState {
             },
         );
 
-        cv.line(316., 520., 316., 592., 1., p.line);
+        cv.line(316., 534., 316., 598., 1., p.line);
 
         // Col 2: Virtual driver
-        cv.text(R, 13., 342., 518., p.muted, "Virtual driver");
+        cv.text(R, 13., 342., 533., p.muted, "Virtual driver");
         let (drv_color, drv_text) = if t.driver_active {
             (p.ok, "Active")
         } else if t.driver_installed {
@@ -276,23 +347,23 @@ impl UiState {
         } else {
             (p.warn, "Not installed")
         };
-        cv.dot(348., 560., 4.5, drv_color);
-        cv.text(B, 16., 362., 550., p.fg, drv_text);
+        cv.dot(348., 572., 4.5, drv_color);
+        cv.text(B, 16., 362., 562., p.fg, drv_text);
         if !t.driver_installed {
-            if draw_btn(cv, p, Rect::new(492., 543., 116., 32.), "Install driver", true, false, inp) {
+            if draw_btn(cv, p, Rect::new(492., 555., 116., 32.), "Install driver", true, false, inp) {
                 action = UiAction::InstallVrDriver;
             }
         }
 
-        cv.line(626., 520., 626., 592., 1., p.line);
+        cv.line(626., 534., 626., 598., 1., p.line);
 
         // Col 3: Active inputs
-        cv.text(R, 13., 652., 518., p.muted, "Active inputs");
+        cv.text(R, 13., 652., 533., p.muted, "Active inputs");
         let inputs = active_inputs_summary(t);
         cv.text_clip(
             B,
             15.,
-            Rect::new(652., 544., 256., 34.),
+            Rect::new(652., 556., 256., 34.),
             p.fg,
             &inputs,
             false,

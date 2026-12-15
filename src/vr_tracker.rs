@@ -258,7 +258,9 @@ impl WatchImuFilter {
         self.axis_locked = false;
     }
 
-    fn ingest(&mut self, pairs: &[Pair], now: Instant) {
+    fn ingest(&mut self, pairs: &[Pair], smoothing_pct: u8, now: Instant) {
+        let s = f64::from(smoothing_pct.min(100)) / 100.0;
+        let g_alpha = 0.04 + 0.31 * (1.0 - s) * (1.0 - s);
         for p in pairs {
             let acc = [f64::from(p.acc[0]), f64::from(p.acc[1]), f64::from(p.acc[2])];
             let mag = len(acc);
@@ -274,7 +276,7 @@ impl WatchImuFilter {
                 self.acc_norm_ema = self.acc_norm_ema * 0.995 + mag * 0.005;
                 if let Some(g_new) = unit(acc) {
                     self.gravity = Some(match self.gravity {
-                        Some(prev) => unit(lerp3(prev, g_new, 0.18)).unwrap_or(g_new),
+                        Some(prev) => unit(lerp3(prev, g_new, g_alpha)).unwrap_or(g_new),
                         None => g_new,
                     });
                 }
@@ -627,10 +629,16 @@ impl ArmSolver {
         let h_geom = (h_center * center_w + h_ctrl * (1.0 - center_w)).clamp(-0.98, 0.98);
         let geom_weight = (1.0 / (0.20 + span_h)).clamp(0.4, 5.0);
 
-        let (ergo_w, ctrl_w, prev_w) = if watch_elev.is_some() {
-            (0.45, 0.25, 0.30)
+        let s = f64::from(cfg.smoothing_pct.min(100)) / 100.0;
+        let e = f64::from(cfg.estimate_pct.min(100)) / 100.0;
+        let prev_w = 0.10 + 0.85 * s;
+        let (ergo_w, ctrl_w, watch_w) = if watch_elev.is_some() {
+            // 0% estimate = Watch D3 leads strongly; 100% = strong IK estimation + gentle watch nudge
+            let ww = 1.5 + 20.5 * (1.0 - e).powf(1.35);
+            (0.25 + 1.00 * e, 0.05 + 1.55 * e, ww)
         } else {
-            (0.75, 1.40, 0.35)
+            // Without Watch D3: 0% = direct controller forearm cue, 100% = ergonomic arm estimation
+            (0.25 + 1.40 * e, 2.00 - 1.40 * e, 0.0)
         };
 
         let eval_cost = |theta: f64| -> (f64, V3, V3) {
@@ -646,7 +654,7 @@ impl ArmSolver {
             if let Some(h_target) = watch_elev {
                 let h_cand = ((wrist[1] - elbow[1]) / forearm_len).clamp(-1.0, 1.0);
                 let err = h_cand - h_target;
-                cost += 14.0 * err * err;
+                cost += watch_w * err * err;
             }
             (cost, dir, elbow)
         };
@@ -702,8 +710,9 @@ impl ArmSolver {
         self.prev_up = Some(y_axis);
         let target_rot = basis_to_quat([x_axis, y_axis, z_axis]);
 
-        // 9. Smooth exponential filter + clamped linear velocity
-        let alpha = 1.0 - (-dt / 0.020).exp();
+        // 9. Configurable exponential smoothing + clamped linear velocity
+        let tau_pose = 0.004 + 0.036 * s + 0.120 * s * s;
+        let alpha = 1.0 - (-dt / tau_pose).exp();
 
         let prev_pos = self.smooth_pos.unwrap_or(target_pos);
         let pos = lerp3(prev_pos, target_pos, alpha);
@@ -1533,7 +1542,7 @@ fn run_loop(
                 } else {
                     let rows = req.drain(now);
                     if !rows.is_empty() {
-                        watch_imu.ingest(&rows, now);
+                        watch_imu.ingest(&rows, cfg.smoothing_pct, now);
                     }
                 }
             } else if let Some(sess) = current_sess
