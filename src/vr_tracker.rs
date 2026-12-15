@@ -240,6 +240,8 @@ struct WatchImuFilter {
     samples: u32,
     axis: Option<V3>,
     axis_locked: bool,
+    smooth_elev: Option<f64>,
+    last_eval: Option<Instant>,
 }
 
 impl WatchImuFilter {
@@ -256,11 +258,13 @@ impl WatchImuFilter {
         self.samples = 0;
         self.axis = None;
         self.axis_locked = false;
+        self.smooth_elev = None;
+        self.last_eval = None;
     }
 
     fn ingest(&mut self, pairs: &[Pair], smoothing_pct: u8, now: Instant) {
         let s = f64::from(smoothing_pct.min(100)) / 100.0;
-        let g_alpha = 0.04 + 0.31 * (1.0 - s) * (1.0 - s);
+        let g_alpha = 0.06 + 0.28 * (1.0 - s) * (1.0 - s);
         for p in pairs {
             let acc = [f64::from(p.acc[0]), f64::from(p.acc[1]), f64::from(p.acc[2])];
             let mag = len(acc);
@@ -272,7 +276,7 @@ impl WatchImuFilter {
             }
             let ratio = mag / self.acc_norm_ema;
             // Only trust gravity direction when acceleration is near 1g.
-            if (0.78..=1.24).contains(&ratio) {
+            if (0.80..=1.22).contains(&ratio) {
                 self.acc_norm_ema = self.acc_norm_ema * 0.995 + mag * 0.005;
                 if let Some(g_new) = unit(acc) {
                     self.gravity = Some(match self.gravity {
@@ -287,12 +291,13 @@ impl WatchImuFilter {
 
     fn is_fresh(&self, now: Instant) -> bool {
         self.last_sample
-            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(800))
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(900))
             && self.gravity.is_some()
     }
 
     /// Feeds watch-free forearm elevation `h_geom = (wrist.y - elbow_geom.y) / L2`
     /// with geometric confidence `weight` to align the watch strap axis along the forearm.
+    /// Rejects axes with high fit residual so wrist pronation/roll never hijacks the elbow.
     fn learn(&mut self, h_geom: f64, weight: f64, now: Instant) {
         let Some(g) = self.gravity.filter(|_| self.is_fresh(now)) else {
             return;
@@ -300,13 +305,13 @@ impl WatchImuFilter {
         if !h_geom.is_finite() || !weight.is_finite() || weight <= 0.0 {
             return;
         }
-        // Once locked by full 3D motion, only gently refine during well-constrained
-        // (extended-arm) moments so bending/raising your elbow freely never un-learns the watch.
-        if self.axis_locked && weight < 1.4 {
+        // Once verified & locked, only gently refine during extended-arm poses where
+        // shoulder->wrist geometry pins forearm elevation independently of wrist bend.
+        if self.axis_locked && weight < 1.5 {
             return;
         }
         let h = h_geom.clamp(-0.98, 0.98);
-        let decay = if self.samples < 300 { 0.996 } else { 0.9995 };
+        let decay = if self.samples < 400 { 0.997 } else { 0.9996 };
         for r in 0..3 {
             self.atb[r] = self.atb[r] * decay + weight * g[r] * h;
             for c in 0..3 {
@@ -317,58 +322,68 @@ impl WatchImuFilter {
         self.sum_h = self.sum_h * decay + weight * h;
         self.sum_h2 = self.sum_h2 * decay + weight * h * h;
         self.samples = self.samples.saturating_add(1);
-        if self.samples >= 20 && self.samples % 4 == 0 && self.weight_sum > 4.0 {
+        if self.samples >= 32 && self.samples % 4 == 0 && self.weight_sum > 6.0 {
             let mean_h = self.sum_h / self.weight_sum;
             let var_h = (self.sum_h2 / self.weight_sum - mean_h * mean_h).max(0.0);
-            if var_h >= 0.010
+            if var_h >= 0.015
                 && let Some(sol) = solve_3x3_ridge(self.ata, self.atb, 0.25)
-                && len(sol) >= 0.40
+                && len(sol) >= 0.45
                 && let Some(ax) = unit(sol)
             {
-                self.axis = Some(ax);
-                if var_h >= 0.025 && self.samples >= 60 {
-                    self.axis_locked = true;
-                }
-            } else if self.axis.is_none() && mean_h.abs() >= 0.30 {
-                // Immediate bootstrap to the best matching cardinal watch PCB axis
-                // until the user moves their arm vertically for full 3D strap refinement.
-                const CARDINALS: [V3; 6] = [
-                    [1.0, 0.0, 0.0],
-                    [-1.0, 0.0, 0.0],
-                    [0.0, 1.0, 0.0],
-                    [0.0, -1.0, 0.0],
-                    [0.0, 0.0, 1.0],
-                    [0.0, 0.0, -1.0],
-                ];
-                let mut best_ax = None;
-                let mut best_err = 0.28;
-                for c in CARDINALS {
-                    let err = (dot(c, g) - mean_h).abs();
-                    if err < best_err {
-                        best_err = err;
-                        best_ax = Some(c);
-                    }
-                }
-                if let Some(ax) = best_ax {
+                let rms = fit_rms(self.ata, self.atb, self.sum_h2, self.weight_sum, ax);
+                if rms < 0.24 {
                     self.axis = Some(ax);
+                    if var_h >= 0.025 && self.samples >= 80 && rms < 0.20 {
+                        self.axis_locked = true;
+                    }
                 }
             }
         }
     }
 
-    /// Returns the watch-estimated vertical forearm sine `(W.y - E.y) / L2` in `[-0.98, 0.98]`.
-    fn forearm_elevation(&self, now: Instant) -> Option<f64> {
+    /// Returns smoothly interpolated watch-estimated forearm elevation `(W.y - E.y) / L2`,
+    /// eliminating 10 Hz RFCOMM batch stair-stepping.
+    fn forearm_elevation(&mut self, smoothing_pct: u8, now: Instant) -> Option<f64> {
         if !self.is_fresh(now) {
+            self.smooth_elev = None;
+            self.last_eval = None;
             return None;
         }
         let g = self.gravity?;
         let ax = self.axis?;
-        Some(dot(ax, g).clamp(-0.98, 0.98))
+        let raw_h = dot(ax, g).clamp(-0.98, 0.98);
+        let dt = self
+            .last_eval
+            .map_or(0.006, |prev| now.saturating_duration_since(prev).as_secs_f64())
+            .clamp(0.001, 0.1);
+        self.last_eval = Some(now);
+        let s = f64::from(smoothing_pct.min(100)) / 100.0;
+        let tau = 0.020 + 0.060 * s + 0.120 * s * s;
+        let alpha = 1.0 - (-dt / tau).exp();
+        let next = match self.smooth_elev {
+            Some(prev) => prev + (raw_h - prev) * alpha,
+            None => raw_h,
+        };
+        self.smooth_elev = Some(next);
+        Some(next)
     }
 
     fn aligned(&self, now: Instant) -> bool {
         self.is_fresh(now) && self.axis.is_some()
     }
+}
+
+fn fit_rms(ata: [[f64; 3]; 3], atb: V3, sum_h2: f64, weight_sum: f64, ax: V3) -> f64 {
+    if weight_sum <= 1e-6 {
+        return 1.0;
+    }
+    let a_ax = [
+        ata[0][0] * ax[0] + ata[0][1] * ax[1] + ata[0][2] * ax[2],
+        ata[1][0] * ax[0] + ata[1][1] * ax[1] + ata[1][2] * ax[2],
+        ata[2][0] * ax[0] + ata[2][1] * ax[1] + ata[2][2] * ax[2],
+    ];
+    let mse = (dot(ax, a_ax) - 2.0 * dot(atb, ax) + sum_h2) / weight_sum;
+    mse.max(0.0).sqrt()
 }
 
 fn solve_3x3_ridge(mut a: [[f64; 3]; 3], mut b: V3, ridge: f64) -> Option<V3> {
@@ -485,7 +500,8 @@ pub(crate) struct ArmSolver {
     torso_fwd: Option<V3>,
     prev_elbow_dir: Option<V3>,
     prev_up: Option<V3>,
-    smooth_pos: Option<V3>,
+    prev_pos: Option<V3>,
+    smooth_vel: V3,
     smooth_rot: Option<Q4>,
     last_time: Option<Instant>,
 }
@@ -571,10 +587,10 @@ impl ArmSolver {
                 Some(hf) => horiz(lerp3(head_fwd, hf, 0.45)).unwrap_or(head_fwd),
                 None => head_fwd,
             };
-            // When looking down to inspect your arm, keep torso heading steady so turning
-            // your head does not swing the virtual shoulder away from your real shoulder.
-            let looking_down = head_fwd_3d[1] < -0.30;
-            let tau = if looking_down { 1.4 } else { 0.18 };
+            // Keep torso heading responsive during normal VR posture; only slow yaw when
+            // staring sharply down (>38 deg) directly at your arm or feet.
+            let looking_straight_down = head_fwd_3d[1] < -0.62;
+            let tau = if looking_straight_down { 0.45 } else { 0.08 };
             let yaw_alpha = 1.0 - (-dt / tau).exp();
             let fwd = match self.torso_fwd {
                 Some(prev) => horiz(lerp3(prev, target_fwd, yaw_alpha)).unwrap_or(target_fwd),
@@ -631,11 +647,12 @@ impl ArmSolver {
 
         let s = f64::from(cfg.smoothing_pct.min(100)) / 100.0;
         let e = f64::from(cfg.estimate_pct.min(100)) / 100.0;
-        let prev_w = 0.10 + 0.85 * s;
+        // Mild anti-branch-flip tiebreaker only (actual smoothing happens cleanly on the circle below).
+        let prev_w = 0.18;
         let (ergo_w, ctrl_w, watch_w) = if watch_elev.is_some() {
             // 0% estimate = Watch D3 leads strongly; 100% = strong IK estimation + gentle watch nudge
-            let ww = 1.5 + 20.5 * (1.0 - e).powf(1.35);
-            (0.25 + 1.00 * e, 0.05 + 1.55 * e, ww)
+            let ww = 1.5 + 16.5 * (1.0 - e).powf(1.35);
+            (0.35 + 1.00 * e, 0.10 + 1.45 * e, ww)
         } else {
             // Without Watch D3: 0% = direct controller forearm cue, 100% = ergonomic arm estimation
             (0.25 + 1.40 * e, 2.00 - 1.40 * e, 0.0)
@@ -663,7 +680,7 @@ impl ArmSolver {
         const SAMPLES: usize = 36;
         let step = std::f64::consts::TAU / SAMPLES as f64;
         let mut best_theta = 0.0;
-        let (mut best_cost, mut best_dir, mut best_elbow) = eval_cost(0.0);
+        let (mut best_cost, mut best_dir, mut _best_elbow) = eval_cost(0.0);
         for i in 1..SAMPLES {
             let th = i as f64 * step;
             let (c, dir, el) = eval_cost(th);
@@ -671,7 +688,7 @@ impl ArmSolver {
                 best_cost = c;
                 best_theta = th;
                 best_dir = dir;
-                best_elbow = el;
+                _best_elbow = el;
             }
         }
         let mut delta = step * 0.5;
@@ -682,20 +699,39 @@ impl ArmSolver {
                     best_cost = c;
                     best_theta = candidate;
                     best_dir = dir;
-                    best_elbow = el;
+                    _best_elbow = el;
                 }
             }
             delta *= 0.5;
         }
-        self.prev_elbow_dir = Some(best_dir);
 
-        // 7. Place virtual tracker between wrist (0%) and elbow (100%) — default 50% midpoint!
+        // 7. Smooth ONLY the elbow swivel direction on the (u1, u2) circle — NEVER lag the Lighthouse wrist!
+        // This locks forearm length identically to `forearm_len` and eliminates rubber-band hand lag.
+        let tau_swivel = 0.004 + 0.036 * s + 0.140 * s * s;
+        let alpha = 1.0 - (-dt / tau_swivel).exp();
+        let smooth_dir = match self.prev_elbow_dir {
+            Some(prev) => {
+                let blended = lerp3(prev, best_dir, alpha);
+                let p1 = dot(blended, u1);
+                let p2 = dot(blended, u2);
+                let pn = p1.hypot(p2);
+                if pn > 1e-6 {
+                    add(mul(u1, p1 / pn), mul(u2, p2 / pn))
+                } else {
+                    best_dir
+                }
+            }
+            None => best_dir,
+        };
+        self.prev_elbow_dir = Some(smooth_dir);
+        let smooth_elbow = add(center, mul(smooth_dir, r));
+
         let t = f64::from(cfg.position_pct.min(100)) / 100.0;
-        let target_pos = lerp3(wrist, best_elbow, t);
+        let pos = lerp3(wrist, smooth_elbow, t);
 
         // 8. Flip-free forearm orientation (Z = wrist -> elbow, Y = bend outward / parallel transport)
-        let z_axis = unit(sub(best_elbow, wrist)).unwrap_or(forearm_back);
-        let bend_hint = unit(add(mul(best_dir, 0.75), mul(Y, 0.25))).unwrap_or(Y);
+        let z_axis = unit(sub(smooth_elbow, wrist)).unwrap_or(forearm_back);
+        let bend_hint = unit(add(mul(smooth_dir, 0.75), mul(Y, 0.25))).unwrap_or(Y);
         let up_seed = match self.prev_up {
             Some(prev) => unit(lerp3(prev, bend_hint, 0.25)).unwrap_or(bend_hint),
             None => bend_hint,
@@ -710,29 +746,31 @@ impl ArmSolver {
         self.prev_up = Some(y_axis);
         let target_rot = basis_to_quat([x_axis, y_axis, z_axis]);
 
-        // 9. Configurable exponential smoothing + clamped linear velocity
-        let tau_pose = 0.004 + 0.036 * s + 0.120 * s * s;
-        let alpha = 1.0 - (-dt / tau_pose).exp();
-
-        let prev_pos = self.smooth_pos.unwrap_or(target_pos);
-        let pos = lerp3(prev_pos, target_pos, alpha);
+        // 9. Smooth orientation slerp & filtered velocity (no raw finite-diff jitter spikes to SteamVR)
         let rot = match self.smooth_rot {
             Some(prev_rot) => qslerp(prev_rot, target_rot, alpha),
             None => target_rot,
         };
-        let mut vel = mul(sub(pos, prev_pos), 1.0 / dt);
-        let speed = len(vel);
-        if speed > 4.0 {
-            vel = mul(vel, 4.0 / speed);
-        }
-        self.smooth_pos = Some(pos);
         self.smooth_rot = Some(rot);
+
+        let raw_vel = match self.prev_pos {
+            Some(prev) => mul(sub(pos, prev), 1.0 / dt),
+            None => [0.0; 3],
+        };
+        self.prev_pos = Some(pos);
+        let vel_alpha = 1.0 - (-dt / 0.028).exp();
+        let mut vel = lerp3(self.smooth_vel, raw_vel, vel_alpha);
+        let speed = len(vel);
+        if speed > 3.0 {
+            vel = mul(vel, 3.0 / speed);
+        }
+        self.smooth_vel = vel;
 
         SolvedPose {
             pos,
             rot,
             vel,
-            elbow: best_elbow,
+            elbow: smooth_elbow,
             wrist,
             h_geom,
             geom_weight,
@@ -1094,7 +1132,9 @@ mod openvr {
             }
 
             let mut rows = [TrackingPose::default(); DEVICE_COUNT];
-            unsafe { (self.poses)(STANDING, 0.0, rows.as_mut_ptr(), DEVICE_COUNT as u32) };
+            // Request 14 ms Valve Lighthouse photon prediction so virtual forearm moves
+            // in exact lockstep with rendered Index controllers in SteamVR / VRChat.
+            unsafe { (self.poses)(STANDING, 0.014, rows.as_mut_ptr(), DEVICE_COUNT as u32) };
             let raw_mat = unsafe { (self.raw_to_standing)() };
             let standing_from_raw = Rigid::from_matrix(raw_mat.m).unwrap_or_default();
 
@@ -1460,6 +1500,36 @@ fn run_loop(
 }
 
 #[cfg(windows)]
+struct HighResTimer;
+
+#[cfg(windows)]
+impl HighResTimer {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeEndPeriod(period: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn run_loop(
     cfg_lock: &Mutex<TrackerSettings>,
     snap_lock: &Mutex<TrackerSnapshot>,
@@ -1468,6 +1538,7 @@ fn run_loop(
     watch_session: &(dyn Fn() -> Option<u64> + Send + Sync),
     start_arm: &(dyn Fn(u64) -> Option<crate::watch::arm_api::ArmRequest> + Send + Sync),
 ) {
+    let _timer_guard = HighResTimer::acquire();
     let mut shm = shm::ShmWriter::open();
     let mut vr: Option<openvr::Session> = None;
     let mut last_vr_try = Instant::now() - Duration::from_secs(10);
@@ -1582,7 +1653,7 @@ fn run_loop(
                 next_snap.has_waist = frame.waist.is_some();
 
                 let t_raw = frame.standing_from_raw;
-                let watch_elev = watch_imu.forearm_elevation(now);
+                let watch_elev = watch_imu.forearm_elevation(cfg.smoothing_pct, now);
                 let scale = f64::from(cfg.arm_scale_pct.clamp(80, 120)) / 100.0;
                 let left_wrist = frame.left.map(|(c, k)| wrist_and_forearm(true, c, k, scale).0);
                 let right_wrist = frame.right.map(|(c, k)| wrist_and_forearm(false, c, k, scale).0);
@@ -1665,7 +1736,7 @@ fn run_loop(
         if let Ok(mut s) = snap_lock.lock() {
             *s = next_snap;
         }
-        std::thread::sleep(Duration::from_millis(if vr.is_some() { 11 } else { 100 }));
+        std::thread::sleep(Duration::from_millis(if vr.is_some() { 5 } else { 100 }));
     }
 
     if let Some(w) = &shm {
