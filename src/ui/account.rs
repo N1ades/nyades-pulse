@@ -146,6 +146,7 @@ mod tests {
                 account_linked: false,
                 account_hint: String::new(),
             },
+            tracker: Default::default(),
             vrchat_running: false,
             legacy_error: false,
             feedback: Default::default(),

@@ -23,10 +23,29 @@ pub struct Feedback {
     pub cooldown_ms: u64,
 }
 
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackerSnapshot {
+    pub enabled: bool,
+    pub steamvr_connected: bool,
+    pub driver_installed: bool,
+    pub driver_active: bool,
+    pub has_head: bool,
+    pub has_left_ctrl: bool,
+    pub has_right_ctrl: bool,
+    pub has_waist: bool,
+    pub watch_imu_active: bool,
+    pub watch_imu_aligned: bool,
+    pub publishing_left: bool,
+    pub publishing_right: bool,
+    pub note: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AppSnapshot {
     pub hr: HrSnapshot,
     pub watch: WatchSnapshot,
+    pub tracker: TrackerSnapshot,
     pub vrchat_running: bool,
     pub legacy_error: bool,
     pub feedback: Feedback,

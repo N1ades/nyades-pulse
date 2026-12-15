@@ -88,11 +88,8 @@ fn watch_mark(cv: &mut Canvas, p: Paint, x: f32, y: f32) {
 
 impl UiState {
     pub(super) fn go(&mut self, page: Page) {
-        if page!=Page::Motion {self.cancel_motion();}
         if self.page==Page::History && page!=Page::History {self.history.leave();}
         if self.page==Page::Pulse && page!=Page::Pulse {self.timeline.leave();self.interval.leave();}
-        #[cfg(all(feature = "arm-calibration", not(any(test, feature = "study"))))]
-        crate::diagnostics::forensics::page(self.page, page);
         self.page = page;
         self.custom_picker = None;
         self.rail_folded=shell::expand(page,self.rail_folded);
@@ -216,7 +213,7 @@ impl UiState {
         let (label, next) = match self.page {
             Page::Output => ("VRChat output", None),
             Page::History => ("History", None),
-            Page::Motion => (if cfg!(all(feature="arm-calibration",not(feature="study"))) { "Motion & elbow" } else { "Accelerometer" }, None),
+            Page::Motion => ("Elbow tracker", None),
             Page::Device => ("Watch connection", None),
             Page::Alerts => ("Alerts & notifications", None),
             Page::Health => ("Health & alarms", None),

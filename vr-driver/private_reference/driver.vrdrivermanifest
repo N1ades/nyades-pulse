@@ -1,8 +1,0 @@
-{
-  "name": "nyades_pulse_ref_acceptance",
-  "directory": "",
-  "alwaysActivate": false,
-  "resourceOnly": false,
-  "redirectsDisplay": false,
-  "prefersUpperDeviceIndices": true
-}

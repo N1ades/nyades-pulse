@@ -5,7 +5,6 @@ use super::*;
 use std::sync::atomic::Ordering;
 mod history_panel;
 mod pulse_interval;
-mod motion;
 
 impl UiState {
     pub(crate) fn has_d3_target(&self) -> bool {
@@ -45,6 +44,7 @@ impl Surface {
                 account_linked: false,
                 account_hint: String::new(),
             },
+            tracker: Default::default(),
             vrchat_running: false,
             legacy_error: false,
             feedback: Default::default(),

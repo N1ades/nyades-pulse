@@ -17,6 +17,7 @@ fn history_native_proof() -> Result<(), String> {
             account_hint: String::new(),
         },
         hr: Default::default(),
+        tracker: Default::default(),
         vrchat_running: false,
         legacy_error: false,
         feedback: Default::default(),

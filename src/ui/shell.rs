@@ -15,7 +15,7 @@ const NAMES: [&str; 11] = [
     "Notifications",
     "Health & alarms",
     "Audio & apps",
-    if cfg!(all(feature="arm-calibration",not(feature="study"))) { "Motion & elbow" } else { "Accelerometer" },
+    "Elbow tracker",
     "Screen Studio",
     "Watch faces",
 ];
@@ -28,7 +28,7 @@ const TITLES: [&str; 11] = [
     "Notifications",
     "Health & alarms",
     "Audio & apps",
-    if cfg!(all(feature="arm-calibration",not(feature="study"))) { "Motion & elbow" } else { "Accelerometer" },
+    "Elbow tracker",
     "Screen Studio",
     "Watch faces",
 ];
@@ -41,9 +41,7 @@ const HINTS: [&str; 11] = [
     "Messages, weather and controls for your PC.",
     "Your activity, heart rate monitoring and alarms.",
     "Manage music, applications, PC audio and your Huawei ID.",
-    if cfg!(all(feature="vr-dashboard",not(feature="study"))) {
-        "Preview your elbow or explore a 3D example. Nothing is sent to the game."
-    } else { "Read motion from the watch while this page is in focus." },
+    "Virtual SteamVR tracker between your wrist and elbow for VRChat.",
     "Design a photo or video background and set its layout.",
     "Organize gallery slots and installed watch faces.",
 ];
@@ -536,6 +534,10 @@ impl UiState {
             );
             if target == Page::Contacts && self.settings.contact.active {
                 cv.dot(left(209.), center, 3.0, p.ok);
+            }
+            if target == Page::Motion && self.settings.tracker.enabled {
+                let live = snap.tracker.publishing_left || snap.tracker.publishing_right;
+                cv.dot(left(209.), center, 3.0, if live { p.ok } else { p.warn });
             }
             if hover && inp.clicked && target != page {
                 self.commit_edit();

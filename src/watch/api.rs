@@ -69,9 +69,6 @@ pub enum LiveHrRelease {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectedWatch {
     pub motion: acc_api::View,
-    /// Process-local transport generation. A gallery refresh is not a reconnect.
-    #[cfg(feature="arm-calibration")]
-    pub(crate) motion_link:u64,
     /// Local generation, never a persistent hardware identifier.
     pub layout_session:u64,
     pub layout_reply:Option<crate::studio::layout_auto::AutoReply>,

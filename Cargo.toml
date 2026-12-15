@@ -1,33 +1,16 @@
 [package]
 name = "nyades-pulse"
-version = "0.3.0-rc.32"
+version = "0.4.0"
 edition = "2024"
 publish = false
 
 [features]
-default=["rust-glass-ui"]
-study=[]
-# Local-only input for a future, explicitly started consumer. No UI or network output.
-arm-source=[]
-# Foreground motion UI: calibration and local Auto Elbow preview. No pose transmitter.
-arm-calibration=["arm-source"]
-# Guarded read-only dashboard. Native archive is wired by the build wrapper.
-vr-dashboard=["arm-calibration"]
-# Internal test build: records local movements while the existing streams run.
-vr-diagnostic-capture=["arm-calibration"]
-# Off by default. Local, signed, privacy-minimal diagnostic state only.
-elbow-diagnostic-transport=["arm-calibration"]
-# Compiles the dormant v2 encoder; no trust/enrollment or runtime switch.
-elbow-pose-transport=["arm-calibration"]
-# Isolated CLI-only observer; never part of Pulse's stable build.
-private-optical-acceptance=["elbow-pose-transport"]
-# Separate private optical-only writer. Never part of standard Pulse or diagnostics.
-private-reference-probe=["private-optical-acceptance"]
-steamvr-forearm=["elbow-pose-transport"]
-forearm-bootstrap=["steamvr-forearm","private-reference-probe"]
-appearance-proof=["rust-glass-study","windows/Win32_Graphics_Direct2D","windows/Win32_Graphics_Direct2D_Common"]
-rust-glass-ui=["dep:rust-glass"]
-rust-glass-study=["study","rust-glass-ui"]
+default = ["rust-glass-ui", "arm-source"]
+study = []
+arm-source = []
+appearance-proof = ["rust-glass-study","windows/Win32_Graphics_Direct2D","windows/Win32_Graphics_Direct2D_Common"]
+rust-glass-ui = ["dep:rust-glass"]
+rust-glass-study = ["study","rust-glass-ui"]
 
 [profile.study]
 inherits="release"

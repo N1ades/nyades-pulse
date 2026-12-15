@@ -1,9 +1,0 @@
-{
-  "driver_nyades_pulse_elbow": {
-    "enable": false,
-    "allow_registration": false,
-    "side": "",
-    "loadPriority": 0,
-    "blocked_by_safe_mode": false
-  }
-}

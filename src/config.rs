@@ -401,6 +401,74 @@ impl Default for WatchSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrackerArm {
+    #[default]
+    Left,
+    Right,
+    Both,
+}
+
+impl TrackerArm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Both => "both",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "right" => Self::Right,
+            "both" => Self::Both,
+            _ => Self::Left,
+        }
+    }
+    pub fn index(self) -> usize {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+            Self::Both => 2,
+        }
+    }
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            1 => Self::Right,
+            2 => Self::Both,
+            _ => Self::Left,
+        }
+    }
+    pub fn has_left(self) -> bool {
+        matches!(self, Self::Left | Self::Both)
+    }
+    pub fn has_right(self) -> bool {
+        matches!(self, Self::Right | Self::Both)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackerSettings {
+    pub enabled: bool,
+    pub arm: TrackerArm,
+    /// 0 = wrist, 50 = forearm midpoint (between wrist and elbow), 100 = elbow.
+    pub position_pct: u8,
+    pub use_watch_imu: bool,
+    /// Arm proportion scale in percent (80..=120, default 100).
+    pub arm_scale_pct: u8,
+}
+
+impl Default for TrackerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            arm: TrackerArm::Left,
+            position_pct: 50,
+            use_watch_imu: true,
+            arm_scale_pct: 100,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     /// Passive INI preservation only. No rule parser or execution engine is linked.
@@ -410,6 +478,7 @@ pub struct Settings {
     pub theme: Theme,
     pub osc: OscSettings,
     pub watch: WatchSettings,
+    pub tracker: TrackerSettings,
 }
 
 use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
@@ -548,6 +617,16 @@ impl Settings {
         for (i, zone) in c.zones.iter().enumerate() {
             let _ = writeln!(s, "contact_zone={i}|{}|{}", u8::from(zone.enabled), zone.address);
         }
+        let t = &self.tracker;
+        let _ = writeln!(
+            s,
+            "tracker_enabled={}\ntracker_arm={}\ntracker_pos_pct={}\ntracker_watch_imu={}\ntracker_arm_scale={}",
+            u8::from(t.enabled),
+            t.arm.as_str(),
+            t.position_pct,
+            u8::from(t.use_watch_imu),
+            t.arm_scale_pct,
+        );
         s
     }
 
@@ -645,6 +724,11 @@ impl Settings {
             "high_hr" => if let Ok(h) = v.parse::<u8>() { self.watch.high_hr_bpm = h.clamp(100, 180); },
             "low_hr" => if let Ok(l) = v.parse::<u8>() { self.watch.low_hr_bpm = l.clamp(40, 70); },
             "step_goal" => if let Ok(g) = v.parse::<u32>() { self.watch.step_goal = g.clamp(1000, 50_000); },
+            "tracker_enabled" => self.tracker.enabled = v == "1",
+            "tracker_arm" => self.tracker.arm = TrackerArm::parse(v),
+            "tracker_pos_pct" => if let Ok(n) = v.parse::<u8>() { self.tracker.position_pct = n.min(100); },
+            "tracker_watch_imu" => self.tracker.use_watch_imu = v == "1",
+            "tracker_arm_scale" => if let Ok(n) = v.parse::<u8>() { self.tracker.arm_scale_pct = n.clamp(80, 120); },
             _ => {}
         }
     }

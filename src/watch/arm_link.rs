@@ -40,8 +40,6 @@ impl WatchControl {
             return Err("No active watch session.");
         }
         let request = ArmRequest::new(session);
-        #[cfg(feature = "arm-calibration")]
-        request.mark_foreground(Instant::now());
         let submission = request.submit();
         self.send(WatchCmd::StartArm(submission.clone()));
         if submission.lease.done() {

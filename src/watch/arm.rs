@@ -198,8 +198,6 @@ impl Join {
             if !s.push(&data) {
                 return Err("B08: The paired reader no longer accepts samples.");
             }
-            #[cfg(all(feature = "arm-calibration", not(test)))]
-            crate::diagnostics::forensics::paired(s.lease.session, s.lease.serial, self.sequence, data.len(), a.tick, g.tick);
             self.last_pair = Some(received);
             self.pending[0].pop_front();
             self.pending[1].pop_front();
@@ -209,8 +207,6 @@ impl Join {
 }
 
 use super::{CATALOG, Motion, QUIET, RESPONSE, Tlv};
-#[cfg(test)]
-use crate::watch::arm_api::ArmRequest;
 use std::cell::Cell;
 
 // ACC + GYRO are opened in that order. Closing never waits for the other
@@ -421,10 +417,6 @@ impl Engine {
     fn check(&mut self, now: Instant) {
         if !self.active() {
             return;
-        }
-        #[cfg(feature = "arm-calibration")]
-        if let Some(s) = &self.job {
-            s.expire_foreground(now);
         }
         if self.cancelled() {
             self.close(now, "");
@@ -697,10 +689,6 @@ impl Engine {
             return;
         }
         let Some(parts) = records(self.ids, raw) else {
-            #[cfg(all(feature = "arm-calibration", not(test)))]
-            if let Some(s) = &self.job {
-                crate::diagnostics::forensics::motion_rejected(s.lease.session, s.lease.serial, raw.len());
-            }
             self.invalid(now, "Unrecognized motion frame.");
             return;
         };
@@ -711,10 +699,6 @@ impl Engine {
                     return;
                 };
                 for (i, p) in parts.iter().enumerate() {
-                    #[cfg(all(feature = "arm-calibration", not(test)))]
-                    if let Some(batch) = p.and_then(|frame| Batch::new(frame, now)) {
-                        crate::diagnostics::forensics::sensor(s.lease.session, s.lease.serial, i, batch.tick, batch.stamp, &batch.axes);
-                    }
                     if let Some(stamp) = p.and_then(|bytes| be64(bytes, 9)) {
                         if stamp <= self.high_water[i] {
                             self.close(
@@ -764,6 +748,3 @@ impl Engine {
         }
     }
 }
-#[cfg(test)]
-#[path = "arm_tests.rs"]
-pub(crate) mod tests;

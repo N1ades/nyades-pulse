@@ -2,8 +2,6 @@
 //! free-form text, packet samples, watch identity, or a disk error.
 mod events;
 mod report;
-#[cfg(any(test, feature = "arm-calibration"))]
-pub(crate) mod forensics;
 pub(crate) use events::*;
 
 use std::{
@@ -24,8 +22,6 @@ const FILE: &str = "pulse.log";
 const PREVIOUS: &str = "pulse.log.1";
 const FILES: [&str; 4] = [FILE, PREVIOUS, "pulse.log.2", "pulse.log.3"];
 const MAX_FILE: u64 = 1024 * 1024;
-const REPLAY_FILES: [&str; 4] = ["vr-replay.jsonl", "vr-replay.jsonl.1", "vr-replay.jsonl.2", "vr-replay.jsonl.3"];
-const MOTION_FILES: [&str; 4] = ["motion-replay.jsonl","motion-replay.jsonl.1","motion-replay.jsonl.2","motion-replay.jsonl.3"];
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const QUEUE: usize = 256;
 const NORMAL: usize = QUEUE - 32;
@@ -376,8 +372,6 @@ impl Application {
 enum Item {
     Wrist(Event),
     Application(Application),
-    #[cfg(feature = "arm-calibration")]
-    Replay(String),
     Report(bool, SyncSender<Option<String>>),
     Flush(SyncSender<bool>),
 }
@@ -448,26 +442,6 @@ fn clock_origin() -> Instant {
     *ZERO.get_or_init(Instant::now)
 }
 
-#[cfg(all(windows, feature = "arm-calibration"))]
-fn qpc_ns() -> Option<u64> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn QueryPerformanceCounter(value: *mut i64) -> i32;
-        fn QueryPerformanceFrequency(value: *mut i64) -> i32;
-    }
-    static FREQUENCY: OnceLock<Option<u64>> = OnceLock::new();
-    let hz = (*FREQUENCY.get_or_init(|| {
-        let mut f = 0i64;
-        // The API writes only to the initialized, live scalar.
-        let ok = unsafe { QueryPerformanceFrequency(&raw mut f) };
-        (ok != 0 && f > 0).then_some(f as u64)
-    }))?;
-    let mut counter = 0i64;
-    let ok = unsafe { QueryPerformanceCounter(&raw mut counter) };
-    if ok == 0 || counter < 0 { return None; }
-    u64::try_from(u128::from(counter as u64) * 1_000_000_000u128 / u128::from(hz)).ok()
-}
-#[cfg(not(all(windows, feature = "arm-calibration")))]
 fn qpc_ns() -> Option<u64> { None }
 
 fn queue(tx: &SyncSender<Queued>, stats: &Stats, item: Item, priority: bool) {
@@ -544,62 +518,11 @@ pub(crate) fn emit(event: Event) {
     }
 }
 
-#[cfg(all(test, feature = "arm-calibration", not(feature = "study")))]
-thread_local! {
-    static SIM_PORT: std::cell::RefCell<Option<Port>> = const { std::cell::RefCell::new(None) };
-}
-/// Exercise the production typed event serialization, dedupe and disk sink
-/// under the synthetic profile only. No global worker or app profile lookup.
-#[cfg(all(test, feature = "arm-calibration", not(feature = "study")))]
-pub(crate) fn with_auto_log(f: impl FnOnce()) -> PathBuf {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            SIM_PORT.with(|v| v.borrow_mut().take());
-        }
-    }
-    let root = std::env::current_dir()
-        .unwrap()
-        .join("target")
-        .join("arm-fixtures");
-    assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), root.as_os_str());
-    let dir = root.join(format!("auto-proof-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let (tx, rx) = mpsc::sync_channel(QUEUE);
-    let stats = std::sync::Arc::new(Stats::default());
-    SIM_PORT.with(|v| {
-        assert!(
-            v.borrow_mut()
-                .replace(Port {
-                    tx,
-                    stats: stats.clone(),
-                    start: Instant::now()
-                })
-                .is_none()
-        )
-    });
-    let reset = Clear;
-    f();
-    drop(reset);
-    run(rx, &stats, Sink::new(dir.clone(), MAX_FILE), vec![]);
-    assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
-    dir.join(FILE)
-}
 /// Nonblocking application event. Enum debug names, never a formatted error string.
 pub(crate) fn record(sub: Subsystem, op: Operation, outcome: Outcome) {
-    #[cfg(all(test, feature = "arm-calibration", not(feature = "study")))]
-    SIM_PORT.with(|v| {
-        if let Some(p) = v.borrow().as_ref() {
-            record_at(p, sub, op, outcome)
-        }
-    });
     if let Some(p) = port() {
         record_at(p, sub, op, outcome)
     }
-}
-#[cfg(all(feature = "arm-calibration", not(test)))]
-fn enqueue_replay(line: String) {
-    if let Some(p) = port() { queue(&p.tx, &p.stats, Item::Replay(line), false); }
 }
 
 fn record_at(p: &Port, sub: Subsystem, op: Operation, outcome: Outcome) {
@@ -673,19 +596,11 @@ fn dropped_line(n: u64) -> String {
 }
 
 fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) {
-    #[cfg(feature = "arm-calibration")]
-    let mut replay = Sink::new(sink.dir.clone(), if cfg!(feature="vr-diagnostic-capture") {32*1024*1024} else {8*1024*1024});
-    #[cfg(feature = "arm-calibration")]
-    { replay.names = if cfg!(feature="vr-diagnostic-capture") {REPLAY_FILES} else {MOTION_FILES}; }
     let started = clock_origin();
     let session = format!("{}-{}", utc().unwrap_or_default(), std::process::id());
     let mut throttle = Throttle::default();
     let mut app_recent: VecDeque<((Subsystem, Operation, Outcome), Instant)> = VecDeque::new();
     let mut backoff = None;
-    #[cfg(feature = "arm-calibration")]
-    let mut replay_backoff = None;
-    #[cfg(feature = "arm-calibration")]
-    let mut last_replay_sync = Instant::now();
     let mut last_app_sync = Instant::now();
     for q in rx {
         if q.normal {
@@ -711,28 +626,6 @@ fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) 
                     a.line(q.abs)
                 }
             }
-            #[cfg(feature = "arm-calibration")]
-            Item::Replay(line) => {
-                let now = Instant::now();
-                if replay_backoff.is_some_and(|until| now < until) {
-                    stats.dropped.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                let stamped = stamp(line, &session, q.abs, started, q.at, q.qpc_ns);
-                if replay.persist(&stamped).is_err() {
-                    stats.dropped.fetch_add(1, Ordering::Relaxed);
-                    replay_backoff = Some(now + RETRY_IO);
-                } else {
-                    replay_backoff = None;
-                    if now.duration_since(last_replay_sync) >= Duration::from_secs(2) {
-                        if replay.file.as_ref().is_some_and(|f| f.sync_data().is_err()) {
-                            stats.dropped.fetch_add(1, Ordering::Relaxed);
-                        }
-                        last_replay_sync = now;
-                    }
-                }
-                continue;
-            }
             Item::Report(include_motion, reply) => {
                 let _ = reply.try_send(report::gather_report(&sink.dir,include_motion));
                 continue;
@@ -747,8 +640,6 @@ fn run(rx: Receiver<Queued>, stats: &Stats, mut sink: Sink, _guards: Vec<File>) 
                 if let Some(file) = &sink.file {
                     ok &= file.sync_data().is_ok();
                 }
-                #[cfg(feature = "arm-calibration")]
-                if let Some(file) = &replay.file { ok &= file.sync_data().is_ok(); }
                 let _ = reply.try_send(ok);
                 continue;
             }
@@ -986,28 +877,6 @@ impl Sink {
     }
 }
 
-/// Exercise the production queue, limiter, serialization and disk sink only
-/// inside this explicit ignored fixture. A real user profile fails the guard.
-#[cfg(all(test, feature = "arm-calibration"))]
-pub(crate) fn proof_file(events: &[Event]) -> PathBuf {
-    let root = std::env::current_dir()
-        .unwrap()
-        .join("target")
-        .join("arm-fixtures");
-    assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), root.as_os_str());
-    let dir = root.join(format!("diagnostic-proof-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let (tx, rx) = mpsc::sync_channel(QUEUE);
-    let stats = Stats::default();
-    for &e in events {
-        queue(&tx, &stats, Item::Wrist(e), e.priority());
-    }
-    drop(tx);
-    run(rx, &stats, Sink::new(dir.clone(), MAX_FILE), vec![]);
-    assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
-    dir.join(FILE)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1190,6 +1059,3 @@ mod tests {
         assert!(testing(|| {}).is_empty());
     }
 }
-
-#[cfg(test)]
-mod forensics_tests;

@@ -15,10 +15,6 @@ mod history_view;
 mod timeline;
 mod pulse_intervals;
 mod motion;
-#[cfg(all(feature="arm-calibration",not(feature="study")))]
-mod arm_screen;
-#[cfg(all(feature="arm-calibration",not(feature="study")))]
-mod auto_elbow;
 mod call_test;
 mod studio_sync;
 #[cfg(all(test, feature = "study"))]
@@ -110,27 +106,11 @@ pub enum FaceTab {
     Video,
 }
 
-/// Single-use checkout issued by a particular foreground preview. A watch
-/// session ID alone cannot distinguish two visits to the same mode.
-#[cfg(all(feature="arm-calibration",not(feature="study")))]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PreviewGrant {
-    pub(crate) session: u64,
-    link: u64,
-    generation: u64,
-    optical: u64,
-    left: bool,
-}
-
 #[derive(Clone, Debug)]
 pub enum UiAction {
     None,
-    #[cfg(all(feature="arm-calibration",not(feature="study")))]
-    CalibrateArm(u64),
-    #[cfg(all(feature="arm-calibration",not(feature="study")))]
-    PreviewArm(PreviewGrant),
-    #[cfg(all(feature="vr-dashboard",not(feature="study")))]
-    Dashboard(bool),
+    ZeroTrackerWatch,
+    InstallVrDriver,
     DragWindow,
     Minimize,
     Hide,
@@ -550,12 +530,6 @@ impl UiState {
                 } else if self.overlay != Overlay::None {
                     self.focus.cancel();
                     self.overlay = Overlay::None;
-                } else if self.page==Page::Motion {
-                    #[cfg(all(feature="vr-dashboard",not(feature="study")))]
-                    if self.motion.auto.exit_example(){self.focus.cancel();return UiAction::None;}
-                    #[cfg(all(feature="arm-calibration",not(feature="study")))]
-                    self.motion.wizard.note_stop("You pressed Esc.");
-                    self.cancel_motion();
                 } else if self.page==Page::History && std::mem::take(&mut self.history.picker){
                     self.focus.cancel();
                 } else if self.page==Page::Output && self.custom_picker.take().is_some(){
@@ -640,8 +614,6 @@ impl UiState {
         self.focus.hit(input.mx,input.my).map(|r| (r.x.round() as i32,r.y.round() as i32))
     }
     pub(crate) fn animating(&self)->bool {
-        #[cfg(all(feature="vr-dashboard",not(feature="study")))]
-        if self.page==Page::Motion && self.overlay==Overlay::None && self.motion.auto.example_playing(){return true;}
         let target=self.nav_target();
         let ripple=self.page==Page::Contacts && self.overlay==Overlay::None && self.touch_map.ripple.is_some();
         let nav=!self.focus.by_keyboard && self.lens_pos>=0. && (self.lens_pos-target).abs()>0.002;
@@ -661,11 +633,7 @@ impl UiState {
         self.edit_buf.clear();
         self.overlay=Overlay::None;
     }
-    pub(crate) fn cancel_motion(&mut self){self.motion.cancel();}
     pub fn window_blur(&mut self){
-        #[cfg(all(feature="arm-calibration",not(feature="study")))]
-        self.motion.wizard.note_stop("The window changed or lost focus.");
-        self.cancel_motion();
         self.interval.press=None;
         if self.overlay==Overlay::CallTest { self.close_call_sheet(); }
         self.focus.blur();
@@ -852,7 +820,6 @@ impl UiState {
         }
         self.hover_input = false;
         let blocked = self.overlay != Overlay::None;
-        if blocked || self.page!=Page::Motion {self.cancel_motion();}
         if blocked { self.confirm=None; self.test_capture=None; }
         let main_inp = InputState {
             clicked: inp.clicked && !blocked,
@@ -2845,6 +2812,7 @@ mod contact_entrypoint_tests {
         AppSnapshot {
             hr: Default::default(),
             watch: crate::watch::WatchSnapshot { link, account_linked: false, account_hint: String::new() },
+            tracker: Default::default(),
             vrchat_running: false,
             legacy_error:false,
             feedback:Default::default(),

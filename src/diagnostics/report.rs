@@ -140,11 +140,8 @@ fn motion_row(v: &Value) -> Option<(u64,u64,Value)> {
 fn motion(dir: &Path) -> String {
     const WINDOW_MS:u64=600_000;
     const BUDGET:usize=11*1024*1024;
-    let (names,file_limit)=if cfg!(feature="vr-diagnostic-capture") {
-        (super::REPLAY_FILES,32*1024*1024)
-    } else {
-        (super::MOTION_FILES,8*1024*1024)
-    };
+    let names: [&str; 4] = ["motion-replay.jsonl","motion-replay.jsonl.1","motion-replay.jsonl.2","motion-replay.jsonl.3"];
+    let file_limit = 8*1024*1024;
     let mut latest=None;
     let mut min=None;
     let mut bytes=0;

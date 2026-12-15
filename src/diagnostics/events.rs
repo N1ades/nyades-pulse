@@ -24,8 +24,6 @@ pub(crate) enum Subsystem {
     Touch,
     Accelerometer,
     Calibration,
-    #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-    AutoElbow,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Deserialize)]
@@ -75,18 +73,6 @@ pub(crate) enum Operation {
     Render,
     StopAcc,
     StopGyro,
-    #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-    SteamVR,
-    #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-    HeadPose,
-    #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-    ControllerPose,
-    #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-    WatchStream,
-    #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-    IkPreview,
-    #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-    ElbowRange,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Deserialize)]

@@ -1,4 +1,0 @@
-# Exact, separately reviewed Dashboard 0.2 / Valve SDK source bytes.
-* -text whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof
-*.bin binary
-valve/openvr.h -text whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof,-space-before-tab

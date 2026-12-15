@@ -1,179 +1,57 @@
-//! Foreground-only motion inspection. A UI-owned lease closes the stream even
-//! when the worker command queue is busy or this page goes away unexpectedly.
+//! Clean SteamVR forearm / elbow virtual tracker workspace.
+//!
+//! Tracking runs in the background inside `Runtime` so it stays active when
+//! VRChat has focus or Nyades Pulse is minimized to the system tray.
 use super::*;
-use crate::watch::acc_api::{Phase, Request, View};
+use crate::config::TrackerArm;
 use Font::{Regular as R, Semibold as B};
-mod axis_scale;
-use axis_scale::{AXIS_SPAN, axis_label, axis_offset};
-
-const BUTTON: Rect = Rect::new(720., 139., 178., 42.);
 
 #[derive(Default)]
-pub(crate) struct Panel {
-    #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-    pub(crate) wizard: super::arm_screen::Wizard,
-    #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-    pub(crate) auto: super::auto_elbow::Auto,
-    request: Option<Request>,
-    press: Option<u64>,
-    lost: bool,
-    rejected: bool,
-}
-impl Drop for Panel {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
+pub(crate) struct Panel;
+
 impl Panel {
-    pub(super) fn sync(&mut self, snap: &AppSnapshot) {
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        self.wizard.tick(
-            Instant::now(),
-            snap.watch.link.connected().map(|w| w.layout_session),
-        );
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        self.wizard.fresh_connection(snap);
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        self.auto.sync(snap);
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        self.wizard
-            .sync_viewer(snap, self.request.as_ref().is_none_or(Request::done));
-        let Some(r) = &self.request else {
-            return;
-        };
-        let watch = snap.watch.link.connected();
-        if watch.is_none_or(|w| w.layout_session != r.session) {
-            self.cancel();
-            self.request = None;
-            self.lost = true;
-        } else if r.done() {
-            self.rejected = watch.is_none_or(|w| w.motion.serial != r.serial);
-            self.request = None;
-        }
-    }
-    pub(super) fn cancel(&mut self) {
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        self.wizard.cancel();
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        self.auto.cancel();
-        if let Some(req) = &self.request {
-            req.cancel();
-        }
-        self.press = None;
-    }
+    pub(super) fn sync(&mut self, _snap: &AppSnapshot) {}
     pub(crate) fn dirty(&self) -> bool {
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        if self.wizard.dirty() || self.auto.dirty() {
-            return true;
-        }
-        self.request.as_ref().is_some_and(Request::done)
-    }
-    fn hit(&mut self, target: Option<u64>, inp: InputState, keyboard: bool) -> bool {
-        let over = BUTTON.contains(inp.mx, inp.my);
-        if inp.pressed {
-            self.press = target.filter(|_| over);
-        } else if self.press != target {
-            self.press = None;
-        }
-        let hit = over && target.is_some() && inp.clicked && (keyboard || self.press == target);
-        if !inp.down || inp.clicked {
-            self.press = None;
-        }
-        hit
-    }
-    fn status(
-        &self,
-        v: View,
-        linked: bool,
-        blocked: Option<&'static str>,
-        p: Paint,
-    ) -> (&'static str, &'static str, u32) {
-        use Phase::*;
-        if self.lost {
-            return (
-                "Connection changed",
-                "The previous stream ended locally. Stop on the watch was not verified.",
-                p.warn,
-            );
-        }
-        if !linked {
-            return (
-                "Watch offline",
-                "Connect your Watch D3 to read motion.",
-                p.muted,
-            );
-        }
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        if self.wizard.switching() {
-            return (
-                "Stopping accelerometer",
-                "Calibration opens after Stop is confirmed. It will not start automatically.",
-                p.warn,
-            );
-        }
-        if self.rejected && v.can_start() {
-            return (
-                "Not started",
-                "The watch was busy or the request was cancelled. Select Start to try again.",
-                p.warn,
-            );
-        }
-        if let Some(r) = &self.request {
-            if r.cancelled() && !matches!(v.phase, Stopping | Tail | Unverified) {
-                return (
-                    "Stopping",
-                    "Waiting for the current request to close.",
-                    p.warn,
-                );
-            }
-            if r.serial != v.serial {
-                return ("Preparing", "Waiting for the watch connection.", p.muted);
-            }
-        }
-        if let Some(note) = blocked
-            && v.can_start()
-        {
-            return ("Watch busy", note, p.warn);
-        }
-        match v.phase {
-            Unavailable => (
-                "Not available",
-                "This connection has not confirmed motion support.",
-                p.muted,
-            ),
-            Ready => (
-                "Ready",
-                "Start reads the watch's current sensor list before opening a stream.",
-                p.fg,
-            ),
-            Catalogue => (
-                "Checking sensors",
-                "Looking for an accelerometer on the connected watch.",
-                p.fg,
-            ),
-            Starting => ("Starting", "Waiting for the watch to confirm Start.", p.fg),
-            Live if v.axes.is_none() => (
-                "Waiting for data",
-                "Start acknowledged. Waiting for the first complete sample.",
-                p.fg,
-            ),
-            Live => (
-                "Receiving",
-                "Showing the latest sample. The rate is measured on this PC.",
-                p.ok,
-            ),
-            Stopping => ("Stopping", "Waiting for the watch to confirm Stop.", p.warn),
-            Tail => (
-                "Stop acknowledged",
-                "Checking that no further samples arrive.",
-                p.fg,
-            ),
-            Stopped => ("Stopped", v.note, p.fg),
-            Blocked => ("Stream unavailable", v.note, p.warn),
-            Unverified => ("Stop not verified", v.note, p.err),
-        }
+        false
     }
 }
+
+fn position_caption(pct: u8) -> String {
+    let label = match pct {
+        0..=10 => "Wrist",
+        11..=39 => "Near wrist",
+        40..=60 => "Midpoint",
+        61..=89 => "Near elbow",
+        _ => "Elbow",
+    };
+    format!("{pct}% · {label}")
+}
+
+fn active_inputs_summary(t: &crate::runtime::TrackerSnapshot) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if t.has_head {
+        parts.push("Head");
+    }
+    if t.has_left_ctrl && t.has_right_ctrl {
+        parts.push("L + R ctrl");
+    } else if t.has_left_ctrl {
+        parts.push("Left ctrl");
+    } else if t.has_right_ctrl {
+        parts.push("Right ctrl");
+    }
+    if t.has_waist {
+        parts.push("Waist");
+    }
+    if t.watch_imu_active {
+        parts.push(if t.watch_imu_aligned { "Watch D3" } else { "D3 syncing" });
+    }
+    if parts.is_empty() {
+        "—".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
 impl UiState {
     pub(super) fn page_motion(
         &mut self,
@@ -182,215 +60,254 @@ impl UiState {
         snap: &AppSnapshot,
         inp: InputState,
     ) -> UiAction {
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        if self.motion.auto.open {
-            return self.page_auto_elbow(cv, p, snap, inp);
-        }
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        if self.motion.wizard.open {
-            return self.page_calibration(cv, p, snap, inp);
-        }
-        let w = snap.watch.link.connected();
-        let v = w.map_or(View::default(), |w| w.motion);
-        let target = snap.watch.link.contact_target();
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        let target = target.and_then(|w| {
-            if self.motion.auto.blocks() {
-                Err("Check D3 sensor status before starting.")
-            } else {
-                Ok(w)
-            }
-        });
-        let can_start = target
-            .ok()
-            .filter(|_| v.can_start() && self.motion.request.is_none())
-            .map(|w| w.layout_session);
-        let cancelable = self.motion.request.as_ref().is_some_and(|r| !r.cancelled())
-            && !matches!(v.phase, Phase::Stopping | Phase::Tail);
-        let current = self
-            .motion
-            .request
-            .as_ref()
-            .is_some_and(|r| r.serial == v.serial && !r.cancelled());
-        let (title, details, ink) = self.motion.status(v, w.is_some(), target.err(), p);
-        cv.surface(Rect::new(32., 113., 896., 96.), p.panel, p.line);
-        cv.dot(63., 147., 4., ink);
-        cv.text(B, 20., 80., 134., p.fg, title);
+        let mut action = UiAction::None;
+        let t = &snap.tracker;
+        let cfg = &mut self.settings.tracker;
+        let live = t.publishing_left || t.publishing_right;
+
+        // ── 1. Hero status & primary toggle ────────────────────────────────
+        cv.surface(Rect::new(32., 114., 896., 104.), p.panel, p.line);
+        let (headline, detail, dot_color) = if !cfg.enabled {
+            (
+                "Tracker off",
+                "Enable to spawn a virtual tracker between your wrist and elbow in SteamVR.",
+                p.muted,
+            )
+        } else if !t.driver_installed {
+            (
+                "SteamVR driver not installed",
+                "Click Install driver below, then restart SteamVR once.",
+                p.warn,
+            )
+        } else if t.steamvr_connected && !t.driver_active {
+            (
+                "Restart SteamVR to activate",
+                "Driver is installed. Restart SteamVR once so the virtual tracker loads.",
+                p.warn,
+            )
+        } else if !t.steamvr_connected {
+            (
+                "Waiting for SteamVR",
+                "Start SteamVR and VRChat — tracking connects automatically in the background.",
+                p.warn,
+            )
+        } else if live {
+            let detail = match (t.publishing_left, t.publishing_right, t.watch_imu_active) {
+                (true, true, true) => "Left & Right active in SteamVR (with Watch D3). Ready for VRChat FBT calibration.",
+                (true, true, false) => "Left & Right active in SteamVR. Ready for VRChat FBT calibration.",
+                (true, false, true) => "Left tracker active in SteamVR (with Watch D3). Ready for VRChat FBT calibration.",
+                (false, true, true) => "Right tracker active in SteamVR (with Watch D3). Ready for VRChat FBT calibration.",
+                (true, false, false) => "Left tracker active in SteamVR. Ready for VRChat FBT calibration.",
+                (false, true, false) => "Right tracker active in SteamVR. Ready for VRChat FBT calibration.",
+                _ => "Tracker active in SteamVR.",
+            };
+            ("Tracking live in SteamVR", detail, p.ok)
+        } else {
+            (
+                "Waiting for headset & controller",
+                "Wake your headset and the selected hand controller so SteamVR tracks them.",
+                p.warn,
+            )
+        };
+
+        cv.dot(60., 151., 5., dot_color);
+        cv.text(B, 20., 78., 138., p.fg, headline);
         cv.text_clip(
             R,
             14.,
-            Rect::new(75., 161., 624., 32.),
+            Rect::new(78., 166., 615., 32.),
             p.muted,
-            details,
+            detail,
             false,
         );
-        let mut action = UiAction::None;
-        let hit = self.motion.hit(can_start, inp, self.focus.focused(BUTTON));
-        if cancelable {
-            if draw_btn(cv, p, BUTTON, "Stop", false, true, inp) {
-                self.cancel_motion();
+
+        let toggle_btn = Rect::new(714., 143., 186., 44.);
+        if cfg.enabled {
+            if draw_btn(cv, p, toggle_btn, "Stop tracker", false, true, inp) {
+                cfg.enabled = false;
             }
-        } else if let Some(session) = can_start {
-            if draw_btn(cv, p, BUTTON, "Start", true, false, inp) && hit {
-                let r = Request::new(session);
-                self.motion.lost = false;
-                self.motion.rejected = false;
-                self.motion.request = Some(r.clone());
-                action = UiAction::Watch(WatchCmd::StartMotion(r));
-            }
-        } else {
-            liquid::muted_button(
-                cv,
-                p,
-                BUTTON,
-                if v.active() || self.motion.request.is_some() {
-                    "Stopping"
-                } else {
-                    "Start"
-                },
-            );
+        } else if draw_btn(cv, p, toggle_btn, "Enable tracker", true, false, inp) {
+            cfg.enabled = true;
         }
 
-        // Raw counts stay exact even when the fixed-width graph clips.
-        let axes = v.axes.filter(|_| current && v.phase == Phase::Live);
-        let span = AXIS_SPAN;
-        cv.surface(Rect::new(32., 227., 896., 258.), p.panel, p.line);
-        #[cfg(all(feature="vr-dashboard",not(feature="study")))]
-        let show_example = cfg!(dashboard_native) && axes.is_none() && !v.active()
-            && self.motion.request.is_none() && !self.motion.auto.blocks()
-            && !self.motion.wizard.dirty() && !self.motion.wizard.switching()
-            && !matches!(v.phase, Phase::Unverified | Phase::Blocked) && !self.motion.lost;
-        #[cfg(not(all(feature="vr-dashboard",not(feature="study"))))]
-        let show_example = false;
-        #[cfg(all(feature="vr-dashboard",not(feature="study")))]
-        if show_example {
-            cv.text(B,21.,64.,286.,p.fg,"See the elbow in 3D");
-            cv.text(R,15.,64.,332.,p.fg,"One controller position, two possible elbows.");
-            cv.text(R,15.,64.,363.,p.muted,"No watch, SteamVR or wrist calibration needed for the example.");
-            cv.text(R,14.,64.,412.,p.muted,"For a live preview, choose Auto Elbow below. No pose is sent to the game.");
-            self.motion.auto.example_entry(cv,p,inp,self.focus.focused(super::auto_elbow::EXAMPLE_ENTRY));
+        // ── 2. Placement & tracking settings ───────────────────────────────
+        cv.surface(Rect::new(32., 236., 896., 246.), p.panel, p.line);
+
+        // Row 1: Arm selector
+        cv.text(B, 15., 58., 266., p.fg, "Tracked arm");
+        if let Some(choice) = liquid::segment(
+            cv,
+            p,
+            Rect::new(560., 256., 340., 36.),
+            &["Left", "Right", "Both"],
+            cfg.arm.index(),
+            inp,
+        ) {
+            cfg.arm = TrackerArm::from_index(choice);
         }
-        if !show_example {
-        cv.text(B, 16., 56., 249., p.fg, "Axis");
-        cv.text_clip(
+
+        cv.line(58., 308., 900., 308., 1., p.line);
+
+        // Row 2: Wrist <-> Elbow slider
+        cv.text(B, 15., 58., 323., p.fg, "Tracker position");
+        let pos_label = position_caption(cfg.position_pct);
+        let pos_w = cv.measure(B, 14., &pos_label);
+        cv.text(
             B,
-            16.,
-            Rect::new(708., 238., 186., 42.),
-            p.fg,
-            "Raw counts",
+            14.,
+            (900. - pos_w).max(260.),
+            323.,
+            theme::legible(p.accent, &[p.panel]),
+            &pos_label,
+        );
+
+        let rail = Rect::new(58., 349., 842., 26.);
+        cv.register(rail);
+        let track_y = rail.y + 10.;
+        cv.rounded(Rect::new(rail.x, track_y, rail.w, 6.), 3., p.edge, 90);
+        let frac = f32::from(cfg.position_pct.min(100)) / 100.;
+        let fill_w = (rail.w * frac).max(6.);
+        cv.rounded(Rect::new(rail.x, track_y, fill_w, 6.), 3., p.accent, 235);
+        // Subtle center midpoint tick at 50%
+        let mid_x = rail.x + rail.w * 0.5;
+        cv.line(mid_x, track_y - 3., mid_x, track_y + 9., 1.2, p.muted);
+        let knob_x = rail.x + rail.w * frac;
+        cv.dot(knob_x, track_y + 3., 9., p.fg);
+        cv.dot(knob_x, track_y + 3., 6., p.accent);
+
+        if inp.pressed && rail.contains(inp.mx, inp.my) {
+            self.drag_slider = Some("tracker_pos");
+        }
+        if self.drag_slider == Some("tracker_pos") && inp.down {
+            let pct = (((inp.mx - rail.x) / rail.w).clamp(0., 1.) * 100.).round() as u8;
+            cfg.position_pct = pct;
+        }
+        if self.focus.focused(rail) && self.focus.nudge != 0 {
+            let next = i16::from(cfg.position_pct) + i16::from(self.focus.nudge) * 5;
+            cfg.position_pct = next.clamp(0, 100) as u8;
+        }
+
+        cv.text(R, 12., 58., 378., p.muted, "Wrist (0%)");
+        let mid_btn = Rect::new(mid_x - 54., 374., 108., 22.);
+        cv.register(mid_btn);
+        let mid_hover = mid_btn.contains(inp.mx, inp.my);
+        cv.text_clip(
+            if mid_hover { B } else { R },
+            12.,
+            mid_btn,
+            if mid_hover { p.fg } else { p.muted },
+            "Midpoint (50%)",
             true,
         );
-        cv.text(R, 14., 397., 251., p.muted, "0");
-        if axes.is_some() {
-            cv.text(R, 14., 120., 251., p.muted, &format!("-{span}"));
-            cv.text(R, 14., 644., 251., p.muted, &format!("+{span}"));
+        if mid_hover && inp.clicked {
+            cfg.position_pct = 50;
         }
-        cv.line(401., 277., 401., 461., 1., p.edge);
-        for (i, (axis, color)) in [("X", p.accent), ("Y", p.ok), ("Z", p.warn)]
-            .into_iter()
-            .enumerate()
-        {
-            let y = 307. + i as f32 * 61.;
-            let color = if cv.accessibility.high_contrast {
-                p.fg
-            } else {
-                color
-            };
-            cv.text(B, 20., 65., y - 13., p.fg, axis);
-            cv.rounded(Rect::new(121., y - 5., 560., 10.), 5., p.edge, 52);
-            let mut value = "—".to_owned();
-            if let Some(raw) = axes {
-                let offset = axis_offset(raw[i]);
-                if offset.abs() > 1. {
-                    cv.line(401., y, 401. + offset, y, 5., color);
-                }
-                cv.dot(401. + offset, y, 6., color);
-                value = axis_label(raw[i]);
+        let elbow_w = cv.measure(R, 12., "Elbow (100%)");
+        cv.text(R, 12., 900. - elbow_w, 378., p.muted, "Elbow (100%)");
+
+        cv.line(58., 408., 900., 408., 1., p.line);
+
+        // Row 3: Watch D3 IMU toggle + optional Zero + Arm scale stepper
+        if liquid::toggle(
+            cv,
+            p,
+            Rect::new(58., 425., 265., 34.),
+            "Use Watch D3 sensor",
+            cfg.use_watch_imu,
+            inp,
+        ) {
+            cfg.use_watch_imu = !cfg.use_watch_imu;
+        }
+        if cfg.use_watch_imu && t.watch_imu_active {
+            if draw_btn(cv, p, Rect::new(340., 426., 112., 32.), "Zero watch", false, false, inp) {
+                action = UiAction::ZeroTrackerWatch;
             }
-            cv.text_clip(
-                B,
-                26.,
-                Rect::new(708., y - 24., 186., 48.),
-                p.fg,
-                &value,
-                true,
-            );
+        } else if cfg.use_watch_imu && snap.watch.link.connected().is_none() {
+            cv.text(R, 13., 342., 434., p.muted, "Watch offline · using VR IK");
         }
-        if axes.is_some_and(|a| a.iter().any(|v| v.unsigned_abs() > AXIS_SPAN as u16)) {
-            cv.text(R, 12., 56., 468., p.muted, "* Bar clipped; raw value unchanged.");
+
+        cv.text(B, 14., 626., 434., p.fg, "Arm scale");
+        let minus = Rect::new(724., 426., 36., 32.);
+        let plus = Rect::new(864., 426., 36., 32.);
+        if draw_btn(cv, p, minus, "-", false, false, inp) {
+            cfg.arm_scale_pct = cfg.arm_scale_pct.saturating_sub(5).clamp(80, 120);
         }
+        cv.text_clip(
+            B,
+            14.,
+            Rect::new(762., 426., 100., 32.),
+            p.fg,
+            &format!("{}%", cfg.arm_scale_pct),
+            true,
+        );
+        if draw_btn(cv, p, plus, "+", false, false, inp) {
+            cfg.arm_scale_pct = (cfg.arm_scale_pct + 5).clamp(80, 120);
         }
-        cv.surface(Rect::new(32., 503., 896., 94.), p.panel, p.line);
-        let rate = v
-            .rate_tenths
-            .filter(|_| axes.is_some())
-            .map_or_else(|| "—".into(), |n| format!("{}.{:01}", n / 10, n % 10));
-        let total = if v.count == 0
-            || self.motion.lost
-            || self
-                .motion
-                .request
-                .as_ref()
-                .is_some_and(|r| r.serial != v.serial)
-        {
-            "—".into()
-        } else {
-            v.count.to_string()
-        };
-        for (x, value, label) in [
-            (58., rate, "Samples per second on this PC"),
-            (508., total, "Samples received"),
-        ] {
-            cv.text(B, 24., x, 517., p.fg, &value);
-            cv.text(R, 14., x, 554., p.muted, label);
-        }
-        cv.line(479., 521., 479., 578., 1., p.line);
-        let hint = if cfg!(all(feature = "arm-calibration", not(feature = "study")))
-            && v.phase == Phase::Live
-            && current
-        {
-            "Stop the viewer first for Auto Elbow."
-        } else if matches!(v.phase, Phase::Unverified | Phase::Blocked) || self.motion.lost {
-            "Check the watch and reconnect before starting another sensor stream."
-        } else {
-            "Leaving this page or switching apps stops the preview."
-        };
-        #[cfg(all(feature = "arm-calibration", not(feature = "study")))]
-        {
-            cv.text_clip(
-                R,
-                14.,
-                Rect::new(32., 608., 448., 32.),
-                p.muted,
-                hint,
-                false,
-            );
-            let busy = self.motion.request.is_some()
-                || self.motion.wizard.dirty()
-                || self.motion.wizard.switching()
-                || v.active();
-            self.motion.auto.entry(
-                cv,
-                p,
-                inp,
-                self.focus.focused(super::auto_elbow::OPEN),
-                busy,
-            );
-            if self.motion.auto.blocks() {
-                liquid::muted_button(cv, p, super::arm_screen::OPEN, "Wrist calibration");
+
+        // ── 3. SteamVR & input readiness ───────────────────────────────────
+        cv.surface(Rect::new(32., 500., 896., 112.), p.panel, p.line);
+
+        // Col 1: SteamVR
+        cv.text(R, 13., 58., 518., p.muted, "SteamVR");
+        cv.dot(64., 560., 4.5, if t.steamvr_connected { p.ok } else { p.muted });
+        cv.text(
+            B,
+            16.,
+            78.,
+            550.,
+            p.fg,
+            if t.steamvr_connected {
+                "Connected"
+            } else if cfg.enabled {
+                "Not running"
             } else {
-                self.motion.wizard.entry(
-                    cv,
-                    p,
-                    inp,
-                    self.focus.focused(super::arm_screen::OPEN),
-                    snap,
-                    self.motion.request.as_ref(),
-                );
+                "Standby"
+            },
+        );
+
+        cv.line(316., 520., 316., 592., 1., p.line);
+
+        // Col 2: Virtual driver
+        cv.text(R, 13., 342., 518., p.muted, "Virtual driver");
+        let (drv_color, drv_text) = if t.driver_active {
+            (p.ok, "Active")
+        } else if t.driver_installed {
+            (p.warn, "Restart SteamVR")
+        } else {
+            (p.warn, "Not installed")
+        };
+        cv.dot(348., 560., 4.5, drv_color);
+        cv.text(B, 16., 362., 550., p.fg, drv_text);
+        if !t.driver_installed {
+            if draw_btn(cv, p, Rect::new(492., 543., 116., 32.), "Install driver", true, false, inp) {
+                action = UiAction::InstallVrDriver;
             }
         }
-        #[cfg(not(all(feature = "arm-calibration", not(feature = "study"))))]
-        cv.text(R, 14., 36., 617., p.muted, hint);
+
+        cv.line(626., 520., 626., 592., 1., p.line);
+
+        // Col 3: Active inputs
+        cv.text(R, 13., 652., 518., p.muted, "Active inputs");
+        let inputs = active_inputs_summary(t);
+        cv.text_clip(
+            B,
+            15.,
+            Rect::new(652., 544., 256., 34.),
+            p.fg,
+            &inputs,
+            false,
+        );
+
+        // Footer hint
+        cv.text(
+            R,
+            13.5,
+            36.,
+            628.,
+            p.muted,
+            "Stays active in VRChat and the system tray. Open VRChat FBT Calibration to lock your avatar to the tracker.",
+        );
+
         action
     }
 }

@@ -162,12 +162,14 @@ pub struct Runtime {
     contact_epoch: Arc<AtomicU64>,
     receiver:Mutex<ContactInput>,
     feedback:Mutex<Feedback>,
+    tracker: crate::vr_tracker::Service,
 }
 
 impl Runtime {
     pub fn start(initial: Settings, on_tip: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
         let initial_flags = initial.watch.flags;
         let initial_city = initial.watch.weather_city.clone();
+        let initial_tracker = initial.tracker;
         let hr = Mutex::new(HrTracker::default());
         let watch_snap = Mutex::new((WatchSnapshot::default(), 0u64, String::new()));
 
@@ -182,6 +184,20 @@ impl Runtime {
             let history = crate::history::Recorder::start();
             let watch_ctrl = watch::spawn(Arc::clone(&live_hr), initial_flags, initial_city, emit);
             let epoch=Arc::new(AtomicU64::new(0));
+            let weak_sess = weak.clone();
+            let weak_arm = weak.clone();
+            let tracker = crate::vr_tracker::Service::start(
+                initial_tracker,
+                Arc::new(move || {
+                    let this = weak_sess.upgrade()?;
+                    let g = this.watch_snap.lock().ok()?;
+                    g.0.link.connected().filter(|w| w.motion.can_start()).map(|w| w.layout_session)
+                }),
+                Arc::new(move |sess| {
+                    let this = weak_arm.upgrade()?;
+                    this.start_arm(sess).ok()
+                }),
+            );
             Self {
                 settings: RwLock::new(initial),
                 hr,
@@ -194,6 +210,7 @@ impl Runtime {
                 receiver:Mutex::new(ContactInput::with_epoch(Arc::clone(&epoch))),
                 feedback:Mutex::new(Feedback::default()),
                 contact_epoch: epoch,
+                tracker,
             }
         });
 
@@ -299,11 +316,24 @@ impl Runtime {
         if g.contact != next.contact || g.osc.port != next.osc.port || g.osc.flags != next.osc.flags || g.osc.custom_routes != next.osc.custom_routes {
             self.contact_epoch.fetch_add(1, Ordering::AcqRel);
         }
+        let next_tracker = next.tracker;
+        let changed_tracker = g.tracker != next_tracker;
         *g = next;
         drop(g);
+        if changed_tracker {
+            self.tracker.update(next_tracker);
+        }
         if changed_watch {
             self.watch_ctrl.send(WatchCmd::SetWatchPrefs { flags: wflags, weather_city: wcity });
         }
+    }
+
+    pub fn zero_tracker_watch(&self) {
+        self.tracker.zero_watch();
+    }
+
+    pub fn install_vr_driver(&self) -> Result<String, String> {
+        crate::vr_tracker::install_driver()
     }
 
     pub fn try_layout(&self, req:crate::studio::layout_auto::AutoRequest)->bool {
@@ -378,6 +408,7 @@ impl Runtime {
             h.check_stale();
             snap.hr = h.snapshot(h.live && snap.hr.beat_pulse);
         }
+        snap.tracker = self.tracker.snapshot();
         snap
     }
 
@@ -455,6 +486,7 @@ impl Runtime {
 
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
+        self.tracker.stop();
         // Wait for in-flight admissions to finish before invalidating their epoch.
         let _guard=self.settings.write().ok();
         self.contact_epoch.fetch_add(1, Ordering::AcqRel);
@@ -544,6 +576,7 @@ impl Runtime {
             let snap = AppSnapshot {
                 hr: hr_snap,
                 watch: watch_snap,
+                tracker: self.tracker.snapshot(),
                 vrchat_running: disc.vrchat_running,
                 legacy_error:osc.output_error,
                 feedback:Feedback::default(),

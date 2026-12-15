@@ -168,8 +168,6 @@ struct Shared {
     view: ArmView,
     queue: VecDeque<Pair>,
     last: Option<Instant>,
-    #[cfg(feature = "arm-calibration")]
-    foreground_until: Option<Instant>,
 }
 #[derive(Clone)]
 pub struct Submission {
@@ -236,18 +234,6 @@ impl ArmRequest {
         let n = data.queue.iter().take_while(|r| r.received <= now).count();
         data.queue.drain(..n).collect()
     }
-    #[cfg(feature = "arm-calibration")]
-    pub(crate) fn mark_foreground(&self, now: Instant) {
-        let mut data = self.0.shared();
-        if self.0.lease.cancelled() || data.foreground_until.is_some_and(|until| now >= until) {
-            self.0.lease.cancel();
-            data.clear();
-            return;
-        }
-        // The foreground reads at most 80 ms apart under normal load.
-        // Expiry is terminal even if a delayed frame eventually arrives.
-        data.foreground_until = Some(now + Duration::from_millis(750));
-    }
     pub fn stop(&self) {
         let mut data = self.0.shared();
         self.0.lease.cancel();
@@ -282,14 +268,6 @@ impl Shared {
     }
 }
 impl Submission {
-    #[cfg(feature = "arm-calibration")]
-    pub(in crate::watch) fn expire_foreground(&self, now: Instant) {
-        let mut d = self.shared();
-        if d.foreground_until.is_some_and(|deadline| now >= deadline) {
-            self.lease.cancel();
-            d.clear();
-        }
-    }
     fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
         self.state.lock().unwrap_or_else(|poison| {
             self.lease.cancel();
@@ -355,96 +333,5 @@ impl Submission {
         data.last = Some(first.received);
         data.view.pairs = batch.last().map_or(0, |p| p.sequence);
         true
-    }
-}
-
-#[cfg(all(test, feature = "arm-calibration"))]
-pub(crate) mod fixture {
-    use super::*;
-    pub(crate) struct Feed(Submission);
-    pub(crate) fn start(session: u64) -> (ArmRequest, Feed) {
-        let req = ArmRequest::new(session);
-        let s = req.submit();
-        assert!(s.lease.claim());
-        s.update(ArmPhase::Waiting, [true; 2], [false; 2], "", false);
-        (req, Feed(s))
-    }
-    impl Feed {
-        pub(crate) fn cancelled(&self) -> bool {
-            self.0.lease.cancelled()
-        }
-        pub(crate) fn finish(&self, approved: bool) {
-            self.0.update(
-                if approved {
-                    ArmPhase::Stopped
-                } else {
-                    ArmPhase::Unverified
-                },
-                [true; 2],
-                [approved; 2],
-                "",
-                approved,
-            );
-            self.0.lease.finish();
-        }
-        pub(crate) fn missed_stop(&self, tail: bool) {
-            let acc = StopLane {
-                required: true,
-                tried: true,
-                written: true,
-                code: Some(200),
-                elapsed_ms: 36,
-                before_ack: 1,
-                ..Default::default()
-            };
-            let gyro = StopLane {
-                code: tail.then_some(200),
-                elapsed_ms: if tail { 15 } else { 3200 },
-                after_ack: u32::from(tail),
-                in_tail: u32::from(tail),
-                last_after_ms: if tail { 90 } else { 0 },
-                ..acc
-            };
-            let d = StopDetail {
-                sensors: [acc, gyro],
-                timed_out: !tail,
-                trigger: "Requested stop.",
-                issue: if tail {
-                    "Data arrived after Stop acknowledgement."
-                } else {
-                    ""
-                },
-                ..Default::default()
-            };
-            self.0.publish_view(
-                ArmPhase::Unverified,
-                [true; 2],
-                [true, tail],
-                d.cause(),
-                false,
-                d,
-            );
-            self.0.lease.finish();
-        }
-        pub(crate) fn fault(&self) {
-            self.0.update(
-                ArmPhase::Stopped,
-                [true; 2],
-                [true; 2],
-                "Sensor timestamps did not match.",
-                false,
-            );
-            self.0.lease.finish();
-        }
-        pub(crate) fn push(&self, rows: Vec<Pair>) {
-            assert!(self.try_push(rows));
-        }
-        pub(crate) fn try_push(&self, mut rows: Vec<Pair>) -> bool {
-            for p in &mut rows {
-                p.session = self.0.lease.session;
-                p.stream = self.0.lease.serial;
-            }
-            self.0.push(&rows)
-        }
     }
 }

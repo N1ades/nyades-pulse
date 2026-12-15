@@ -37,4 +37,8 @@ impl Runtime {
     pub fn test_touch(&self, zone: usize, _session: u64) -> Result<(), String> {
         self.guard().test_touch(zone)
     }
+    pub fn zero_tracker_watch(&self) {}
+    pub fn install_vr_driver(&self) -> Result<String, String> {
+        Ok("Simulation · driver not installed.".into())
+    }
 }

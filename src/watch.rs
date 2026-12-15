@@ -36,10 +36,6 @@ mod periodic;
 mod wrist;
 mod wrist_link;
 mod acc;
-#[cfg(all(test,feature="arm-calibration",not(feature="study")))]
-pub(crate) use acc::arm::tests::AutoReplay;
-#[cfg(all(test,feature="arm-calibration",not(feature="study")))]
-pub(crate) static SIM_WATCH_SPAWNS:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
 mod acc_link;
 #[cfg(feature="arm-source")]
 pub(crate) mod arm_api;
@@ -155,8 +151,6 @@ pub fn spawn(
     initial_city: String,
     emit: Arc<dyn Fn(WatchEvent) + Send + Sync>,
 ) -> WatchControl {
-    #[cfg(all(test,feature="arm-calibration",not(feature="study")))]
-    if cfg!(test) {SIM_WATCH_SPAWNS.fetch_add(1,Ordering::SeqCst);panic!("watch worker disabled in the simulator");}
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let cancel_transfer = Arc::new(AtomicBool::new(false));
@@ -958,8 +952,6 @@ impl Session {
         static FACE_SESSION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let mut w = ConnectedWatch {
             motion: self.motion_snapshot(),
-            #[cfg(feature="arm-calibration")]
-            motion_link: if self.authenticated_d3_endpoint && !self.negotiating && self.key.is_some() && !self.reset_link { self.wrist_session } else { 0 },
             finding:prev_finding,
             layout_session:FACE_SESSION.fetch_add(1,Ordering::Relaxed),
             name: self.name.clone(),

@@ -1,0 +1,8 @@
+{
+  "name": "nyades_pulse_forearm",
+  "directory": "",
+  "alwaysActivate": true,
+  "resourceOnly": false,
+  "redirectsDisplay": false,
+  "prefersUpperDeviceIndices": true
+}
