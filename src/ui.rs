@@ -96,6 +96,7 @@ pub enum Overlay {
     None,
     ThemeMenu,
     Tools,
+    Updates,
     ColorPicker(usize),
     CallTest,
 }
@@ -121,6 +122,10 @@ pub enum UiAction {
     ResetStats,
     OpenFolder,
     OpenBluetooth,
+    OpenGitHub,
+    OpenReleases,
+    CheckUpdates,
+    InstallUpdate(String),
     PickStudioImage,
     PickStudioVideo,
     PickStudioSticker,
@@ -224,8 +229,11 @@ pub struct UiState {
     pub settings: Settings,
     pub startup: bool,
     pub overlay: Overlay,
+    pub updater: crate::updater::Snapshot,
     appearance_undo: Option<theme::Theme>,
     audio: crate::audio::Panel,
+    audio_tip: Option<(f32, String)>,
+    audio_last_dir: Option<crate::audio::Direction>,
     connection:connection::Flow,
     pub active_edit: Option<EditField>,
     pub edit_buf: String,
@@ -425,8 +433,11 @@ impl UiState {
             settings,
             startup,
             overlay: Overlay::None,
+            updater: crate::updater::Snapshot::default(),
             appearance_undo: None,
             audio: crate::audio::Panel::default(),
+            audio_tip: None,
+            audio_last_dir: None,
             connection:Default::default(),
             active_edit: None,
             edit_buf: String::new(),
@@ -533,11 +544,15 @@ impl UiState {
         }
     }
 
+    pub(crate) fn audio_busy(&self) -> bool {
+        self.audio.busy()
+    }
+
     pub fn on_key(&mut self, key: Key, clip: Option<&str>) -> UiAction {
         if self.page==Page::Media && self.overlay==Overlay::None && self.active_edit.is_none() {
             match key {
-                Key::AudioSpeaker=>self.audio_request(crate::audio::Direction::Speaker, Instant::now()),
-                Key::AudioMic=>self.audio_request(crate::audio::Direction::Mic, Instant::now()),
+                Key::AudioSpeaker=>self.audio_toggle(crate::audio::Direction::Speaker),
+                Key::AudioMic=>self.audio_toggle(crate::audio::Direction::Mic),
                 Key::AudioRefresh=>self.audio.run(None), _=>{}
             }
         }
@@ -812,6 +827,24 @@ impl UiState {
     pub fn render_and_update(&mut self, cv: &mut Canvas, snap: &AppSnapshot, inp: InputState) -> UiAction {
         self.observe_connection(&snap.watch.link);
         self.observe_layout_scope(snap.watch.link.connected());
+        let was_audio_busy = self.audio.busy();
+        self.audio.sync(snap.watch.link.connected().map(|v| v.mac_str.as_str()));
+        if was_audio_busy && !self.audio.busy() {
+            if let Some(dir) = self.audio_last_dir.take() {
+                if self.audio.note == "Windows confirmed the change." {
+                    let title = match dir {
+                        crate::audio::Direction::Speaker => "Sound to watch",
+                        crate::audio::Direction::Mic => "Watch microphone",
+                    };
+                    self.set_ok(format!("{title}: {}", self.audio.routes.get(dir).label()));
+                } else if !self.audio.note.is_empty() {
+                    self.set_err(self.audio.note.clone());
+                }
+            } else if !self.audio.note.is_empty() && !self.audio.note.starts_with("Simulation:") {
+                self.set_err(self.audio.note.clone());
+            }
+        }
+        self.audio_tip = None;
         let owner=(self.page,self.overlay);
         if self.page!=Page::Studio||self.studio_tab==StudioTab::Wear { self.studio_player.clear(); }
         if self.overlay != Overlay::ThemeMenu { self.appearance_undo = None; }
@@ -916,12 +949,25 @@ impl UiState {
         }
         if self.expanded{self.prioritize(cv);}else{self.promote_actions(cv);}
         cv.controls.append(&mut self.header_controls);
+        if self.overlay == Overlay::None
+            && let Some((anchor_x, tip)) = self.audio_tip.take()
+        {
+            let tw = (cv.measure(Font::Semibold, 12.0, &tip) + 22.0).clamp(110.0, 260.0);
+            let tx = (anchor_x - tw * 0.5).clamp(16.0, (w - tw - 16.0).max(16.0));
+            let tr = Rect::new(tx, 58.0, tw, 26.0);
+            #[cfg(feature = "rust-glass-ui")]
+            cv.cut_ink(tr);
+            cv.rounded(tr, 10.0, p.panel, 245);
+            cv.ring(tr, 10.0, 0.9, p.line);
+            cv.text_clip(Font::Semibold, 12.0, tr, p.fg, &tip, true);
+        }
         // ── 5. Modal overlays ──
         if self.overlay != Overlay::None {
             cv.controls.clear();
             let modal=InputState{clicked:blocked&&inp.clicked, ..inp};
             if self.overlay==Overlay::CallTest {act=self.call_test(cv,p,snap,modal);}
             else if self.overlay==Overlay::Tools {act=self.tools(cv,p,modal);}
+            else if self.overlay==Overlay::Updates {act=self.updates_sheet(cv,p,modal);}
             else {self.draw_overlay(cv, p, theme_anchor,modal);}
         }
         self.hover_button=cv.controls.iter().any(|r|r.contains(inp.mx,inp.my));
@@ -2270,47 +2316,87 @@ impl UiState {
     // Page 5: Watch Music, Apps & Security (side-by-side + bottom security)
     // -----------------------------------------------------------------------
 
-    #[allow(clippy::too_many_lines)]
-    fn audio_request(&mut self, dir: crate::audio::Direction, now: Instant) {
-        if self.audio.busy() {return}
-        let route=self.audio.routes.get(dir);
-        let Some(on)=route.intent() else { return };
-        let key=format!("audio:{dir:?}:{route:?}");
-        if self.arm(&key, if on {"Confirm to let Windows apps use this endpoint."} else {"Confirm to stop this watch endpoint, including active calls using it."}, now){
-            self.audio.run(Some(dir));
+    fn audio_toggle(&mut self, dir: crate::audio::Direction) {
+        if self.audio.busy() || self.audio.routes.get(dir).intent().is_none() {
+            return;
         }
+        self.audio_last_dir = Some(dir);
+        self.audio.run(Some(dir));
     }
 
-    fn draw_audio(&mut self,cv:&mut Canvas,p:Paint,r:Rect,inp:InputState,connected:bool){
-        use crate::audio::Direction;
-        cv.surface(r,p.panel,p.line);
-        cv.text(Font::Semibold,13.5,r.x+18.0,r.y+12.0,p.fg,"Watch audio on this PC");
-        let bw=(r.w-162.0)*0.5;
-        for (i,(direction,title,shortcut)) in [(Direction::Speaker,"Sound to watch","1"),(Direction::Mic,"Watch microphone","2")].into_iter().enumerate(){
-            let slot=Rect::new(r.x+18.0+i as f32*(bw+8.0),r.y+33.0,bw,34.0);
-            let route=self.audio.routes.get(direction);
-            let label=if self.armed(&format!("audio:{direction:?}:{route:?}"),inp.now) {
-                format!("Confirm {}: {title}", if route.intent()==Some(true){"enable"}else{"disable"})
-            }else{format!("{shortcut}   {title}: {}",route.label())};
-            if !self.audio.busy() && connected && route.intent().is_some() {
-                if draw_btn(cv,p,slot,&label,false,false,inp){self.audio_request(direction,inp.now);}
-            }else{
-                cv.border(slot,p.line);cv.text_clip(Font::Regular,13.5,slot,p.muted,&label,true);
+    fn draw_header_audio(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        ink: u32,
+        speaker_r: Rect,
+        mic_r: Rect,
+        connected: bool,
+        inp: InputState,
+    ) {
+        use crate::audio::{Direction, Route};
+        for (dir, title, r) in [
+            (Direction::Speaker, "Sound to watch", speaker_r),
+            (Direction::Mic, "Watch microphone", mic_r),
+        ] {
+            cv.register(r);
+            let hover = r.contains(inp.mx, inp.my);
+            let route = self.audio.routes.get(dir);
+            let ready_on = matches!(route, Route::Ready { enabled: true, .. });
+            let ready_off = matches!(route, Route::Ready { enabled: false, .. });
+            let clickable = connected && !self.audio.busy() && route.intent().is_some();
+            if ready_on {
+                let alpha = if hover && clickable {
+                    if inp.down { 88 } else { 68 }
+                } else {
+                    46
+                };
+                cv.rounded(r.inflate(-2.0), 16.0, p.accent, alpha);
+            } else if hover && clickable {
+                cv.rounded(r.inflate(-2.0), 16.0, p.fg, if inp.down { 36 } else { 16 });
+            }
+            let icon_color = if ready_on {
+                theme::blend(p.accent, ink, 0.28)
+            } else if ready_off {
+                if hover && clickable { ink } else { p.muted }
+            } else {
+                theme::blend(p.muted, p.panel, 0.45)
+            };
+            let slash_color = theme::blend(p.err, ink, 0.22);
+            liquid::audio_glyph(
+                cv,
+                dir,
+                ready_on,
+                ready_off,
+                r.x + (r.w - 18.0) * 0.5,
+                r.y + (r.h - 18.0) * 0.5,
+                icon_color,
+                slash_color,
+            );
+            if hover {
+                let status = if !connected {
+                    "Offline"
+                } else if self.audio.busy() {
+                    "Updating..."
+                } else {
+                    route.label()
+                };
+                self.audio_tip = Some((r.x + r.w * 0.5, format!("{title}: {status}")));
+            }
+            if hover && clickable && inp.clicked {
+                self.commit_edit();
+                if self.active_edit.is_none() {
+                    self.audio_toggle(dir);
+                }
             }
         }
-        let refresh=Rect::new(r.x+r.w-110.0,r.y+33.0,92.0,34.0);
-        if connected && !self.audio.busy() {
-            if draw_btn(cv,p,refresh,"Refresh (R)",false,false,inp){self.audio.run(None);}
-        }else{cv.text_clip(Font::Regular,12.0,refresh,p.muted,if self.audio.busy(){"Checking..."}else{"Offline"},true);}
-        let hint=if !connected{"Connect the watch to manage its Windows audio devices."}else if self.audio.note.is_empty(){"Disabling a direction stops apps using it. Other headphones and watch health data are separate."}else{&self.audio.note};
-        cv.text_clip(Font::Regular,12.0,Rect::new(r.x+13.0,r.y+68.0,r.w-26.0,23.0),p.muted,hint,false);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn page_media(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
         let cw = snap.watch.link.connected();
         let col_w = (w.w - 14.0) * 0.5;
-        self.audio.sync(cw.map(|v|v.mac_str.as_str()));
-        let top_h = w.h - 252.0;
+        let top_h = w.h - 144.0;
 
         // Top Left: Watch Music Storage
         let c1 = Rect::new(w.x, w.y, col_w, top_h);
@@ -2404,8 +2490,7 @@ impl UiState {
             }
         }
 
-        self.draw_audio(cv,p,Rect::new(w.x,w.y+top_h+14.0,w.w,94.0),inp,cw.is_some());
-        let account=Rect::new(w.x,w.y+top_h+122.,w.w,130.);
+        let account=Rect::new(w.x,w.y+top_h+14.,w.w,130.);
         self.account_panel(cv,p,account,snap.watch.account_linked,inp)
     }
 
@@ -2417,7 +2502,7 @@ impl UiState {
         let menu_r = match self.overlay {
             Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 72.0, 366.0, 558.0),
             Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
-            Overlay::CallTest|Overlay::Tools|Overlay::None => return,
+            Overlay::CallTest|Overlay::Tools|Overlay::Updates|Overlay::None => return,
         };
         if inp.clicked && !menu_r.contains(inp.mx, inp.my) {
             self.commit_edit();
@@ -2462,7 +2547,7 @@ impl UiState {
                     cv.line(sample.x+12.,sample.y+14.,sample.x+sample.w-12.,sample.y+14.,2.5,cur);
                 }
             }
-            Overlay::CallTest|Overlay::Tools|Overlay::None => {}
+            Overlay::CallTest|Overlay::Tools|Overlay::Updates|Overlay::None => {}
         }
     }
 
@@ -2795,14 +2880,15 @@ mod audio_entrypoint_test {
     use super::*;
     #[test]
     #[ignore="read-only live UI audit; set NYADES_D3_TEST_ADDRESS"]
-    fn music_apps_detects_routes_and_arms_before_applying() -> Result<(),String> {
+    fn header_audio_detects_routes_across_pages() -> Result<(),String> {
         let mac=std::env::var("NYADES_D3_TEST_ADDRESS").map_err(|e|e.to_string())?;
         let mut snap=AppSnapshot::default();
         snap.watch.link=LinkState::Connected(Box::new(crate::watch::ConnectedWatch{mac_str:mac,..Default::default()}));
         let mut ui=UiState::new(Settings::default(),false);ui.page=Page::Media;
         let mut cv=Canvas::new()?;
         let inp=InputState{mx:-1.,my:-1.,down:false,pressed:false,clicked:false,wheel:0.,now:Instant::now()};
-        cv.begin(980,700,1.0,ui.settings.theme.palette()[0]);
+        cv.begin(1220,700,1.0,ui.settings.theme.palette()[0]);
+        cv.start_workspace(true);
         for _ in 0..50 {
             let _=ui.render_and_update(&mut cv,&snap,inp);
             if !ui.audio.busy(){break}
@@ -2811,15 +2897,10 @@ mod audio_entrypoint_test {
         let sr=ui.audio.routes.get(crate::audio::Direction::Speaker).intent();
         let mr=ui.audio.routes.get(crate::audio::Direction::Mic).intent();
         assert!(sr.is_some() && mr.is_some());
-        // First click on speaker button must only arm, never change the hardware.
-        let hit=InputState{mx:225.,my:465.,clicked:true,..inp};
-        let _=ui.render_and_update(&mut cv,&snap,hit);
-        assert!(ui.confirm.as_ref().is_some_and(|(key,_)|key.starts_with("audio:Speaker:")));
-        assert!(!ui.audio.busy());
-        let _=ui.on_key(Key::AudioMic,None); // switches confirmation, still no native write
-        assert!(ui.confirm.as_ref().is_some_and(|(key,_)|key.starts_with("audio:Mic:")));
-        assert!(!ui.audio.busy());
-        ui.confirm=None; ui.notice=Notice::Idle; snap.watch.account_linked=false; snap.watch.account_hint.clear();
+        // Hovering header speaker icon shows its status tooltip without mutating hardware.
+        let hover=InputState{mx:597.,my:35.,clicked:false,..inp};
+        let _=ui.render_and_update(&mut cv,&snap,hover);
+        snap.watch.account_linked=false; snap.watch.account_hint.clear();
         let _=ui.render_and_update(&mut cv,&snap,inp);
         cv.save_bmp(std::path::Path::new("target/audit/watch-audio.bmp"))?;
         snap.watch.link=LinkState::Disconnected("test".into());

@@ -458,6 +458,7 @@ impl Study {
             feedback: self.feedback(now),
             pkt_per_sec: 0.,
             channels,
+            tracker: Default::default(),
             notice_seq: self.sequence,
             notice: self.notice.clone(),
         }
@@ -558,7 +559,7 @@ impl Study {
                     self.set_phase(Stage::Opening(now), now);
                 }
             }
-            C::PairWatch => self.set_phase(Stage::Pairing(now), now),
+            C::PairWatch | C::RepairBluetooth => self.set_phase(Stage::Pairing(now), now),
             C::ForgetSession => self.set_phase(Stage::Unpaired, now),
             C::SaveAccountId(id) => {
                 self.linked = !id.trim().is_empty();

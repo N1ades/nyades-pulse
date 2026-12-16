@@ -14,6 +14,14 @@ fn manual_connect_disables_all_startup_ticks_not_explicit_connect() {
     for args in [vec![], vec!["--background"]] {
         assert!(Launch::parse(args).unwrap().auto);
     }
+    let health = Launch::parse(["--pulse-update-health", r"C:\stage"]).unwrap();
+    assert_eq!(
+        health.health_stage.as_deref(),
+        Some(std::path::Path::new(r"C:\stage"))
+    );
+    assert!(Launch::parse(["--pulse-update-health"]).is_err());
+    assert!(Launch::parse(["--pulse-update-health", ""]).is_err());
+    assert!(Launch::parse(["--pulse-update-health", "a", "--pulse-update-health", "b"]).is_err());
     assert!(Launch::parse(["--bad-flag"]).is_err());
     let now = std::time::Instant::now();
     for seconds in [0, 1, 8, 90, 3600, 86400] {
@@ -72,12 +80,20 @@ fn production_accepts_clear_background_without_mutating_reduce_preferences() {
     }
 }
 #[test]
-fn no_agreement_request_or_unpair_in_shipping_source() {
+fn no_agreement_request_or_silent_classic_unpair_in_shipping_source() {
     let watch = include_str!("watch.rs");
     assert!(
         !watch.contains("user_license_agreement")
             && !watch.contains("watch.log")
             && !watch.contains("run_live_selftest")
     );
-    assert!(!include_str!("win.rs").contains(".UnpairAsync("));
+    // Regular Connect / ensure_os_paired must never silently unpair Classic
+    // Bluetooth; Classic UnpairAsync is restricted to explicit repair_os_pairing.
+    let win = include_str!("win.rs");
+    let ensure_body = win
+        .split_once("pub fn ensure_os_paired(")
+        .and_then(|(_, rest)| rest.split_once("pub fn repair_os_pairing("))
+        .map(|(body, _)| body)
+        .unwrap_or("");
+    assert!(!ensure_body.is_empty() && !ensure_body.contains(".UnpairAsync("));
 }

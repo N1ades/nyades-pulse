@@ -88,7 +88,8 @@ impl PaintFrame<'_> {
         // Its leading corners run off canvas. Content can flow beneath it.
         let rail=rect(-20.,0.,260.,700.);
         let has_detail=matches!(u[21] as u32,2|3)||(u[21]==1. && !self.cv.rg_blocked);
-        let detail=has_detail.then_some(rect(665.,16.,222.,38.));
+        let detail=has_detail.then_some(rect(571.,16.,222.,38.));
+        let audio = rect(816., 16., 82., 38.);
         let tools = rect(908., 16., 200., 38.);
         let panel = if dark {
             Color::hex(0x19191d)
@@ -120,6 +121,7 @@ impl PaintFrame<'_> {
             p.fill(rail,20.,panel);
             p.fill(row,11.,selected);
             p.fill(tools,Corner::Capsule,panel);
+            p.fill(audio,Corner::Capsule,panel);
             if let Some(q)=detail {p.fill(q,Corner::Capsule,panel);}
             return;
         }
@@ -156,6 +158,21 @@ impl PaintFrame<'_> {
             tool.material.rim *= 0.62;
         }
         ctx.background().glass(&tool);
+        let over_audio = motion && audio.contains(anchor);
+        let mut audio_glass = Glass::new(audio, Corner::Capsule, ctx.theme.regular).glow(
+            anchor,
+            if over_audio {
+                if down { 1. } else { 0.36 }
+            } else {
+                0.
+            },
+        );
+        ctx.prepare_glass(Id::new("audio_bar"), &mut audio_glass, false);
+        audio_glass.darkness = u[3];
+        if !active {
+            audio_glass.material.rim *= 0.62;
+        }
+        ctx.background().glass(&audio_glass);
         if let Some(q)=detail {
             let hot=motion && q.contains(anchor);
             let area=if hot && down {q.scale_from_center(0.985,0.963)}else{q};

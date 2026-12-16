@@ -12,7 +12,7 @@ $src = Join-Path $driverDir "driver.cpp"
 $dll = Join-Path $outBin "driver_nyades_pulse_forearm.dll"
 $obj = Join-Path $outBin "driver.obj"
 
-$cmd = "`"$vcvars`" && cl.exe /nologo /std:c++20 /O2 /EHsc /W4 /MT /LD `"$src`" /Fo:`"$obj`" /Fe:`"$dll`""
+$cmd = "`"$vcvars`" && cl.exe /nologo /std:c++20 /O2 /EHsc /W4 /MT /Brepro /LD `"$src`" /Fo:`"$obj`" /Fe:`"$dll`" /link /BREPRO /DEBUG:NONE"
 cmd.exe /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "MSVC driver build failed with exit code $LASTEXITCODE" }
 

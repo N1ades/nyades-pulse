@@ -219,6 +219,7 @@ pub enum WatchCmd {
     Connect,
     Disconnect,
     PairWatch,
+    RepairBluetooth,
     RefreshAll,
     SetWatchPrefs {
         flags: WatchFlags,

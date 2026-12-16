@@ -1,8 +1,16 @@
 Nyades Pulse @VERSION@ | Windows x64
+https://github.com/N1ades/nyades-pulse
 
-Extract the ZIP. If Pulse is running, choose Options > Quit Pulse.
+Extract the ZIP (or keep Nyades-Pulse-Windows-x64.exe in a private local folder
+inside your Windows user profile). If Pulse is running, choose Options > Quit Pulse.
 Launch Nyades Pulse.exe. To start without reconnecting, use --manual-connect.
 This build reuses the saved Windows pairing and Pulse settings on this PC.
+
+Portable updates
+Nyades Pulse checks the latest published stable GitHub Release at startup and
+periodically while running. Open Options > Updates (or click the version badge
+in the sidebar) to check manually or install a newer release. Downloads are
+verified against the GitHub SHA-256 digest and swapped atomically with rollback.
 
 Local diagnostics (automatic, no upload)
 %LOCALAPPDATA%\NyadesPulse\pulse.log is UTF-8 JSON Lines. Each start or full

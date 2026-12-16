@@ -1402,3 +1402,47 @@ fn pulse_call_dismiss_and_invalid_edit_never_arm() -> Result<(), String> {
     assert_eq!(f.ui.overlay,Overlay::None);
     Ok(())
 }
+
+#[test]
+fn github_links_and_updates_overlay_route_cleanly() -> Result<(), String> {
+    let mut f = Surface::new(1.25, Settings::default())?;
+    // Sidebar GitHub pill (screen x = 22..114, y = 663..689)
+    assert!(matches!(f.tap(68., 676.), UiAction::OpenGitHub));
+    // Sidebar version pill opens Updates sheet
+    assert!(matches!(f.tap(168., 676.), UiAction::None));
+    assert_eq!(f.ui.overlay, Overlay::Updates);
+    // Check for updates button inside Updates sheet
+    assert!(matches!(f.local(510., 266.), UiAction::CheckUpdates));
+    // With an available release, Install button triggers InstallUpdate
+    f.ui.updater = crate::updater::Snapshot {
+        seq: 1,
+        status: crate::updater::Status::Available(crate::updater::Offer {
+            version: "9.9.9".into(),
+            tag: "v9.9.9".into(),
+            size: 4_000_000,
+            sha256: "a".repeat(64),
+        }),
+    };
+    f.settle();
+    assert!(matches!(
+        f.local(540., 266.),
+        UiAction::InstallUpdate(ref v) if v == "9.9.9"
+    ));
+    // GitHub repository button inside Updates sheet
+    assert!(matches!(f.local(520., 368.), UiAction::OpenGitHub));
+    assert_eq!(f.ui.overlay, Overlay::None);
+    // Options -> GitHub row (menu y = 72 + 463 = 535..574)
+    assert!(matches!(f.local(709., 35.), UiAction::None));
+    assert_eq!(f.ui.overlay, Overlay::Tools);
+    assert!(matches!(f.local(650., 554.), UiAction::OpenGitHub));
+    assert_eq!(f.ui.overlay, Overlay::None);
+    // Options -> Updates row (menu y = 72 + 422 = 494..533)
+    assert!(matches!(f.local(709., 35.), UiAction::None));
+    assert_eq!(f.ui.overlay, Overlay::Tools);
+    assert!(matches!(f.local(650., 513.), UiAction::None));
+    assert_eq!(f.ui.overlay, Overlay::Updates);
+    // Releases page button inside Updates sheet
+    assert!(matches!(f.local(750., 368.), UiAction::OpenReleases));
+    assert_eq!(f.ui.overlay, Overlay::None);
+    Ok(())
+}

@@ -142,7 +142,7 @@ impl Phase {
                 "No reply in 60 seconds. Pulse kept your Windows pairing. Unlock your D3 and retry."
             }
             Self::RadioError => {
-                "Check that Bluetooth is on and bring your watch closer. Then reconnect."
+                "Bring your watch closer, or use Repair Bluetooth if Windows keeps flashing."
             }
             Self::PairRequired => {
                 "Unlock your watch, then choose Pair watch to allow Pulse to connect."

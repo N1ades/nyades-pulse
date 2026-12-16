@@ -134,7 +134,7 @@ impl UiState {
         cv: &mut Canvas,
         p: Paint,
         w: f32,
-        _: &AppSnapshot,
+        snap: &AppSnapshot,
         inp: InputState,
     ) -> (UiAction, Rect) {
         let dark = theme::is_dark(p.bg);
@@ -156,6 +156,12 @@ impl UiState {
         );
         cv.text(Font::Semibold, 17., 65., 31., ink, "Nyades Pulse");
         let theme_r = Rect::new(w - 232., 22., 122., 36.);
+        let connected = snap.watch.link.connected().is_some();
+        let speaker_r = Rect::new(w - 322., 22., 40., 36.);
+        let mic_r = Rect::new(w - 281., 22., 40., 36.);
+        cv.rounded(Rect::new(w - 323., 21., 83., 38.), 19., p.panel, 255);
+        cv.fill(Rect::new(w - 282., 30., 1., 20.), ink, 39);
+        self.draw_header_audio(cv, p, ink, speaker_r, mic_r, connected, inp);
         let appearance = text_action(cv, p, theme_r, "Appearance", inp);
         let close = Rect::new(w - 53., 22., 36., 36.);
         let min = Rect::new(w - 94., 22., 36., 36.);
@@ -193,7 +199,7 @@ impl UiState {
         } else if inp.pressed
             && inp.my >= 0.
             && inp.my < 76.
-            && ![nav, theme_r, close, min]
+            && ![nav, speaker_r, mic_r, theme_r, close, min]
                 .iter()
                 .any(|r| r.contains(inp.mx, inp.my))
         {
@@ -383,6 +389,25 @@ impl UiState {
                     inp,
                 ) {
                     return UiAction::Watch(WatchCmd::Connect);
+                }
+            } else if phase == connection::Phase::RadioError && !cfg!(feature = "study") {
+                if text_action(
+                    cv,
+                    p,
+                    Rect::new(mid - 190., 499., 180., 37.),
+                    "Repair Bluetooth",
+                    inp,
+                ) {
+                    return UiAction::Watch(WatchCmd::RepairBluetooth);
+                }
+                if text_action(
+                    cv,
+                    p,
+                    Rect::new(mid + 10., 499., 180., 37.),
+                    "Connection details",
+                    inp,
+                ) {
+                    self.go(Page::Device);
                 }
             } else if phase != connection::Phase::Idle
                 && text_action(
@@ -684,8 +709,8 @@ impl UiState {
                         self.go(Page::Pulse);
                         return UiAction::Watch(WatchCmd::Connect);
                     }
-                } else if matches!(phase, connection::Phase::Idle | connection::Phase::RadioError)
-                    && draw_btn(
+                } else if matches!(phase, connection::Phase::Idle | connection::Phase::RadioError) {
+                    if draw_btn(
                         cv,
                         p,
                         Rect::new(x + 219., y + 99., 176., 43.),
@@ -693,10 +718,35 @@ impl UiState {
                         false,
                         false,
                         inp,
+                    ) {
+                        self.go(Page::Pulse);
+                        return UiAction::Watch(WatchCmd::PairWatch);
+                    }
+                    if draw_btn(
+                        cv,
+                        p,
+                        Rect::new(x + 411., y + 99., 188., 43.),
+                        "Repair Bluetooth",
+                        false,
+                        false,
+                        inp,
+                    ) {
+                        self.go(Page::Pulse);
+                        return UiAction::Watch(WatchCmd::RepairBluetooth);
+                    }
+                } else if phase == connection::Phase::WindowsError
+                    && draw_btn(
+                        cv,
+                        p,
+                        Rect::new(x + 219., y + 99., 188., 43.),
+                        "Repair Bluetooth",
+                        false,
+                        false,
+                        inp,
                     )
                 {
                     self.go(Page::Pulse);
-                    return UiAction::Watch(WatchCmd::PairWatch);
+                    return UiAction::Watch(WatchCmd::RepairBluetooth);
                 }
             }
         }
@@ -725,7 +775,7 @@ impl UiState {
     }
 
     pub(super) fn tools(&mut self, cv: &mut Canvas, p: Paint, inp: InputState) -> UiAction {
-        let menu = Rect::new(486., 72., 328., 529.);
+        let menu = Rect::new(486., 72., 328., 592.);
         if inp.clicked && !menu.contains(inp.mx, inp.my) {
             self.overlay = Overlay::None;
             return UiAction::None;
@@ -803,6 +853,71 @@ impl UiState {
         ) {
             return UiAction::ToggleStartup;
         }
+        let upd_row = Rect::new(x, menu.y + 422., width, 39.);
+        cv.register(upd_row);
+        let upd_hover = upd_row.contains(inp.mx, inp.my);
+        if upd_hover {
+            cv.rounded(upd_row, 12., p.raised, 255);
+        }
+        cv.text(Font::Semibold, 14., x + 12., upd_row.y + 11.5, p.fg, "Updates");
+        let (upd_tag, upd_col) = match &self.updater.status {
+            crate::updater::Status::Checking => ("Checking…".to_string(), p.muted),
+            crate::updater::Status::UpToDate => (format!("v{} · Up to date", crate::updater::VERSION), p.ok),
+            crate::updater::Status::Available(o) => (format!("v{} ready", o.version), p.accent),
+            crate::updater::Status::Installing { .. } | crate::updater::Status::Restarting { .. } => {
+                ("Installing…".to_string(), p.accent)
+            }
+            crate::updater::Status::Error { offer: Some(o), .. } => {
+                (format!("v{} ready", o.version), p.accent)
+            }
+            crate::updater::Status::Idle | crate::updater::Status::Error { offer: None, .. } => {
+                (format!("v{}", crate::updater::VERSION), p.muted)
+            }
+        };
+        let uw = cv.measure(Font::Regular, 12.5, &upd_tag);
+        cv.text(
+            Font::Regular,
+            12.5,
+            upd_row.x + upd_row.w - uw - 24.,
+            upd_row.y + 12.5,
+            upd_col,
+            &upd_tag,
+        );
+        cv.polyline(
+            &[
+                (x + 286., upd_row.y + 15.5),
+                (x + 290., upd_row.y + 19.5),
+                (x + 286., upd_row.y + 23.5),
+            ],
+            1.3,
+            p.muted,
+            false,
+        );
+        if upd_hover && inp.clicked {
+            self.overlay = Overlay::Updates;
+            return UiAction::None;
+        }
+        let gh_row = Rect::new(x, menu.y + 463., width, 39.);
+        cv.register(gh_row);
+        let gh_hover = gh_row.contains(inp.mx, inp.my);
+        if gh_hover {
+            cv.rounded(gh_row, 12., p.raised, 255);
+        }
+        cv.text(Font::Semibold, 14., x + 12., gh_row.y + 11.5, p.fg, "GitHub");
+        let gh_hint = "N1ades/nyades-pulse ↗";
+        let ghw = cv.measure(Font::Regular, 12.5, gh_hint);
+        cv.text(
+            Font::Regular,
+            12.5,
+            gh_row.x + gh_row.w - ghw - 12.,
+            gh_row.y + 12.5,
+            p.muted,
+            gh_hint,
+        );
+        if gh_hover && inp.clicked {
+            self.overlay = Overlay::None;
+            return UiAction::OpenGitHub;
+        }
         for (i, (label, action)) in [
             (
                 if cfg!(feature = "study") {
@@ -824,7 +939,7 @@ impl UiState {
         .into_iter()
         .enumerate()
         {
-            let item = Rect::new(x, menu.y + 424. + 45. * i as f32, width, 42.);
+            let item = Rect::new(x, menu.y + 504. + 41. * i as f32, width, 39.);
             cv.register(item);
             let hover = item.contains(inp.mx, inp.my);
             if hover {
@@ -834,7 +949,7 @@ impl UiState {
                 Font::Semibold,
                 14.,
                 x + 12.,
-                item.y + 13.,
+                item.y + 11.5,
                 if i == 0 { p.fg } else { p.err },
                 label,
             );
@@ -842,6 +957,210 @@ impl UiState {
                 self.overlay = Overlay::None;
                 return action;
             }
+        }
+        UiAction::None
+    }
+
+    pub(super) fn updates_sheet(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        inp: InputState,
+    ) -> UiAction {
+        use crate::updater::{ASSET, Status, VERSION};
+        let menu = Rect::new(414., 72., 446., 336.);
+        if inp.clicked && !menu.contains(inp.mx, inp.my) {
+            self.overlay = Overlay::None;
+            return UiAction::None;
+        }
+        cv.rounded(
+            Rect::new(menu.x - 2., menu.y + 3., menu.w + 4., menu.h + 2.),
+            23.,
+            0,
+            33,
+        );
+        #[cfg(feature = "rust-glass-ui")]
+        {
+            cv.in_popup = true;
+            cv.cut_ink(menu);
+        }
+        cv.rounded(menu, 21., p.panel, 255);
+        cv.ring(menu, 21., 0.9, p.line);
+
+        let x = menu.x + 22.;
+        let w = menu.w - 44.;
+        cv.text(Font::Semibold, 18., x, menu.y + 20., p.fg, "Updates");
+        let ver_badge = format!("v{VERSION}");
+        let vbw = cv.measure(Font::Semibold, 12., &ver_badge) + 16.;
+        let vb_r = Rect::new(menu.x + menu.w - vbw - 56., menu.y + 20., vbw, 24.);
+        cv.rounded(vb_r, 8., p.raised, 255);
+        cv.text_clip(Font::Semibold, 12., vb_r, p.muted, &ver_badge, true);
+
+        let close_r = Rect::new(menu.x + menu.w - 44., menu.y + 16., 30., 30.);
+        cv.register(close_r);
+        let close_hov = close_r.contains(inp.mx, inp.my);
+        if close_hov {
+            cv.rounded(close_r, 10., p.raised, 255);
+        }
+        let (cx, cy) = (close_r.x + 15., close_r.y + 15.);
+        cv.line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, 1.4, p.muted);
+        cv.line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, 1.4, p.muted);
+        if close_hov && inp.clicked {
+            self.overlay = Overlay::None;
+            return UiAction::None;
+        }
+
+        let (headline, head_col, detail) = match &self.updater.status {
+            Status::Idle => (
+                "Check for stable updates".to_string(),
+                p.fg,
+                format!("Checks the latest published GitHub Release for {ASSET}."),
+            ),
+            Status::Checking => (
+                "Checking GitHub Releases…".to_string(),
+                p.fg,
+                "Contacting api.github.com over HTTPS.".to_string(),
+            ),
+            Status::UpToDate => (
+                "Nyades Pulse is up to date".to_string(),
+                p.ok,
+                format!("You are running the latest stable release (v{VERSION})."),
+            ),
+            Status::Available(o) => {
+                let mb = o.size as f64 / 1_048_576.0;
+                let short_sha = o.sha256.get(..12).unwrap_or(&o.sha256);
+                (
+                    format!("Nyades Pulse v{} is available", o.version),
+                    p.accent,
+                    format!("Windows x64 portable · {mb:.1} MB · SHA-256 {short_sha}…"),
+                )
+            }
+            Status::Installing { version, detail } => (
+                format!("Installing v{version}…"),
+                p.accent,
+                detail.clone(),
+            ),
+            Status::Restarting { version } => (
+                format!("Restarting into v{version}…"),
+                p.ok,
+                "Saving settings and handing off to the verified update helper.".to_string(),
+            ),
+            Status::Error { message, offer } => (
+                if offer.is_some() {
+                    "Could not install update".to_string()
+                } else {
+                    "Update check failed".to_string()
+                },
+                p.err,
+                message.clone(),
+            ),
+        };
+
+        cv.text(Font::Semibold, 15.5, x, menu.y + 66., head_col, &headline);
+
+        // Word-wrap detail cleanly up to 3 lines so errors never clip.
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for word in detail.split_whitespace() {
+            let cand = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if !cur.is_empty() && cv.measure(Font::Regular, 13.5, &cand) > w {
+                lines.push(std::mem::take(&mut cur));
+                cur.push_str(word);
+                if lines.len() == 2 {
+                    break;
+                }
+            } else {
+                cur = cand;
+            }
+        }
+        if !cur.is_empty() && lines.len() < 3 {
+            lines.push(cur);
+        }
+        for (idx, line) in lines.iter().enumerate() {
+            cv.text_clip(
+                Font::Regular,
+                13.5,
+                Rect::new(x, menu.y + 94. + idx as f32 * 21., w, 20.),
+                p.muted,
+                line,
+                false,
+            );
+        }
+
+        let busy = self.updater.busy();
+        let offer = self.updater.available().cloned();
+        let btn_y = menu.y + 174.;
+        if let Some(offer) = offer {
+            let install_label = format!("Install v{} & restart", offer.version);
+            if !busy
+                && draw_btn(
+                    cv,
+                    p,
+                    Rect::new(x, btn_y, 244., 40.),
+                    &install_label,
+                    true,
+                    false,
+                    inp,
+                )
+            {
+                return UiAction::InstallUpdate(offer.version);
+            }
+            if !busy
+                && draw_btn(
+                    cv,
+                    p,
+                    Rect::new(x + 256., btn_y, w - 256., 40.),
+                    "Check again",
+                    false,
+                    false,
+                    inp,
+                )
+            {
+                return UiAction::CheckUpdates;
+            }
+        } else {
+            let lbl = if busy {
+                "Working…"
+            } else {
+                "Check for updates"
+            };
+            if draw_btn(
+                cv,
+                p,
+                Rect::new(x, btn_y, 196., 40.),
+                lbl,
+                !busy,
+                false,
+                inp,
+            ) && !busy
+            {
+                return UiAction::CheckUpdates;
+            }
+        }
+
+        cv.fill(Rect::new(x, menu.y + 234., w, 1.), p.line, 255);
+        cv.text(
+            Font::Regular,
+            12.,
+            x,
+            menu.y + 247.,
+            p.muted,
+            "Verified by GitHub SHA-256 digest · atomic swap with rollback.",
+        );
+
+        let gh_r = Rect::new(x, menu.y + 278., 208., 36.);
+        let rel_r = Rect::new(x + 220., menu.y + 278., w - 220., 36.);
+        if draw_btn(cv, p, gh_r, "GitHub repository ↗", false, false, inp) {
+            self.overlay = Overlay::None;
+            return UiAction::OpenGitHub;
+        }
+        if draw_btn(cv, p, rel_r, "Releases page ↗", false, false, inp) {
+            self.overlay = Overlay::None;
+            return UiAction::OpenReleases;
         }
         UiAction::None
     }

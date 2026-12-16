@@ -6,6 +6,8 @@ if ($LASTEXITCODE) { throw 'Cannot read Cargo metadata.' }
 $version = ($metadata.packages | Where-Object id -EQ $metadata.resolve.root).version
 if (!$version) { throw 'Missing package version.' }
 $exe = Join-Path $metadata.target_directory 'release/nyades-pulse.exe'
+if (!(Test-Path -LiteralPath $exe)) { throw "Missing release executable: $exe" }
+
 $bytes = [IO.File]::ReadAllBytes($exe)
 $pe = [BitConverter]::ToInt32($bytes, 60)
 $strings = [Text.Encoding]::ASCII.GetString($bytes)
@@ -15,10 +17,16 @@ if ([BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664 -or
     throw 'Expected a Windows x64 production build with remapped paths.'
 }
 
+$identity = Start-Process -FilePath $exe -ArgumentList '--pulse-update-identity', 'nyades-pulse', 'public', $version -Wait -PassThru -WindowStyle Hidden
+if ($identity.ExitCode -ne 0) {
+    throw "Executable update identity check failed for v$version (exit $($identity.ExitCode))."
+}
+
 $root = Join-Path $metadata.target_directory "package-$([guid]::NewGuid())"
 $licenses = Join-Path $root 'licenses'
 New-Item -ItemType Directory -Path $licenses | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $root 'Nyades Pulse.exe')
+Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $root 'LICENSE')
 $readme = Get-Content -Raw -LiteralPath 'docs/windows-readme.txt'
 $readme.Replace('@VERSION@', $version) | Set-Content -LiteralPath (Join-Path $root 'README.txt') -NoNewline -Encoding utf8
 Copy-Item -LiteralPath 'assets/LICENSE-DejaVu.txt' -Destination (Join-Path $licenses 'BeyondSymbols-LICENSE-DejaVu.txt')
@@ -42,11 +50,13 @@ $inventory = foreach ($pkg in ($metadata.packages | Sort-Object name, version)) 
     }
 }
 $inventory | Export-Csv -LiteralPath (Join-Path $licenses 'inventory.csv') -Encoding utf8 -NoTypeInformation
+
 $entries = foreach ($file in (Get-ChildItem -LiteralPath $root -File -Recurse | Sort-Object FullName)) {
     $path = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
     "$((Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant())  $path"
 }
 [IO.File]::WriteAllLines((Join-Path $root 'SHA256SUMS.txt'), [string[]]$entries)
+
 $zip = "$root.zip"
 $writer = [IO.Compression.ZipFile]::Open($zip, 'Create')
 try {
@@ -55,6 +65,7 @@ try {
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($writer, $file.FullName, $path)
     }
 } finally { $writer.Dispose() }
+
 $archive = [IO.Compression.ZipFile]::OpenRead($zip)
 try {
     if ($archive.Entries.Count -ne $entries.Count + 1) { throw 'Unexpected ZIP contents.' }
@@ -67,11 +78,30 @@ try {
     }
 } finally { $archive.Dispose() }
 
-New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
-$fileName = "dist/Nyades-Pulse-$version-windows-x64.zip"
-Copy-Item -LiteralPath $zip -Destination $fileName
-Get-FileHash -LiteralPath $fileName | Format-List Path, Hash
+$distDir = Join-Path (Get-Location).ProviderPath 'dist'
+New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+$exeDist = Join-Path $distDir 'Nyades-Pulse-Windows-x64.exe'
+$zipDist = Join-Path $distDir 'Nyades-Pulse-Windows-x64.zip'
+$sumsDist = Join-Path $distDir 'SHA256SUMS.txt'
+
+Copy-Item -LiteralPath $exe -Destination $exeDist -Force
+Copy-Item -LiteralPath $zip -Destination $zipDist -Force
+
+$exeHash = (Get-FileHash -LiteralPath $exeDist).Hash.ToLowerInvariant()
+$zipHash = (Get-FileHash -LiteralPath $zipDist).Hash.ToLowerInvariant()
+$releaseSums = @(
+    "$exeHash  Nyades-Pulse-Windows-x64.exe",
+    "$zipHash  Nyades-Pulse-Windows-x64.zip"
+)
+[IO.File]::WriteAllLines($sumsDist, [string[]]$releaseSums)
+
+Write-Output "Packaged Nyades Pulse $version"
+Write-Output "  $exeHash  dist/Nyades-Pulse-Windows-x64.exe"
+Write-Output "  $zipHash  dist/Nyades-Pulse-Windows-x64.zip"
+
 if ($env:GITHUB_ENV) {
     "PULSE_VERSION=$version" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
-    "PULSE_ZIP=$fileName" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+    "PULSE_EXE=dist/Nyades-Pulse-Windows-x64.exe" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+    "PULSE_ZIP=dist/Nyades-Pulse-Windows-x64.zip" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+    "PULSE_SUMS=dist/SHA256SUMS.txt" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
 }

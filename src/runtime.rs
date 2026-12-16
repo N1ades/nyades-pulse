@@ -337,7 +337,11 @@ impl Runtime {
     }
 
     pub fn install_vr_driver(&self) -> Result<String, String> {
-        crate::vr_tracker::install_driver()
+        let res = crate::vr_tracker::install_driver();
+        if res.is_ok() {
+            self.tracker.refresh_driver_installed();
+        }
+        res
     }
 
     pub fn try_layout(&self, req:crate::studio::layout_auto::AutoRequest)->bool {
@@ -382,7 +386,7 @@ impl Runtime {
                 self.live_hr.stop_periodic(session);
                 return;
             }
-            WatchCmd::PairWatch | WatchCmd::Connect | WatchCmd::Disconnect | WatchCmd::ForgetSession => {
+            WatchCmd::PairWatch | WatchCmd::RepairBluetooth | WatchCmd::Connect | WatchCmd::Disconnect | WatchCmd::ForgetSession => {
                 self.live_hr.cancel_periodic();
             }
             _ => {}

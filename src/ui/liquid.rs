@@ -397,6 +397,67 @@ pub(super) fn glyph(cv: &mut Canvas, page: Page, x: f32, y: f32, color: u32) {
     }
 }
 
+pub(super) fn audio_glyph(
+    cv: &mut Canvas,
+    dir: crate::audio::Direction,
+    enabled: bool,
+    muted_slash: bool,
+    x: f32,
+    y: f32,
+    color: u32,
+    slash_color: u32,
+) {
+    let mut path = |points: &[(f32, f32)]| {
+        let points: Vec<_> = points.iter().map(|(a, b)| (x + a, y + b)).collect();
+        cv.polyline(&points, 1.55, color, false);
+    };
+    match dir {
+        crate::audio::Direction::Speaker => {
+            path(&[
+                (2.5, 11.2),
+                (2.6, 8.2),
+                (3.8, 5.2),
+                (6.2, 3.2),
+                (9.0, 2.5),
+                (11.8, 3.2),
+                (14.2, 5.2),
+                (15.4, 8.2),
+                (15.5, 11.2),
+            ]);
+            for ear_x in [2.0, 12.2] {
+                let ear = Rect::new(x + ear_x, y + 9.4, 3.8, 6.4);
+                if enabled {
+                    cv.rounded(ear, 1.7, color, 255);
+                } else {
+                    cv.ring(ear, 1.7, 1.45, color);
+                }
+            }
+        }
+        crate::audio::Direction::Mic => {
+            path(&[
+                (4.2, 8.5),
+                (4.5, 11.0),
+                (6.3, 12.7),
+                (9.0, 13.3),
+                (11.7, 12.7),
+                (13.5, 11.0),
+                (13.8, 8.5),
+            ]);
+            let body = Rect::new(x + 6.4, y + 1.8, 5.2, 8.6);
+            if enabled {
+                cv.rounded(body, 2.6, color, 255);
+            } else {
+                cv.ring(body, 2.6, 1.45, color);
+            }
+            cv.line(x + 9.0, y + 13.3, x + 9.0, y + 16.3, 1.55, color);
+            cv.line(x + 6.0, y + 16.3, x + 12.0, y + 16.3, 1.55, color);
+        }
+    }
+    if muted_slash {
+        cv.line(x + 2.2, y + 2.2, x + 15.8, y + 15.8, 1.7, slash_color);
+    }
+}
+
 impl UiState {
     pub(super) fn nav_target(&self) -> f32 {
         if self.expanded {

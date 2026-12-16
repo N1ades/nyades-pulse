@@ -90,6 +90,7 @@ pub(super) fn run() -> Result<(), String> {
         (Page::Studio, "studio"),
         (Page::Faces, "faces"),
         (Page::Media, "media"),
+        (Page::Motion, "motion"),
     ];
     for scale in [1.0, 1.25, 1.5] {
         let factor = (scale * 100.) as u32;
@@ -240,13 +241,13 @@ pub(super) fn run() -> Result<(), String> {
         }
         ui.settings.theme = study_settings().theme;
         for n in 0..60 {
-            let (page, name) = pages[n % 10];
+            let (page, name) = pages[n % pages.len()];
             ui.page = page;
             inp.now += Duration::from_millis(32);
             let at = Instant::now();
             render(&mut cv, &mut ui, &s, inp, scale, true);
             win.probe(&cv, false)?;
-            if n < 10 {
+            if n < pages.len() {
                 settle(&mut win, &cv)?;
                 if scale == 1.5 {
                     snap(name, &mut cv, &mut win, false)?;

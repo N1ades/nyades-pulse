@@ -766,15 +766,46 @@ fn checked_folder(dir: &Path) -> io::Result<Vec<File>> {
     }
     // A second instance must not move any archives while another writer owns
     // them. This empty lock is removed by Windows when the handle closes.
-    let lock = OpenOptions::new()
+    // After an unexpected power loss or crash, reclaim a stale 0-byte lock
+    // only when no live handle holds it (share_mode(0) still blocks rivals).
+    let lock = acquire_log_lock(&dir.join("pulse.log.lock"))?;
+    guards.push(lock);
+    Ok(guards)
+}
+
+#[cfg(windows)]
+fn acquire_log_lock(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ACCESS: u32 = 0x4000_0000 | 0x0001_0000;
+    const FLAGS: u32 = 0x0400_0000 | 0x0020_0000;
+    match OpenOptions::new()
         .write(true)
         .create_new(true)
         .share_mode(0)
-        .access_mode(0x4000_0000 | 0x0001_0000)
-        .custom_flags(0x0400_0000 | 0x0020_0000)
-        .open(dir.join("pulse.log.lock"))?;
-    guards.push(lock);
-    Ok(guards)
+        .access_mode(ACCESS)
+        .custom_flags(FLAGS)
+        .open(path)
+    {
+        Ok(file) => Ok(file),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_file() || !ordinary(&meta) || meta.len() != 0 {
+                return Err(denied());
+            }
+            let file = OpenOptions::new()
+                .write(true)
+                .share_mode(0)
+                .access_mode(ACCESS)
+                .custom_flags(FLAGS)
+                .open(path)?;
+            let opened = file.metadata()?;
+            if !opened.is_file() || !ordinary(&opened) || opened.len() != 0 {
+                return Err(denied());
+            }
+            Ok(file)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(not(windows))]
@@ -1057,5 +1088,32 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].kind, EventKind::Start);
         assert!(testing(|| {}).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_empty_log_lock_is_reclaimed_while_live_lock_blocks_second_writer() {
+        let dir = scratch();
+        fs::create_dir(&dir).unwrap();
+        let lock_path = dir.join("pulse.log.lock");
+
+        // Simulate a stale 0-byte lock left behind by a hard reboot / crash.
+        fs::write(&lock_path, []).unwrap();
+        {
+            let live = acquire_log_lock(&lock_path).unwrap();
+            // A concurrent second writer must still be blocked by share_mode(0).
+            assert!(acquire_log_lock(&lock_path).is_err());
+            drop(live);
+        }
+        // Clean drop removes the DELETE_ON_CLOSE lock file.
+        assert!(!lock_path.exists());
+
+        // A non-empty file at the lock path must be rejected.
+        fs::write(&lock_path, b"x").unwrap();
+        assert_eq!(
+            acquire_log_lock(&lock_path).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

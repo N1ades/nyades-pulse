@@ -4,72 +4,142 @@ on:
   push:
     branches: [master]
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: windows-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
 
 jobs:
-  windows:
-    if: github.repository == 'N1ades/nyades-pulse' && github.event.repository.private && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: [self-hosted, Windows, X64, nyades-pulse, nyades-laptop]
+  build:
+    runs-on: windows-latest
     timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: stable
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify stable tag matches master and Cargo version
+        if: github.ref_type == 'tag'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git merge-base --is-ancestor HEAD origin/master
+          if ($LASTEXITCODE -ne 0) { throw 'Release tag must point to a commit on master.' }
+          $meta = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Cannot read Cargo metadata.' }
+          $ver = ($meta.packages | Where-Object id -EQ $meta.resolve.root).version
+          $expected = "v$ver"
+          if ($env:GITHUB_REF_NAME -cne $expected) {
+            throw "Tag $($env:GITHUB_REF_NAME) must match Cargo version $expected."
+          }
 
       - name: Test production and simulated UI
         shell: powershell
         run: |
+          $ErrorActionPreference = 'Stop'
           rustc --version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --profile study --bin nyades-pulse
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked --profile study --bin nyades-pulse --features rust-glass-study -- ui:: study::tests:: app::frame:: app::native::negative_monitor footer_fits rust_layer:: --skip music_apps_detects_routes_and_arms_before_applying
+          cargo test --locked --profile study --bin nyades-pulse --no-default-features --features rust-glass-study -- ui:: study::tests:: app::frame:: app::native::negative_monitor footer_fits rust_layer:: updater:: --skip music_apps_detects_routes_and_arms_before_applying
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      - name: Build and verify Windows ZIP
+      - name: Build and verify Windows x64 distribution
         shell: powershell
         run: |
+          $ErrorActionPreference = 'Stop'
           $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=workspace --remap-path-prefix=$env:GITHUB_WORKSPACE=pulse"
           cargo build --locked --release --bin nyades-pulse
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./scripts/package-windows.ps1
 
-      - name: Publish new versions to Releases
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nyades-Pulse-Windows-x64
+          path: |
+            dist/Nyades-Pulse-Windows-x64.exe
+            dist/Nyades-Pulse-Windows-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: github.ref_type == 'tag' && github.repository == 'N1ades/nyades-pulse'
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: pulse-stable-releases
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nyades-Pulse-Windows-x64
+          path: dist
+
+      - name: Verify artifact hashes and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: powershell
         run: |
-          $tag = "v$env:PULSE_VERSION"
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne $tag) {
-            throw "Tag must match the Cargo version $tag"
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart('v')
+          $exe = 'dist/Nyades-Pulse-Windows-x64.exe'
+          $zip = 'dist/Nyades-Pulse-Windows-x64.zip'
+          $sums = 'dist/SHA256SUMS.txt'
+
+          $expected = @{}
+          foreach ($line in (Get-Content -LiteralPath $sums)) {
+            $hash, $name = $line -split '  ', 2
+            $expected[$name] = $hash.ToLowerInvariant()
           }
+          foreach ($file in @($exe, $zip)) {
+            $leaf = Split-Path -Leaf $file
+            $actual = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+            if ($expected[$leaf] -ne $actual) {
+              throw "SHA-256 mismatch for $leaf"
+            }
+          }
+
           $published = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[].tag_name'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ($published -contains $tag) {
-            Write-Output "$tag already exists. The published ZIP stays unchanged."
+            Write-Output "$tag already exists. Published assets stay unchanged."
             exit 0
           }
-          $options = @('--title', "Nyades Pulse $env:PULSE_VERSION for Windows x64")
-          if ($env:PULSE_VERSION.Contains('-')) { $options += '--prerelease' }
+
+          $options = @('--title', "Nyades Pulse $ver")
+          if ($ver.Contains('-')) { $options += '--prerelease' }
           $notes = "docs/releases/$tag.md"
           if (Test-Path -LiteralPath $notes) {
             $options += @('--notes-file', $notes)
           } else {
             $options += '--generate-notes'
           }
-          gh release create $tag $env:PULSE_ZIP --target $env:GITHUB_SHA @options
+          gh release create $tag $exe $zip $sums --target $env:GITHUB_SHA @options
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $digest = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[].digest'
-          if ($LASTEXITCODE -or $digest -notcontains "sha256:$((Get-FileHash $env:PULSE_ZIP).Hash)") {
-            throw 'The published ZIP digest does not match the build.'
+
+          $digests = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[].digest'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($leaf in @('Nyades-Pulse-Windows-x64.exe', 'Nyades-Pulse-Windows-x64.zip')) {
+            if ($digests -notcontains "sha256:$($expected[$leaf])") {
+              throw "Published GitHub digest mismatch for $leaf"
+            }
           }

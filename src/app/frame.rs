@@ -13,6 +13,8 @@ pub(super) struct Frames {
     size: (usize, usize),
     hover: Option<(i32, i32)>,
     motion_busy: bool,
+    audio_busy: bool,
+    updater_seq: u64,
     at: Option<Instant>,
 }
 impl Frames {
@@ -29,6 +31,7 @@ impl Frames {
         // A terminal transition can happen inside the previous paint, or
         // synchronously on blur. Settle once even over the same hover target.
         let motion_busy = ui.page == Page::Motion && ui.motion.dirty();
+        let audio_busy = ui.audio_busy();
         let now = input.now;
         let before = self.at.unwrap_or(now);
         let elapsed = now.saturating_duration_since(before);
@@ -36,7 +39,10 @@ impl Frames {
             .confirm
             .as_ref()
             .is_some_and(|(_, due)| before < *due && *due <= now);
-        let changed = self.last.as_ref().is_none_or(|old| {
+        let changed = audio_busy
+            || self.audio_busy
+            || ui.updater.seq != self.updater_seq
+            || self.last.as_ref().is_none_or(|old| {
             if old.watch != snap.watch || old.notice_seq != snap.notice_seq {
                 return true;
             }
@@ -85,6 +91,8 @@ impl Frames {
         self.size = size;
         self.hover = hit;
         self.motion_busy = motion_busy;
+        self.audio_busy = audio_busy;
+        self.updater_seq = ui.updater.seq;
         self.last = Some(snap.clone());
         self.page = Some(page);
         self.at = Some(now);

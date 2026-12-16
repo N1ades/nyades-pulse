@@ -1706,34 +1706,27 @@ mod openvr {
 }
 
 // ---------------------------------------------------------------------------
-// Driver discovery & 1-click registration
+// Embedded SteamVR driver & 1-click self-contained registration
 // ---------------------------------------------------------------------------
+
+const EMBEDDED_DRIVER_MANIFEST: &[u8] =
+    include_bytes!("../vr-driver/nyades_pulse_forearm/driver.vrdrivermanifest");
+const EMBEDDED_DRIVER_SETTINGS: &[u8] =
+    include_bytes!("../vr-driver/nyades_pulse_forearm/resources/settings/default.vrsettings");
+#[cfg(windows)]
+const EMBEDDED_DRIVER_DLL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/driver_nyades_pulse_forearm.dll"));
+#[cfg(not(windows))]
+const EMBEDDED_DRIVER_DLL: &[u8] = &[];
 
 fn openvrpaths_file() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("openvr").join("openvrpaths.vrpath"))
 }
 
-pub(crate) fn find_driver_dir() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        for rel in [
-            Path::new("driver").join("nyades_pulse_forearm"),
-            Path::new("nyades_pulse_forearm").to_path_buf(),
-            Path::new("..").join("..").join("vr-driver").join("nyades_pulse_forearm"),
-        ] {
-            let candidate = parent.join(rel);
-            if candidate
-                .join("bin")
-                .join("win64")
-                .join("driver_nyades_pulse_forearm.dll")
-                .is_file()
-            {
-                return fs::canonicalize(&candidate).ok().or(Some(candidate));
-            }
-        }
-    }
-    None
+fn managed_driver_dir() -> Result<PathBuf, String> {
+    Ok(crate::config::data_dir()?
+        .join("driver")
+        .join("nyades_pulse_forearm"))
 }
 
 fn strip_unc_prefix(p: &Path) -> String {
@@ -1741,14 +1734,121 @@ fn strip_unc_prefix(p: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
 }
 
-pub(crate) fn is_driver_installed() -> bool {
-    let Some(expected) = find_driver_dir().map(|p| strip_unc_prefix(&p)) else {
+fn normalize_driver_path(raw: &str) -> String {
+    raw.strip_prefix(r"\\?\")
+        .unwrap_or(raw)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn driver_file_matches(path: &Path, expected: &[u8]) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    let Some(vrpath) = openvrpaths_file() else {
+    if meta.len() != expected.len() as u64 {
         return false;
-    };
-    let Ok(text) = fs::read_to_string(&vrpath) else {
+    }
+    fs::read(path).ok().as_deref() == Some(expected)
+}
+
+fn driver_files_match(driver_dir: &Path) -> bool {
+    !EMBEDDED_DRIVER_DLL.is_empty()
+        && driver_file_matches(&driver_dir.join("driver.vrdrivermanifest"), EMBEDDED_DRIVER_MANIFEST)
+        && driver_file_matches(
+            &driver_dir.join("resources").join("settings").join("default.vrsettings"),
+            EMBEDDED_DRIVER_SETTINGS,
+        )
+        && driver_file_matches(
+            &driver_dir.join("bin").join("win64").join("driver_nyades_pulse_forearm.dll"),
+            EMBEDDED_DRIVER_DLL,
+        )
+}
+
+fn write_driver_file(path: &Path, bytes: &[u8], rename_if_locked: bool) -> Result<(), String> {
+    if rename_if_locked
+        && let Some(parent) = path.parent()
+        && let Some(base_name) = path.file_name().map(|n| n.to_string_lossy())
+    {
+        let _ = fs::remove_file(parent.join(format!("{base_name}.old")));
+        for idx in 1..=8u8 {
+            let _ = fs::remove_file(parent.join(format!("{base_name}.old.{idx}")));
+        }
+    }
+    if driver_file_matches(path, bytes) {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Invalid driver file path: {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create driver directory {}: {e}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("Invalid driver filename: {}", path.display()))?
+        .to_string_lossy();
+    let tmp = parent.join(format!("{file_name}.tmp"));
+    fs::write(&tmp, bytes)
+        .map_err(|e| format!("Failed to write driver file {}: {e}", path.display()))?;
+
+    if fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    if rename_if_locked && path.exists() {
+        // Windows allows renaming a DLL currently mapped by SteamVR so the next SteamVR start loads the update cleanly.
+        let mut moved = false;
+        let mut candidates = Vec::with_capacity(9);
+        candidates.push(parent.join(format!("{file_name}.old")));
+        for idx in 1..=8u8 {
+            candidates.push(parent.join(format!("{file_name}.old.{idx}")));
+        }
+        for backup in candidates {
+            let _ = fs::remove_file(&backup);
+            if fs::rename(path, &backup).is_ok() {
+                moved = true;
+                break;
+            }
+        }
+        if moved && fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "Failed to update driver file {} (close SteamVR and retry).",
+        path.display()
+    ))
+}
+
+fn extract_embedded_driver(driver_dir: &Path) -> Result<(), String> {
+    if EMBEDDED_DRIVER_DLL.is_empty() {
+        return Err("Embedded SteamVR driver binary is unavailable on this platform.".to_owned());
+    }
+    write_driver_file(
+        &driver_dir.join("driver.vrdrivermanifest"),
+        EMBEDDED_DRIVER_MANIFEST,
+        false,
+    )?;
+    write_driver_file(
+        &driver_dir.join("resources").join("settings").join("default.vrsettings"),
+        EMBEDDED_DRIVER_SETTINGS,
+        false,
+    )?;
+    write_driver_file(
+        &driver_dir.join("bin").join("win64").join("driver_nyades_pulse_forearm.dll"),
+        EMBEDDED_DRIVER_DLL,
+        true,
+    )?;
+    Ok(())
+}
+
+fn is_driver_installed_in(driver_dir: &Path, vrpath: &Path) -> bool {
+    if !driver_files_match(driver_dir) {
+        return false;
+    }
+    let canonical = fs::canonicalize(driver_dir).unwrap_or_else(|_| driver_dir.to_path_buf());
+    let expected = normalize_driver_path(&strip_unc_prefix(&canonical));
+    let Ok(text) = fs::read_to_string(vrpath) else {
         return false;
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -1759,19 +1859,29 @@ pub(crate) fn is_driver_installed() -> bool {
         .is_some_and(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_str())
-                .any(|entry| entry.eq_ignore_ascii_case(&expected))
+                .any(|entry| normalize_driver_path(entry) == expected)
         })
 }
 
-pub(crate) fn install_driver() -> Result<String, String> {
-    let driver_dir = find_driver_dir()
-        .ok_or_else(|| "SteamVR driver files not found next to Nyades Pulse.".to_owned())?;
-    let clean_path = strip_unc_prefix(&driver_dir);
-    let vrpath = openvrpaths_file().ok_or_else(|| "Could not find SteamVR openvrpaths.vrpath.".to_owned())?;
-    let raw = fs::read_to_string(&vrpath)
+pub(crate) fn is_driver_installed() -> bool {
+    let Ok(driver_dir) = managed_driver_dir() else {
+        return false;
+    };
+    let Some(vrpath) = openvrpaths_file() else {
+        return false;
+    };
+    is_driver_installed_in(&driver_dir, &vrpath)
+}
+
+fn install_driver_into(driver_dir: &Path, vrpath: &Path) -> Result<String, String> {
+    let raw = fs::read_to_string(vrpath)
         .map_err(|_| "SteamVR has not been run yet (openvrpaths.vrpath missing).".to_owned())?;
     let mut json: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("Could not parse openvrpaths.vrpath: {e}"))?;
+
+    extract_embedded_driver(driver_dir)?;
+    let canonical = fs::canonicalize(driver_dir).unwrap_or_else(|_| driver_dir.to_path_buf());
+    let clean_path = strip_unc_prefix(&canonical);
 
     let list = json
         .as_object_mut()
@@ -1781,20 +1891,20 @@ pub(crate) fn install_driver() -> Result<String, String> {
         .as_array_mut()
         .ok_or_else(|| "external_drivers is not a list.".to_owned())?;
 
-    // Remove any stale Nyades Pulse forearm/elbow entries (like old QA folders).
+    // Remove any stale Nyades Pulse forearm/elbow entries (like old external or QA folders).
     list.retain(|item| {
         !item.as_str().is_some_and(|s| {
             let lower = s.to_ascii_lowercase();
             lower.contains("nyades_pulse_forearm") || lower.contains("nyades_pulse_elbow")
         })
     });
-    list.push(serde_json::Value::String(clean_path.clone()));
+    list.push(serde_json::Value::String(clean_path));
 
     let updated =
         serde_json::to_string_pretty(&json).map_err(|e| format!("Failed to encode openvrpaths.vrpath: {e}"))?;
     let tmp = vrpath.with_extension("vrpath.tmp");
     fs::write(&tmp, updated).map_err(|e| format!("Failed to write openvrpaths.vrpath: {e}"))?;
-    fs::rename(&tmp, &vrpath).map_err(|e| format!("Failed to save openvrpaths.vrpath: {e}"))?;
+    fs::rename(&tmp, vrpath).map_err(|e| format!("Failed to save openvrpaths.vrpath: {e}"))?;
 
     // Best-effort: pre-configure elbow roles & enable driver in steamvr.vrsettings
     // without touching any existing Vive tracker roles.
@@ -1831,19 +1941,31 @@ pub(crate) fn install_driver() -> Result<String, String> {
         }
     }
 
-    Ok(format!("Driver installed ({clean_path}). Restart SteamVR to activate."))
+    Ok("Driver installed. Restart SteamVR to activate.".to_owned())
+}
+
+pub(crate) fn install_driver() -> Result<String, String> {
+    let driver_dir = managed_driver_dir()?;
+    let vrpath = openvrpaths_file().ok_or_else(|| "Could not find SteamVR openvrpaths.vrpath.".to_owned())?;
+    install_driver_into(&driver_dir, &vrpath)
 }
 
 // ---------------------------------------------------------------------------
 // Background Tracker Service owned by Runtime
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct ServiceSignals {
+    zero_req: AtomicBool,
+    tpose_req: AtomicBool,
+    install_refresh_req: AtomicBool,
+    stopping: AtomicBool,
+}
+
 pub(crate) struct Service {
     cfg: Arc<Mutex<TrackerSettings>>,
     snap: Arc<Mutex<TrackerSnapshot>>,
-    zero_req: Arc<AtomicBool>,
-    tpose_req: Arc<AtomicBool>,
-    stopping: Arc<AtomicBool>,
+    signals: Arc<ServiceSignals>,
 }
 
 impl Service {
@@ -1858,29 +1980,19 @@ impl Service {
             driver_installed: is_driver_installed(),
             ..TrackerSnapshot::default()
         }));
-        let zero_req = Arc::new(AtomicBool::new(false));
-        let tpose_req = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::new(AtomicBool::new(false));
+        let signals = Arc::new(ServiceSignals::default());
 
         let c2 = Arc::clone(&cfg);
         let s2 = Arc::clone(&snap);
-        let z2 = Arc::clone(&zero_req);
-        let t2 = Arc::clone(&tpose_req);
-        let stop2 = Arc::clone(&stopping);
+        let sig2 = Arc::clone(&signals);
 
         let _ = std::thread::Builder::new()
             .name("vr-elbow-tracker".into())
             .spawn(move || {
-                run_loop(&c2, &s2, &z2, &t2, &stop2, &*watch_session, &*start_arm);
+                run_loop(&c2, &s2, &sig2, &*watch_session, &*start_arm);
             });
 
-        Self {
-            cfg,
-            snap,
-            zero_req,
-            tpose_req,
-            stopping,
-        }
+        Self { cfg, snap, signals }
     }
 
     pub(crate) fn update(&self, next: TrackerSettings) {
@@ -1890,11 +2002,19 @@ impl Service {
     }
 
     pub(crate) fn zero_watch(&self) {
-        self.zero_req.store(true, Ordering::Release);
+        self.signals.zero_req.store(true, Ordering::Release);
     }
 
     pub(crate) fn start_tpose(&self) {
-        self.tpose_req.store(true, Ordering::Release);
+        self.signals.tpose_req.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn refresh_driver_installed(&self) {
+        let installed = is_driver_installed();
+        if let Ok(mut s) = self.snap.lock() {
+            s.driver_installed = installed;
+        }
+        self.signals.install_refresh_req.store(true, Ordering::Release);
     }
 
     pub(crate) fn snapshot(&self) -> TrackerSnapshot {
@@ -1902,7 +2022,7 @@ impl Service {
     }
 
     pub(crate) fn stop(&self) {
-        self.stopping.store(true, Ordering::Release);
+        self.signals.stopping.store(true, Ordering::Release);
     }
 }
 
@@ -1916,9 +2036,7 @@ impl Drop for Service {
 fn run_loop(
     _cfg: &Mutex<TrackerSettings>,
     _snap: &Mutex<TrackerSnapshot>,
-    _zero: &AtomicBool,
-    _tpose: &AtomicBool,
-    _stopping: &AtomicBool,
+    _signals: &ServiceSignals,
     _watch_session: &(dyn Fn() -> Option<u64> + Send + Sync),
     _start_arm: &(dyn Fn(u64) -> Option<crate::watch::arm_api::ArmRequest> + Send + Sync),
 ) {
@@ -1958,9 +2076,7 @@ impl Drop for HighResTimer {
 fn run_loop(
     cfg_lock: &Mutex<TrackerSettings>,
     snap_lock: &Mutex<TrackerSnapshot>,
-    zero_req: &AtomicBool,
-    tpose_req: &AtomicBool,
-    stopping: &AtomicBool,
+    signals: &ServiceSignals,
     watch_session: &(dyn Fn() -> Option<u64> + Send + Sync),
     start_arm: &(dyn Fn(u64) -> Option<crate::watch::arm_api::ArmRequest> + Send + Sync),
 ) {
@@ -1988,21 +2104,23 @@ fn run_loop(
     let mut last_arm_try = Instant::now() - Duration::from_secs(10);
     let mut was_enabled = false;
 
-    while !stopping.load(Ordering::Acquire) {
+    while !signals.stopping.load(Ordering::Acquire) {
         let now = Instant::now();
         let mut cfg = cfg_lock.lock().map(|g| *g).unwrap_or_default();
 
         if shm.is_none() {
             shm = shm::ShmWriter::open();
         }
-        if now.saturating_duration_since(last_install_check) >= Duration::from_secs(2) {
+        if signals.install_refresh_req.swap(false, Ordering::AcqRel)
+            || now.saturating_duration_since(last_install_check) >= Duration::from_secs(2)
+        {
             last_install_check = now;
             driver_installed = is_driver_installed();
         }
         let driver_v2_qpc = shm.as_ref().is_some_and(shm::ShmWriter::driver_v2_alive);
         let driver_active = shm.as_ref().is_some_and(shm::ShmWriter::driver_alive);
 
-        if zero_req.swap(false, Ordering::AcqRel) {
+        if signals.zero_req.swap(false, Ordering::AcqRel) {
             watch_imu.reset_alignment();
             learned_watch_axis = None;
             if let Ok(mut g) = cfg_lock.lock() {
@@ -2012,7 +2130,7 @@ fn run_loop(
             cal_note = "Watch strap axis cleared — move arm up & down once to re-lock.".into();
             calibration_seq = calibration_seq.wrapping_add(1);
         }
-        if tpose_req.swap(false, Ordering::AcqRel) {
+        if signals.tpose_req.swap(false, Ordering::AcqRel) {
             tpose.start(now);
             cal_note = "Stand straight in a T-pose looking forward...".into();
         }
@@ -2508,5 +2626,120 @@ mod tests {
         let g = imu.gravity.unwrap_or([0.0, 1.0, 0.0]);
         // Gyro must have rotated gravity away from +Y toward -Z by ~0.4 rad (sin 0.4 ~= 0.39)
         assert!(g[2].abs() > 0.30, "gravity did not integrate gyro during high-g swing: {g:?}");
+    }
+
+    #[test]
+    fn embedded_driver_payload_is_valid_pe_and_json() {
+        #[cfg(windows)]
+        {
+            assert!(
+                EMBEDDED_DRIVER_DLL.len() >= 16 * 1024,
+                "embedded driver DLL unexpectedly small: {}",
+                EMBEDDED_DRIVER_DLL.len()
+            );
+            assert_eq!(EMBEDDED_DRIVER_DLL.get(0..2), Some(b"MZ".as_slice()));
+        }
+        let manifest: Result<serde_json::Value, _> = serde_json::from_slice(EMBEDDED_DRIVER_MANIFEST);
+        assert!(manifest.is_ok(), "manifest must be valid JSON");
+        if let Ok(m) = manifest {
+            assert_eq!(m.get("name").and_then(|v| v.as_str()), Some("nyades_pulse_forearm"));
+            assert_eq!(m.get("alwaysActivate").and_then(serde_json::Value::as_bool), Some(true));
+        }
+        let settings: Result<serde_json::Value, _> = serde_json::from_slice(EMBEDDED_DRIVER_SETTINGS);
+        assert!(settings.is_ok(), "default.vrsettings must be valid JSON");
+        if let Ok(s) = settings {
+            assert_eq!(
+                s.get("driver_nyades_pulse_forearm")
+                    .and_then(|v| v.get("enable"))
+                    .and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn embedded_driver_extracts_registers_and_detects_updates() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "nyades-pulse-driver-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let cfg_dir = root.join("steam-config");
+        let driver_dir = root.join("NyadesPulse").join("driver").join("nyades_pulse_forearm");
+        let vrpath = root.join("openvrpaths.vrpath");
+        let vrsettings = cfg_dir.join("steamvr.vrsettings");
+
+        assert!(fs::create_dir_all(&cfg_dir).is_ok());
+        let initial_vrpath = serde_json::json!({
+            "config": [cfg_dir.to_string_lossy().to_string()],
+            "external_drivers": [
+                r"C:\ThirdParty\BeyondSteamVR",
+                r"C:\Old\nyades_pulse_forearm",
+                r"C:\Old\nyades_pulse_elbow"
+            ],
+            "version": 1
+        });
+        assert!(fs::write(&vrpath, initial_vrpath.to_string()).is_ok());
+        let initial_settings = serde_json::json!({
+            "trackers": {
+                "/devices/htc/LHR-EXISTING-WAIST": "TrackerRole_Waist"
+            }
+        });
+        assert!(fs::write(&vrsettings, initial_settings.to_string()).is_ok());
+
+        assert!(!is_driver_installed_in(&driver_dir, &vrpath));
+        assert!(install_driver_into(&driver_dir, &vrpath).is_ok());
+        assert!(is_driver_installed_in(&driver_dir, &vrpath));
+
+        // Verify openvrpaths preserved third-party driver and replaced stale entries.
+        let mut vrpath_ok = false;
+        if let Ok(raw) = fs::read_to_string(&vrpath)
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(arr) = parsed.get("external_drivers").and_then(|v| v.as_array())
+        {
+            assert_eq!(arr.len(), 2, "expected third-party + new managed driver: {arr:?}");
+            assert_eq!(arr.first().and_then(|v| v.as_str()), Some(r"C:\ThirdParty\BeyondSteamVR"));
+            vrpath_ok = true;
+        }
+        assert!(vrpath_ok, "failed to read updated openvrpaths.vrpath");
+
+        // Verify steamvr.vrsettings preserved existing Vive role and added elbow defaults.
+        let mut settings_ok = false;
+        if let Ok(raw) = fs::read_to_string(&vrsettings)
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            assert_eq!(
+                parsed
+                    .get("trackers")
+                    .and_then(|v| v.get("/devices/htc/LHR-EXISTING-WAIST"))
+                    .and_then(|v| v.as_str()),
+                Some("TrackerRole_Waist")
+            );
+            assert_eq!(
+                parsed
+                    .get("trackers")
+                    .and_then(|v| v.get("/devices/nyades_pulse_forearm/NYADES-PULSE-FOREARM-L"))
+                    .and_then(|v| v.as_str()),
+                Some("TrackerRole_LeftElbow")
+            );
+            settings_ok = true;
+        }
+        assert!(settings_ok, "failed to read updated steamvr.vrsettings");
+
+        // Idempotent reinstall succeeds.
+        assert!(install_driver_into(&driver_dir, &vrpath).is_ok());
+        assert!(is_driver_installed_in(&driver_dir, &vrpath));
+
+        // Outdated/corrupt DLL on disk is detected and repaired by install_driver_into.
+        let dll_path = driver_dir.join("bin").join("win64").join("driver_nyades_pulse_forearm.dll");
+        assert!(fs::write(&dll_path, b"outdated-dll").is_ok());
+        assert!(!is_driver_installed_in(&driver_dir, &vrpath));
+        assert!(install_driver_into(&driver_dir, &vrpath).is_ok());
+        assert!(is_driver_installed_in(&driver_dir, &vrpath));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

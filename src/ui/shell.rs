@@ -40,7 +40,7 @@ const HINTS: [&str; 11] = [
     "Manage the connection and troubleshoot pairing.",
     "Messages, weather and controls for your PC.",
     "Your activity, heart rate monitoring and alarms.",
-    "Manage music, applications, PC audio and your Huawei ID.",
+    "Manage music, applications and your Huawei ID.",
     "Virtual SteamVR tracker between your wrist and elbow for VRChat.",
     "Design a photo or video background and set its layout.",
     "Organize gallery slots and installed watch faces.",
@@ -445,6 +445,7 @@ impl UiState {
                 Rect::new(left(12.), self.lens_pos - 16.5, 216., 33.),
                 11.,row_ink,255,
             );
+            cv.rounded(Rect::new(left(816.), 16., 82., 38.), 19., p.panel, 255);
             cv.rounded(Rect::new(left(908.), 16., 200., 38.), 19., p.panel, 255);
             if cv.rg_fallback {cv.text(B, 12., left(36.), 575., p.muted, "Solid mode · GPU offline");}
         }
@@ -565,13 +566,13 @@ impl UiState {
         } else {
             "Offline"
         };
-        cv.fill(Rect::new(left(20.), 608., 199., 1.), ink, 35);
+        cv.fill(Rect::new(left(20.), 604., 199., 1.), ink, 35);
         #[cfg(feature = "study")]
         {
-            let sim = Rect::new(left(25.), 617., 198., 56.);
+            let sim = Rect::new(left(25.), 612., 198., 46.);
             cv.register(sim);
             if sim.contains(inp.mx, inp.my) {
-                cv.rounded(sim, 14., ink, if inp.down { 32 } else { 16 });
+                cv.rounded(sim, 12., ink, if inp.down { 32 } else { 16 });
                 if inp.clicked {
                     act = UiAction::StudyCycle;
                 }
@@ -579,7 +580,7 @@ impl UiState {
         }
         cv.dot(
             left(42.),
-            635.,
+            627.,
             4.,
             if snap.watch.link.connected().is_some() {
                 p.ok
@@ -591,7 +592,7 @@ impl UiState {
             B,
             14.,
             left(55.),
-            627.,
+            619.,
             ink,
             if cfg!(feature = "study") {
                 "Simulation"
@@ -604,10 +605,10 @@ impl UiState {
         } else {
             status.into()
         };
-        cv.text(R, 12.5, left(55.), 648., ink, &secondary);
+        cv.text(R, 12.5, left(55.), 639., ink, &secondary);
         #[cfg(feature = "study")]
         {
-            let (x, y) = (left(205.), 635.);
+            let (x, y) = (left(205.), 627.);
             cv.polyline(
                 &[(x - 3., y - 2.), (x, y - 5.), (x + 3., y - 2.)],
                 1.45,
@@ -620,6 +621,57 @@ impl UiState {
                 ink,
                 false,
             );
+        }
+        let gh_r = Rect::new(left(22.), 663., 92., 26.);
+        cv.register(gh_r);
+        let gh_hover = gh_r.contains(inp.mx, inp.my);
+        if gh_hover {
+            cv.rounded(gh_r, 8., ink, if inp.down { 32 } else { 16 });
+        }
+        cv.text_clip(
+            if gh_hover { B } else { R },
+            12.,
+            gh_r,
+            if gh_hover { ink } else { p.muted },
+            "GitHub ↗",
+            true,
+        );
+        if gh_hover && inp.clicked {
+            act = UiAction::OpenGitHub;
+        }
+        let ver_r = Rect::new(left(118.), 663., 100., 26.);
+        cv.register(ver_r);
+        let ver_hover = ver_r.contains(inp.mx, inp.my);
+        let has_update = self.updater.available().is_some();
+        if has_update {
+            cv.rounded(ver_r, 8., p.accent, if ver_hover { 58 } else { 34 });
+        } else if ver_hover {
+            cv.rounded(ver_r, 8., ink, if inp.down { 32 } else { 16 });
+        }
+        let ver_label = if let Some(offer) = self.updater.available() {
+            format!("v{} ↑", offer.version)
+        } else {
+            format!("v{}", crate::updater::VERSION)
+        };
+        cv.text_clip(
+            if has_update || ver_hover { B } else { R },
+            12.,
+            ver_r,
+            if has_update {
+                p.accent
+            } else if ver_hover {
+                ink
+            } else {
+                p.muted
+            },
+            &ver_label,
+            true,
+        );
+        if ver_hover && inp.clicked {
+            self.commit_edit();
+            if self.active_edit.is_none() {
+                self.overlay = Overlay::Updates;
+            }
         }
         cv.text(B, 23., 32., 22., ink, TITLES[i]);
         if !HINTS[i].is_empty() {
@@ -645,7 +697,7 @@ impl UiState {
                         )
                     },
                 );
-            if label(cv, Rect::new(445., 18., 201., 35.), p, &bat, inp) {
+            if label(cv, Rect::new(351., 18., 201., 35.), p, &bat, inp) {
                 self.go(Page::Device);
             }
         }
@@ -664,13 +716,18 @@ impl UiState {
             )),
             _ => None,
         } {
-            if label(cv, Rect::new(430., 17., 216., 36.), p, text, inp) {
+            if label(cv, Rect::new(336., 17., 216., 36.), p, text, inp) {
                 self.commit_edit();
                 if self.active_edit.is_none() {
                     self.go(next);
                 }
             }
         }
+        let connected = snap.watch.link.connected().is_some();
+        let speaker_r = Rect::new(w - 403., 17., 40., 36.);
+        let mic_r = Rect::new(w - 362., 17., 40., 36.);
+        cv.fill(Rect::new(w - 363., 25., 1., 20.), ink, 39);
+        self.draw_header_audio(cv, p, ink, speaker_r, mic_r, connected, inp);
         let theme = Rect::new(w - 229., 17., 115., 36.);
         let tools = Rect::new(w - 310., 17., 80., 36.);
         let close = Rect::new(w - 53., 17., 36., 36.);
@@ -687,6 +744,9 @@ impl UiState {
             if self.active_edit.is_none() {
                 self.overlay = Overlay::Tools;
             }
+        }
+        if self.updater.available().is_some() {
+            cv.dot(tools.x + tools.w - 9., tools.y + 10., 3.2, p.accent);
         }
         for r in [min, close] {
             cv.register(r);

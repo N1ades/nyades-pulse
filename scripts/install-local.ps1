@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\NyadesPulse"
-$driverDst = Join-Path $installDir "driver\nyades_pulse_forearm"
+$driverDst = Join-Path $env:LOCALAPPDATA "NyadesPulse\driver\nyades_pulse_forearm"
 $driverSrc = Join-Path $repoRoot "vr-driver\nyades_pulse_forearm"
 $exeSrc = Join-Path $repoRoot "target\release\nyades-pulse.exe"
 $exeDst = Join-Path $installDir "Nyades Pulse.exe"
@@ -9,10 +9,8 @@ $exeDst = Join-Path $installDir "Nyades Pulse.exe"
 if (-not (Test-Path $exeSrc)) { throw "Release exe not found: $exeSrc" }
 $dllSrc = Join-Path $driverSrc "bin\win64\driver_nyades_pulse_forearm.dll"
 $dllDst = Join-Path $driverDst "bin\win64\driver_nyades_pulse_forearm.dll"
-if (-not (Test-Path $dllSrc) -and -not (Test-Path $dllDst)) {
-    & (Join-Path $driverSrc "build.ps1")
-    if ($LASTEXITCODE -ne 0) { throw "Driver DLL build failed" }
-}
+& (Join-Path $driverSrc "build.ps1")
+if ($LASTEXITCODE -ne 0) { throw "Driver DLL build failed" }
 
 # Stop old Nyades Pulse processes only (never SteamVR or VRChat)
 Get-Process | Where-Object {

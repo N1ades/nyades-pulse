@@ -1,24 +1,136 @@
-//! Windows audio endpoint policy for the specific connected watch. No watch commands or audio capture.
+//! Windows Core Audio endpoint policy for the specific connected watch. No watch commands or audio capture.
 use std::{
+    ffi::c_void,
     sync::mpsc::{self, Receiver},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::Win32::{
     Devices::{
-        DeviceAndDriverInstallation::*,
+        DeviceAndDriverInstallation::{
+            CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW,
+            CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW, CM_LOCATE_DEVNODE_NORMAL,
+            CM_Locate_DevNodeW, CR_BUFFER_SMALL, CR_SUCCESS,
+        },
         Properties::{DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID, DEVPROPTYPE},
     },
-    Foundation::{CloseHandle, WAIT_OBJECT_0},
-    Media::Audio::{DEVINTERFACE_AUDIO_CAPTURE, DEVINTERFACE_AUDIO_RENDER},
-    System::{
-        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
-        SystemInformation::GetSystemDirectoryW,
-        Threading::{GetExitCodeProcess, WaitForSingleObject},
+    Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE},
+    Media::Audio::{
+        DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED,
+        IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eRender,
     },
-    UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+    System::{
+        Com::{
+            CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            CoUninitialize, STGM_READ,
+            StructuredStorage::{PROPVARIANT, PropVariantClear},
+        },
+        Variant::{VT_CLSID, VT_LPWSTR},
+    },
 };
-use windows::core::{GUID, HSTRING, PCWSTR, w};
+use windows::core::{GUID, HRESULT, HSTRING, PCWSTR};
+
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870a_f99c_171d_4f9e_af0d_e63d_f40c_2bc9);
+static PKEY_DEVICE_CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: DEVPKEY_Device_ContainerId.fmtid,
+    pid: DEVPKEY_Device_ContainerId.pid,
+};
+/// `PKEY_Device_InstanceId` of the parent audio adapter in `MMDevices` (`{1}.BTHHFENUM\...`).
+static PKEY_AUDIO_ADAPTER_INSTANCE_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xb3f8_fa53_0004_438e_9003_51a4_6e13_9bfc),
+    pid: 2,
+};
+
+#[windows_core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: windows_core::IUnknown {
+    unsafe fn get_mix_format(&self, id: PCWSTR, format: *mut *mut c_void) -> HRESULT;
+    unsafe fn get_device_format(
+        &self,
+        id: PCWSTR,
+        default: i32,
+        format: *mut *mut c_void,
+    ) -> HRESULT;
+    unsafe fn reset_device_format(&self, id: PCWSTR) -> HRESULT;
+    unsafe fn set_device_format(
+        &self,
+        id: PCWSTR,
+        endpoint: *mut c_void,
+        mix: *mut c_void,
+    ) -> HRESULT;
+    unsafe fn get_processing_period(
+        &self,
+        id: PCWSTR,
+        default: i32,
+        default_period: *mut i64,
+        min_period: *mut i64,
+    ) -> HRESULT;
+    unsafe fn set_processing_period(&self, id: PCWSTR, period: *mut i64) -> HRESULT;
+    unsafe fn get_share_mode(&self, id: PCWSTR, mode: *mut c_void) -> HRESULT;
+    unsafe fn set_share_mode(&self, id: PCWSTR, mode: *mut c_void) -> HRESULT;
+    unsafe fn get_property_value(
+        &self,
+        id: PCWSTR,
+        fx_store: i32,
+        key: *const c_void,
+        value: *mut c_void,
+    ) -> HRESULT;
+    unsafe fn set_property_value(
+        &self,
+        id: PCWSTR,
+        fx_store: i32,
+        key: *const c_void,
+        value: *mut c_void,
+    ) -> HRESULT;
+    unsafe fn set_default_endpoint(&self, id: PCWSTR, role: i32) -> HRESULT;
+    unsafe fn set_endpoint_visibility(&self, id: PCWSTR, visible: i32) -> HRESULT;
+}
+
+struct ComGuard(bool);
+impl ComGuard {
+    fn init() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self(true))
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self(false))
+        } else {
+            Err(format!("Windows COM initialization failed: {hr}"))
+        }
+    }
+}
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct PropVar(PROPVARIANT);
+impl PropVar {
+    fn as_guid(&self) -> Option<GUID> {
+        unsafe {
+            let inner = &self.0.Anonymous.Anonymous;
+            (inner.vt == VT_CLSID && !inner.Anonymous.puuid.is_null())
+                .then(|| *inner.Anonymous.puuid)
+        }
+    }
+    fn as_string(&self) -> Option<String> {
+        unsafe {
+            let inner = &self.0.Anonymous.Anonymous;
+            if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
+                inner.Anonymous.pwszVal.to_string().ok()
+            } else {
+                None
+            }
+        }
+    }
+}
+impl Drop for PropVar {
+    fn drop(&mut self) {
+        let _ = unsafe { PropVariantClear(&raw mut self.0) };
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -98,12 +210,39 @@ fn is_watch_parent(id: &str, addr: &str) -> bool {
         && bits.next().is_some()
 }
 fn safe_endpoint(id: &str) -> bool {
-    let u = id.to_ascii_uppercase();
-    u.strip_prefix(r"SWD\MMDEVAPI\").is_some_and(|s| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|c| c.is_ascii_hexdigit() || b"{}.-".contains(&c))
-    }) && u.len() < 180
+    let valid_prefix = id.starts_with("{0.0.0.") || id.starts_with("{0.0.1.");
+    let valid_body = id.split_once("}.{").is_some_and(|(head, tail)| {
+        !head.is_empty() && tail.strip_suffix('}').is_some_and(|guid| guid.len() >= 32)
+    });
+    valid_prefix
+        && valid_body
+        && id.len() < 128
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() || b"{}.-".contains(&c))
+}
+fn strip_adapter_prefix(raw: &str) -> Option<&str> {
+    let stripped = if raw.starts_with('{') {
+        raw.split_once("}.")?.1
+    } else {
+        raw
+    };
+    (!stripped.is_empty()).then_some(stripped)
+}
+fn is_a2dp_sink_capture(dir: Direction, parent_pnp: &str) -> bool {
+    dir == Direction::Mic
+        && parent_pnp
+            .to_ascii_uppercase()
+            .contains("{0000110A-0000-1000-8000-00805F9B34FB}")
+}
+fn endpoint_enabled(state: DEVICE_STATE) -> Option<bool> {
+    if state == DEVICE_STATE_ACTIVE || state == DEVICE_STATE_UNPLUGGED {
+        Some(true)
+    } else if state == DEVICE_STATE_DISABLED {
+        Some(false)
+    } else {
+        None
+    }
 }
 fn target<'a>(shown: &Route, now: &'a Route) -> Option<(&'a str, bool)> {
     match now {
@@ -116,7 +255,7 @@ fn ids(filter: &str, flag: u32) -> Result<Vec<String>, String> {
     let flag = flag | CM_GETIDLIST_FILTER_PRESENT;
     for _ in 0..3 {
         let mut size = 0;
-        if unsafe { CM_Get_Device_ID_List_SizeW(&mut size, &f, flag) } != CR_SUCCESS
+        if unsafe { CM_Get_Device_ID_List_SizeW(&raw mut size, &f, flag) } != CR_SUCCESS
             || size > 1_000_000
         {
             break;
@@ -140,7 +279,7 @@ fn ids(filter: &str, flag: u32) -> Result<Vec<String>, String> {
 fn node(id: &str) -> Option<u32> {
     let h = HSTRING::from(id);
     let mut node = 0;
-    (unsafe { CM_Locate_DevNodeW(&mut node, &h, CM_LOCATE_DEVNODE_NORMAL) } == CR_SUCCESS)
+    (unsafe { CM_Locate_DevNodeW(&raw mut node, &h, CM_LOCATE_DEVNODE_NORMAL) } == CR_SUCCESS)
         .then_some(node)
 }
 fn container(node: u32) -> Option<GUID> {
@@ -151,9 +290,9 @@ fn container(node: u32) -> Option<GUID> {
         CM_Get_DevNode_PropertyW(
             node,
             &DEVPKEY_Device_ContainerId,
-            &mut ty,
+            &raw mut ty,
             Some((&raw mut guid).cast()),
-            &mut size,
+            &raw mut size,
             0,
         )
     };
@@ -161,21 +300,14 @@ fn container(node: u32) -> Option<GUID> {
         && ty == DEVPROP_TYPE_GUID
         && size == 16
         && guid != GUID::zeroed()
-        && guid != GUID::from_u128(0x00000000_0000_0000_ffff_ffffffffffff))
+        && guid != GUID::from_u128(0x0000_0000_0000_0000_ffff_ffff_ffff_ffff))
     .then_some(guid)
 }
-fn interface(id: &str, guid: &GUID) -> bool {
-    let mut len = 0;
-    let h = HSTRING::from(id);
-    unsafe {
-        CM_Get_Device_Interface_List_SizeW(
-            &mut len,
-            guid,
-            &h,
-            CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES,
-        ) == CR_SUCCESS
-            && len > 1
-    }
+fn device_id(dev: &IMMDevice) -> Option<String> {
+    let raw = unsafe { dev.GetId() }.ok()?;
+    let text = unsafe { raw.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+    text
 }
 fn inspect(mac: &str) -> Result<Routes, String> {
     let addr = address(mac).ok_or("No connected watch address.")?;
@@ -190,107 +322,85 @@ fn inspect(mac: &str) -> Result<Routes, String> {
     if parents.next().is_some() {
         return Err("Ambiguous watch identity; no changes made.".into());
     }
+    let _com = ComGuard::init()?;
+    let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+        .map_err(|e| format!("Windows audio inventory is unavailable: {e}"))?;
     let mut routes = Routes::default();
-    // GUID_DEVCLASS_AUDIOENDPOINT. Device direction is obtained from the interface, not parsed from an opaque ID.
-    for id in ids(
-        "{c166523c-fe0c-4a94-a586-f1a80cfbbf3e}",
-        CM_GETIDLIST_FILTER_CLASS,
-    )? {
-        if !safe_endpoint(&id) {
-            continue;
+    let state_mask =
+        DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0);
+    for (dir, flow) in [(Direction::Speaker, eRender), (Direction::Mic, eCapture)] {
+        let list = unsafe { enumerator.EnumAudioEndpoints(flow, state_mask) }
+            .map_err(|e| format!("Could not list Windows audio endpoints: {e}"))?;
+        let count = unsafe { list.GetCount() }
+            .map_err(|e| format!("Could not read Windows audio count: {e}"))?;
+        for idx in 0..count {
+            let Ok(dev) = (unsafe { list.Item(idx) }) else {
+                continue;
+            };
+            let Some(id) = device_id(&dev) else {
+                continue;
+            };
+            if !safe_endpoint(&id) {
+                continue;
+            }
+            let Ok(store) = (unsafe { dev.OpenPropertyStore(STGM_READ) }) else {
+                continue;
+            };
+            let cid = unsafe { store.GetValue(&raw const PKEY_DEVICE_CONTAINER_ID) }
+                .ok()
+                .map(PropVar)
+                .and_then(|pv| pv.as_guid());
+            if cid != Some(watch) {
+                continue;
+            }
+            // Skip stale endpoints whose parent Bluetooth audio adapter is no longer present,
+            // and ignore A2DP Sink capture receivers (music-from-watch, not watch microphone).
+            if let Some(parent_raw) = unsafe { store.GetValue(&raw const PKEY_AUDIO_ADAPTER_INSTANCE_ID) }
+                .ok()
+                .map(PropVar)
+                .and_then(|pv| pv.as_string())
+                && let Some(parent_pnp) = strip_adapter_prefix(&parent_raw)
+            {
+                if node(parent_pnp).is_none() || is_a2dp_sink_capture(dir, parent_pnp) {
+                    continue;
+                }
+            }
+            let state = match unsafe { dev.GetState() } {
+                Ok(st) => match endpoint_enabled(st) {
+                    Some(enabled) => Route::Ready { id, enabled },
+                    None => continue,
+                },
+                Err(_) => Route::Unavailable,
+            };
+            routes.add(dir, state);
         }
-        let Some(dev) = node(&id) else { continue };
-        if container(dev) != Some(watch) {
-            continue;
-        }
-        let dir = match (
-            interface(&id, &DEVINTERFACE_AUDIO_RENDER),
-            interface(&id, &DEVINTERFACE_AUDIO_CAPTURE),
-        ) {
-            (true, false) => Direction::Speaker,
-            (false, true) => Direction::Mic,
-            _ => continue,
-        };
-        let mut flags = CM_DEVNODE_STATUS_FLAGS::default();
-        let mut problem = CM_PROB::default();
-        let ret = unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, dev, 0) };
-        let state = if ret != CR_SUCCESS {
-            Route::Unavailable
-        } else if problem == CM_PROB_DISABLED {
-            Route::Ready { id, enabled: false }
-        } else if problem.0 == 0 && flags.contains(DN_STARTED | DN_DISABLEABLE) {
-            Route::Ready { id, enabled: true }
-        } else {
-            Route::Unavailable
-        };
-        routes.add(dir, state);
     }
     Ok(routes)
 }
 fn set_endpoint(id: &str, enable: bool) -> Result<(), String> {
-    // Elevate only Microsoft's PnPUtil, with one validated literal SWD audio endpoint.
-    // No parent, profile, wildcard, device class, reboot or /force switches.
+    // Toggle only one validated Windows Core Audio MMDevice endpoint via IPolicyConfig::SetEndpointVisibility.
     if !safe_endpoint(id) {
         return Err("Invalid audio endpoint. No changes made.".into());
     }
-    let mut system = [0u16; 512];
-    let n = unsafe { GetSystemDirectoryW(Some(&mut system)) } as usize;
-    let dir = system
-        .get(..n)
-        .filter(|v| !v.is_empty() && n < system.len())
-        .ok_or("Cannot locate Windows system directory.")?;
-    let exe = HSTRING::from(format!("{}\\pnputil.exe", String::from_utf16_lossy(dir)));
-    let args = HSTRING::from(format!(
-        r#"/{}-device "{}""#,
-        if enable { "enable" } else { "disable" },
-        id
-    ));
-    let mut action = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-        lpVerb: w!("runas"),
-        lpFile: PCWSTR(exe.as_ptr()),
-        lpParameters: PCWSTR(args.as_ptr()),
-        nShow: 0,
-        ..Default::default()
-    };
-    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    init.ok().map_err(|e| e.to_string())?;
-    let launched = unsafe { ShellExecuteExW(&mut action) };
-    unsafe { CoUninitialize() };
-    launched.map_err(|e| {
-        if e.code().0 as u32 == 0x800704c7 {
-            "Windows permission was cancelled. Nothing changed.".to_string()
-        } else {
-            format!("Windows could not launch PnPUtil: {e}")
-        }
-    })?;
-    if action.hProcess.is_invalid() {
-        return Err("Windows did not return a process handle; refresh status.".into());
-    }
-    let mut code = 0;
-    let wait = unsafe { WaitForSingleObject(action.hProcess, 60_000) };
-    let ret = unsafe { GetExitCodeProcess(action.hProcess, &mut code) };
-    let _ = unsafe { CloseHandle(action.hProcess) };
-    if wait != WAIT_OBJECT_0 {
-        return Err("Windows is still processing the change. Refresh to check.".into());
-    }
-    ret.map_err(|e| e.to_string())?;
-    match code {
-        0 => Ok(()),
-        3010 => Err("Windows requested a restart. No restart was performed.".into()),
-        _ => Err(format!(
-            "Windows rejected this endpoint change (code {code})."
-        )),
-    }
+    let _com = ComGuard::init()?;
+    let policy: IPolicyConfig = unsafe { CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }
+        .map_err(|e| format!("Windows audio policy service is unavailable: {e}"))?;
+    let wide = HSTRING::from(id);
+    unsafe { policy.set_endpoint_visibility(PCWSTR(wide.as_ptr()), i32::from(enable)) }
+        .ok()
+        .map_err(|e| format!("Windows rejected this endpoint change ({e})."))
 }
 fn change(mac: &str, dir: Direction, shown: &Route) -> Result<(), String> {
     let now = inspect(mac)?;
     let (id, enable) = target(shown, now.get(dir)).ok_or("Endpoint changed. Refresh and retry.")?;
     set_endpoint(id, enable)?;
     for _ in 0..8 {
-        if inspect(mac).is_ok_and(|r| matches!(r.get(dir),Route::Ready { id: live,enabled } if live==id && *enabled==enable)){return Ok(())}
-        thread::sleep(Duration::from_millis(250));
+        if inspect(mac).is_ok_and(|r| {
+            matches!(r.get(dir), Route::Ready { id: live, enabled } if live == id && *enabled == enable)
+        }) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(125));
     }
     Err("Windows has not confirmed the new state. Refresh before retrying.".into())
 }
@@ -302,6 +412,8 @@ pub struct Panel {
     pub routes: Routes,
     pub note: String,
     result: Option<Receiver<Update>>,
+    retry_at: Option<Instant>,
+    retries_left: u8,
 }
 impl Panel {
     pub fn sync(&mut self, connected: Option<&str>) {
@@ -309,30 +421,45 @@ impl Panel {
         if self.mac != addr {
             *self = Self {
                 mac: addr.to_string(),
+                retries_left: if addr.is_empty() { 0 } else { 3 },
                 ..Default::default()
             };
             if !addr.is_empty() {
-                self.run(None)
+                self.run(None);
             }
         }
-        let Some(rx) = &self.result else { return };
-        match rx.try_recv() {
-            Ok((Ok(r), message)) => {
-                self.routes = r;
-                self.note = message.unwrap_or_default();
-                self.result = None
+        if let Some(rx) = &self.result {
+            match rx.try_recv() {
+                Ok((Ok(r), message)) => {
+                    let incomplete = matches!(r.speaker, Route::Missing)
+                        || matches!(r.mic, Route::Missing);
+                    self.routes = r;
+                    self.note = message.unwrap_or_default();
+                    self.result = None;
+                    if incomplete && self.retries_left > 0 {
+                        self.retries_left -= 1;
+                        self.retry_at = Some(Instant::now() + Duration::from_secs(2));
+                    } else {
+                        self.retry_at = None;
+                    }
+                }
+                Ok((Err(e), message)) => {
+                    self.routes = Routes::default();
+                    self.note = message.map_or(e.clone(), |m| format!("{m} {e}"));
+                    self.result = None;
+                    self.retry_at = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.routes = Routes::default();
+                    self.note = "Could not read Windows audio status.".into();
+                    self.result = None;
+                    self.retry_at = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
-            Ok((Err(e), message)) => {
-                self.routes = Routes::default();
-                self.note = message.map_or(e.clone(), |m| format!("{m} {e}"));
-                self.result = None
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.routes = Routes::default();
-                self.note = "Could not read Windows audio status.".into();
-                self.result = None
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
+        } else if self.retry_at.is_some_and(|t| Instant::now() >= t) {
+            self.retry_at = None;
+            self.run(None);
         }
     }
     pub fn busy(&self) -> bool {
@@ -347,7 +474,7 @@ impl Panel {
         let (tx, rx) = mpsc::channel();
         self.result = Some(rx);
         self.note = if task.is_some() {
-            "Waiting for Windows permission and verification..."
+            "Applying Windows audio change..."
         } else {
             "Reading Windows audio devices..."
         }
@@ -395,17 +522,35 @@ mod tests {
     #[test]
     fn never_target_a_bluetooth_parent_or_command_line() {
         assert!(safe_endpoint(
-            r"SWD\MMDEVAPI\{0.0.0.00000000}.{f0000000-0000-0000-0000-000000000001}"
+            "{0.0.0.00000000}.{f0000000-0000-0000-0000-000000000001}"
+        ));
+        assert!(safe_endpoint(
+            "{0.0.1.00000000}.{e6a2f476-c25a-4f46-ac6d-e5fa019e76bf}"
         ));
         for bad in [
+            r"SWD\MMDEVAPI\{0.0.0.00000000}.{f0000000-0000-0000-0000-000000000001}",
             r"BTHENUM\DEV_0123456789AB",
             r#"SWD\MMDEVAPI\" /force"#,
             r"SWD\MMDEVAPI\*",
-            r"SWD\MMDEVAPI\",
+            "{0.0.0.00000000}.{short}",
+            "{0.0.2.00000000}.{f0000000-0000-0000-0000-000000000001}",
             r"ROOT\MEDIA\0000",
         ] {
-            assert!(!safe_endpoint(bad));
+            assert!(!safe_endpoint(bad), "unexpectedly accepted {bad}");
         }
+    }
+    #[test]
+    fn strips_mmdevice_adapter_prefix() {
+        assert_eq!(
+            strip_adapter_prefix(r"{1}.BTHHFENUM\BTHHFPAUDIO\B&1A76EDA1&A&97"),
+            Some(r"BTHHFENUM\BTHHFPAUDIO\B&1A76EDA1&A&97")
+        );
+        assert_eq!(
+            strip_adapter_prefix(r"BTHHFENUM\BTHHFPAUDIO\B&1A76EDA1&A&97"),
+            Some(r"BTHHFENUM\BTHHFPAUDIO\B&1A76EDA1&A&97")
+        );
+        assert_eq!(strip_adapter_prefix("{1}."), None);
+        assert_eq!(strip_adapter_prefix(""), None);
     }
     #[test]
     fn directions_are_independent_and_conflicts_do_not_pick_first() {
@@ -433,13 +578,34 @@ mod tests {
         assert_eq!(target(&Route::Missing, &Route::Missing), None);
     }
     #[test]
+    fn unplugged_hands_free_is_enabled_and_a2dp_sink_capture_is_ignored() {
+        assert_eq!(endpoint_enabled(DEVICE_STATE_ACTIVE), Some(true));
+        assert_eq!(endpoint_enabled(DEVICE_STATE_UNPLUGGED), Some(true));
+        assert_eq!(endpoint_enabled(DEVICE_STATE_DISABLED), Some(false));
+        assert!(is_a2dp_sink_capture(
+            Direction::Mic,
+            r"BTHENUM\{0000110A-0000-1000-8000-00805F9B34FB}_LOCALMFG&001D\A&32ECF218&0&0123456789AB_C00000000"
+        ));
+        assert!(!is_a2dp_sink_capture(
+            Direction::Speaker,
+            r"BTHENUM\{0000110A-0000-1000-8000-00805F9B34FB}_LOCALMFG&001D\A&32ECF218&0&0123456789AB_C00000000"
+        ));
+        assert!(!is_a2dp_sink_capture(
+            Direction::Mic,
+            r"BTHHFENUM\BTHHFPAUDIO\B&1A76EDA1&B&97"
+        ));
+    }
+    #[test]
     #[ignore = "read-only live check; requires paired D3 address in NYADES_D3_TEST_ADDRESS"]
     fn live_audio_probe_read_only() {
         let mac = std::env::var("NYADES_D3_TEST_ADDRESS").unwrap_or_default();
-        let routes = inspect(&mac).unwrap_or_else(|e| panic!("hardware query: {e}"));
-        for dir in [Direction::Speaker, Direction::Mic] {
-            println!("{dir:?}: {}", routes.get(dir).label());
-            assert!(matches!(routes.get(dir), Route::Ready { .. }));
+        let routes = inspect(&mac);
+        assert!(routes.is_ok(), "hardware query failed: {routes:?}");
+        if let Ok(routes) = routes {
+            for dir in [Direction::Speaker, Direction::Mic] {
+                println!("{dir:?}: {}", routes.get(dir).label());
+                assert!(matches!(routes.get(dir), Route::Ready { .. }));
+            }
         }
     }
 }

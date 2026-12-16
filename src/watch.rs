@@ -128,7 +128,7 @@ impl WatchControl {
             // Wake any in-flight 0x28 upload immediately (worker thread may be blocked inside upload loop).
             self.cancel_transfer.store(true, Ordering::Relaxed);
         }
-        let pairing=matches!(cmd,WatchCmd::PairWatch);
+        let pairing = matches!(cmd, WatchCmd::PairWatch | WatchCmd::RepairBluetooth);
         if pairing && self.pair_pending.swap(true,Ordering::AcqRel) { return; }
         if self.tx.send(cmd).is_err() && pairing {self.pair_pending.store(false,Ordering::Release);}
     }
@@ -2117,35 +2117,54 @@ fn watch_prompt_after_send(write: Result<(), String>) -> Result<LinkState, Strin
     Ok(LinkState::Pairing(AWAIT_WATCH.into()))
 }
 
-fn connect_watch(store: &mut SessionStore, explicit_pair: bool, ctx: &mut Ctx<'_>) -> Result<Session, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectMode {
+    Auto,
+    ExplicitPair,
+    RepairBluetooth,
+}
+
+fn connect_watch(store: &mut SessionStore, mode: ConnectMode, ctx: &mut Ctx<'_>) -> Result<Session, String> {
     let gate = win::ConnectGate {
         stop: ctx.stop,
         cancelled: ctx.cancel_connect,
         // Per-operation limits below are shorter. Bound the complete attempt
         // too, including discovery, authentication and the initial refresh.
-        deadline: Instant::now() + Duration::from_secs(if explicit_pair { 150 } else { 45 }),
+        deadline: Instant::now() + Duration::from_secs(if mode == ConnectMode::Auto { 45 } else { 150 }),
     };
     gate.check()?;
     ctx.attempt = Some(gate);
-    let result = open_watch(store, explicit_pair, ctx, gate);
+    let result = open_watch(store, mode, ctx, gate);
     ctx.attempt = None;
     result
 }
 
 fn open_watch(
-    store: &mut SessionStore, explicit_pair: bool, ctx: &mut Ctx<'_>, gate: win::ConnectGate<'_>,
+    store: &mut SessionStore, mode: ConnectMode, ctx: &mut Ctx<'_>, gate: win::ConnectGate<'_>,
 ) -> Result<Session, String> {
-    ctx.snap.link = LinkState::Connecting("Checking Windows Bluetooth for Watch D3.".into());
+    let explicit_pair = mode != ConnectMode::Auto;
+    ctx.snap.link = LinkState::Connecting(if mode == ConnectMode::RepairBluetooth {
+        "Resetting Windows Bluetooth pairing for Watch D3…".into()
+    } else {
+        "Checking Windows Bluetooth for Watch D3.".into()
+    });
     ctx.push();
     record(Sub::Bluetooth, Op::Resolve, Out::Started);
     let watch = resolve_watch(store, gate);
     record(Sub::Bluetooth, Op::Resolve, diagnostics::result(&watch, Out::Ok));
     let (mac, name) = watch?;
     record(Sub::Bluetooth, Op::CheckWindowsPairing, Out::Started);
-    let windows_bond = win::ensure_os_paired(mac, explicit_pair, gate, || {
-        ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
-        ctx.push();
-    });
+    let windows_bond = if mode == ConnectMode::RepairBluetooth {
+        win::repair_os_pairing(mac, gate, || {
+            ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
+            ctx.push();
+        })
+    } else {
+        win::ensure_os_paired(mac, explicit_pair, gate, || {
+            ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
+            ctx.push();
+        })
+    };
     record(Sub::Bluetooth, Op::CheckWindowsPairing, diagnostics::result(&windows_bond, Out::Ok));
     windows_bond?;
     if !explicit_pair && store.get_token(&format_mac(mac)).is_none() {
@@ -2238,7 +2257,7 @@ fn worker_loop(
             }
             if let Some(s)=active.as_mut() && s.sensor_active() {
                 if matches!(cmd, WatchCmd::Disconnect | WatchCmd::Connect | WatchCmd::ForgetSession
-                    | WatchCmd::PairWatch | WatchCmd::RefreshAll | WatchCmd::CallPulse(_)
+                    | WatchCmd::PairWatch | WatchCmd::RepairBluetooth | WatchCmd::RefreshAll | WatchCmd::CallPulse(_)
                     | WatchCmd::FindWatch(true) | WatchCmd::FetchLiveWeather(_)
                     | WatchCmd::PushStudioPhoto(_) | WatchCmd::PushStudioVideo(_)
                     | WatchCmd::InstallHwt { .. } | WatchCmd::UploadMusic(_) | WatchCmd::InstallApp(_)) {
@@ -2322,16 +2341,22 @@ fn worker_loop(
                     connecting = if let Some(s) = active.take() { s.close_link(); Op::Reconnect } else { Op::Connect };
                     next_try = Instant::now();
                 }
-                WatchCmd::PairWatch => {
+                WatchCmd::PairWatch | WatchCmd::RepairBluetooth => {
+                    let repair = matches!(cmd, WatchCmd::RepairBluetooth);
+                    let mode = if repair { ConnectMode::RepairBluetooth } else { ConnectMode::ExplicitPair };
                     auto = true;
-                    if let Some(s) = active.take() { s.rfcomm.close_now(); }
+                    if let Some(s) = active.take() { s.close_link(); }
                     record(Sub::Bluetooth, Op::Pair, Out::Started);
-                    match connect_watch(&mut store, true, &mut ctx) {
+                    match connect_watch(&mut store, mode, &mut ctx) {
                         Ok(mut s) => {
                             record(Sub::Bluetooth, Op::Pair, Out::Complete);
                             s.maintain_bg_hr(&mut ctx);
                             active = Some(s);
-                            ctx.notice("Watch D3 paired and connected!");
+                            ctx.notice(if repair {
+                                "Windows Bluetooth repaired and Watch D3 connected!"
+                            } else {
+                                "Watch D3 paired and connected!"
+                            });
                         }
                         Err(_) if ctx.cancel_connect.load(Ordering::Acquire) || stop.load(Ordering::Acquire) => {
                             record(Sub::Bluetooth, Op::Pair, Out::Cancelled);
@@ -2406,7 +2431,7 @@ fn worker_loop(
         if active.is_none() {
             if reconnect_due(auto,Instant::now(),next_try) {
                 record(Sub::Bluetooth, connecting, Out::Started);
-                match connect_watch(&mut store, false, &mut ctx) {
+                match connect_watch(&mut store, ConnectMode::Auto, &mut ctx) {
                     Ok(mut s) => {
                         record(Sub::Bluetooth, connecting, Out::Complete);
                         s.maintain_bg_hr(&mut ctx);
@@ -2702,6 +2727,29 @@ mod pairing_flow_tests {
         control.pair_pending.store(false,Ordering::Release);
         drop(rx);
         control.send(WatchCmd::PairWatch);
+        assert!(!control.pair_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn repair_bluetooth_shares_single_flight_pair_guard() {
+        let (tx, rx) = mpsc::channel();
+        let control = WatchControl {
+            motion: Default::default(),
+            tx,
+            stop: Arc::default(),
+            cancel_transfer: Arc::default(),
+            cancel_connect: Arc::default(),
+            pair_pending: Arc::default(),
+            pulse: Default::default(),
+        };
+        control.send(WatchCmd::RepairBluetooth);
+        control.send(WatchCmd::PairWatch);
+        control.send(WatchCmd::RepairBluetooth);
+        assert!(matches!(rx.try_recv(), Ok(WatchCmd::RepairBluetooth)));
+        assert!(rx.try_recv().is_err());
+        control.pair_pending.store(false, Ordering::Release);
+        drop(rx);
+        control.send(WatchCmd::RepairBluetooth);
         assert!(!control.pair_pending.load(Ordering::Acquire));
     }
 

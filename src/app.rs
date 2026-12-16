@@ -50,6 +50,7 @@ const NIM_SETFOCUS: u32 = 3;
 const IDM_OPEN: u32 = 1001;
 const IDM_STARTUP: u32 = 1002;
 const IDM_QUIT: u32 = 1003;
+const IDM_GITHUB: u32 = 1004;
 
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const HTCAPTION: usize = 2;
@@ -280,7 +281,7 @@ fn style_frameless_dwm(hwnd: H, th: theme::Theme) {
 }
 
 use crate::diagnostics::{Operation as DiagOp, Outcome as DiagResult, Subsystem as DiagSub, record as diag};
-pub fn run(background: bool) -> Result<(), String> {
+pub fn run(background: bool, health_stage: Option<std::path::PathBuf>) -> Result<(), String> {
     unsafe { let _ = SetProcessDpiAwarenessContext(-4); } // PerMonitorV2 BEFORE any window!
 
     let cls = wide(CLASS);
@@ -328,18 +329,27 @@ pub fn run(background: bool) -> Result<(), String> {
         let h = TRAY_HWND.load(Ordering::Relaxed);
         if h != 0 { unsafe { let _ = PostMessageW(h, WM_TIP, 0, 0); } }
     }));
+    let updater = crate::updater::Service::start(Arc::new(move || {
+        let h = TRAY_HWND.load(Ordering::Relaxed);
+        if h != 0 { unsafe { let _ = PostMessageW(h, WM_TIP, 0, 0); } }
+    }));
     let rt3 = rt.clone();
+    let upd3 = updater.clone();
     let menu_open = Cell::new(false);
     TRAY_HANDLER.with(|slot| {
         slot.replace(Some(Rc::new(move |h, action| match action {
-            TrayAction::Open => open_or_focus_window(&rt3),
+            TrayAction::Open => open_or_focus_window(&rt3, &upd3),
             TrayAction::Menu => {
                 if !menu_open.replace(true) {
-                    show_tray_menu(h, &rt3);
+                    show_tray_menu(h, &rt3, &upd3);
                     menu_open.set(false);
                 }
             }
             TrayAction::Refresh { recreate } => {
+                if !WIN_OPEN.load(Ordering::SeqCst) && upd3.is_restart_ready() {
+                    unsafe { let _ = PostMessageW(h, WM_QUIT_APP, 0, 0); }
+                    return;
+                }
                 let _ = refresh_tray_icon(h, icon, recreate, &rt3.snapshot().tray_tooltip());
             }
         })));
@@ -347,10 +357,18 @@ pub fn run(background: bool) -> Result<(), String> {
     let _ = refresh_tray_icon(hwnd, icon, true, &rt.snapshot().tray_tooltip());
 
     if !background {
-        open_or_focus_window(&rt);
+        open_or_focus_window(&rt, &updater);
     }
 
     diag(DiagSub::App, DiagOp::Startup, DiagResult::Ok);
+    #[cfg(not(feature = "study"))]
+    if let Some(stage) = health_stage
+        && let Err(e) = crate::updater::install::report_health(&stage)
+    {
+        log_error(&format!("Update health handshake failed: {e}"));
+    }
+    #[cfg(feature = "study")]
+    let _ = health_stage;
     let mut msg: Msg = unsafe { zeroed() };
     let loop_result = loop {
         let status = unsafe { GetMessageW(&raw mut msg, 0, 0, 0) };
@@ -372,6 +390,7 @@ pub fn run(background: bool) -> Result<(), String> {
     let _ = set_tray_icon(hwnd, icon, NIM_DELETE, "");
     unsafe { let _ = DestroyWindow(hwnd); }
     diag(DiagSub::App, DiagOp::Shutdown, DiagResult::Started);
+    updater.shutdown();
     rt.shutdown();
     // A tray quit may bypass the UI window. Only persist applied settings;
     // uncommitted editor drafts never reach Runtime.
@@ -383,13 +402,14 @@ pub fn run(background: bool) -> Result<(), String> {
     loop_result
 }
 
-fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>) {
+fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu == 0 { return; }
         let _ = AppendMenuW(menu, 0, IDM_OPEN as usize, wide(if cfg!(feature="study"){"Open Pulse simulation"}else{"Open Nyades Pulse"}).as_ptr());
         let st_flags = if win::startup_enabled() { 0x0008 } else { 0 };
         let _ = AppendMenuW(menu, st_flags, IDM_STARTUP as usize, wide(if cfg!(feature="study"){"Simulate startup"}else{"Start with Windows"}).as_ptr());
+        let _ = AppendMenuW(menu, 0, IDM_GITHUB as usize, wide("GitHub").as_ptr());
         let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
         let _ = AppendMenuW(menu, 0, IDM_QUIT as usize, wide("Quit").as_ptr());
         let mut pt = Point::default();
@@ -400,15 +420,29 @@ fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>) {
         let _ = PostMessageW(hwnd, 0, 0, 0);
         let _ = DestroyMenu(menu);
         match cmd {
-            IDM_OPEN => open_or_focus_window(rt),
+            IDM_OPEN => open_or_focus_window(rt, updater),
             IDM_STARTUP => { let _ = win::set_startup(!win::startup_enabled()); }
+            IDM_GITHUB => {
+                #[cfg(not(feature = "study"))]
+                {
+                    let none = std::ptr::null();
+                    let _ = ShellExecuteW(
+                        hwnd,
+                        wide("open").as_ptr(),
+                        wide(crate::updater::REPO_WEB).as_ptr(),
+                        none,
+                        none,
+                        1,
+                    );
+                }
+            }
             IDM_QUIT => PostQuitMessage(0),
             _ => { let _ = set_tray_icon(hwnd, 0, NIM_SETFOCUS, ""); }
         }
     }
 }
 
-fn open_or_focus_window(rt: &Arc<Runtime>) {
+fn open_or_focus_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) {
     if WIN_OPEN.swap(true, Ordering::SeqCst) {
         let h = WIN_HWND.load(Ordering::Relaxed);
         if h != 0 {
@@ -420,9 +454,10 @@ fn open_or_focus_window(rt: &Arc<Runtime>) {
         return;
     }
     let rt2 = rt.clone();
+    let upd2 = updater.clone();
     if let Err(e) = thread::Builder::new().name("ui-window".into()).spawn(move || {
         diag(DiagSub::Window, DiagOp::Open, DiagResult::Started);
-        if let Err(e) = run_window(&rt2) {
+        if let Err(e) = run_window(&rt2, &upd2) {
             diag(DiagSub::Window, DiagOp::Render, DiagResult::Failed);
             log_error(&e);
         } else {
@@ -457,7 +492,7 @@ fn footer_fits_the_desktop_at_high_dpi(){
     }
 }
 
-fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
+fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Result<(), String> {
     let mut cv = Canvas::new()?;
     let mut ui = UiState::new(rt.settings(), win::startup_enabled());
 
@@ -538,6 +573,17 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
             else {ui.window_blur();}
             continue;
         }
+        if updater.is_restart_ready() {
+            if let Err(e) = ui.settings.save() {
+                log_error(&format!("Settings not saved before update restart: {e}"));
+            }
+            let th = TRAY_HWND.load(Ordering::Relaxed);
+            if th != 0 {
+                unsafe { let _ = PostMessageW(th, WM_QUIT_APP, 0, 0); }
+            }
+            return Ok(());
+        }
+        ui.updater = updater.snapshot();
         let snap=rt.snapshot();
         if !frames.should_paint(&ui,&snap,inp,(pw,ph),std::mem::take(&mut surface.dirty)) {
             let wait = frame::Frames::wait_for(&ui);
@@ -598,7 +644,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
             surface.dirty=true;
             continue;
         }
-        if handle_ui_action(act, hwnd, &mut ui, rt) {
+        if handle_ui_action(act, hwnd, &mut ui, rt, updater) {
             return Ok(());
         }
 
@@ -621,7 +667,7 @@ fn run_window(rt: &Arc<Runtime>) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>) -> bool {
+fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> bool {
     match act {
         UiAction::None => {}
         UiAction::DragWindow => unsafe {
@@ -663,6 +709,46 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>)
         UiAction::ResetStats => {
             rt.reset_stats();
             ui.set_info("Session HR stats cleared.");
+        }
+        UiAction::CheckUpdates => {
+            updater.check_now();
+        }
+        UiAction::InstallUpdate(ver) => {
+            updater.install(ver);
+        }
+        #[cfg(feature="study")] UiAction::OpenGitHub=>ui.set_info(format!("Simulation · {}", crate::updater::REPO_WEB)),
+        #[cfg(feature="study")] UiAction::OpenReleases=>ui.set_info(format!("Simulation · {}", crate::updater::RELEASES_WEB)),
+        #[cfg(not(feature="study"))] UiAction::OpenGitHub => {
+            let none = std::ptr::null();
+            let result = unsafe {
+                ShellExecuteW(
+                    hwnd,
+                    wide("open").as_ptr(),
+                    wide(crate::updater::REPO_WEB).as_ptr(),
+                    none,
+                    none,
+                    1,
+                )
+            };
+            if result <= 32 {
+                ui.set_err(format!("Open {}", crate::updater::REPO_WEB));
+            }
+        }
+        #[cfg(not(feature="study"))] UiAction::OpenReleases => {
+            let none = std::ptr::null();
+            let result = unsafe {
+                ShellExecuteW(
+                    hwnd,
+                    wide("open").as_ptr(),
+                    wide(crate::updater::RELEASES_WEB).as_ptr(),
+                    none,
+                    none,
+                    1,
+                )
+            };
+            if result <= 32 {
+                ui.set_err(format!("Open {}", crate::updater::RELEASES_WEB));
+            }
         }
         #[cfg(feature="study")] UiAction::OpenBluetooth=>ui.set_info("Simulation · Windows Bluetooth settings stay closed."),
         #[cfg(feature="study")] UiAction::OpenFolder=>ui.set_info("Simulation · files are kept in memory."),
