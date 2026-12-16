@@ -7,7 +7,7 @@ use std::mem::zeroed;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
+use windows::Devices::Bluetooth::BluetoothDevice;
 use windows::Devices::Enumeration::{
     DeviceInformation, DeviceInformationPairing, DevicePairingKinds,
     DevicePairingProtectionLevel, DevicePairingRequestedEventArgs, DevicePairingResultStatus,
@@ -366,89 +366,88 @@ fn pair_error(status: DevicePairingResultStatus) -> String {
     format!("Windows pairing failed: {hint} ({}).", status.0)
 }
 
-/// Removes the Windows BLE (`BTHLE`) CTKD companion bond for an already-verified
-/// Watch D3 MAC while leaving Classic BR/EDR (`BTHENUM`) untouched.
-///
-/// Watch D3 exposes no useful Windows GATT services; keeping the CTKD-derived
-/// `BTHLE` bond alongside `BTHENUM` makes Windows 11 `BthLEEnum` loop
-/// `Connected <-> Not connected` every ~3-4s and triggers `BTHUSB Event 16`
-/// key desync after Classic ACL drops.
-fn remove_ble_ctkd_bond(mac: u64, gate: ConnectGate<'_>) -> Result<bool, String> {
-    gate.check()?;
-    let Ok(op) = BluetoothLEDevice::FromBluetoothAddressAsync(mac) else {
-        return Ok(false);
-    };
-    let wait = gate.wait(Duration::from_secs(4), "Windows BLE cleanup", || {
-        op.Status().map(|s| s.0 != 0).map_err(windows_error)
-    });
-    if wait.is_err() {
-        let _ = op.Cancel();
-        return gate.check().map(|()| false);
-    }
-    let Ok(le_dev) = op.GetResults() else {
-        return Ok(false);
-    };
-    let Ok(le_info) = le_dev.DeviceInformation() else {
-        return Ok(false);
-    };
-    let Ok(le_pair) = le_info.Pairing() else {
-        return Ok(false);
-    };
-    if !le_pair.IsPaired().unwrap_or(false) {
-        return Ok(false);
-    }
-    let Ok(uop) = le_pair.UnpairAsync() else {
-        return Ok(false);
-    };
-    let wait = gate.wait(Duration::from_secs(6), "Windows BLE unpair", || {
-        uop.Status().map(|s| s.0 != 0).map_err(windows_error)
-    });
-    if wait.is_err() {
-        let _ = uop.Cancel();
-        return gate.check().map(|()| false);
-    }
-    let _ = uop.GetResults();
-    Ok(true)
+#[link(name = "bthprops")]
+unsafe extern "system" {
+    fn BluetoothRemoveDevice(address: *const u64) -> u32;
+    fn BluetoothFindFirstDevice(
+        params: *const BluetoothDeviceSearchParams,
+        info: *mut BluetoothDeviceInfo,
+    ) -> isize;
+    fn BluetoothFindDeviceClose(handle: isize) -> i32;
 }
 
-fn pair_classic_windows(
-    pairing: &DeviceInformationPairing,
-    gate: ConnectGate<'_>,
-    on_windows_pair: impl FnOnce(),
-) -> Result<DevicePairingResultStatus, String> {
-    let mut notified = Some(on_windows_pair);
-    let result = windows_result!(
-        gate,
-        {
-            let pending = pairing.PairWithProtectionLevelAsync(
-                DevicePairingProtectionLevel::EncryptionAndAuthentication,
-            );
-            if pending.is_ok()
-                && let Some(cb) = notified.take()
-            {
-                cb();
-            }
-            pending
-        },
-        35
-    );
-    let status = result.Status().map_err(windows_error)?;
-    if !matches!(
-        status,
-        DevicePairingResultStatus::RequiredHandlerNotRegistered
-            | DevicePairingResultStatus::Failed
-    ) {
-        return Ok(status);
+#[repr(C)]
+struct BluetoothDeviceSearchParams {
+    size: u32,
+    return_authenticated: i32,
+    return_remembered: i32,
+    return_unknown: i32,
+    return_connected: i32,
+    issue_inquiry: i32,
+    timeout_multiplier: u8,
+    radio: isize,
+}
+
+#[repr(C)]
+struct BluetoothDeviceInfo {
+    size: u32,
+    address: u64,
+    class_of_device: u32,
+    connected: i32,
+    remembered: i32,
+    authenticated: i32,
+    last_seen: [u16; 8],
+    last_used: [u16; 8],
+    name: [u16; 248],
+}
+
+fn remove_bluetooth_device_win32(mac: u64) -> bool {
+    let addr = mac;
+    // ERROR_SUCCESS (0) means BTHPORT flushed the stored Classic + CTKD link keys.
+    unsafe { BluetoothRemoveDevice(&raw const addr) == 0 }
+}
+
+/// Runs a short Classic BR/EDR Bluetooth inquiry (~2.5s) so Windows refreshes
+/// nearby radio presence instead of trying to pair against a stale cached MAC.
+fn refresh_classic_inquiry() {
+    let params = BluetoothDeviceSearchParams {
+        size: size_of::<BluetoothDeviceSearchParams>() as u32,
+        return_authenticated: 1,
+        return_remembered: 1,
+        return_unknown: 1,
+        return_connected: 1,
+        issue_inquiry: 1,
+        timeout_multiplier: 2,
+        radio: 0,
+    };
+    let mut info: BluetoothDeviceInfo = unsafe { zeroed() };
+    info.size = size_of::<BluetoothDeviceInfo>() as u32;
+    let handle = unsafe { BluetoothFindFirstDevice(&raw const params, &raw mut info) };
+    if handle != 0 {
+        unsafe {
+            let _ = BluetoothFindDeviceClose(handle);
+        }
     }
-    // Unpackaged Win32 background workers can get RequiredHandlerNotRegistered
-    // from basic PairAsync when no UWP foreground surface owns the consent UI.
-    // Fall back to Custom SSP pairing so Watch D3 still receives the real PIN prompt.
+}
+
+fn pair_custom_level(
+    pairing: &DeviceInformationPairing,
+    level: DevicePairingProtectionLevel,
+    gate: ConnectGate<'_>,
+    notified: &mut Option<impl FnOnce()>,
+) -> Result<DevicePairingResultStatus, String> {
     gate.check()?;
     let custom = pairing.Custom().map_err(windows_error)?;
     let handler = TypedEventHandler::new(
         |_, args: windows::core::Ref<DevicePairingRequestedEventArgs>| {
             if let Some(a) = args.as_ref() {
-                let _ = a.Accept();
+                let kind = a.PairingKind().unwrap_or(DevicePairingKinds::None);
+                if matches!(
+                    kind,
+                    DevicePairingKinds::ConfirmPinMatch | DevicePairingKinds::ConfirmOnly
+                ) {
+                    let _ = a.Accept();
+                }
             }
             Ok(())
         },
@@ -457,7 +456,7 @@ fn pair_classic_windows(
     let custom_res = (|| {
         let pending = custom.PairWithProtectionLevelAsync(
             DevicePairingKinds::ConfirmPinMatch | DevicePairingKinds::ConfirmOnly,
-            DevicePairingProtectionLevel::EncryptionAndAuthentication,
+            level,
         );
         if pending.is_ok()
             && let Some(cb) = notified.take()
@@ -472,16 +471,46 @@ fn pair_classic_windows(
             let _ = op.Cancel();
             return Err(e);
         }
-        op.GetResults().map_err(windows_error)?.Status().map_err(windows_error)
+        op.GetResults()
+            .map_err(windows_error)?
+            .Status()
+            .map_err(windows_error)
     })();
     let _ = custom.RemovePairingRequested(token);
     custom_res
 }
 
+fn pair_classic_windows(
+    pairing: &DeviceInformationPairing,
+    gate: ConnectGate<'_>,
+    on_windows_pair: impl FnOnce(),
+) -> Result<DevicePairingResultStatus, String> {
+    // Unpackaged Win32 apps lack a UWP CoreWindow for basic PairAsync consent UI,
+    // which causes 30s+ hangs on Windows 11. Use Custom SSP pairing with Default
+    // protection level (Watch D3 negotiates Encryption + watch-side confirmation).
+    let mut notified = Some(on_windows_pair);
+    let status = pair_custom_level(
+        pairing,
+        DevicePairingProtectionLevel::Default,
+        gate,
+        &mut notified,
+    )?;
+    if status == DevicePairingResultStatus::ProtectionLevelCouldNotBeMet {
+        return pair_custom_level(
+            pairing,
+            DevicePairingProtectionLevel::Encryption,
+            gate,
+            &mut notified,
+        );
+    }
+    Ok(status)
+}
+
 /// Classic is required for RFCOMM. A BLE bond is neither proof of Classic
-/// pairing nor a reason to remove a working Classic bond. Only Windows obtains
-/// consent, and any CTKD-derived BLE companion bond for Watch D3 is stripped so
-/// Windows 11 `BthLEEnum` cannot loop or desync the Classic link key.
+/// pairing nor a reason to remove a working Classic bond. Never invoke a BLE
+/// companion unpair on dual-mode CTKD watches: Windows 11 `bthport.sys`
+/// deletes the shared link key (`BTHUSB Event 10`) while leaving `BTHENUM`
+/// paired, which causes `BTHUSB Event 16` on the next reconnect.
 pub fn ensure_os_paired(
     mac: u64, explicit: bool, gate: ConnectGate<'_>, on_windows_pair: impl FnOnce(),
 ) -> Result<String, String> {
@@ -498,30 +527,24 @@ pub fn ensure_os_paired(
     let paired = pairing.IsPaired().map_err(windows_error)?;
     let can_pair = !paired && explicit && pairing.CanPair().map_err(windows_error)?;
     match bond_route(paired, can_pair, explicit) {
-        BondRoute::Reuse => {
-            let _ = remove_ble_ctkd_bond(mac, gate)?;
-            return Ok(paired_name);
-        }
+        BondRoute::Reuse => return Ok(paired_name),
         BondRoute::NeedsUser => return Err("Windows pairing failed: D3 is not paired. Choose Pair watch.".into()),
         BondRoute::Unavailable => return Err("Windows pairing failed: add Watch D3 in Windows Bluetooth first.".into()),
         BondRoute::AskWindows => {}
     }
     gate.check()?;
-    // Basic pairing lets the OS present the real consent/PIN ceremony (with
-    // Custom SSP fallback if Win32 lacks a basic handler).
     let status = pair_classic_windows(&pairing, gate, on_windows_pair)?;
     if status != DevicePairingResultStatus::Paired && status != DevicePairingResultStatus::AlreadyPaired {
         return Err(pair_error(status));
     }
-    let _ = gate.sleep(Duration::from_millis(450));
-    let _ = remove_ble_ctkd_bond(mac, gate)?;
     Ok(paired_name)
 }
 
 /// Explicit user-triggered Windows Bluetooth repair for a broken Classic link key
-/// (`BTHUSB Event 16` / `WSA 10051`). Removes stale BLE + Classic Windows bonds
-/// for this verified Watch D3 MAC only, re-pairs Classic BR/EDR, and strips the
-/// CTKD BLE companion bond while keeping the saved Pulse HiChain token intact.
+/// (`BTHUSB Event 16` / `WSA 10051`). Atomically removes the stale Windows bond
+/// for this verified Watch D3 MAC only, refreshes nearby Classic discovery, and
+/// re-pairs Classic BR/EDR while keeping the saved Pulse HiChain token and the
+/// healthy CTKD pair intact.
 pub fn repair_os_pairing(
     mac: u64,
     gate: ConnectGate<'_>,
@@ -538,7 +561,7 @@ pub fn repair_os_pairing(
         return Err("Windows pairing failed: select Watch D3 in Windows Bluetooth first.".into());
     }
 
-    let mut did_unpair = remove_ble_ctkd_bond(mac, gate)?;
+    let mut did_unpair = false;
     let pairing = info.Pairing().map_err(windows_error)?;
     if pairing.IsPaired().map_err(windows_error)? {
         let _ = windows_result!(gate, pairing.UnpairAsync(), 8);
@@ -548,11 +571,18 @@ pub fn repair_os_pairing(
     drop(info);
     drop(device);
 
+    if remove_bluetooth_device_win32(mac) {
+        did_unpair = true;
+    }
     if did_unpair {
         gate.sleep(Duration::from_millis(1200))?;
     }
 
-    // Re-query the Classic device until BTHPORT finishes flushing the stale key.
+    gate.check()?;
+    refresh_classic_inquiry();
+    gate.check()?;
+
+    // Re-query the Classic device until BTHPORT exposes a fresh pairable endpoint.
     let mut ready_pairing = None;
     let mut final_name = paired_name;
     for attempt in 0..5u8 {
@@ -567,7 +597,6 @@ pub fn repair_os_pairing(
         {
             final_name = name;
             if p.IsPaired().unwrap_or(false) {
-                let _ = remove_ble_ctkd_bond(mac, gate)?;
                 return Ok(final_name);
             }
             if p.CanPair().unwrap_or(false) {
@@ -586,13 +615,6 @@ pub fn repair_os_pairing(
     let status = pair_classic_windows(&pairing, gate, on_windows_pair)?;
     if status != DevicePairingResultStatus::Paired && status != DevicePairingResultStatus::AlreadyPaired {
         return Err(pair_error(status));
-    }
-    // Wait briefly for Windows Bluetooth 5.4 CTKD to materialize the companion
-    // BLE bond, then remove only BLE so BthLEEnum never enters a reconnect loop.
-    gate.sleep(Duration::from_millis(500))?;
-    if !remove_ble_ctkd_bond(mac, gate)? {
-        gate.sleep(Duration::from_millis(800))?;
-        let _ = remove_ble_ctkd_bond(mac, gate)?;
     }
     Ok(final_name)
 }
@@ -2514,6 +2536,12 @@ mod pairing_backend_tests {
         assert!(transport_error(10013).to_ascii_lowercase().contains("auth"));
         assert!(pair_error(DevicePairingResultStatus::AuthenticationFailure).contains("(9)"));
         assert!(pair_error(DevicePairingResultStatus::TooManyConnections).contains("phone"));
+    }
+
+    #[test]
+    fn win32_bluetooth_ffi_layouts_match_windows_x64_abi() {
+        assert_eq!(size_of::<BluetoothDeviceSearchParams>(), 40);
+        assert_eq!(size_of::<BluetoothDeviceInfo>(), 560);
     }
 }
 

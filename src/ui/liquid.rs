@@ -562,134 +562,427 @@ impl UiState {
     }
 
     pub(super) fn appearance(&mut self, cv: &mut Canvas, p: Paint, m: Rect, inp: InputState) {
-        cv.text(
-            Font::Semibold,
-            19.,
-            m.x + 18.,
-            m.y + 15.,
-            p.fg,
-            &format!("Appearance  ·  {}", self.settings.theme.name()),
+        use crate::i18n::tr;
+        let lang = self.settings.language;
+
+        // Header bar
+        let title = format!(
+            "{}  ·  {}",
+            tr(lang, "Appearance"),
+            tr(lang, self.settings.theme.name())
         );
-        let done = Rect::new(m.x + m.w - 94., m.y + 11., 78., 34.);
-        if draw_btn(cv, p, done, "Done", true, false, inp) {
+        cv.text_clip(
+            Font::Semibold,
+            18.,
+            Rect::new(m.x + 20., m.y + 12., m.w - 126., 34.),
+            p.fg,
+            &title,
+            false,
+        );
+        let done = Rect::new(m.x + m.w - 98., m.y + 12., 78., 34.);
+        if draw_btn(cv, p, done, tr(lang, "Done"), true, false, inp) {
+            self.commit_edit();
             self.overlay = Overlay::None;
             return;
         }
-        let x = m.x + 18.;
-        let width = m.w - 36.;
-        let y = m.y + 56.;
-        for (i, name) in NAMES.iter().take(6).enumerate() {
-            let w = (width - 12.) / 3.;
-            let r = Rect::new(
-                x + (i % 3) as f32 * (w + 6.),
-                y + (i / 3) as f32 * 40.,
-                w,
-                34.,
+        cv.fill(Rect::new(m.x + 20., m.y + 54., m.w - 40., 1.), p.line, 255);
+        // Column divider
+        cv.fill(Rect::new(m.x + 332., m.y + 64., 1., 360.), p.line, 255);
+
+        // ── Left column: Theme presets with 4-swatch previews + inline custom editor ──
+        let lx = m.x + 20.;
+        let lw = 296.;
+        cv.text(Font::Semibold, 13., lx, m.y + 64., p.muted, tr(lang, "Themes"));
+
+        let draw_preset_tile = |cv: &mut Canvas,
+                                r: Rect,
+                                label: &str,
+                                swatches: [u32; 4],
+                                active: bool|
+         -> bool {
+            cv.register(r);
+            let hov = r.contains(inp.mx, inp.my);
+            let bg = if active {
+                theme::blend(p.raised, p.accent, 0.22)
+            } else if hov {
+                theme::blend(p.raised, p.fg, 0.06)
+            } else {
+                p.raised
+            };
+            cv.rounded(r, 10., bg, 255);
+            if active {
+                cv.ring(r, 10., 1.4, p.accent);
+            } else if hov || cv.accessibility.high_contrast {
+                cv.ring(r, 10., 1.0, p.edge);
+            }
+            // 4-color vertical swatch strip [bg, panel, fg, accent] drawn in crisp ink
+            // (2.3px strips stay in the semantic ink layer even at 0% glass opacity).
+            let sw = Rect::new(r.x + 9., r.y + 9.5, 28., 14.);
+            for (si, &col) in swatches.iter().enumerate() {
+                let bx = sw.x + si as f32 * 7.;
+                for k in 0..3 {
+                    cv.fill(Rect::new(bx + k as f32 * 2.33, sw.y, 2.4, sw.h), col, 255);
+                }
+            }
+            cv.ring(sw, 2.5, 0.9, p.edge);
+            cv.text_clip(
+                if active { Font::Semibold } else { Font::Regular },
+                13.5,
+                Rect::new(r.x + 44., r.y, r.w - 50., r.h),
+                p.fg,
+                label,
+                false,
             );
-            if selection(
-                cv,
-                p,
-                r,
-                name,
-                usize::from(self.settings.theme.index) == i,
-                inp,
-            ) {
+            hov && inp.clicked
+        };
+
+        let py = m.y + 86.;
+        let pw = (lw - 8.) * 0.5;
+        for (i, name) in NAMES.iter().take(6).enumerate() {
+            let r = Rect::new(
+                lx + (i % 2) as f32 * (pw + 8.),
+                py + (i / 2) as f32 * 39.,
+                pw,
+                33.,
+            );
+            let swatches = theme::PRESETS.get(i).copied().unwrap_or(theme::PRESETS[0]);
+            if draw_preset_tile(cv, r, tr(lang, name), swatches, usize::from(self.settings.theme.index) == i) {
                 self.settings.theme.index = i as u8;
             }
         }
-        if selection(
+
+        // Custom tile + one-click Copy preset into Custom
+        let custom_r = Rect::new(lx, py + 118., 148., 33.);
+        if draw_preset_tile(
             cv,
-            p,
-            Rect::new(x, y + 81., 94., 34.),
-            "Custom",
+            custom_r,
+            tr(lang, "Custom"),
+            self.settings.theme.custom,
             self.settings.theme.index == 6,
-            inp,
         ) {
             self.settings.theme.index = 6;
         }
-        for (i, lbl) in ["BG", "Panel", "Text", "Tint"].into_iter().enumerate() {
-            let r = Rect::new(x + 103. + i as f32 * 56., y + 81., 51., 34.);
+        let copy_r = Rect::new(lx + 156., py + 118., lw - 156., 33.);
+        if draw_btn(cv, p, copy_r, tr(lang, "Copy preset"), false, false, inp) {
+            let base = self.settings.theme.original();
+            self.settings.theme.custom = base;
+            self.settings.theme.index = 6;
+            self.commit_edit();
+        }
+
+        cv.fill(Rect::new(lx, m.y + 247., lw, 1.), p.line, 255);
+
+        // Inline 4-color role tabs: BG | Panel | Text | Accent
+        let slot = self.color_slot.min(3);
+        let tab_w = (lw - 12.) / 4.;
+        for (i, lbl) in ["BG", "Panel", "Text", "Accent"].into_iter().enumerate() {
+            let r = Rect::new(lx + i as f32 * (tab_w + 4.), m.y + 256., tab_w, 32.);
             let c = self.settings.theme.custom[i];
+            let active = slot == i;
+            let hov = r.contains(inp.mx, inp.my);
             cv.register(r);
-            // The swatch and its label have separate roles. The chosen
-            // color no longer determines contrast of the word above it.
-            cv.rounded(r,10.,p.raised,255);
-            if r.contains(inp.mx,inp.my) {cv.ring(r,10.,1.3,p.accent);}
-            let row=Rect::new(r.x,r.y-3.5,r.w,r.h);
-            cv.text_clip(Font::Semibold,12.5,row,p.fg,lbl,true);
-            cv.line(r.x+12.,r.y+r.h-6.,r.x+r.w-12.,r.y+r.h-6.,2.35,c);
-            if inp.clicked && r.contains(inp.mx, inp.my) {
-                self.overlay = Overlay::ColorPicker(i);
-                return;
+            let fill = if active {
+                theme::blend(p.raised, p.accent, 0.22)
+            } else if hov {
+                theme::blend(p.raised, p.fg, 0.06)
+            } else {
+                p.raised
+            };
+            cv.rounded(r, 9., fill, 255);
+            if active {
+                cv.ring(r, 9., 1.4, p.accent);
+            } else if hov {
+                cv.ring(r, 9., 1.0, p.edge);
+            }
+            cv.dot(r.x + 9.5, r.y + 16., 4.2, c);
+            cv.ring(Rect::new(r.x + 5.0, r.y + 11.5, 9., 9.), 4.5, 0.9, p.edge);
+            // text_clip reserves 10 DIP internally; passing w - 11 leaves 4 DIP right margin.
+            cv.text_clip(
+                if active { Font::Semibold } else { Font::Regular },
+                11.5,
+                Rect::new(r.x + 17., r.y, r.w - 11., r.h),
+                p.fg,
+                tr(lang, lbl),
+                false,
+            );
+            if hov && inp.clicked {
+                self.commit_edit();
+                self.color_slot = i;
             }
         }
-        let y = y + 132.;
+
+        // Inline RGB sliders + Hex field + live swatch for selected role
+        let active_slot = self.color_slot.min(3);
+        let mut cur = self.settings.theme.custom.get(active_slot).copied().unwrap_or(0);
+        let mut rv = f32::from(((cur >> 16) & 0xFF) as u8);
+        let mut gv = f32::from(((cur >> 8) & 0xFF) as u8);
+        let mut bv = f32::from((cur & 0xFF) as u8);
+        let mut changed = false;
+        changed |= self.slider(
+            cv,
+            p,
+            "cr",
+            Rect::new(lx, m.y + 296., lw, 28.),
+            "R",
+            &format!("{}", rv as u8),
+            &mut rv,
+            0.0,
+            255.0,
+            inp,
+        );
+        changed |= self.slider(
+            cv,
+            p,
+            "cg",
+            Rect::new(lx, m.y + 328., lw, 28.),
+            "G",
+            &format!("{}", gv as u8),
+            &mut gv,
+            0.0,
+            255.0,
+            inp,
+        );
+        changed |= self.slider(
+            cv,
+            p,
+            "cb",
+            Rect::new(lx, m.y + 360., lw, 28.),
+            "B",
+            &format!("{}", bv as u8),
+            &mut bv,
+            0.0,
+            255.0,
+            inp,
+        );
+        if changed {
+            cur = ((rv.round() as u32) << 16) | ((gv.round() as u32) << 8) | (bv.round() as u32);
+            if let Some(dst) = self.settings.theme.custom.get_mut(active_slot) {
+                *dst = cur;
+            }
+            self.settings.theme.index = 6;
+        }
+        let hex = format!("#{cur:06X}");
+        self.input(
+            cv,
+            p,
+            EditField::CustomHex,
+            Rect::new(lx, m.y + 394., 146., 30.),
+            &hex,
+            "#RRGGBB",
+            inp,
+        );
+        let sample = Rect::new(lx + 154., m.y + 394., lw - 154., 30.);
+        cv.rounded(sample, 9., cur, 255);
+        cv.ring(sample, 9., 1.0, p.edge);
+        let role_name = tr(
+            lang,
+            ["Background", "Panel", "Text", "Accent"]
+                .get(active_slot)
+                .copied()
+                .unwrap_or("Accent"),
+        );
+        let sample_fg = if cfg!(feature = "rust-glass-ui") && cv.glass[4] < 0.36 {
+            cv.dot(sample.x + 14., sample.y + 15., 5.5, cur);
+            cv.ring(Rect::new(sample.x + 8.5, sample.y + 9.5, 11., 11.), 5.5, 0.9, p.edge);
+            p.fg
+        } else {
+            theme::ink(cur)
+        };
+        cv.text_clip(Font::Semibold, 12., sample, sample_fg, role_name, true);
+
+        // ── Right column: Hue shift, Glass & Effects, Accessibility ──
+        let rx = m.x + 348.;
+        let rw = m.w - 368.;
         let shift = self.settings.theme.hue_shift;
-        cv.text(Font::Semibold, 16., x, y + 7., p.fg, "Hue shift");
+        cv.text(Font::Semibold, 13., rx, m.y + 64., p.muted, tr(lang, "Accent hue"));
+        let shift_txt = format!("{shift:+}°");
+        let shift_x = rx + cv.measure(Font::Semibold, 13., tr(lang, "Accent hue")) + 10.;
         cv.text(
             Font::Semibold,
-            16.,
-            x + 98.,
-            y + 7.,
-            theme::blend(p.accent,p.fg,0.3),
-            &format!("{shift:+}°"),
+            13.5,
+            shift_x,
+            m.y + 63.5,
+            theme::blend(p.accent, p.fg, 0.3),
+            &shift_txt,
         );
         if draw_btn(
             cv,
             p,
-            Rect::new(x + width - 93., y, 93., 32.),
-            "Reset hue",
+            Rect::new(rx + rw - 82., m.y + 60., 82., 28.),
+            tr(lang, "Reset hue"),
             false,
             false,
             inp,
         ) {
             self.settings.theme.hue_shift = 0;
         }
-        let rail = Rect::new(x + 7., y + 38., width - 14., 34.);
-        cv.register(rail);
+        let hue_rail = Rect::new(rx + 6., m.y + 94., rw - 12., 34.);
+        cv.register(hue_rail);
         let accent = self.settings.theme.original()[3];
         let flat = theme::hue(accent, 1) == accent || accent == 0xffffff || accent == 0;
-        let thin = cfg!(feature="rust-glass-ui") && cv.glass[4]<0.36;
+        let thin = cfg!(feature = "rust-glass-ui") && cv.glass[4] < 0.36;
         for i in 0..180 {
             let c = theme::hue(if flat { 0x6ddbd9 } else { accent }, i * 2 - 180);
             cv.fill(
                 Rect::new(
-                    rail.x + rail.w * f32::from(i) / 180.,
-                    rail.y + if thin {16.}else{13.},
-                    rail.w / 180. + 0.2,
-                    if thin {2.}else{8.},
+                    hue_rail.x + hue_rail.w * f32::from(i) / 180.,
+                    hue_rail.y + if thin { 16. } else { 13. },
+                    hue_rail.w / 180. + 0.2,
+                    if thin { 2. } else { 8. },
                 ),
                 c,
                 255,
             );
         }
-        let cx = rail.x + rail.w * (f32::from(shift) + 180.) / 360.;
-        cv.dot(cx, rail.y + 17., 11., p.fg);
-        cv.dot(cx, rail.y + 17., 8., p.bg);
-        // The narrow gradient is semantic ink. Put the thumb's outline
-        // above it as well; otherwise the strip crosses the knob at 100%.
-        cv.ring(Rect::new(cx-9.5,rail.y+7.5,19.,19.),9.5,2.,p.fg);
-        cv.ring(Rect::new(cx-7.5,rail.y+9.5,15.,15.),7.5,1.8,p.bg);
-        cv.dot(cx, rail.y + 17., if thin {2.5}else{6.}, p.accent);
-        if self.focus.focused(rail) && let Some(max)=self.focus.endpoint {
-            self.settings.theme.hue_shift=if max {180}else{-180};
+        let cx = hue_rail.x + hue_rail.w * (f32::from(shift) + 180.) / 360.;
+        cv.dot(cx, hue_rail.y + 17., 10.5, p.fg);
+        cv.dot(cx, hue_rail.y + 17., 7.5, p.bg);
+        cv.ring(Rect::new(cx - 9., hue_rail.y + 8., 18., 18.), 9., 2., p.fg);
+        cv.ring(Rect::new(cx - 7., hue_rail.y + 10., 14., 14.), 7., 1.8, p.bg);
+        cv.dot(cx, hue_rail.y + 17., if thin { 2.5 } else { 5.5 }, p.accent);
+        if self.focus.focused(hue_rail)
+            && let Some(max) = self.focus.endpoint
+        {
+            self.settings.theme.hue_shift = if max { 180 } else { -180 };
         }
-        if self.focus.focused(rail) && self.focus.nudge != 0 {
+        if self.focus.focused(hue_rail) && self.focus.nudge != 0 {
             self.settings.theme.hue_shift = (shift + i16::from(self.focus.nudge)).clamp(-180, 180);
         }
-        if inp.pressed && rail.contains(inp.mx, inp.my) {
+        if inp.pressed && hue_rail.contains(inp.mx, inp.my) {
             self.drag_slider = Some("hue");
         }
         if inp.down && self.drag_slider == Some("hue") {
             self.settings.theme.hue_shift =
-                (((inp.mx - rail.x) / rail.w).clamp(0., 1.) * 360. - 180.).round() as i16;
+                (((inp.mx - hue_rail.x) / hue_rail.w).clamp(0., 1.) * 360. - 180.).round() as i16;
         }
-        cv.fill(Rect::new(x, y + 80., width, 1.), p.line, 255);
+
+        cv.fill(Rect::new(rx, m.y + 138., rw, 1.), p.line, 255);
+        cv.text(Font::Semibold, 13., rx, m.y + 148., p.muted, tr(lang, "Glass & effects"));
+
+        // Opacity immediately precedes Blur so Tab / BackTab steps directly between them.
+        let opacity_rail = Rect::new(rx, m.y + 172., rw, 39.);
+        if p.solid {
+            let saved = crate::i18n::opacity_saved_label(lang, self.settings.theme.background_opacity);
+            muted_button(cv, p, opacity_rail, &saved);
+        } else {
+            let mut value = f32::from(self.settings.theme.background_opacity);
+            let text = format!("{value:.0}%");
+            if self.slider(
+                cv,
+                p,
+                "opacity",
+                opacity_rail,
+                tr(lang, "Background opacity"),
+                &text,
+                &mut value,
+                if cfg!(feature = "rust-glass-ui") { 0. } else { 20. },
+                100.,
+                inp,
+            ) {
+                self.settings.theme.background_opacity = value.round() as u8;
+            }
+        }
+
+        let opacity = self.settings.theme.background_opacity;
+        let blur = self.settings.theme.background_blur;
+        let blur_track = Rect::new(rx, m.y + 220., rw, 39.);
+        let paused = p.solid || opacity == 100;
+        if paused {
+            cv.text(
+                Font::Semibold,
+                13.,
+                rx + 10.,
+                blur_track.y + 11.,
+                p.muted,
+                tr(lang, "Background blur"),
+            );
+            let label = crate::i18n::paused_blur_label(lang, blur);
+            let w = cv.measure(Font::Semibold, 13., &label);
+            cv.text(
+                Font::Semibold,
+                13.,
+                rx + rw - 10. - w,
+                blur_track.y + 11.,
+                p.muted,
+                &label,
+            );
+        } else {
+            let mut value = f32::from(blur);
+            if self.slider(
+                cv,
+                p,
+                "blur",
+                blur_track,
+                tr(lang, "Background blur"),
+                "",
+                &mut value,
+                0.,
+                100.,
+                inp,
+            ) {
+                self.settings.theme.background_blur = value.round() as u8;
+            }
+        }
+
+        let hint = tr(
+            lang,
+            if cv.accessibility.high_contrast {
+                "Windows high contrast. Effects are paused."
+            } else if cv.accessibility.solid {
+                "Transparency is turned off in Windows."
+            } else if p.solid && !self.settings.theme.reduce_transparency {
+                "Glass unavailable. Your choices are saved."
+            } else if p.solid {
+                "Turn off Reduce transparency to adjust blur."
+            } else if opacity == 100 {
+                "Lower opacity to see blur behind the window."
+            } else if self.settings.theme.background_blur == 0 {
+                "Window content behind Pulse stays sharp."
+            } else if opacity == 0 {
+                "No fill. Only the background is blurred."
+            } else {
+                "Blur softens other windows, not Pulse controls."
+            },
+        );
+        // Wrap hint cleanly to up to 2 lines so translations never truncate.
+        let mut hlines: Vec<String> = Vec::new();
+        let mut cur_line = String::new();
+        for word in hint.split_whitespace() {
+            let cand = if cur_line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur_line} {word}")
+            };
+            if !cur_line.is_empty() && cv.measure(Font::Regular, 12.5, &cand) > rw {
+                hlines.push(std::mem::take(&mut cur_line));
+                cur_line.push_str(word);
+                if hlines.len() == 1 {
+                    break;
+                }
+            } else {
+                cur_line = cand;
+            }
+        }
+        if !cur_line.is_empty() && hlines.len() < 2 {
+            hlines.push(cur_line);
+        }
+        for (li, line) in hlines.iter().enumerate() {
+            cv.text_clip(
+                Font::Regular,
+                12.5,
+                Rect::new(rx, m.y + 266. + li as f32 * 18., rw, 18.),
+                p.muted,
+                line,
+                false,
+            );
+        }
+
+        cv.fill(Rect::new(rx, m.y + 314., rw, 1.), p.line, 255);
         if toggle(
             cv,
             p,
-            Rect::new(x, y + 91., width, 38.),
-            "Reduce transparency",
+            Rect::new(rx, m.y + 322., rw, 38.),
+            tr(lang, "Reduce transparency"),
             self.settings.theme.reduce_transparency,
             inp,
         ) {
@@ -699,76 +992,41 @@ impl UiState {
         if toggle(
             cv,
             p,
-            Rect::new(x, y + 130., width, 38.),
-            if cv.accessibility.still || cv.accessibility.high_contrast {"Reduce motion · Windows"}else{"Reduce motion"},
+            Rect::new(rx, m.y + 366., rw, 38.),
+            tr(
+                lang,
+                if cv.accessibility.still || cv.accessibility.high_contrast {
+                    "Reduce motion · Windows"
+                } else {
+                    "Reduce motion"
+                },
+            ),
             self.settings.theme.reduce_motion,
             inp,
         ) {
             self.settings.theme.reduce_motion = !self.settings.theme.reduce_motion;
         }
-        let rail = Rect::new(x, y + 181., width, 39.);
-        if p.solid {
-            let saved=format!("Background opacity  ·  {}% saved",self.settings.theme.background_opacity);
-                muted_button(cv, p, rail, &saved);
-        } else {
-            let mut value = f32::from(self.settings.theme.background_opacity);
-            let text = format!("{value:.0}%");
-            if self.slider(
-                cv,
-                p,
-                "opacity",
-                rail,
-                "Background opacity",
-                &text,
-                &mut value,
-                if cfg!(feature="rust-glass-ui"){0.}else{20.},
-                100.,
-                inp,
-            ) {
-                self.settings.theme.background_opacity = value.round() as u8;
-            }
-        }
-        let opacity=self.settings.theme.background_opacity;
-        let blur=self.settings.theme.background_blur;
-        let blur_track=Rect::new(x,y+231.,width,39.);
-        let paused=p.solid || opacity==100;
-        if paused {
-            cv.text(Font::Semibold,13.,x+10.,blur_track.y+11.,p.muted,"Background blur");
-            let label=format!("Paused   ·   {blur}%");
-            let w=cv.measure(Font::Semibold,13.,&label);
-            cv.text(Font::Semibold,13.,x+width-10.-w,blur_track.y+11.,p.muted,&label);
-        } else {
-            let mut value=f32::from(blur);
-            if self.slider(cv,p,"blur",blur_track,"Background blur","",&mut value,0.,100.,inp){
-                self.settings.theme.background_blur=value.round() as u8;
-            }
-        }
-        let hint=if cv.accessibility.high_contrast {"Windows high contrast. Effects are paused."}
-            else if cv.accessibility.solid {"Transparency is turned off in Windows."}
-            else if p.solid && !self.settings.theme.reduce_transparency {"Glass unavailable. Your choices are saved."}
-            else if p.solid {"Turn off Reduce transparency to adjust blur."}
-            else if opacity==100 {"Lower opacity to see blur behind the window."}
-            else if self.settings.theme.background_blur==0 {"Window content behind Pulse stays sharp."}
-            else if opacity==0 {"No fill. Only the background is blurred."}
-            else {"Blur softens other windows, not Pulse controls."};
-        cv.text_clip(Font::Regular,13.,Rect::new(x,y+280.,width,29.),p.muted,hint,false);
 
-        // Separate from Reset hue. Only restore the appearance, never the
-        // entire settings object. Keep an undo option until the next edit.
+        // ── Bottom footer bar: Reset appearance (last focusable control for BackTab) + Undo ──
+        cv.fill(Rect::new(m.x + 20., m.y + 432., m.w - 40., 1.), p.line, 255);
         let defaults = theme::Theme::default();
-        if self.settings.theme != defaults { self.appearance_undo = None; }
-        let reset = Rect::new(x,y+317.,166.,36.);
-        let undo = Rect::new(x+width-82.,reset.y,82.,reset.h);
-        if draw_btn(cv,p,reset,"Reset appearance",false,false,inp) {
-            if self.settings.theme != defaults {
-                self.appearance_undo = Some(self.settings.theme);
-                self.settings.theme = defaults;
-            }
-        } else if let Some(previous) = self.appearance_undo
-            && draw_btn(cv,p,undo,"Undo",false,false,inp)
+        if self.settings.theme != defaults {
+            self.appearance_undo = None;
+        }
+        let reset = Rect::new(m.x + 20., m.y + 442., 176., 32.);
+        let undo = Rect::new(m.x + 206., reset.y, 96., reset.h);
+        if let Some(previous) = self.appearance_undo
+            && draw_btn(cv, p, undo, tr(lang, "Undo"), false, false, inp)
         {
             self.settings.theme = previous;
             self.appearance_undo = None;
+            return;
+        }
+        if draw_btn(cv, p, reset, tr(lang, "Reset appearance"), false, false, inp)
+            && self.settings.theme != defaults
+        {
+            self.appearance_undo = Some(self.settings.theme);
+            self.settings.theme = defaults;
         }
     }
 }

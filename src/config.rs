@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[cfg(not(feature="study"))]
 mod appearance;
 #[cfg(not(feature="study"))]
-pub(crate) use appearance::{AppearanceSave, save_live_hr, save_pattern};
+pub(crate) use appearance::{AppearanceSave, save_language, save_live_hr, save_pattern};
 #[cfg(not(feature="study"))]
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -523,6 +523,7 @@ fn parse_q14_csv(raw: &str) -> Option<[i16; 3]> {
 pub struct Settings {
     /// Passive INI preservation only. No rule parser or execution engine is linked.
     pub(crate) archived_rules: Vec<String>,
+    pub language: crate::i18n::Lang,
     pub call: crate::call::Pattern,
     pub contact: crate::contact::ContactSettings,
     pub theme: Theme,
@@ -643,6 +644,7 @@ impl Settings {
             w.low_hr_bpm,
             w.step_goal,
         );
+        let _ = writeln!(s, "language={}", self.language.code());
         let _ = writeln!(s, "watch_live_hr={}", u8::from(w.live_hr));
         let _ = writeln!(s, "call_pattern={}",self.call.encode());
         for r in &o.custom_routes {
@@ -746,6 +748,7 @@ impl Settings {
             return;
         }
         match k {
+            "language" => self.language = crate::i18n::Lang::parse(v),
             "contact_active" => self.contact.active = v == "1",
             "contact_port" => if let Ok(port) = v.parse::<u16>() && port > 0 { self.contact.port = port; },
             "contact_cooldown_ms" => if let Ok(ms) = v.parse::<u64>() { self.contact.cooldown_ms = ms; },

@@ -337,26 +337,33 @@ impl UiState {
         cv.text(B, 65., 33., 83., p.fg, &value);
         let unit = 43. + cv.measure(B, 65., &value);
         cv.text(B, 18., unit, 117., p.muted, "BPM");
-        let headline = if live {
-            "Live reading"
-        } else {
-            "Last saved reading"
-        };
+        let lang = self.settings.language;
+        let headline = crate::i18n::tr(
+            lang,
+            if live {
+                "Live reading"
+            } else {
+                "Last saved reading"
+            },
+        );
         cv.text(B, 16., 253., 94., p.fg, headline);
         let when = local_time(latest.ms).unwrap_or_else(|| "Time unavailable".into());
         let sub = if live {
             snap.hr.age_seconds.map_or_else(
-                || "Live on this PC".into(),
-                |age| format!("Received {age}s ago"),
+                || crate::i18n::tr(lang, "Live on this PC").into(),
+                |age| crate::i18n::received_ago(lang, age),
             )
         } else {
             format!(
                 "{} · {when}",
-                if latest.measured {
-                    "Measured"
-                } else {
-                    "Received"
-                }
+                crate::i18n::tr(
+                    lang,
+                    if latest.measured {
+                        "Measured"
+                    } else {
+                        "Received"
+                    }
+                )
             )
         };
         cv.text(R, 13., 253., 124., p.muted, &sub);
@@ -375,7 +382,7 @@ impl UiState {
             34.,
             168.,
             p.fg,
-            &format!("Local history · {} readings", self.timeline.rows.len()),
+            &crate::i18n::local_history_count(lang, self.timeline.rows.len()),
         );
         for (x, k, label) in [
             (280., Kind::Direct, "Live HR"),
@@ -385,7 +392,7 @@ impl UiState {
             (756., Kind::Archive, "Watch history"),
         ] {
             marker(cv, x, 175., k, color(p, k), 4.);
-            cv.text(R, 13., x + 14., 168., p.fg, label);
+            cv.text(R, 13., x + 14., 168., p.fg, crate::i18n::tr(lang, label));
         }
         for i in 0..5 {
             let v = scale.low + scale.step * i;
@@ -432,13 +439,16 @@ impl UiState {
                 &to,
             );
         }
-        let tag = if self.timeline.pinned.is_some() {
-            "Pinned"
-        } else if self.timeline.selected.is_some() {
-            "Selected"
-        } else {
-            "Latest saved"
-        };
+        let tag = crate::i18n::tr(
+            lang,
+            if self.timeline.pinned.is_some() {
+                "Pinned"
+            } else if self.timeline.selected.is_some() {
+                "Selected"
+            } else {
+                "Last saved reading"
+            },
+        );
         cv.text(
             B,
             15.,
@@ -450,15 +460,18 @@ impl UiState {
         let when = local_time(selected.ms).unwrap_or_else(|| "Time unavailable".into());
         let note = format!(
             "{} · {when} · {}",
-            if selected.measured {
-                "Measured"
-            } else {
-                "Received"
-            },
+            crate::i18n::tr(
+                lang,
+                if selected.measured {
+                    "Measured"
+                } else {
+                    "Received"
+                }
+            ),
             if selected.prior {
-                format!("{} · Earlier run", selected.source)
+                format!("{} · Earlier run", crate::i18n::tr(lang, selected.source))
             } else {
-                selected.source.to_owned()
+                crate::i18n::tr(lang, selected.source).to_owned()
             }
         );
         cv.text_clip(
@@ -473,7 +486,7 @@ impl UiState {
             cv,
             p,
             Rect::new(747., 485., 180., 36.),
-            "View history",
+            crate::i18n::tr(lang, "View history"),
             false,
             false,
             inp,
@@ -522,13 +535,13 @@ impl UiState {
                 ),
             }
         };
-        cv.text(B, 18., 34., 565., p.fg, label);
+        cv.text(B, 18., 34., 565., p.fg, crate::i18n::tr(lang, label));
         cv.text_clip(
             R,
             14.,
             Rect::new(29., 589., 608., 32.),
             p.muted,
-            desc,
+            crate::i18n::tr(lang, desc),
             false,
         );
         if let Some(w) = online {
@@ -542,7 +555,7 @@ impl UiState {
                     cv,
                     p,
                     Rect::new(661., 572., 266., 41.),
-                    if paused { "Reconnect" } else { "Reconnect without live HR" },
+                    crate::i18n::tr(lang, if paused { "Reconnect" } else { "Reconnect without live HR" }),
                     true,
                     false,
                     inp,
@@ -558,7 +571,7 @@ impl UiState {
                     cv,
                     p,
                     Rect::new(723., 572., 204., 41.),
-                    "Watch details",
+                    crate::i18n::tr(lang, "Watch details"),
                     false,
                     false,
                     inp,

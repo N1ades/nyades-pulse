@@ -20,14 +20,14 @@ Nyades Pulse connects directly to a **Huawei Watch D3** from Windows over its en
 
 ## Highlights
 
-- **Direct Huawei Watch D3 Link** — Encrypted Bluetooth Classic RFCOMM transport with in-app Windows pairing, **Repair Bluetooth** recovery for Windows 11 BLE CTKD conflicts, and local Huawei ID preservation so re-pairing doesn't reset the watch.
+- **Direct Huawei Watch D3 Link** — Encrypted Bluetooth Classic RFCOMM transport with reliable WinRT custom pairing, **Repair Bluetooth** recovery for stale Windows link keys (without breaking dual-mode CTKD bonds), and local Huawei ID preservation so re-pairing doesn't reset the watch.
 - **Live Heart Rate, HRV & Local History** — Background Watch D3 live BPM and millisecond RR-interval RMSSD HRV (plus BLE `0x180D` fallback), automatic off-wrist pause & resume, scheduled interval measurements, and searchable local SQLite history.
-- **VRChat OSC Output** — Zero-conflict OSCQuery discovery, independent `VRCOSC`, `Nyades`, `Classic`, `Digits`, and `Chatbox` packs (with `{steps}` and `{hrv}` placeholders), smoothing/normalization, and custom parameter routes.
+- **OSC Output** — Zero-conflict OSCQuery discovery, independent `VRCOSC`, `Nyades`, `Classic`, `Digits`, and `Chatbox` packs (with `{steps}` and `{hrv}` placeholders), smoothing/normalization, and custom parameter routes.
 - **VRChat Touch Alerts** — 8-zone body contact map (`Head`, `Chest`, `Back`, `Hips`, `LeftHand`, `RightHand`, `LeftFoot`, `RightFoot`) listening on loopback OSC with per-zone thresholds, hold time, cooldowns, local simulation, and wrist haptic alerts.
 - **SteamVR Forearm / Elbow Tracker** — Built-in SteamVR driver with 6-DOF Watch D3 gyro fusion, T-pose & waist calibration, configurable wrist-to-elbow position, IK estimate, and smoothing sliders, plus one-click driver install.
 - **Screen Studio & Watch Faces** — Build custom `408×480` photo or looping video watch faces (native Huawei BGR24 RLE and H.264), customize clock fonts, backings, complications, stickers, and crop/zoom in real time, and manage gallery slots or `.hwt` packages.
 - **Watch Control, Audio & Apps** — Send wrist notifications and live weather, control Windows playback (SMTC) from the watch, manage up to 5 watch alarms, toggle the watch's Windows speaker/microphone endpoints from the header bar, and transfer music tracks or `.hap` apps.
-- **Native Liquid Glass UI & System Tray** — Hardware-accelerated translucent Windows surface with 7 appearance presets, Hue Shift, opacity & blur sliders, reduced-transparency/high-contrast support, and quiet background tray operation.
+- **Native Liquid Glass UI, Multi-Language & System Tray** — Hardware-accelerated translucent Windows surface with a 2-column theme studio (7 presets with 4-color swatches, inline 4-role RGB/Hex customizer, Hue Shift, opacity & blur sliders, reduced-transparency/high-contrast support), 5 UI languages (**English**, **Русский**, **日本語**, **中文**, **한국어**), and quiet background tray operation.
 
 <table>
   <tr>

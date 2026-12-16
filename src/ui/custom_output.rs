@@ -29,7 +29,7 @@ const PACKS: [(u16, &str, &str); 5] = [
     (
         OscFlags::CHATBOX,
         "Chatbox",
-        "Sends the message above to VRChat chat",
+        "Sends the message above to OSC chatbox",
     ),
 ];
 
@@ -200,11 +200,12 @@ impl UiState {
             &format!("Signal for {}", row.address.chars().take(78).collect::<String>()),
             false,
         );
+        let lang = self.settings.language;
         if draw_btn(
             cv,
             p,
             Rect::new(r.x + r.w - 112., r.y + 9., 94., 34.),
-            "Back",
+            crate::i18n::tr(lang, "Back"),
             false,
             false,
             inp,
@@ -261,12 +262,13 @@ impl UiState {
         let x = r.x + 18.;
         let right = r.x + r.w - 18.;
         let top = r.y + 10.;
+        let lang = self.settings.language;
         cv.text_clip(
             Font::Semibold,
             16.,
             Rect::new(x, top, 365., 34.),
             p.fg,
-            &format!("Outputs   ·   {} built-in, {n} custom", PACKS.len()),
+            &crate::i18n::outputs_header(lang, PACKS.len(), n),
             false,
         );
         let prev = Rect::new(right - 451., top, 76., 34.);
@@ -281,13 +283,13 @@ impl UiState {
         );
         let mut page = first;
         if first == 0 {
-            liquid::muted_button(cv, p, prev, "Prev");
-        } else if draw_btn(cv, p, prev, "Prev", false, false, inp) {
+            liquid::muted_button(cv, p, prev, crate::i18n::tr(lang, "Prev"));
+        } else if draw_btn(cv, p, prev, crate::i18n::tr(lang, "Prev"), false, false, inp) {
             page = first.saturating_sub(ROWS);
         }
         if first == last {
-            liquid::muted_button(cv, p, next, "Next");
-        } else if draw_btn(cv, p, next, "Next", false, false, inp) {
+            liquid::muted_button(cv, p, next, crate::i18n::tr(lang, "Next"));
+        } else if draw_btn(cv, p, next, crate::i18n::tr(lang, "Next"), false, false, inp) {
             page = first + ROWS;
         }
         if self.active_edit.is_none() && r.contains(inp.mx, inp.my) && inp.wheel != 0. {
@@ -305,8 +307,8 @@ impl UiState {
         }
         let add = Rect::new(right - 148., top, 148., 34.);
         if adding {
-            liquid::muted_button(cv, p, add, "Enter a name");
-        } else if draw_btn(cv, p, add, "+ Add parameter", false, false, inp) {
+            liquid::muted_button(cv, p, add, crate::i18n::tr(lang, "Enter a name"));
+        } else if draw_btn(cv, p, add, crate::i18n::tr(lang, "+ Add parameter"), false, false, inp) {
             self.confirm = None;
             self.focus.cancel();
             self.custom_page = (PACKS.len() + n) / ROWS * ROWS;
@@ -335,7 +337,7 @@ impl UiState {
                     13.,
                     Rect::new(x + 155., y, 476., 34.),
                     p.muted,
-                    details,
+                    crate::i18n::tr(lang, details),
                     false,
                 );
                 cv.text_clip(
@@ -343,10 +345,17 @@ impl UiState {
                     13.,
                     Rect::new(right - 202., y, 99., 34.),
                     p.muted,
-                    "Built-in",
+                    crate::i18n::tr(lang, "Built-in"),
                     true,
                 );
-                if liquid::toggle(cv, p, switch, if on { "On" } else { "Off" }, on, inp) {
+                if liquid::toggle(
+                    cv,
+                    p,
+                    switch,
+                    crate::i18n::tr(lang, if on { "On" } else { "Off" }),
+                    on,
+                    inp,
+                ) {
                     self.toggle_pack(bit);
                     self.confirm = None;
                 }
@@ -411,7 +420,7 @@ impl UiState {
                 13.,
                 Rect::new(x + 597., y, 76., 34.),
                 if issue.is_some() { p.warn } else { p.muted },
-                if issue.is_some() { "Blocked" } else { type_name(ty) },
+                if issue.is_some() { crate::i18n::tr(lang, "Blocked") } else { type_name(ty) },
                 true,
             );
             let key = format!("remove-osc:{i}");
@@ -420,7 +429,7 @@ impl UiState {
                 cv,
                 p,
                 Rect::new(right - 202., y, 99., 34.),
-                if armed { "Confirm" } else { "Remove" },
+                crate::i18n::tr(lang, if armed { "Confirm" } else { "Remove" }),
                 false,
                 armed,
                 inp,
@@ -431,7 +440,14 @@ impl UiState {
                 self.focus.cancel();
                 return UiAction::None;
             }
-            if liquid::toggle(cv, p, switch, if on { "On" } else { "Off" }, on, inp) {
+            if liquid::toggle(
+                cv,
+                p,
+                switch,
+                crate::i18n::tr(lang, if on { "On" } else { "Off" }),
+                on,
+                inp,
+            ) {
                 self.toggle_route(i);
                 self.confirm = None;
             }

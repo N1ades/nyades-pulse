@@ -216,8 +216,9 @@ impl UiState {
         inp: InputState,
         snap: &AppSnapshot,
     ) {
+        let lang = self.settings.language;
         let (label, next) = match self.page {
-            Page::Output => ("VRChat output", None),
+            Page::Output => ("OSC output", None),
             Page::History => ("History", None),
             Page::Motion => ("Elbow tracker", None),
             Page::Device => ("Watch connection", None),
@@ -229,6 +230,7 @@ impl UiState {
             Page::Pulse => return,
             Page::Contacts => ("Watch connection", Some(Page::Device)),
         };
+        let label = crate::i18n::tr(lang, label);
         let ink = if theme::is_dark(p.bg) {
             0xf5f5f7
         } else {
@@ -337,10 +339,11 @@ impl UiState {
         let title = if dark { 0xffffff } else { 0x161618 };
         let detail = if dark { 0xe0e0e5 } else { 0x303036 };
         if snap.watch.link.connected().is_none() {
+            let lang = self.settings.language;
             let phase = self.connection.phase;
             watch_mark(cv, p, mid, 264.);
             if self.connection.cancelling {
-                center(cv, Font::Semibold, 32., 357., title, "Cancelling…");
+                center(cv, Font::Semibold, 32., 357., title, crate::i18n::tr(lang, "Cancelling…"));
                 center(
                     cv,
                     Font::Regular,
@@ -351,13 +354,13 @@ impl UiState {
                 );
                 return UiAction::None;
             }
-            center(cv, Font::Semibold, 32., 357., title, phase.screen_title());
-            center(cv, Font::Regular, 16., 406., detail, phase.screen_tip());
+            center(cv, Font::Semibold, 32., 357., title, crate::i18n::tr(lang, phase.screen_title()));
+            center(cv, Font::Regular, 16., 406., detail, crate::i18n::tr(lang, phase.screen_tip()));
             if draw_btn(
                 cv,
                 p,
                 Rect::new(mid - 100., 446., 200., 46.),
-                phase.primary(),
+                crate::i18n::tr(lang, phase.primary()),
                 !phase.busy(),
                 false,
                 inp,
@@ -371,7 +374,7 @@ impl UiState {
                     if cfg!(feature = "study") {
                         "How does this demo work?"
                     } else {
-                        "No prompt on your watch?"
+                        crate::i18n::tr(lang, "No prompt on your watch?")
                     }
                 };
                 if text_action(cv, p, Rect::new(mid - 126., 499., 252., 37.), label, inp) {
@@ -385,7 +388,7 @@ impl UiState {
                     cv,
                     p,
                     Rect::new(mid - 111., 499., 222., 37.),
-                    "I added my watch",
+                    crate::i18n::tr(lang, "I added my watch"),
                     inp,
                 ) {
                     return UiAction::Watch(WatchCmd::Connect);
@@ -395,7 +398,7 @@ impl UiState {
                     cv,
                     p,
                     Rect::new(mid - 190., 499., 180., 37.),
-                    "Repair Bluetooth",
+                    crate::i18n::tr(lang, "Repair Bluetooth"),
                     inp,
                 ) {
                     return UiAction::Watch(WatchCmd::RepairBluetooth);
@@ -404,7 +407,7 @@ impl UiState {
                     cv,
                     p,
                     Rect::new(mid + 10., 499., 180., 37.),
-                    "Connection details",
+                    crate::i18n::tr(lang, "Connection details"),
                     inp,
                 ) {
                     self.go(Page::Device);
@@ -414,7 +417,7 @@ impl UiState {
                     cv,
                     p,
                     Rect::new(mid - 114., 499., 228., 37.),
-                    "Connection details",
+                    crate::i18n::tr(lang, "Connection details"),
                     inp,
                 )
             {
@@ -503,16 +506,17 @@ impl UiState {
                 cv,
                 p,
                 Rect::new(mid - 104., 446., 208., 43.),
-                "View watch details",
+                crate::i18n::tr(self.settings.language, "View watch details"),
                 inp,
             ) {
                 self.go(Page::Device);
             }
             return UiAction::None;
         }
+        let lang = self.settings.language;
         let x = 72.;
         if let Some(age) = snap.hr.age_seconds {
-            cv.text(Font::Regular, 13., 298., 133., p.muted, &format!("Received {age}s ago"));
+            cv.text(Font::Regular, 13., 298., 133., p.muted, &crate::i18n::received_ago(lang, age));
         }
         let subtitle = cw.battery.map_or_else(
             || "Watch D3".to_owned(),
@@ -539,7 +543,7 @@ impl UiState {
             cv,
             p,
             Rect::new(746., 124., 177., 38.),
-            "Watch details",
+            crate::i18n::tr(lang, "Watch details"),
             inp,
         ) {
             self.go(Page::Device);
@@ -554,21 +558,21 @@ impl UiState {
                 16.,
                 349.,
                 detail,
-                "The graph starts with the next reading.",
+                crate::i18n::tr(lang, "The graph starts with the next reading."),
             );
         }
         let stats = [
             (
-                "30 s average",
+                crate::i18n::tr(lang, "30 s average"),
                 (snap.hr.avg_bpm > 0).then(|| format!("{} bpm", snap.hr.avg_bpm)),
             ),
             (
-                "Range",
+                crate::i18n::tr(lang, "Range"),
                 (snap.hr.min_bpm > 0)
                     .then(|| format!("{}–{} bpm", snap.hr.min_bpm, snap.hr.max_bpm)),
             ),
             ("HRV", snap.hr.hrv_ms.map(|v| format!("{v:.0} ms"))),
-            ("Blood oxygen", cw.spo2.map(|v| format!("{v}%"))),
+            (crate::i18n::tr(lang, "Blood oxygen"), cw.spo2.map(|v| format!("{v}%"))),
         ];
         let count = stats.iter().filter(|(_, v)| v.is_some()).count().max(1);
         for (i, (k, v)) in stats
@@ -614,6 +618,7 @@ impl UiState {
         } else {
             snap.watch.link.status_text()
         };
+        let lang = self.settings.language;
         let phase = self.connection.phase;
         cv.text(
             Font::Semibold,
@@ -622,15 +627,15 @@ impl UiState {
             y,
             p.fg,
             if self.connection.cancelling {
-                "Cancelling…"
+                crate::i18n::tr(lang, "Cancelling…")
             } else {
-                phase.screen_title()
+                crate::i18n::tr(lang, phase.screen_title())
             },
         );
         let help = if self.connection.cancelling {
             "Your saved pairing won’t be removed."
         } else {
-            phase.screen_tip()
+            crate::i18n::tr(lang, phase.screen_tip())
         };
         cv.text(Font::Regular, 16., x, y + 53., p.muted, help);
         if !self.connection.cancelling {
@@ -656,7 +661,7 @@ impl UiState {
                         cv,
                         p,
                         Rect::new(x + i as f32 * 164., y + 99., 151., 41.),
-                        label,
+                        crate::i18n::tr(lang, label),
                         false,
                         i == 4,
                         inp,
@@ -669,7 +674,7 @@ impl UiState {
                     cv,
                     p,
                     Rect::new(x, y + 99., 203., 43.),
-                    phase.primary(),
+                    crate::i18n::tr(lang, phase.primary()),
                     true,
                     false,
                     inp,
@@ -687,7 +692,7 @@ impl UiState {
                         if cfg!(feature = "study") {
                             "How does this demo work?"
                         } else {
-                            "No prompt on your watch?"
+                            crate::i18n::tr(lang, "No prompt on your watch?")
                         },
                         false,
                         false,
@@ -701,7 +706,7 @@ impl UiState {
                         cv,
                         p,
                         Rect::new(x + 219., y + 99., 176., 43.),
-                        "I added my watch",
+                        crate::i18n::tr(lang, "I added my watch"),
                         false,
                         false,
                         inp,
@@ -714,7 +719,7 @@ impl UiState {
                         cv,
                         p,
                         Rect::new(x + 219., y + 99., 176., 43.),
-                        "Pair watch",
+                        crate::i18n::tr(lang, "Pair watch"),
                         false,
                         false,
                         inp,
@@ -726,7 +731,7 @@ impl UiState {
                         cv,
                         p,
                         Rect::new(x + 411., y + 99., 188., 43.),
-                        "Repair Bluetooth",
+                        crate::i18n::tr(lang, "Repair Bluetooth"),
                         false,
                         false,
                         inp,
@@ -734,24 +739,35 @@ impl UiState {
                         self.go(Page::Pulse);
                         return UiAction::Watch(WatchCmd::RepairBluetooth);
                     }
-                } else if phase == connection::Phase::WindowsError
-                    && draw_btn(
+                } else if phase == connection::Phase::WindowsError {
+                    if draw_btn(
                         cv,
                         p,
                         Rect::new(x + 219., y + 99., 188., 43.),
-                        "Repair Bluetooth",
+                        crate::i18n::tr(lang, "Repair Bluetooth"),
                         false,
                         false,
                         inp,
-                    )
-                {
-                    self.go(Page::Pulse);
-                    return UiAction::Watch(WatchCmd::RepairBluetooth);
+                    ) {
+                        self.go(Page::Pulse);
+                        return UiAction::Watch(WatchCmd::RepairBluetooth);
+                    }
+                    if draw_btn(
+                        cv,
+                        p,
+                        Rect::new(x + 423., y + 99., 176., 43.),
+                        crate::i18n::tr(lang, "Open Bluetooth"),
+                        false,
+                        false,
+                        inp,
+                    ) {
+                        return UiAction::OpenBluetooth;
+                    }
                 }
             }
         }
         cv.fill(Rect::new(x, y + 185., w.w - 80., 1.), p.line, 255);
-        cv.text(Font::Semibold, 18., x, y + 211., p.fg, "Connection details");
+        cv.text(Font::Semibold, 18., x, y + 211., p.fg, crate::i18n::tr(lang, "Connection details"));
         // Preserve the actual error, including the last WSA code, and wrap on
         // character boundaries. No tokens, personal identifiers or logs are read.
         let mut line = String::new();
@@ -775,7 +791,9 @@ impl UiState {
     }
 
     pub(super) fn tools(&mut self, cv: &mut Canvas, p: Paint, inp: InputState) -> UiAction {
-        let menu = Rect::new(486., 72., 328., 592.);
+        use crate::i18n::{Lang, tr};
+        let lang = self.settings.language;
+        let menu = Rect::new(486., 72., 328., 364.);
         if inp.clicked && !menu.contains(inp.mx, inp.my) {
             self.overlay = Overlay::None;
             return UiAction::None;
@@ -786,89 +804,73 @@ impl UiState {
             0,
             33,
         );
-        #[cfg(feature="rust-glass-ui")]
-        {cv.in_popup=true;cv.cut_ink(menu);}
+        #[cfg(feature = "rust-glass-ui")]
+        {
+            cv.in_popup = true;
+            cv.cut_ink(menu);
+        }
         cv.rounded(menu, 21., p.panel, 255);
         cv.ring(menu, 21., 0.9, p.line);
-        let x = menu.x + 11.;
-        let width = menu.w - 22.;
-        for (i, (page, label)) in [
-            (Page::Device, "Watch connection"),
-            (Page::Alerts, "Alerts & notifications"),
-            (Page::Health, "Health & alarms"),
-            (Page::Studio, "Screen Studio"),
-            (Page::Faces, "Watch faces"),
-            (Page::Media, "Audio & apps"),
-            (Page::Output, "VRChat output & chatbox"),
-            (Page::History, "History"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let row = Rect::new(x, menu.y + 11. + i as f32 * 43., width, 42.);
-            cv.register(row);
-            let hover = row.contains(inp.mx, inp.my);
-            if hover || self.page == page {
-                cv.rounded(row, 12., p.raised, 255);
-            }
-            liquid::glyph(
-                cv,
-                page,
-                x + 12.,
-                row.y + 12.,
-                if self.page == page { p.accent } else { p.fg },
-            );
-            cv.text(Font::Semibold, 15., x + 43., row.y + 13., p.fg, label);
-            cv.polyline(
-                &[
-                    (x + 282., row.y + 17.),
-                    (x + 286., row.y + 21.),
-                    (x + 282., row.y + 25.),
-                ],
-                1.3,
-                p.muted,
-                false,
-            );
-            if hover && inp.clicked {
-                self.go(page);
-                return UiAction::None;
+        let x = menu.x + 14.;
+        let width = menu.w - 28.;
+
+        // Language picker (always readable in native script)
+        cv.text(Font::Semibold, 13., x + 4., menu.y + 16., p.muted, tr(lang, "Language"));
+        let bw3 = (width - 12.) / 3.;
+        for (i, choice) in Lang::ALL.into_iter().enumerate() {
+            let r = if i < 3 {
+                Rect::new(x + i as f32 * (bw3 + 6.), menu.y + 40., bw3, 30.)
+            } else {
+                let bw2 = (width - 6.) / 2.;
+                Rect::new(x + (i - 3) as f32 * (bw2 + 6.), menu.y + 76., bw2, 30.)
+            };
+            if liquid::selection(cv, p, r, choice.native_name(), lang == choice, inp) {
+                self.settings.language = choice;
             }
         }
-        cv.fill(
-            Rect::new(x + 12., menu.y + 365., width - 24., 1.),
-            p.line,
-            255,
-        );
+        cv.fill(Rect::new(x, menu.y + 116., width, 1.), p.line, 255);
+
         if liquid::toggle(
             cv,
             p,
-            Rect::new(x + 12., menu.y + 374., width - 24., 42.),
-            if cfg!(feature = "study") {
-                "Simulate startup"
-            } else {
-                "Start with Windows"
-            },
+            Rect::new(x + 2., menu.y + 124., width - 4., 42.),
+            tr(
+                lang,
+                if cfg!(feature = "study") {
+                    "Simulate startup"
+                } else {
+                    "Start with Windows"
+                },
+            ),
             self.startup,
             inp,
         ) {
             return UiAction::ToggleStartup;
         }
-        let upd_row = Rect::new(x, menu.y + 422., width, 39.);
+        cv.fill(Rect::new(x, menu.y + 173., width, 1.), p.line, 255);
+
+        let upd_row = Rect::new(x - 3., menu.y + 181., width + 6., 39.);
         cv.register(upd_row);
         let upd_hover = upd_row.contains(inp.mx, inp.my);
         if upd_hover {
             cv.rounded(upd_row, 12., p.raised, 255);
         }
-        cv.text(Font::Semibold, 14., x + 12., upd_row.y + 11.5, p.fg, "Updates");
+        cv.text(Font::Semibold, 14., x + 8., upd_row.y + 11.5, p.fg, tr(lang, "Updates"));
         let (upd_tag, upd_col) = match &self.updater.status {
-            crate::updater::Status::Checking => ("Checking…".to_string(), p.muted),
-            crate::updater::Status::UpToDate => (format!("v{} · Up to date", crate::updater::VERSION), p.ok),
-            crate::updater::Status::Available(o) => (format!("v{} ready", o.version), p.accent),
-            crate::updater::Status::Installing { .. } | crate::updater::Status::Restarting { .. } => {
-                ("Installing…".to_string(), p.accent)
+            crate::updater::Status::Checking => (tr(lang, "Checking…").to_string(), p.muted),
+            crate::updater::Status::UpToDate => (
+                crate::i18n::update_up_to_date_tag(lang, crate::updater::VERSION),
+                p.ok,
+            ),
+            crate::updater::Status::Available(o) => {
+                (crate::i18n::update_ready_tag(lang, &o.version), p.accent)
+            }
+            crate::updater::Status::Installing { .. }
+            | crate::updater::Status::Restarting { .. } => {
+                (tr(lang, "Installing…").to_string(), p.accent)
             }
             crate::updater::Status::Error { offer: Some(o), .. } => {
-                (format!("v{} ready", o.version), p.accent)
+                (crate::i18n::update_ready_tag(lang, &o.version), p.accent)
             }
             crate::updater::Status::Idle | crate::updater::Status::Error { offer: None, .. } => {
                 (format!("v{}", crate::updater::VERSION), p.muted)
@@ -885,9 +887,9 @@ impl UiState {
         );
         cv.polyline(
             &[
-                (x + 286., upd_row.y + 15.5),
-                (x + 290., upd_row.y + 19.5),
-                (x + 286., upd_row.y + 23.5),
+                (upd_row.x + upd_row.w - 14., upd_row.y + 15.5),
+                (upd_row.x + upd_row.w - 10., upd_row.y + 19.5),
+                (upd_row.x + upd_row.w - 14., upd_row.y + 23.5),
             ],
             1.3,
             p.muted,
@@ -897,13 +899,14 @@ impl UiState {
             self.overlay = Overlay::Updates;
             return UiAction::None;
         }
-        let gh_row = Rect::new(x, menu.y + 463., width, 39.);
+
+        let gh_row = Rect::new(x - 3., menu.y + 222., width + 6., 39.);
         cv.register(gh_row);
         let gh_hover = gh_row.contains(inp.mx, inp.my);
         if gh_hover {
             cv.rounded(gh_row, 12., p.raised, 255);
         }
-        cv.text(Font::Semibold, 14., x + 12., gh_row.y + 11.5, p.fg, "GitHub");
+        cv.text(Font::Semibold, 14., x + 8., gh_row.y + 11.5, p.fg, tr(lang, "GitHub"));
         let gh_hint = "N1ades/nyades-pulse ↗";
         let ghw = cv.measure(Font::Regular, 12.5, gh_hint);
         cv.text(
@@ -918,45 +921,58 @@ impl UiState {
             self.overlay = Overlay::None;
             return UiAction::OpenGitHub;
         }
-        for (i, (label, action)) in [
-            (
+
+        let folder_row = Rect::new(x - 3., menu.y + 263., width + 6., 39.);
+        cv.register(folder_row);
+        let folder_hover = folder_row.contains(inp.mx, inp.my);
+        if folder_hover {
+            cv.rounded(folder_row, 12., p.raised, 255);
+        }
+        cv.text(
+            Font::Semibold,
+            14.,
+            x + 8.,
+            folder_row.y + 11.5,
+            p.fg,
+            tr(
+                lang,
                 if cfg!(feature = "study") {
                     "Data · kept in memory"
                 } else {
                     "Open data folder"
                 },
-                UiAction::OpenFolder,
             ),
-            (
+        );
+        if folder_hover && inp.clicked {
+            self.overlay = Overlay::None;
+            return UiAction::OpenFolder;
+        }
+
+        cv.fill(Rect::new(x, menu.y + 308., width, 1.), p.line, 255);
+        let quit_row = Rect::new(x - 3., menu.y + 314., width + 6., 39.);
+        cv.register(quit_row);
+        let quit_hover = quit_row.contains(inp.mx, inp.my);
+        if quit_hover {
+            cv.rounded(quit_row, 12., p.raised, 255);
+        }
+        cv.text(
+            Font::Semibold,
+            14.,
+            x + 8.,
+            quit_row.y + 11.5,
+            p.err,
+            tr(
+                lang,
                 if cfg!(feature = "study") {
                     "Quit simulation"
                 } else {
                     "Quit Pulse"
                 },
-                UiAction::Quit,
             ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let item = Rect::new(x, menu.y + 504. + 41. * i as f32, width, 39.);
-            cv.register(item);
-            let hover = item.contains(inp.mx, inp.my);
-            if hover {
-                cv.rounded(item, 12., p.raised, 255);
-            }
-            cv.text(
-                Font::Semibold,
-                14.,
-                x + 12.,
-                item.y + 11.5,
-                if i == 0 { p.fg } else { p.err },
-                label,
-            );
-            if hover && inp.clicked {
-                self.overlay = Overlay::None;
-                return action;
-            }
+        );
+        if quit_hover && inp.clicked {
+            self.overlay = Overlay::None;
+            return UiAction::Quit;
         }
         UiAction::None
     }
@@ -967,7 +983,9 @@ impl UiState {
         p: Paint,
         inp: InputState,
     ) -> UiAction {
+        use crate::i18n::tr;
         use crate::updater::{ASSET, Status, VERSION};
+        let lang = self.settings.language;
         let menu = Rect::new(414., 72., 446., 336.);
         if inp.clicked && !menu.contains(inp.mx, inp.my) {
             self.overlay = Overlay::None;
@@ -989,7 +1007,7 @@ impl UiState {
 
         let x = menu.x + 22.;
         let w = menu.w - 44.;
-        cv.text(Font::Semibold, 18., x, menu.y + 20., p.fg, "Updates");
+        cv.text(Font::Semibold, 18., x, menu.y + 20., p.fg, tr(lang, "Updates"));
         let ver_badge = format!("v{VERSION}");
         let vbw = cv.measure(Font::Semibold, 12., &ver_badge) + 16.;
         let vb_r = Rect::new(menu.x + menu.w - vbw - 56., menu.y + 20., vbw, 24.);
@@ -1012,45 +1030,49 @@ impl UiState {
 
         let (headline, head_col, detail) = match &self.updater.status {
             Status::Idle => (
-                "Check for stable updates".to_string(),
+                tr(lang, "Check for stable updates").to_string(),
                 p.fg,
-                format!("Checks the latest published GitHub Release for {ASSET}."),
+                format!("GitHub Releases · {ASSET}"),
             ),
             Status::Checking => (
-                "Checking GitHub Releases…".to_string(),
+                tr(lang, "Checking GitHub Releases…").to_string(),
                 p.fg,
-                "Contacting api.github.com over HTTPS.".to_string(),
+                tr(lang, "Contacting api.github.com over HTTPS.").to_string(),
             ),
             Status::UpToDate => (
-                "Nyades Pulse is up to date".to_string(),
+                tr(lang, "Nyades Pulse is up to date").to_string(),
                 p.ok,
-                format!("You are running the latest stable release (v{VERSION})."),
+                crate::i18n::latest_version_detail(lang, VERSION),
             ),
             Status::Available(o) => {
                 let mb = o.size as f64 / 1_048_576.0;
                 let short_sha = o.sha256.get(..12).unwrap_or(&o.sha256);
                 (
-                    format!("Nyades Pulse v{} is available", o.version),
+                    crate::i18n::update_available_headline(lang, &o.version),
                     p.accent,
                     format!("Windows x64 portable · {mb:.1} MB · SHA-256 {short_sha}…"),
                 )
             }
             Status::Installing { version, detail } => (
-                format!("Installing v{version}…"),
+                format!("{} v{version}", tr(lang, "Installing…")),
                 p.accent,
                 detail.clone(),
             ),
             Status::Restarting { version } => (
-                format!("Restarting into v{version}…"),
+                format!("v{version}…"),
                 p.ok,
-                "Saving settings and handing off to the verified update helper.".to_string(),
+                tr(lang, "Saving settings and handing off to the verified update helper.").to_string(),
             ),
             Status::Error { message, offer } => (
-                if offer.is_some() {
-                    "Could not install update".to_string()
-                } else {
-                    "Update check failed".to_string()
-                },
+                tr(
+                    lang,
+                    if offer.is_some() {
+                        "Could not install update"
+                    } else {
+                        "Update check failed"
+                    },
+                )
+                .to_string(),
                 p.err,
                 message.clone(),
             ),
@@ -1095,7 +1117,7 @@ impl UiState {
         let offer = self.updater.available().cloned();
         let btn_y = menu.y + 174.;
         if let Some(offer) = offer {
-            let install_label = format!("Install v{} & restart", offer.version);
+            let install_label = crate::i18n::install_and_restart(lang, &offer.version);
             if !busy
                 && draw_btn(
                     cv,
@@ -1114,7 +1136,7 @@ impl UiState {
                     cv,
                     p,
                     Rect::new(x + 256., btn_y, w - 256., 40.),
-                    "Check again",
+                    tr(lang, "Check again"),
                     false,
                     false,
                     inp,
@@ -1123,15 +1145,11 @@ impl UiState {
                 return UiAction::CheckUpdates;
             }
         } else {
-            let lbl = if busy {
-                "Working…"
-            } else {
-                "Check for updates"
-            };
+            let lbl = tr(lang, if busy { "Working…" } else { "Check for updates" });
             if draw_btn(
                 cv,
                 p,
-                Rect::new(x, btn_y, 196., 40.),
+                Rect::new(x, btn_y, 212., 40.),
                 lbl,
                 !busy,
                 false,
@@ -1143,22 +1161,22 @@ impl UiState {
         }
 
         cv.fill(Rect::new(x, menu.y + 234., w, 1.), p.line, 255);
-        cv.text(
+        cv.text_clip(
             Font::Regular,
             12.,
-            x,
-            menu.y + 247.,
+            Rect::new(x, menu.y + 244., w, 22.),
             p.muted,
-            "Verified by GitHub SHA-256 digest · atomic swap with rollback.",
+            tr(lang, "Verified by GitHub SHA-256 digest · atomic swap with rollback."),
+            false,
         );
 
         let gh_r = Rect::new(x, menu.y + 278., 208., 36.);
         let rel_r = Rect::new(x + 220., menu.y + 278., w - 220., 36.);
-        if draw_btn(cv, p, gh_r, "GitHub repository ↗", false, false, inp) {
+        if draw_btn(cv, p, gh_r, tr(lang, "GitHub repository ↗"), false, false, inp) {
             self.overlay = Overlay::None;
             return UiAction::OpenGitHub;
         }
-        if draw_btn(cv, p, rel_r, "Releases page ↗", false, false, inp) {
+        if draw_btn(cv, p, rel_r, tr(lang, "Releases page ↗"), false, false, inp) {
             self.overlay = Overlay::None;
             return UiAction::OpenReleases;
         }

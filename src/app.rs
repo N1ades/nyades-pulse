@@ -404,14 +404,17 @@ pub fn run(background: bool, health_stage: Option<std::path::PathBuf>) -> Result
 
 fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) {
     unsafe {
+        let lang = rt.settings().language;
         let menu = CreatePopupMenu();
         if menu == 0 { return; }
-        let _ = AppendMenuW(menu, 0, IDM_OPEN as usize, wide(if cfg!(feature="study"){"Open Pulse simulation"}else{"Open Nyades Pulse"}).as_ptr());
+        let open_lbl = crate::i18n::tr(lang, if cfg!(feature="study"){"Open Pulse simulation"}else{"Open Nyades Pulse"});
+        let _ = AppendMenuW(menu, 0, IDM_OPEN as usize, wide(open_lbl).as_ptr());
         let st_flags = if win::startup_enabled() { 0x0008 } else { 0 };
-        let _ = AppendMenuW(menu, st_flags, IDM_STARTUP as usize, wide(if cfg!(feature="study"){"Simulate startup"}else{"Start with Windows"}).as_ptr());
-        let _ = AppendMenuW(menu, 0, IDM_GITHUB as usize, wide("GitHub").as_ptr());
+        let st_lbl = crate::i18n::tr(lang, if cfg!(feature="study"){"Simulate startup"}else{"Start with Windows"});
+        let _ = AppendMenuW(menu, st_flags, IDM_STARTUP as usize, wide(st_lbl).as_ptr());
+        let _ = AppendMenuW(menu, 0, IDM_GITHUB as usize, wide(crate::i18n::tr(lang, "GitHub")).as_ptr());
         let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
-        let _ = AppendMenuW(menu, 0, IDM_QUIT as usize, wide("Quit").as_ptr());
+        let _ = AppendMenuW(menu, 0, IDM_QUIT as usize, wide(crate::i18n::tr(lang, "Quit")).as_ptr());
         let mut pt = Point::default();
         let _ = GetCursorPos(&raw mut pt);
         let _ = SetForegroundWindow(hwnd);
@@ -623,6 +626,12 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
                 && let Err(e) = config::save_live_hr(ui.settings.watch.live_hr)
             {
                 ui.set_err(format!("Live HR changed for this session only. Could not save: {e}"));
+            }
+            #[cfg(not(feature="study"))]
+            if ui.settings.language != before.language
+                && let Err(e) = config::save_language(ui.settings.language)
+            {
+                ui.set_err(format!("Language changed for this session only. Could not save: {e}"));
             }
             if ui.settings.theme != last_theme {
                 last_theme = ui.settings.theme;

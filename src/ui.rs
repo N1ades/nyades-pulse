@@ -231,6 +231,7 @@ pub struct UiState {
     pub overlay: Overlay,
     pub updater: crate::updater::Snapshot,
     appearance_undo: Option<theme::Theme>,
+    color_slot: usize,
     audio: crate::audio::Panel,
     audio_tip: Option<(f32, String)>,
     audio_last_dir: Option<crate::audio::Direction>,
@@ -435,6 +436,7 @@ impl UiState {
             overlay: Overlay::None,
             updater: crate::updater::Snapshot::default(),
             appearance_undo: None,
+            color_slot: 3,
             audio: crate::audio::Panel::default(),
             audio_tip: None,
             audio_last_dir: None,
@@ -785,7 +787,12 @@ impl UiState {
             EditField::AlarmLabel => self.alarm_label = val,
             EditField::AccountId => val.trim().clone_into(&mut self.account_draft),
             EditField::CustomHex => {
-                if let Overlay::ColorPicker(slot) = self.overlay
+                let slot = match self.overlay {
+                    Overlay::ColorPicker(slot) => Some(slot),
+                    Overlay::ThemeMenu => Some(self.color_slot),
+                    _ => None,
+                };
+                if let Some(slot) = slot
                     && let Ok(c) = u32::from_str_radix(val.trim().trim_start_matches('#'), 16)
                     && let Some(dst) = self.settings.theme.custom.get_mut(slot)
                 {
@@ -909,7 +916,7 @@ impl UiState {
             Page::Pulse => self.page_pulse(cv, p, work, snap, main_inp),
             Page::Device => self.device(cv,p,work,snap,main_inp),
             Page::Output => self.output(cv,p,work,snap,main_inp),
-            Page::History => self.history.render(cv,p,main_inp,self.expanded),
+            Page::History => self.history.render(cv,p,main_inp,self.expanded,self.settings.language),
             Page::Motion => self.page_motion(cv,p,snap,main_inp),
             Page::Contacts => self.page_contacts(cv, p, work, snap, main_inp),
             Page::Alerts => self.page_alerts(cv, p, work, snap, main_inp),
@@ -989,34 +996,36 @@ impl UiState {
     // -----------------------------------------------------------------------
     // The settings header and the parameter list share one OSC engine.
     fn draw_pulse_osc(&mut self, cv: &mut Canvas, p: Paint, r: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        use crate::i18n::tr;
+        let lang = self.settings.language;
         let lw = 550.0;
         let osc_r = Rect::new(r.x, r.y, lw, r.h);
         cv.surface(osc_r, p.panel, p.line);
-        cv.text(Font::Semibold, 14.0, osc_r.x + 18., osc_r.y + 13., p.fg, "OSC destination");
+        cv.text(Font::Semibold, 14.0, osc_r.x + 18., osc_r.y + 13., p.fg, tr(lang, "OSC destination"));
         cv.text(Font::Regular,12.5,osc_r.x+153.,osc_r.y+14.,p.muted,
             if cfg!(feature="study") {"No UDP in simulation."}
-            else if self.settings.osc.mode==RouteMode::Auto {"Auto filters outputs when avatar parameters are known."}
-            else {"All sends every enabled output."});
+            else if self.settings.osc.mode==RouteMode::Auto {tr(lang, "Auto filters outputs when avatar parameters are known.")}
+            else {tr(lang, "All sends every enabled output.")});
         let dest = format!("{}:{}", self.settings.osc.host, self.settings.osc.port);
         self.input(cv, p, EditField::OscDest, Rect::new(osc_r.x + 18., osc_r.y + 39., 174., 36.), &dest, "127.0.0.1:9000", inp);
         let q_on = self.settings.osc.flags.has(OscFlags::OSCQUERY);
-        if liquid::selection(cv, p, Rect::new(osc_r.x + 202., osc_r.y + 39., 130., 36.), if q_on { "OSCQuery · On" } else { "OSCQuery · Off" }, q_on, inp) {
+        if liquid::selection(cv, p, Rect::new(osc_r.x + 202., osc_r.y + 39., 130., 36.), tr(lang, if q_on { "OSCQuery · On" } else { "OSCQuery · Off" }), q_on, inp) {
             self.settings.osc.flags.toggle(OscFlags::OSCQUERY);
         }
         let is_auto = self.settings.osc.mode == RouteMode::Auto;
-        if draw_btn(cv, p, Rect::new(osc_r.x + 342., osc_r.y + 39., 106., 36.), if is_auto { "Mode · Auto" } else { "Mode · All" }, false, false, inp) {
+        if draw_btn(cv, p, Rect::new(osc_r.x + 342., osc_r.y + 39., 106., 36.), tr(lang, if is_auto { "Mode · Auto" } else { "Mode · All" }), false, false, inp) {
             self.settings.osc.mode = if is_auto { RouteMode::All } else { RouteMode::Auto };
         }
-        if draw_btn(cv, p, Rect::new(osc_r.x + 458., osc_r.y + 39., osc_r.w - 476., 36.), "Save", true, false, inp) {
+        if draw_btn(cv, p, Rect::new(osc_r.x + 458., osc_r.y + 39., osc_r.w - 476., 36.), tr(lang, "Save"), true, false, inp) {
             self.commit_edit();
             if self.active_edit.is_none(){return UiAction::Save;}
         }
 
         let nm=self.settings.osc.norm_max.to_string();
-        cv.text(Font::Regular,13.,osc_r.x+18.,osc_r.y+105.,p.fg,"Norm max · BPM");
+        cv.text(Font::Regular,13.,osc_r.x+18.,osc_r.y+105.,p.fg,tr(lang, "Norm max · BPM"));
         self.input(cv,p,EditField::NormMax,Rect::new(osc_r.x+128.,osc_r.y+95.,90.,36.),&nm,"BPM",inp);
         let mut sm = f32::from(self.settings.osc.smooth_pct);
-        if self.slider(cv, p, "smooth", Rect::new(osc_r.x + 242., osc_r.y + 95., 290., 36.), "Smoothing", &format!("{}%", self.settings.osc.smooth_pct), &mut sm, 0., 99., inp) {
+        if self.slider(cv, p, "smooth", Rect::new(osc_r.x + 242., osc_r.y + 95., 290., 36.), tr(lang, "Smoothing"), &format!("{}%", self.settings.osc.smooth_pct), &mut sm, 0., 99., inp) {
             self.settings.osc.smooth_pct = sm.round() as u8;
         }
 
@@ -1024,22 +1033,22 @@ impl UiState {
         let st_r = Rect::new(osc_r.x + osc_r.w + 14.0, r.y, r.w - lw - 14.0, r.h);
         cv.surface(st_r, p.panel, p.line);
         let active_n = snap.channels.iter().filter(|c| c.active).count();
-        cv.text(Font::Semibold, 13., st_r.x + 16., st_r.y + 14., p.fg, if self.settings.osc.flags.has(OscFlags::CHATBOX){"Chatbox · visible to others"}else{"Chatbox · Off"});
+        cv.text(Font::Semibold, 13., st_r.x + 16., st_r.y + 14., p.fg, tr(lang, if self.settings.osc.flags.has(OscFlags::CHATBOX){"Chatbox · visible to others"}else{"Chatbox · Off"}));
         let rate_s = if cfg!(feature="study"){format!("{active_n} channels · UDP off")}else{format!("{active_n} ch · {:.1} pkt/s", snap.pkt_per_sec)};
         let rtw = cv.measure(Font::Regular, 12.0, &rate_s);
         cv.text(Font::Regular, 12.0, st_r.x + st_r.w - rtw - 18.0, st_r.y + 14.0, if snap.vrchat_running { p.ok } else { p.muted }, &rate_s);
 
         let tpl = self.settings.osc.chatbox_tpl.clone();
-        self.input(cv, p, EditField::ChatboxTpl, Rect::new(st_r.x + 18.0, st_r.y + 42.0, st_r.w - 36.0, 34.0), &tpl, "Chatbox template", inp);
+        self.input(cv, p, EditField::ChatboxTpl, Rect::new(st_r.x + 18.0, st_r.y + 42.0, st_r.w - 36.0, 34.0), &tpl, tr(lang, "Chatbox template"), inp);
 
         let norm = if snap.hr.live && self.settings.osc.norm_max > 0 {
             format!("{:.3}", (snap.hr.smoothed_bpm / f32::from(self.settings.osc.norm_max)).clamp(0.0, 1.0))
         } else {
             "0.000".into()
         };
-        let vrc_st = if cfg!(feature="study"){"Simulation only"}else if snap.legacy_error {"Check destination"}else if snap.vrchat_running { "VRChat open" } else { "VRChat not detected" };
+        let vrc_st = if cfg!(feature="study"){"Simulation only"}else if snap.legacy_error {tr(lang, "Check destination")}else if snap.vrchat_running { tr(lang, "VRChat open") } else { tr(lang, "VRChat not detected") };
         cv.text_clip(Font::Regular,13.,Rect::new(st_r.x+18.,st_r.y+82.,st_r.w-36.,24.),if snap.legacy_error{p.err}else{p.muted},vrc_st,false);
-        cv.text(Font::Regular,13.,st_r.x+18.,st_r.y+116.,p.muted,&format!("Normalized HR  ·  {norm}"));
+        cv.text(Font::Regular,13.,st_r.x+18.,st_r.y+116.,p.muted,&crate::i18n::normalized_hr_label(lang, &norm));
 
         UiAction::None
     }
@@ -1050,6 +1059,8 @@ impl UiState {
 
     #[allow(clippy::too_many_lines)]
     fn page_alerts(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        use crate::i18n::tr;
+        let lang = self.settings.language;
         let cw = snap.watch.link.connected();
         let col_w = (w.w - 14.0) * 0.5;
         let lx = w.x;
@@ -1058,11 +1069,11 @@ impl UiState {
         // Left Top: Watch D3 Connection & Quick Actions
         let c1 = Rect::new(lx, w.y, col_w, 174.0);
         cv.surface(c1, p.panel, p.line);
-        cv.text(Font::Semibold, 14.0, c1.x + 18.0, c1.y + 15.0, p.fg, "Watch D3 connection");
+        cv.text(Font::Semibold, 14.0, c1.x + 18.0, c1.y + 15.0, p.fg, tr(lang, "Watch D3 connection"));
         let busy=self.connection.phase.busy();
-        draw_status_pill(cv, p, Rect::new(c1.x + c1.w - 142.0, c1.y + 10.0, 124.0, 26.0), if cw.is_some() { p.ok } else { p.muted }, if cw.is_some() { "Connected" } else if busy {"Connecting"} else { "Offline" });
+        draw_status_pill(cv, p, Rect::new(c1.x + c1.w - 142.0, c1.y + 10.0, 124.0, 26.0), if cw.is_some() { p.ok } else { p.muted }, tr(lang, if cw.is_some() { "Connected" } else if busy {"Connecting"} else { "Offline" }));
         let meta = cw.map_or_else(
-            || self.connection.phase.screen_title().to_owned(),
+            || tr(lang, self.connection.phase.screen_title()).to_owned(),
             |c| format!("{} · {} · {}", c.info.model, c.info.firmware, c.wear.label()),
         );
         cv.text_clip(Font::Regular, 13.5, Rect::new(c1.x + 18.0, c1.y + 44.0, c1.w - 36.0, 24.0), p.fg, &meta, false);
@@ -1070,21 +1081,21 @@ impl UiState {
         let hw = (c1.w - 46.0) * 0.5;
         let main=Rect::new(c1.x + 18.0, c1.y + 78.0, hw, 36.0);
         if self.connection.cancelling {
-            liquid::muted_button(cv,p,main,"Cancelling…");
-        }else if draw_btn(cv,p,main,if cw.is_some() { "Disconnect" } else {self.connection.phase.primary()},cw.is_none(),cw.is_some(),inp) {
+            liquid::muted_button(cv,p,main,tr(lang, "Cancelling…"));
+        }else if draw_btn(cv,p,main,tr(lang, if cw.is_some() { "Disconnect" } else {self.connection.phase.primary()}),cw.is_none(),cw.is_some(),inp) {
             if cw.is_some(){ return UiAction::Watch(WatchCmd::Disconnect); }
             if !busy {self.go(Page::Pulse);}
             return self.connection_primary();
         }
-        if draw_btn(cv,p,Rect::new(c1.x + 28.0 + hw,c1.y + 78.0,hw,36.0),"Watch connection",false,false,inp){
+        if draw_btn(cv,p,Rect::new(c1.x + 28.0 + hw,c1.y + 78.0,hw,36.0),tr(lang, "Watch connection"),false,false,inp){
             self.go(Page::Device);
             return UiAction::None;
         }
         if let Some(device)=cw {
-            if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 124.0, hw, 36.0), if device.finding { "Stop Ring" } else { "Find Watch" }, device.finding, false, inp) {
+            if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + 124.0, hw, 36.0), tr(lang, if device.finding { "Stop Ring" } else { "Find Watch" }), device.finding, false, inp) {
                 return UiAction::Watch(WatchCmd::FindWatch(!device.finding));
             }
-            if draw_btn(cv, p, Rect::new(c1.x + 28.0 + hw, c1.y + 124.0, hw, 36.0), "Refresh All", false, false, inp) {
+            if draw_btn(cv, p, Rect::new(c1.x + 28.0 + hw, c1.y + 124.0, hw, 36.0), tr(lang, "Refresh All"), false, false, inp) {
                 return UiAction::Watch(WatchCmd::RefreshAll);
             }
         }else if busy{
@@ -1097,7 +1108,7 @@ impl UiState {
         // Left Bottom: Send Notification (10 Watch D3 Native App Icons)
         let c2 = Rect::new(lx, c1.y + c1.h + 14.0, col_w, w.h - c1.h - 14.0);
         cv.surface(c2, p.panel, p.line);
-        cv.text(Font::Semibold, 14.0, c2.x + 18.0, c2.y + 15.0, p.fg, "Send a notification");
+        cv.text(Font::Semibold, 14.0, c2.x + 18.0, c2.y + 15.0, p.fg, tr(lang, "Send a notification"));
         let sw = (c2.w - 36.0 - 24.0) / 5.0;
         for (i, st) in NotifStyle::ALL.into_iter().enumerate() {
             let col = (i % 5) as f32;
@@ -1112,7 +1123,7 @@ impl UiState {
         self.input(cv, p, EditField::NotifTitle, Rect::new(c2.x + 18.0, c2.y + 124.0, c2.w - 36.0, 38.0), &nt, "Title (e.g. Nyades Pulse)", inp);
         self.input(cv, p, EditField::NotifBody, Rect::new(c2.x + 18.0, c2.y + 174.0, c2.w - 36.0, 38.0), &nb, "Message to show on your watch…", inp);
 
-        if draw_btn(cv, p, Rect::new(c2.x + 18.0, c2.y + 228.0, c2.w - 36.0, 42.0), "Send notification to watch", true, false, inp) {
+        if draw_btn(cv, p, Rect::new(c2.x + 18.0, c2.y + 228.0, c2.w - 36.0, 42.0), tr(lang, "Send notification to watch"), true, false, inp) {
             self.commit_edit();
             if self.active_edit.is_some() { return UiAction::None; }
             if self.notif_body.trim().is_empty() {
@@ -1123,7 +1134,7 @@ impl UiState {
                 return UiAction::Watch(WatchCmd::SendNotification { style: self.notif_style, title, text });
             }
         }
-        cv.text_clip(Font::Regular, 12.0, Rect::new(c2.x + 18.0, c2.y + 284.0, c2.w - 36.0, 22.0), p.muted, "Choose an icon above. SMS shows a full banner.", false);
+        cv.text_clip(Font::Regular, 12.0, Rect::new(c2.x + 18.0, c2.y + 284.0, c2.w - 36.0, 22.0), p.muted, tr(lang, "Choose an icon above. SMS shows a full banner."), false);
         let calling=cw.is_some_and(|c|c.call_id.is_some());
         // Keep emergency Stop a single action; the detail sheet never
         // sends a second Stop or any new test just by opening.
@@ -1136,7 +1147,7 @@ impl UiState {
             cv,
             p,
             Rect::new(c2.x + 18.0, c2.y + 312.0, width, 36.0),
-            if calling { "Stop call vibration" } else { "Test call vibration" },
+            if calling { tr(lang, "Stop") } else { tr(lang, "Test call vibration") },
             calling,
             calling,
             inp,
@@ -1149,27 +1160,27 @@ impl UiState {
         // Right Top: Live Open-Meteo Weather & 8-Day Forecast (+ Manual Override)
         let c3 = Rect::new(rx, w.y, col_w, 274.0);
         cv.surface(c3, p.panel, p.line);
-        cv.text(Font::Semibold, 14.0, c3.x + 18.0, c3.y + 15.0, p.fg, "Weather and 8-day forecast");
+        cv.text(Font::Semibold, 14.0, c3.x + 18.0, c3.y + 15.0, p.fg, tr(lang, "Weather and 8-day forecast"));
         let aw = self.settings.watch.flags.has(WatchFlags::AUTO_WEATHER);
-        if liquid::toggle(cv, p, Rect::new(c3.x + c3.w - 130.0, c3.y + 8.0, 112.0, 28.0), "Auto 30m", aw, inp) {
+        if liquid::toggle(cv, p, Rect::new(c3.x + c3.w - 130.0, c3.y + 8.0, 112.0, 28.0), tr(lang, "Auto 30m"), aw, inp) {
             self.settings.watch.flags.toggle(WatchFlags::AUTO_WEATHER);
         }
         let wc = self.settings.watch.weather_city.clone();
         self.input(cv, p, EditField::WeatherCity, Rect::new(c3.x + 18.0, c3.y + 44.0, c3.w - 36.0, 36.0), &wc, "City (Москва, Moscow, Tokyo…)", inp);
-        if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 90.0, c3.w - 36.0, 38.0), "Send live weather to watch", false, false, inp) {
+        if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 90.0, c3.w - 36.0, 38.0), tr(lang, "Send live weather to watch"), false, false, inp) {
             self.commit_edit();
             if self.active_edit.is_some() { return UiAction::None; }
             return UiAction::Watch(WatchCmd::FetchLiveWeather(self.settings.watch.weather_city.clone()));
         }
         cv.fill(Rect::new(c3.x + 18.0, c3.y + 138.0, c3.w - 36.0, 1.0), p.line, 160);
         let mut wt = f32::from(self.settings.watch.weather_temp_c);
-        if self.slider(cv, p, "wtemp", Rect::new(c3.x + 18.0, c3.y + 148.0, c3.w - 168.0, 34.0), "Manual", &format!("{}°C", self.settings.watch.weather_temp_c), &mut wt, -40.0, 50.0, inp) {
+        if self.slider(cv, p, "wtemp", Rect::new(c3.x + 18.0, c3.y + 148.0, c3.w - 168.0, 34.0), tr(lang, "Manual"), &format!("{}°C", self.settings.watch.weather_temp_c), &mut wt, -40.0, 50.0, inp) {
             self.settings.watch.weather_temp_c = wt.round() as i8;
         }
         if draw_btn(cv, p, Rect::new(c3.x + c3.w - 142.0, c3.y + 148.0, 124.0, 34.0), self.settings.watch.weather_cond.label(), false, false, inp) {
             self.settings.watch.weather_cond = self.settings.watch.weather_cond.next();
         }
-        if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 190.0, c3.w - 36.0, 34.0), "Send manual weather", false, false, inp) {
+        if draw_btn(cv, p, Rect::new(c3.x + 18.0, c3.y + 190.0, c3.w - 36.0, 34.0), tr(lang, "Send manual weather"), false, false, inp) {
             self.commit_edit();
             if self.active_edit.is_some() { return UiAction::None; }
             return UiAction::Watch(WatchCmd::PushWeather {
@@ -1197,19 +1208,21 @@ impl UiState {
         cw: Option<&crate::watch::ConnectedWatch>,
         inp: InputState,
     ) -> UiAction {
+        use crate::i18n::tr;
+        let lang = self.settings.language;
         cv.surface(c4, p.panel, p.line);
-        cv.text(Font::Semibold, 14.0, c4.x + 18.0, c4.y + 15.0, p.fg, "PC and watch controls");
+        cv.text(Font::Semibold, 14.0, c4.x + 18.0, c4.y + 15.0, p.fg, tr(lang, "PC and watch controls"));
         let wn_on = self.settings.watch.flags.has(WatchFlags::WIN_NOTIFS);
-        if liquid::toggle(cv, p, Rect::new(c4.x + c4.w - 150.0, c4.y + 8.0, 132.0, 28.0), "PC alerts", wn_on, inp) {
+        if liquid::toggle(cv, p, Rect::new(c4.x + c4.w - 150.0, c4.y + 8.0, 132.0, 28.0), tr(lang, "PC alerts"), wn_on, inp) {
             self.settings.watch.flags.toggle(WatchFlags::WIN_NOTIFS);
         }
         let mb = self.settings.watch.flags.has(WatchFlags::MEDIA_BRIDGE);
         let fp = self.settings.watch.flags.has(WatchFlags::FIND_PC);
         let imp = self.settings.watch.flags.has(WatchFlags::IMPERIAL);
-        if liquid::toggle(cv, p, Rect::new(c4.x + 18.0, c4.y + 44.0, hw, 34.0), "Media remote", mb, inp) {
+        if liquid::toggle(cv, p, Rect::new(c4.x + 18.0, c4.y + 44.0, hw, 34.0), tr(lang, "Media remote"), mb, inp) {
             self.settings.watch.flags.toggle(WatchFlags::MEDIA_BRIDGE);
         }
-        if liquid::toggle(cv, p, Rect::new(c4.x + 28.0 + hw, c4.y + 44.0, hw, 34.0), "Find this PC", fp, inp) {
+        if liquid::toggle(cv, p, Rect::new(c4.x + 28.0 + hw, c4.y + 44.0, hw, 34.0), tr(lang, "Find this PC"), fp, inp) {
             self.settings.watch.flags.toggle(WatchFlags::FIND_PC);
         }
         if draw_btn(cv, p, Rect::new(c4.x + 18.0, c4.y + 86.0, hw, 34.0), &format!("Lang · {}", self.settings.watch.locale), false, false, inp) {
@@ -1218,15 +1231,15 @@ impl UiState {
             next.clone_into(&mut self.settings.watch.locale);
             return UiAction::Watch(WatchCmd::SetLanguage { locale: self.settings.watch.locale.clone(), imperial: imp });
         }
-        if draw_btn(cv, p, Rect::new(c4.x + 28.0 + hw, c4.y + 86.0, hw, 34.0), if imp { "Units · Imperial" } else { "Units · Metric" }, false, false, inp) {
+        if draw_btn(cv, p, Rect::new(c4.x + 28.0 + hw, c4.y + 86.0, hw, 34.0), tr(lang, if imp { "Units · Imperial" } else { "Units · Metric" }), false, false, inp) {
             self.settings.watch.flags.toggle(WatchFlags::IMPERIAL);
             return UiAction::Watch(WatchCmd::SetLanguage { locale: self.settings.watch.locale.clone(), imperial: !imp });
         }
         cv.fill(Rect::new(c4.x + 18.0, c4.y + 128.0, c4.w - 36.0, 1.0), p.line, 200);
-        cv.text(Font::Semibold, 13.0, c4.x + 18.0, c4.y + 138.0, p.fg, "Playing on this PC · synced to watch");
+        cv.text(Font::Semibold, 13.0, c4.x + 18.0, c4.y + 138.0, p.fg, tr(lang, "Playing on this PC · synced to watch"));
         let np = cw.map_or("Idle", |c| if c.now_playing.is_empty() { "Idle" } else { &c.now_playing });
         cv.text_clip(Font::Regular, 13.0, Rect::new(c4.x + 18.0, c4.y + 156.0, c4.w - 36.0, 24.0), p.fg, np, false);
-        cv.text(Font::Semibold, 13.0, c4.x + 18.0, c4.y + 188.0, p.fg, "Windows notifications on your watch");
+        cv.text(Font::Semibold, 13.0, c4.x + 18.0, c4.y + 188.0, p.fg, tr(lang, "Windows notifications on your watch"));
         let wn_status = if wn_on {
             cw.map_or("Waiting for Watch D3 connection…", |c| {
                 if c.last_win_notif.is_empty() { "Listening for Windows toasts…" } else { &c.last_win_notif }
@@ -1260,11 +1273,13 @@ impl UiState {
         let bh = w.h - 86.0;
         let lw = 434.0;
 
+        use crate::i18n::tr;
+        let lang = self.settings.language;
         // Left Card: Sensors & Goals
         let c1 = Rect::new(w.x, by, lw, bh);
         cv.surface(c1, p.panel, p.line);
-        cv.text(Font::Semibold, 14.0, c1.x + 18.0, c1.y + 16.0, p.fg, "Sensors and goals");
-        if draw_btn(cv, p, Rect::new(c1.x + c1.w - 118.0, c1.y + 9.0, 100.0, 28.0), "Sync Health", false, false, inp) {
+        cv.text(Font::Semibold, 14.0, c1.x + 18.0, c1.y + 16.0, p.fg, tr(lang, "Sensors and goals"));
+        if draw_btn(cv, p, Rect::new(c1.x + c1.w - 118.0, c1.y + 9.0, 100.0, 28.0), tr(lang, "Sync Health"), false, false, inp) {
             return UiAction::Watch(WatchCmd::SyncHealth);
         }
         cv.fill(Rect::new(c1.x + 16.0, c1.y + 46.0, c1.w - 32.0, 1.0), p.line, 255);
@@ -1283,34 +1298,34 @@ impl UiState {
             let on = self.settings.watch.flags.has(bit);
             cv.text_clip(Font::Semibold, 13.5, Rect::new(c1.x + 18.0, ry, c1.w - 114.0, 20.0), p.fg, title, false);
             cv.text_clip(Font::Regular, 12.5, Rect::new(c1.x + 18.0, ry + 20.0, c1.w - 114.0, 18.0), p.muted, desc, false);
-            if liquid::toggle(cv, p, Rect::new(c1.x + c1.w - 86.0, ry + 4.0, 68.0, 30.0), if on { "On" } else { "Off" }, on, inp) {
+            if liquid::toggle(cv, p, Rect::new(c1.x + c1.w - 86.0, ry + 4.0, 68.0, 30.0), tr(lang, if on { "On" } else { "Off" }), on, inp) {
                 self.settings.watch.flags.toggle(bit);
             }
         }
         cv.fill(Rect::new(c1.x + 18.0, c1.y + 238.0, c1.w - 36.0, 1.0), p.line, 180);
 
         let hi_on = self.settings.watch.flags.has(WatchFlags::HIGH_HR);
-        if liquid::selection(cv, p, Rect::new(c1.x + 18.0, c1.y + 248.0, 132.0, 34.0), if hi_on { "High HR · On" } else { "High HR · Off" }, hi_on, inp) {
+        if liquid::selection(cv, p, Rect::new(c1.x + 18.0, c1.y + 248.0, 132.0, 34.0), tr(lang, if hi_on { "High HR · On" } else { "High HR · Off" }), hi_on, inp) {
             self.settings.watch.flags.toggle(WatchFlags::HIGH_HR);
         }
         let mut hiv = f32::from(self.settings.watch.high_hr_bpm);
-        if self.slider(cv, p, "hihr", Rect::new(c1.x + 160.0, c1.y + 248.0, c1.w - 178.0, 34.0), "Alert above", &format!("{} BPM", self.settings.watch.high_hr_bpm), &mut hiv, 100.0, 180.0, inp) {
+        if self.slider(cv, p, "hihr", Rect::new(c1.x + 160.0, c1.y + 248.0, c1.w - 178.0, 34.0), tr(lang, "Alert above"), &format!("{} BPM", self.settings.watch.high_hr_bpm), &mut hiv, 100.0, 180.0, inp) {
             self.settings.watch.high_hr_bpm = hiv.round() as u8;
         }
         let lo_on = self.settings.watch.flags.has(WatchFlags::LOW_HR);
-        if liquid::selection(cv, p, Rect::new(c1.x + 18.0, c1.y + 290.0, 132.0, 34.0), if lo_on { "Low HR · On" } else { "Low HR · Off" }, lo_on, inp) {
+        if liquid::selection(cv, p, Rect::new(c1.x + 18.0, c1.y + 290.0, 132.0, 34.0), tr(lang, if lo_on { "Low HR · On" } else { "Low HR · Off" }), lo_on, inp) {
             self.settings.watch.flags.toggle(WatchFlags::LOW_HR);
         }
         let mut lov = f32::from(self.settings.watch.low_hr_bpm);
-        if self.slider(cv, p, "lohr", Rect::new(c1.x + 160.0, c1.y + 290.0, c1.w - 178.0, 34.0), "Alert below", &format!("{} BPM", self.settings.watch.low_hr_bpm), &mut lov, 40.0, 70.0, inp) {
+        if self.slider(cv, p, "lohr", Rect::new(c1.x + 160.0, c1.y + 290.0, c1.w - 178.0, 34.0), tr(lang, "Alert below"), &format!("{} BPM", self.settings.watch.low_hr_bpm), &mut lov, 40.0, 70.0, inp) {
             self.settings.watch.low_hr_bpm = lov.round() as u8;
         }
         let mut goal = self.settings.watch.step_goal as f32;
-        if self.slider(cv, p, "goal", Rect::new(c1.x + 18.0, c1.y + 332.0, c1.w - 36.0, 34.0), "Daily step goal", &format!("{} steps", self.settings.watch.step_goal), &mut goal, 1000.0, 50_000.0, inp) {
+        if self.slider(cv, p, "goal", Rect::new(c1.x + 18.0, c1.y + 332.0, c1.w - 36.0, 34.0), tr(lang, "Daily step goal"), &format!("{} steps", self.settings.watch.step_goal), &mut goal, 1000.0, 50_000.0, inp) {
             self.settings.watch.step_goal = goal.round() as u32;
         }
 
-        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + c1.h - 54.0, c1.w - 36.0, 40.0), "Apply Sensor Settings to Watch D3", true, false, inp) {
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, c1.y + c1.h - 54.0, c1.w - 36.0, 40.0), tr(lang, "Apply Sensor Settings to Watch D3"), true, false, inp) {
             return UiAction::Watch(WatchCmd::ApplySensors {
                 flags: self.settings.watch.flags,
                 high_hr: self.settings.watch.high_hr_bpm,
@@ -1322,8 +1337,8 @@ impl UiState {
         // Right Card: Watch Alarms (flat hairline rows — NO inner box!)
         let c2 = Rect::new(w.x + lw + 14.0, by, w.w - lw - 14.0, bh);
         cv.surface(c2, p.panel, p.line);
-        cv.text(Font::Semibold, 14.0, c2.x + 18.0, c2.y + 16.0, p.fg, "Alarms · up to 5");
-        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 208.0, c2.y + 9.0, 86.0, 28.0), "Refresh", false, false, inp) {
+        cv.text(Font::Semibold, 14.0, c2.x + 18.0, c2.y + 16.0, p.fg, tr(lang, "Alarms · up to 5"));
+        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 208.0, c2.y + 9.0, 86.0, 28.0), tr(lang, "Refresh"), false, false, inp) {
             self.alarms_dirty = false;
             return UiAction::Watch(WatchCmd::RefreshAlarms);
         }
@@ -2079,15 +2094,16 @@ impl UiState {
         cv.fill(Rect::new(c1.x + 16.0, c1.y + 50.0, c1.w - 32.0, 1.0), p.line, 255);
 
         // Quick action bar: jump to Screen Studio + Built-in video toggle / Refresh
+        let lang = self.settings.language;
         let ay = c1.y + 60.0;
-        if draw_btn(cv, p, Rect::new(c1.x + 18.0, ay, 198.0, 34.0), "Open Screen Studio →", false, false, inp) {
+        if draw_btn(cv, p, Rect::new(c1.x + 18.0, ay, 198.0, 34.0), crate::i18n::tr(lang, "Open Screen Studio →"), false, false, inp) {
             self.slot_target=None;
             self.studio.mode = if self.face_tab == FaceTab::Video { ScreenMode::Video } else { ScreenMode::Photo };
             self.page = Page::Studio;
         }
         match self.face_tab {
             FaceTab::Photo => {
-                if draw_btn(cv, p, Rect::new(c1.x + 224.0, ay, c1.w - 242.0, 34.0), "Refresh Slots", false, false, inp) {
+                if draw_btn(cv, p, Rect::new(c1.x + 224.0, ay, c1.w - 242.0, 34.0), crate::i18n::tr(lang, "Refresh Slots"), false, false, inp) {
                     return UiAction::Watch(WatchCmd::RefreshFaces);
                 }
             }
@@ -2220,10 +2236,11 @@ impl UiState {
         cw: Option<&crate::watch::ConnectedWatch>,
         inp: InputState,
     ) -> UiAction {
+        let lang = self.settings.language;
         cv.surface(c2, p.panel, p.line);
         let faces = cw.map_or(&[][..], |c| c.faces.as_slice());
-        cv.text(Font::Semibold, 14.0, c2.x + 18.0, c2.y + 15.0, p.fg, &format!("Installed watch faces · {}", faces.len()));
-        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 104.0, c2.y + 8.0, 86.0, 28.0), "Refresh", false, false, inp) {
+        cv.text(Font::Semibold, 14.0, c2.x + 18.0, c2.y + 15.0, p.fg, &format!("{} · {}", crate::i18n::tr(lang, "Watch faces"), faces.len()));
+        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 104.0, c2.y + 8.0, 86.0, 28.0), crate::i18n::tr(lang, "Refresh"), false, false, inp) {
             return UiAction::Watch(WatchCmd::RefreshFaces);
         }
         cv.fill(Rect::new(c2.x + 16.0, c2.y + 44.0, c2.w - 32.0, 1.0), p.line, 255);
@@ -2287,22 +2304,22 @@ impl UiState {
 
         let fy = c2.y + c2.h - 52.0;
         let fw = (c2.w - 36.0 - 30.0) * 0.25;
-        if draw_btn(cv, p, Rect::new(c2.x + 18.0, fy, fw, 36.0), "Activate", true, false, inp)
+        if draw_btn(cv, p, Rect::new(c2.x + 18.0, fy, fw, 36.0), crate::i18n::tr(lang, "Activate"), true, false, inp)
             && let Some(f) = faces.get(self.selected_face)
         {
             return UiAction::Watch(WatchCmd::ActivateFace { name: f.name.clone(), version: f.version.clone() });
         }
         let dk = faces.get(self.selected_face).map_or_else(String::new, |f| format!("del_face:{}", f.name));
-        if draw_btn(cv, p, Rect::new(c2.x + 18.0 + fw + 10.0, fy, fw, 36.0), if self.armed(&dk, inp.now) { "Confirm?" } else { "Delete" }, false, true, inp)
+        if draw_btn(cv, p, Rect::new(c2.x + 18.0 + fw + 10.0, fy, fw, 36.0), crate::i18n::tr(lang, if self.armed(&dk, inp.now) { "Confirm?" } else { "Delete" }), false, true, inp)
             && let Some(f) = faces.get(self.selected_face)
             && self.arm(&dk, "Click Delete again within 4s to remove watch face.", inp.now)
         {
             return UiAction::Watch(WatchCmd::DeleteFace { name: f.name.clone(), version: f.version.clone() });
         }
-        if draw_btn(cv, p, Rect::new(c2.x + 18.0 + (fw + 10.0) * 2.0, fy, fw, 36.0), "Pick .hwt…", false, false, inp) {
+        if draw_btn(cv, p, Rect::new(c2.x + 18.0 + (fw + 10.0) * 2.0, fy, fw, 36.0), crate::i18n::tr(lang, "Pick .hwt…"), false, false, inp) {
             return UiAction::PickHwt;
         }
-        if draw_btn(cv, p, Rect::new(c2.x + 18.0 + (fw + 10.0) * 3.0, fy, fw, 36.0), "Replace Slot", has_hwt, false, inp) {
+        if draw_btn(cv, p, Rect::new(c2.x + 18.0 + (fw + 10.0) * 3.0, fy, fw, 36.0), crate::i18n::tr(lang, "Replace Slot"), has_hwt, false, inp) {
             if self.hwt_path.is_empty() {
                 self.set_err("Pick a .hwt file first.");
             } else {
@@ -2335,9 +2352,11 @@ impl UiState {
         inp: InputState,
     ) {
         use crate::audio::{Direction, Route};
+        use crate::i18n::tr;
+        let lang = self.settings.language;
         for (dir, title, r) in [
-            (Direction::Speaker, "Sound to watch", speaker_r),
-            (Direction::Mic, "Watch microphone", mic_r),
+            (Direction::Speaker, tr(lang, "Sound to watch"), speaker_r),
+            (Direction::Mic, tr(lang, "Watch microphone"), mic_r),
         ] {
             cv.register(r);
             let hover = r.contains(inp.mx, inp.my);
@@ -2375,9 +2394,9 @@ impl UiState {
             );
             if hover {
                 let status = if !connected {
-                    "Offline"
+                    tr(lang, "Offline")
                 } else if self.audio.busy() {
-                    "Updating..."
+                    tr(lang, "Updating...")
                 } else {
                     route.label()
                 };
@@ -2394,6 +2413,8 @@ impl UiState {
 
     #[allow(clippy::too_many_lines)]
     fn page_media(&mut self, cv: &mut Canvas, p: Paint, w: Rect, snap: &AppSnapshot, inp: InputState) -> UiAction {
+        use crate::i18n::tr;
+        let lang = self.settings.language;
         let cw = snap.watch.link.connected();
         let col_w = (w.w - 14.0) * 0.5;
         let top_h = w.h - 144.0;
@@ -2401,20 +2422,20 @@ impl UiState {
         // Top Left: Watch Music Storage
         let c1 = Rect::new(w.x, w.y, col_w, top_h);
         cv.surface(c1, p.panel, p.line);
-        let mhdr = cw.map_or("Music".into(), |c| format!("Music · {} · {} MB free", c.songs.len(), c.music_free_mb));
+        let mhdr = cw.map_or(tr(lang, "Music").into(), |c| format!("{} · {} · {} MB", tr(lang, "Music"), c.songs.len(), c.music_free_mb));
         cv.text_clip(Font::Semibold, 13.5, Rect::new(c1.x + 18.0, c1.y + 10.0, c1.w - 245.0, 24.0), p.fg, &mhdr, false);
         let running = cw.and_then(|c| match &c.transfer {
             TransferState::Running { label, pct } => Some((label.as_str(), *pct)),
             TransferState::Idle => None,
         });
-        if draw_btn(cv, p, Rect::new(c1.x + c1.w - 224.0, c1.y + 8.0, 76.0, 28.0), "Refresh", false, false, inp) {
+        if draw_btn(cv, p, Rect::new(c1.x + c1.w - 224.0, c1.y + 8.0, 76.0, 28.0), tr(lang, "Refresh"), false, false, inp) {
             return UiAction::Watch(WatchCmd::RefreshMusic);
         }
         if running.is_some() {
-            if draw_btn(cv, p, Rect::new(c1.x + c1.w - 140.0, c1.y + 8.0, 122.0, 28.0), "Cancel", false, true, inp) {
+            if draw_btn(cv, p, Rect::new(c1.x + c1.w - 140.0, c1.y + 8.0, 122.0, 28.0), tr(lang, "Cancel"), false, true, inp) {
                 return UiAction::Watch(WatchCmd::CancelTransfer);
             }
-        } else if draw_btn(cv, p, Rect::new(c1.x + c1.w - 140.0, c1.y + 8.0, 122.0, 28.0), "+ Upload Audio", true, false, inp) {
+        } else if draw_btn(cv, p, Rect::new(c1.x + c1.w - 140.0, c1.y + 8.0, 122.0, 28.0), tr(lang, "+ Upload Audio"), true, false, inp) {
             return UiAction::PickMusic;
         }
         cv.fill(Rect::new(c1.x + 16.0, c1.y + 44.0, c1.w - 32.0, 1.0), p.line, 255);
@@ -2454,14 +2475,14 @@ impl UiState {
         // Top Right: Watch Apps
         let c2 = Rect::new(w.x + col_w + 14.0, w.y, col_w, top_h);
         cv.surface(c2, p.panel, p.line);
-        let ahdr = cw.map_or("Apps".into(), |c| {
-            if c.app_os_info.is_empty() { "Apps".into() } else { format!("Apps · {}", c.app_os_info) }
+        let ahdr = cw.map_or(tr(lang, "Apps").into(), |c| {
+            if c.app_os_info.is_empty() { tr(lang, "Apps").into() } else { format!("{} · {}", tr(lang, "Apps"), c.app_os_info) }
         });
         cv.text_clip(Font::Semibold, 13.5, Rect::new(c2.x + 18.0, c2.y + 10.0, c2.w - 236.0, 24.0), p.fg, &ahdr, false);
-        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 210.0, c2.y + 8.0, 76.0, 28.0), "Refresh", false, false, inp) {
+        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 210.0, c2.y + 8.0, 76.0, 28.0), tr(lang, "Refresh"), false, false, inp) {
             return UiAction::Watch(WatchCmd::RefreshApps);
         }
-        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 126.0, c2.y + 8.0, 108.0, 28.0), "+ Install .hap", false, false, inp) {
+        if draw_btn(cv, p, Rect::new(c2.x + c2.w - 126.0, c2.y + 8.0, 108.0, 28.0), tr(lang, "+ Install .hap"), false, false, inp) {
             return UiAction::PickApp;
         }
         cv.fill(Rect::new(c2.x + 16.0, c2.y + 44.0, c2.w - 32.0, 1.0), p.line, 255);
@@ -2500,7 +2521,7 @@ impl UiState {
 
     fn draw_overlay(&mut self, cv: &mut Canvas, p: Paint, anchor: Rect, inp: InputState) {
         let menu_r = match self.overlay {
-            Overlay::ThemeMenu => Rect::new(anchor.x + anchor.w - 366.0, 72.0, 366.0, 558.0),
+            Overlay::ThemeMenu => Rect::new((anchor.x + anchor.w - 644.0).max(16.0), 72.0, 644.0, 486.0),
             Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
             Overlay::CallTest|Overlay::Tools|Overlay::Updates|Overlay::None => return,
         };
@@ -2957,12 +2978,12 @@ mod contact_entrypoint_tests {
         };
         let _=click(&mut ui,810.,40.);
         assert_eq!(ui.overlay,Overlay::ThemeMenu);
-        let _=click(&mut ui,784.,315.);
+        let _=click(&mut ui,790.,183.);
         assert!(ui.settings.theme.hue_shift>0);
-        let _=click(&mut ui,804.,275.);
+        let _=click(&mut ui,809.,146.);
         assert_eq!(ui.settings.theme.hue_shift,0);
-        let _=click(&mut ui,805.,368.);
-        let _=click(&mut ui,805.,405.);
+        let _=click(&mut ui,825.,413.);
+        let _=click(&mut ui,825.,457.);
         assert!(ui.settings.theme.reduce_motion && ui.settings.theme.reduce_transparency);
         Ok(())
     }

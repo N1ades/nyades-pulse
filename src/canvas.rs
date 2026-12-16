@@ -1,7 +1,7 @@
 //! HiDPI native raster canvas, antialiased controls and glyph atlas.
 
 mod glass;
-use ab_glyph::{Font as _, FontRef, FontVec, GlyphId, ScaleFont, point};
+use ab_glyph::{Font as _, FontRef, GlyphId, ScaleFont, point};
 use std::collections::HashMap;
 use tiny_skia::{Paint, PathBuilder, PixmapMut, Stroke, StrokeDash, Transform};
 
@@ -73,7 +73,6 @@ pub struct Canvas {
     #[cfg(feature="rust-glass-study")] pub(crate) audit_labels:bool,
     #[cfg(feature="rust-glass-study")] pub(crate) audit_text: Vec<(Rect,u32,String)>,
     fonts: [FontRef<'static>; 11],
-    fallback: Option<FontVec>,
     glyphs: HashMap<(usize, u32, GlyphId), Glyph>,
 }
 
@@ -81,16 +80,52 @@ fn em<F: ab_glyph::Font>(face: &F, px: f32) -> f32 {
     px * face.height_unscaled() / face.units_per_em().unwrap_or(1000.0)
 }
 
-fn load_system_fallback() -> Option<FontVec> {
-    for path in [
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-        r"C:\Windows\Fonts\consola.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(path)
-            && let Ok(fv) = FontVec::try_from_vec(bytes)
-        {
-            return Some(fv);
+fn windows_fonts_dir() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("Fonts")
+}
+
+/// Lazily loads OS fallback fonts (Japanese, Simplified Chinese, Korean, general)
+/// only when a character is missing from Segoe UI and BeyondSymbols.
+fn fallback_fonts() -> &'static [FontRef<'static>] {
+    use std::sync::OnceLock;
+    static DATA: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    static REFS: OnceLock<Vec<FontRef<'static>>> = OnceLock::new();
+    REFS.get_or_init(|| {
+        let blobs = DATA.get_or_init(|| {
+            let dir = windows_fonts_dir();
+            let groups: [&[&str]; 4] = [
+                &["YuGothM.ttc", "YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"],
+                &["msyh.ttc", "msyhl.ttc", "simhei.ttf"],
+                &["malgun.ttf", "malgunsl.ttf"],
+                &["segoeui.ttf", "arial.ttf", "consola.ttf"],
+            ];
+            let mut out = Vec::new();
+            for group in groups {
+                if let Some(bytes) = group.iter().find_map(|f| std::fs::read(dir.join(f)).ok()) {
+                    out.push(bytes);
+                }
+            }
+            out
+        });
+        blobs
+            .iter()
+            .filter_map(|b| {
+                FontRef::try_from_slice_and_index(b, 0)
+                    .or_else(|_| FontRef::try_from_slice(b))
+                    .ok()
+            })
+            .collect()
+    })
+}
+
+fn resolve_fallback(ch: char) -> Option<(usize, &'static FontRef<'static>, GlyphId)> {
+    for (i, f) in fallback_fonts().iter().enumerate() {
+        let g = f.glyph_id(ch);
+        if g.0 != 0 {
+            return Some((100 + i, f, g));
         }
     }
     None
@@ -115,8 +150,7 @@ fn system_font(weight: usize) -> &'static [u8] {
         _=>(&REG,["segoeui.ttf","arial.ttf","tahoma.ttf"]),
     };
     slot.get_or_init(|| {
-        let fonts=std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
-            .unwrap_or_else(||std::path::PathBuf::from(r"C:\Windows")).join("Fonts");
+        let fonts = windows_fonts_dir();
         files.iter().find_map(|file|std::fs::read(fonts.join(file)).ok()).unwrap_or_default()
     })
 }
@@ -156,7 +190,6 @@ impl Canvas {
                 load(system_font(9)).or_else(|_|load(system_font(0)))?,
                 load(system_font(10)).or_else(|_|load(system_font(0)))?,
             ],
-            fallback: load_system_fallback(),
             glyphs: HashMap::new(),
         })
     }
@@ -496,7 +529,6 @@ impl Canvas {
         let f_sym = &self.fonts[3];
         let primary = f_main.as_scaled(em(f_main, spx));
         let symbols = f_sym.as_scaled(em(f_sym, spx));
-        let fallback = self.fallback.as_ref().map(|f| f.as_scaled(em(f, spx)));
         let mut cursor = 0.0f32;
         let mut bytes = 0;
         let mut chars = text.chars();
@@ -508,10 +540,8 @@ impl Canvas {
                 let sg = symbols.glyph_id(ch);
                 if sg.0 != 0 {
                     symbols.h_advance(sg)
-                } else if let Some(fb) = &fallback
-                    && fb.glyph_id(ch).0 != 0
-                {
-                    fb.h_advance(fb.glyph_id(ch))
+                } else if let Some((_, fb, fg)) = resolve_fallback(ch) {
+                    fb.as_scaled(em(fb, spx)).h_advance(fg)
                 } else {
                     primary.h_advance(primary.glyph_id(' '))
                 }
@@ -532,32 +562,26 @@ impl Canvas {
         let f_sym = &self.fonts[3];
         let primary = f_main.as_scaled(em(f_main, spx));
         let symbols = f_sym.as_scaled(em(f_sym, spx));
-        let fb_scaled = self.fallback.as_ref().map(|f| f.as_scaled(em(f, spx)));
         let baseline = (y * self.scale + (spx + primary.ascent() + primary.descent()) * 0.5).round() as i32;
         let mut cx = (x+self.origin) * self.scale;
 
         for ch in text.chars() {
             let gid = primary.glyph_id(ch);
-            let (fidx, use_gid, adv) = if gid.0 != 0 {
-                (main, gid, primary.h_advance(gid))
+            let (fidx, fb_ref, use_gid, adv) = if gid.0 != 0 {
+                (main, None, gid, primary.h_advance(gid))
             } else {
                 let sg = symbols.glyph_id(ch);
                 if sg.0 != 0 {
-                    (3, sg, symbols.h_advance(sg))
-                } else if let Some(fb) = &fb_scaled
-                    && fb.glyph_id(ch).0 != 0
-                {
-                    let fg = fb.glyph_id(ch);
-                    (4, fg, fb.h_advance(fg))
+                    (3, None, sg, symbols.h_advance(sg))
+                } else if let Some((fi, fb, fg)) = resolve_fallback(ch) {
+                    (fi, Some(fb), fg, fb.as_scaled(em(fb, spx)).h_advance(fg))
                 } else {
                     let fb = primary.glyph_id(if matches!(ch, '♥' | '♡') { '*' } else { ' ' });
-                    (main, fb, primary.h_advance(fb))
+                    (main, None, fb, primary.h_advance(fb))
                 }
             };
             let g = self.glyphs.entry((fidx, key_px, use_gid)).or_insert_with(|| {
-                if fidx == 4
-                    && let Some(fb_font) = &self.fallback
-                {
+                if let Some(fb_font) = fb_ref {
                     rasterize_glyph(fb_font, use_gid, spx)
                 } else {
                     let fref = self.fonts.get(fidx).unwrap_or(&self.fonts[0]);
@@ -707,12 +731,7 @@ pub(crate) fn blend_px(bg: u32, fg: u32, alpha: u8) -> u32 {
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
-fn cached_fallback_font() -> Option<&'static FontVec> {
-    static FALLBACK: std::sync::OnceLock<Option<FontVec>> = std::sync::OnceLock::new();
-    FALLBACK.get_or_init(load_system_fallback).as_ref()
-}
-
-/// Blends anti-aliased centered Cyrillic/Latin text onto an arbitrary `w × h` straight-alpha `BGRA8` buffer
+/// Blends anti-aliased centered Cyrillic/Latin/CJK text onto an arbitrary `w × h` straight-alpha `BGRA8` buffer
 /// (works on both opaque Watch D3 photo canvases and transparent PNG video overlay layers).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_onto_bgra(
@@ -738,30 +757,25 @@ pub fn draw_text_onto_bgra(
     };
     let primary = f_main.as_scaled(em(&f_main, px));
     let symbols = f_sym.as_scaled(em(&f_sym, px));
-    let fb_font = cached_fallback_font();
-    let fb_scaled = fb_font.map(|f| f.as_scaled(em(f, px)));
 
     // Center the full string without allocating an additional per-byte glyph list.
     let plan = text.chars().map(|ch| {
         let gid = primary.glyph_id(ch);
         if gid.0 != 0 {
-            (0u8, gid, primary.h_advance(gid))
+            (0usize, None, gid, primary.h_advance(gid))
         } else {
             let sg = symbols.glyph_id(ch);
             if sg.0 != 0 {
-                (1, sg, symbols.h_advance(sg))
-            } else if let Some(fb) = &fb_scaled
-                && fb.glyph_id(ch).0 != 0
-            {
-                let fg = fb.glyph_id(ch);
-                (2, fg, fb.h_advance(fg))
+                (1, None, sg, symbols.h_advance(sg))
+            } else if let Some((fi, fb, fg)) = resolve_fallback(ch) {
+                (fi, Some(fb), fg, fb.as_scaled(em(fb, px)).h_advance(fg))
             } else {
                 let sp = primary.glyph_id(' ');
-                (0, sp, primary.h_advance(sp))
+                (0, None, sp, primary.h_advance(sp))
             }
         }
     });
-    let total_w = plan.clone().fold(0.0f32, |width, (_, _, advance)| width + advance);
+    let total_w = plan.clone().fold(0.0f32, |width, (_, _, _, advance)| width + advance);
 
     let start_x = center_x - total_w * 0.5;
     let baseline = (center_y + f32::midpoint(primary.ascent(), primary.descent())).round() as i32;
@@ -781,20 +795,16 @@ pub fn draw_text_onto_bgra(
         }
         let (sr, sg, sb) = (((col >> 16) & 0xFF) as u8, ((col >> 8) & 0xFF) as u8, (col & 0xFF) as u8);
         let mut cx = start_x;
-        for (kind, gid, adv) in plan.clone() {
+        for (kind, fb_ref, gid, adv) in plan.clone() {
             let left = -cx.round() - ox as f32;
             let right = left + w as f32;
             let bb = extents.entry((kind, gid)).or_insert((f32::NEG_INFINITY, f32::INFINITY));
-            let g = match kind {
-                1 => rasterize_visible(&f_sym, gid, px, left, right, bb),
-                2 => {
-                    if let Some(fb) = fb_font {
-                        rasterize_visible(fb, gid, px, left, right, bb)
-                    } else {
-                        rasterize_visible(&f_main, gid, px, left, right, bb)
-                    }
-                }
-                _ => rasterize_visible(&f_main, gid, px, left, right, bb),
+            let g = if let Some(fb) = fb_ref {
+                rasterize_visible(fb, gid, px, left, right, bb)
+            } else if kind == 1 {
+                rasterize_visible(&f_sym, gid, px, left, right, bb)
+            } else {
+                rasterize_visible(&f_main, gid, px, left, right, bb)
             };
             if let Some(gh) = g.alpha.len().checked_div(g.w) {
                 let gx0 = cx.round() as i32 + g.left + ox;

@@ -179,21 +179,20 @@ fn production_options_and_opacity_keep_preferences_separate() -> Result<(), Stri
     let mut f = Surface::new(1.5, Settings::parse("background_opacity=20\n"))?;
     assert!(matches!(f.local(709., 35.), UiAction::None));
     assert_eq!(f.ui.overlay, Overlay::Tools);
-    // The eighth menu row now opens local history. Startup follows the divider.
-    assert!(matches!(f.local(738., 424.), UiAction::None));
-    assert_eq!(f.ui.page,Page::History);
-    assert_eq!(f.ui.overlay,Overlay::None);
-    assert!(matches!(f.local(709.,35.), UiAction::None));
-    assert_eq!(f.ui.overlay,Overlay::Tools);
-    assert!(matches!(f.local(738.,467.), UiAction::ToggleStartup));
+    // Language switcher inside compact Options switches cleanly to Russian and back.
+    assert!(matches!(f.local(650., 127.), UiAction::None));
+    assert_eq!(f.ui.settings.language, crate::i18n::Lang::Ru);
+    assert!(matches!(f.local(548., 127.), UiAction::None));
+    assert_eq!(f.ui.settings.language, crate::i18n::Lang::En);
+    assert!(matches!(f.local(738., 217.), UiAction::ToggleStartup));
     assert!(!f.ui.startup); // this test never dispatches anything to Windows
     if f.ui.overlay != Overlay::None {
         assert!(matches!(f.ui.on_key(Key::Escape, None), UiAction::None));
     }
     assert!(matches!(f.local(810., 35.), UiAction::None));
     assert_eq!(f.ui.overlay, Overlay::ThemeMenu);
-    for (x, v) in [(528., 0), (838., 100), (683., 50)] {
-        assert!(matches!(f.local(x, 461.), UiAction::None));
+    for (x, v) in [(580., 0), (836., 100), (708., 50)] {
+        assert!(matches!(f.local(x, 263.), UiAction::None));
         assert_eq!(f.ui.settings.theme.background_opacity, v);
     }
     for (key, v) in [
@@ -208,7 +207,7 @@ fn production_options_and_opacity_keep_preferences_separate() -> Result<(), Stri
         assert_eq!(f.ui.settings.theme.background_opacity, v);
     }
     for (value, alpha) in [(true, 1.), (false, 0.)] {
-        assert!(matches!(f.local(821., 368.), UiAction::None));
+        assert!(matches!(f.local(821., 413.), UiAction::None));
         f.settle();
         assert_eq!(f.ui.settings.theme.reduce_transparency, value);
         assert_eq!(f.cv.glass[4], alpha);
@@ -635,8 +634,8 @@ fn appearance_production_mouse_keyboard_and_forced_solid() -> Result<(), String>
         let mut f = Surface::new(s, Settings::parse("background_opacity=20\n"))?;
         assert!(matches!(f.local(810., 35.), UiAction::None));
         assert_eq!(f.ui.overlay, Overlay::ThemeMenu);
-        for (x, v) in [(528., 0), (838., 100), (683., 50)] {
-            assert!(matches!(f.local(x, 511.), UiAction::None));
+        for (x, v) in [(580., 0), (836., 100), (708., 50)] {
+            assert!(matches!(f.local(x, 311.), UiAction::None));
             f.settle();
             assert_eq!(f.ui.settings.theme.background_blur, v);
             assert_eq!(f.ui.settings.theme.background_opacity, 20);
@@ -651,11 +650,11 @@ fn appearance_production_mouse_keyboard_and_forced_solid() -> Result<(), String>
         f.settle();
         assert_eq!(f.cv.glass[4],1.);
         assert!(!f.ui.settings.theme.reduce_transparency);
-        assert!(matches!(f.local(821.,368.),UiAction::None));
+        assert!(matches!(f.local(821.,413.),UiAction::None));
         f.settle();
         assert!(f.ui.settings.theme.reduce_transparency,
             "The GPU fallback is not the user's saved preference");
-        assert!(matches!(f.local(821.,405.),UiAction::None));
+        assert!(matches!(f.local(821.,457.),UiAction::None));
         f.settle();
         assert!(f.ui.settings.theme.reduce_motion);
         assert_eq!(f.ui.settings.theme.background_blur,99);
@@ -692,7 +691,7 @@ fn appearance_restart_phases() -> Result<(), String> {
                 assert!(!path.exists());
                 let mut f=Surface::new(1.25,fixture)?;
                 assert!(matches!(f.local(810.,35.),UiAction::None));
-                assert!(matches!(f.local(798.,511.),UiAction::None));
+                assert!(matches!(f.local(803.,311.),UiAction::None));
                 assert_eq!(f.ui.settings,wanted);
                 f.ui.settings.save()?;
             }
@@ -705,8 +704,8 @@ fn appearance_restart_phases() -> Result<(), String> {
                 let mut f=Surface::new(1.25,Settings::load())?;
                 assert_eq!(f.ui.settings,wanted);
                 assert!(matches!(f.local(810.,35.),UiAction::None));
-                let _=f.local(528.,461.);
-                let _=f.local(742.,511.);
+                let _=f.local(580.,263.);
+                let _=f.local(757.,311.);
                 assert_eq!(f.ui.settings,clear);
                 f.ui.settings.save()?;
             }
@@ -868,7 +867,7 @@ fn appearance_system_limits_never_become_profile_values() -> Result<(), String> 
         assert!(matches!(f.local(810.,35.),UiAction::None));
         assert_eq!(f.ui.overlay,Overlay::ThemeMenu);
         if solid||high_contrast {
-            let _=f.local(710.,511.);
+            let _=f.local(708.,311.);
             assert_eq!(f.ui.settings.theme,settings.theme);
         }
         let _=f.ui.on_key(Key::Escape,None);
@@ -898,15 +897,15 @@ fn appearance_custom_zero_defaults_and_reset_scope() -> Result<(), String> {
     for scale in [1.,1.25,1.5] {
         let mut f=Surface::new(scale,input.clone())?;
         assert!(matches!(f.local(810.,35.),UiAction::None));
-        assert!(matches!(f.local(592.,596.),UiAction::None));
+        assert!(matches!(f.local(330.,530.),UiAction::None));
         f.settle();
         assert_eq!(f.ui.overlay,Overlay::ThemeMenu);
         assert_eq!(f.ui.settings,reset,"reset must not change anything beyond Theme");
-        assert!(matches!(f.local(810.,596.),UiAction::None));
+        assert!(matches!(f.local(476.,530.),UiAction::None));
         f.settle();
         assert_eq!(f.ui.settings,input,"undo restores custom palette and accessibility");
-        assert!(matches!(f.local(592.,596.),UiAction::None));
-        assert!(matches!(f.local(804.,275.),UiAction::None)); // Reset hue still means 0
+        assert!(matches!(f.local(330.,530.),UiAction::None));
+        assert!(matches!(f.local(805.,146.),UiAction::None)); // Reset hue still means 0
         assert_eq!(f.ui.settings.theme.hue_shift,0);
         assert_eq!(f.ui.settings.theme.background_opacity,9);
     }
@@ -918,7 +917,7 @@ fn appearance_custom_zero_accepts_mouse_keys_and_accessibility() -> Result<(),St
     for scale in [1.,1.25,1.5] {
         let mut f=Surface::new(scale,Settings::parse("background_opacity=0\nbackground_blur=0\n"))?;
         assert!(matches!(f.local(810.,35.),UiAction::None));
-        assert!(matches!(f.local(742.,511.),UiAction::None));
+        assert!(matches!(f.local(757.,311.),UiAction::None));
         f.settle();
         assert_eq!(f.ui.settings.theme.background_blur,69);
         for (key,value) in [(Key::Home,0),(Key::Right,1),(Key::End,100),(Key::Left,99)] {
@@ -947,7 +946,7 @@ fn appearance_custom_zero_accepts_mouse_keys_and_accessibility() -> Result<(),St
             f.ui.settings.theme.reduce_transparency=mode==4;
             f.settle();
             assert_eq!(f.cv.glass[4],1.);
-            assert!(matches!(f.local(528.,511.),UiAction::None));
+            assert!(matches!(f.local(580.,311.),UiAction::None));
             assert_eq!(f.ui.settings.theme.background_blur,98);
             assert_eq!(f.ui.settings.theme.background_opacity,0);
         }
@@ -955,8 +954,8 @@ fn appearance_custom_zero_accepts_mouse_keys_and_accessibility() -> Result<(),St
         f.settle();
         assert_eq!(f.cv.glass[4],0.);
         assert_eq!(f.cv.glass[11],0.98);
-        assert!(matches!(f.local(838.,461.),UiAction::None));
-        assert!(matches!(f.local(528.,511.),UiAction::None));
+        assert!(matches!(f.local(836.,263.),UiAction::None));
+        assert!(matches!(f.local(580.,311.),UiAction::None));
         assert_eq!(f.ui.settings.theme.background_opacity,100);
         assert_eq!(f.ui.settings.theme.background_blur,98);
     }
@@ -1028,7 +1027,7 @@ fn appearance_autosave_without_hiding_or_applying_watch_settings() -> Result<(),
     assert_eq!(fs::read_to_string(&file).unwrap(),original);
     // The last actual mouse sample sits at the left endpoint. No release,
     // Done, close or Save command is required after the short quiet interval.
-    let _=surface.frame(528.+RAIL,461.,true,false);
+    let _=surface.frame(580.+RAIL,263.,true,false);
     assert_eq!(surface.ui.settings.theme.background_opacity,0);
     let at=Instant::now();
     assert!(!save.tick(surface.ui.settings.theme,true,at)?);
@@ -1042,16 +1041,16 @@ fn appearance_autosave_without_hiding_or_applying_watch_settings() -> Result<(),
     run("reader",scratch)?;
     assert_eq!(surface.ui.overlay,Overlay::ThemeMenu);
     let stamp=fs::metadata(&file).unwrap().modified().unwrap();
-    let _=surface.frame(528.+RAIL,461.,false,true);
+    let _=surface.frame(580.+RAIL,263.,false,true);
     for _ in 0..240 {
         assert!(!save.tick(surface.ui.settings.theme,false,Instant::now())?);
     }
     assert_eq!(stamp,fs::metadata(&file).unwrap().modified().unwrap());
     // Release and keyboard changes flush without waiting for another frame.
-    let _=surface.frame(683.+RAIL,511.,true,false);
+    let _=surface.frame(708.+RAIL,311.,true,false);
     assert_eq!(surface.ui.settings.theme.background_blur,50);
     assert!(!save.tick(surface.ui.settings.theme,true,Instant::now())?);
-    let _=surface.frame(683.+RAIL,511.,false,true);
+    let _=surface.frame(708.+RAIL,311.,false,true);
     assert!(save.tick(surface.ui.settings.theme,false,Instant::now())?);
     assert_eq!(Settings::load().theme.background_blur,50);
     let _=surface.ui.on_key(Key::Right,None);
@@ -1431,18 +1430,42 @@ fn github_links_and_updates_overlay_route_cleanly() -> Result<(), String> {
     // GitHub repository button inside Updates sheet
     assert!(matches!(f.local(520., 368.), UiAction::OpenGitHub));
     assert_eq!(f.ui.overlay, Overlay::None);
-    // Options -> GitHub row (menu y = 72 + 463 = 535..574)
+    // Options -> GitHub row (menu y = 72 + 222 = 294..333)
     assert!(matches!(f.local(709., 35.), UiAction::None));
     assert_eq!(f.ui.overlay, Overlay::Tools);
-    assert!(matches!(f.local(650., 554.), UiAction::OpenGitHub));
+    assert!(matches!(f.local(650., 313.), UiAction::OpenGitHub));
     assert_eq!(f.ui.overlay, Overlay::None);
-    // Options -> Updates row (menu y = 72 + 422 = 494..533)
+    // Options -> Updates row (menu y = 72 + 181 = 253..292)
     assert!(matches!(f.local(709., 35.), UiAction::None));
     assert_eq!(f.ui.overlay, Overlay::Tools);
-    assert!(matches!(f.local(650., 513.), UiAction::None));
+    assert!(matches!(f.local(650., 272.), UiAction::None));
     assert_eq!(f.ui.overlay, Overlay::Updates);
     // Releases page button inside Updates sheet
     assert!(matches!(f.local(750., 368.), UiAction::OpenReleases));
     assert_eq!(f.ui.overlay, Overlay::None);
+    Ok(())
+}
+
+#[test]
+fn inline_custom_theme_editor_and_copy_preset_stay_in_appearance() -> Result<(), String> {
+    let mut f = Surface::new(1.25, Settings::parse("theme=4\n"))?;
+    assert!(matches!(f.local(810., 35.), UiAction::None));
+    assert_eq!(f.ui.overlay, Overlay::ThemeMenu);
+    // Click "Copy preset" (x = 242+172..538 = 414..538, y = 72+86+118 = 276..309)
+    assert!(matches!(f.local(476., 292.), UiAction::None));
+    assert_eq!(f.ui.overlay, Overlay::ThemeMenu);
+    assert_eq!(f.ui.settings.theme.index, 6);
+    assert_eq!(f.ui.settings.theme.custom, theme::PRESETS[4]);
+    // Select Background role tab (i=0: x = 242..311, y = 72+256 = 328..360)
+    assert!(matches!(f.local(275., 344.), UiAction::None));
+    assert_eq!(f.ui.overlay, Overlay::ThemeMenu);
+    // Edit Hex inline without bouncing to a separate ColorPicker overlay
+    assert!(matches!(f.local(310., 480.), UiAction::None));
+    assert_eq!(f.ui.active_edit, Some(EditField::CustomHex));
+    f.ui.on_key(Key::SelectAll, None);
+    f.ui.on_key(Key::Paste, Some("#102030"));
+    f.ui.on_key(Key::Enter, None);
+    assert_eq!(f.ui.overlay, Overlay::ThemeMenu);
+    assert_eq!(f.ui.settings.theme.custom[0], 0x10_2030);
     Ok(())
 }

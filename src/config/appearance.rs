@@ -169,6 +169,41 @@ fn call_pattern_save_only_changes_its_own_setting()->Result<(),String>{
     fs::remove_dir(path).map_err(|e|e.to_string())
 }
 
+pub(crate) fn save_language(lang: crate::i18n::Lang) -> Result<(), String> {
+    record_save(Operation::SaveLanguage, || {
+        let _guard = WRITE_LOCK.lock().map_err(|_| "Settings locked.")?;
+        write_language(&data_dir()?, lang)
+    })
+    .map(|_| ())
+}
+
+fn write_language(dir: &Path, lang: crate::i18n::Lang) -> Result<bool, String> {
+    let path = dir.join("settings.ini");
+    let original = read(&path)?;
+    let raw = original.as_deref().unwrap_or_default();
+    let body = raw.trim_start_matches('\u{feff}');
+    let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut next = raw[..raw.len() - body.len()].to_owned();
+    next.push_str("language=");
+    next.push_str(lang.code());
+    next.push_str(newline);
+    for line in body.split_inclusive('\n') {
+        if line
+            .split_once('=')
+            .is_none_or(|(key, _)| key.trim() != "language")
+        {
+            next.push_str(line);
+        }
+    }
+    if next == raw {
+        return Ok(false);
+    }
+    if Settings::parse(&next).language != lang {
+        return Err("Invalid language setting.".into());
+    }
+    commit(dir, &path, &original, &next, "language")
+}
+
 pub(crate) fn save_live_hr(enabled: bool) -> Result<(), String> {
     record_save(Operation::SaveLiveHr, || {
         let _guard = WRITE_LOCK.lock().map_err(|_| "Settings locked.")?;

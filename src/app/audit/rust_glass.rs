@@ -299,7 +299,7 @@ pub(super) fn run() -> Result<(), String> {
         for n in 0..=50 {
             let percent=2*n;
             let event=InputState{
-                mx:528.+310.*percent as f32/100.,my:511.,pressed:n==0,down:true,clicked:false,
+                mx:580.+256.*percent as f32/100.,my:311.,pressed:n==0,down:true,clicked:false,
                 now:inp.now+Duration::from_millis(n*18),..inp
             };
             let at=Instant::now();
@@ -316,7 +316,7 @@ pub(super) fn run() -> Result<(), String> {
             }
             if n>0 {blur_ticks.push(single);through.push(both);}
         }
-        let release=InputState{mx:838.,my:511.,clicked:true,..inp};
+        let release=InputState{mx:836.,my:311.,clicked:true,..inp};
         render(&mut cv,&mut ui,&s,release,scale,true);
         summary(&mut metrics, &format!("{factor}% blur pointer"), &mut blur_ticks);
         summary(&mut metrics, &format!("{factor}% blur settled"), &mut through);

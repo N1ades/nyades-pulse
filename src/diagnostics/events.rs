@@ -38,6 +38,7 @@ pub(crate) enum Operation {
     SaveAppearance,
     SaveCallPattern,
     SaveLiveHr,
+    SaveLanguage,
     Open,
     Connect,
     Pair,

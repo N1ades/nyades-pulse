@@ -88,6 +88,7 @@ impl UiState {
         snap: &AppSnapshot,
         inp: InputState,
     ) -> UiAction {
+        let lang = self.settings.language;
         let mut action = UiAction::None;
         let t = &snap.tracker;
         let cfg = &mut self.settings.tracker;
@@ -97,25 +98,25 @@ impl UiState {
         cv.surface(Rect::new(32., 112., 896., 92.), p.panel, p.line);
         let (headline, detail, dot_color) = if !cfg.enabled {
             (
-                "Tracker off",
+                crate::i18n::tr(lang, "Tracker off"),
                 "Enable to spawn a virtual tracker between your wrist and elbow in SteamVR.",
                 p.muted,
             )
         } else if !t.driver_installed {
             (
-                "SteamVR driver not installed",
+                crate::i18n::tr(lang, "SteamVR driver not installed"),
                 "Click Install driver below, then restart SteamVR once.",
                 p.warn,
             )
         } else if t.steamvr_connected && !t.driver_active {
             (
-                "Restart SteamVR to activate",
+                crate::i18n::tr(lang, "Restart SteamVR to activate"),
                 "Driver is installed. Restart SteamVR once so the virtual tracker loads.",
                 p.warn,
             )
         } else if !t.steamvr_connected {
             (
-                "Waiting for SteamVR",
+                crate::i18n::tr(lang, "Waiting for SteamVR"),
                 "Start SteamVR and VRChat — tracking connects automatically in the background.",
                 p.warn,
             )
@@ -129,10 +130,10 @@ impl UiState {
                 (false, true, false) => "Right tracker active in SteamVR. Ready for VRChat FBT calibration.",
                 _ => "Tracker active in SteamVR.",
             };
-            ("Tracking live in SteamVR", detail, p.ok)
+            (crate::i18n::tr(lang, "Tracking live in SteamVR"), detail, p.ok)
         } else {
             (
-                "Waiting for headset & controller",
+                crate::i18n::tr(lang, "Waiting for headset & controller"),
                 "Wake your headset and the selected hand controller so SteamVR tracks them.",
                 p.warn,
             )
@@ -151,10 +152,10 @@ impl UiState {
 
         let toggle_btn = Rect::new(714., 136., 186., 44.);
         if cfg.enabled {
-            if draw_btn(cv, p, toggle_btn, "Stop tracker", false, true, inp) {
+            if draw_btn(cv, p, toggle_btn, crate::i18n::tr(lang, "Stop tracker"), false, true, inp) {
                 cfg.enabled = false;
             }
-        } else if draw_btn(cv, p, toggle_btn, "Enable tracker", true, false, inp) {
+        } else if draw_btn(cv, p, toggle_btn, crate::i18n::tr(lang, "Enable tracker"), true, false, inp) {
             cfg.enabled = true;
         }
 
@@ -163,11 +164,16 @@ impl UiState {
 
         // Row 1: Arm selector
         cv.text(B, 15., 58., 243., p.fg, "Tracked arm");
+        let arm_labels = [
+            crate::i18n::tr(lang, "Left"),
+            crate::i18n::tr(lang, "Right"),
+            crate::i18n::tr(lang, "Both"),
+        ];
         if let Some(choice) = liquid::segment(
             cv,
             p,
             Rect::new(560., 234., 340., 34.),
-            &["Left", "Right", "Both"],
+            &arm_labels,
             cfg.arm.index(),
             inp,
         ) {
@@ -298,11 +304,11 @@ impl UiState {
             cfg.use_watch_imu = !cfg.use_watch_imu;
         }
         if cfg.use_watch_imu && t.watch_imu_active {
-            if draw_btn(cv, p, Rect::new(312., 455., 104., 32.), "Zero watch", false, false, inp) {
+            if draw_btn(cv, p, Rect::new(312., 455., 104., 32.), crate::i18n::tr(lang, "Zero watch"), false, false, inp) {
                 action = UiAction::ZeroTrackerWatch;
             }
         } else if cfg.use_watch_imu && snap.watch.link.connected().is_none() {
-            cv.text(R, 12.5, 312., 463., p.muted, "Watch offline");
+            cv.text(R, 12.5, 312., 463., p.muted, crate::i18n::tr(lang, "Offline"));
         }
         if t.steamvr_connected {
             let tpose_label = match t.tpose_countdown {
@@ -379,7 +385,7 @@ impl UiState {
         cv.dot(348., 572., 4.5, drv_color);
         cv.text(B, 16., 362., 562., p.fg, drv_text);
         if !t.driver_installed {
-            if draw_btn(cv, p, Rect::new(492., 555., 116., 32.), "Install driver", true, false, inp) {
+            if draw_btn(cv, p, Rect::new(492., 555., 116., 32.), crate::i18n::tr(lang, "Install driver"), true, false, inp) {
                 action = UiAction::InstallVrDriver;
             }
         }

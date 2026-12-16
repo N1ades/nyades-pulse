@@ -113,20 +113,29 @@ impl UiState {
             .iter()
             .filter(|z| z.enabled)
             .count();
-        cv.text(B, 17., 34., 81., p.fg, "Avatar");
+        let lang = self.settings.language;
+        cv.text(B, 17., 34., 81., p.fg, crate::i18n::tr(lang, "Avatar"));
         cv.text(
             R,
             13.,
             34.,
             106.,
             p.muted,
-            &format!("{n} of 8 zones enabled"),
+            &crate::i18n::zones_enabled(lang, n),
         );
+        let views = [
+            crate::i18n::tr(lang, "Front"),
+            if lang == crate::i18n::Lang::En {
+                "Back"
+            } else {
+                crate::i18n::tr(lang, "Back side")
+            },
+        ];
         if let Some(view) = segment(
             cv,
             p,
             VIEW,
-            &["Front", "Back"],
+            &views,
             usize::from(self.touch_map.back),
             inp,
         ) && (view == 1) != self.touch_map.back
@@ -159,7 +168,7 @@ impl UiState {
             }
         }
         cv.fill(Rect::new(34., 603., MAP_WIDTH, 1.), p.fg, 28);
-        cv.text(B, 14., 34., 620., p.fg, "Input port");
+        cv.text(B, 14., 34., 620., p.fg, crate::i18n::tr(lang, "Input port"));
         self.input(
             cv,
             p,
@@ -196,14 +205,15 @@ impl UiState {
         let name = BODY_ZONES[i].0;
         cv.fill(Rect::new(DIVIDER, 70., 1., 580.), p.fg, 34);
         cv.text(B, 22., x, 81., p.fg, name);
+        let lang = self.settings.language;
         let zone = &mut self.settings.contact.zones[i];
-        if toggle(cv, p, ZONE_SWITCH, "Enable zone", zone.enabled, inp) {
+        if toggle(cv, p, ZONE_SWITCH, crate::i18n::tr(lang, "Enable zone"), zone.enabled, inp) {
             zone.enabled = !zone.enabled;
             self.touch_demo = None;
             self.test_capture = None;
         }
         let zone = zone.clone();
-        cv.text(B, 13., x, 119., body.fg, "VRChat Contact Receiver");
+        cv.text(B, 13., x, 119., body.fg, crate::i18n::tr(lang, "VRChat Contact Receiver"));
         self.input(
             cv,
             p,
@@ -213,7 +223,7 @@ impl UiState {
             "/avatar/parameters/…",
             inp,
         );
-        cv.text(R, 13., x, 193., body.fg, "Input level");
+        cv.text(R, 13., x, 193., body.fg, crate::i18n::tr(lang, "Input level"));
         let limit = format!("Threshold {}%", self.settings.contact.threshold_pct);
         cv.text(
             R,
@@ -288,7 +298,7 @@ impl UiState {
         );
 
         let sim = SIM;
-        if draw_btn(cv, p, sim, "Simulate touch", false, false, inp) {
+        if draw_btn(cv, p, sim, crate::i18n::tr(lang, "Simulate touch"), false, false, inp) {
             let cfg = &self.settings.contact;
             let preview = simulate(cfg, i);
             self.touch_map.ripple = (preview.is_some() && !p.still).then_some(inp.now);
@@ -367,22 +377,27 @@ impl UiState {
             return UiAction::TestTouch(i, watch.layout_session);
         }
         cv.fill(Rect::new(x, 371., width, 1.), p.fg, 32);
-        cv.text(B, 17., x, 394., body.fg, "Watch alerts");
+        cv.text(B, 17., x, 394., body.fg, crate::i18n::tr(lang, "Watch alerts"));
         let active = self.settings.contact.active;
         if toggle(cv, p, ALERT_SWITCH, "", active, inp) {
             self.settings.contact.active = !active;
         }
-        cv.text(R, 13., x, 425., body.muted, "Applies to all enabled zones.");
+        cv.text(R, 13., x, 425., body.muted, crate::i18n::tr(lang, "Applies to all enabled zones."));
         let choices = [Trigger::Touch, Trigger::Release, Trigger::Both];
         let selected = choices
             .iter()
             .position(|v| *v == self.settings.contact.trigger)
             .unwrap_or_default();
+        let trig_labels = [
+            crate::i18n::tr(lang, "On touch"),
+            crate::i18n::tr(lang, "On release"),
+            crate::i18n::tr(lang, "Both"),
+        ];
         if let Some(n) = segment(
             cv,
             p,
             Rect::new(x, 449., width, 33.),
-            &["On touch", "On release", "Both"],
+            &trig_labels,
             selected,
             inp,
         ) {
@@ -393,19 +408,19 @@ impl UiState {
         let cfg = &self.settings.contact;
         let fields = [
             (
-                "Threshold (%)",
+                crate::i18n::tr(lang, "Threshold (%)"),
                 EditField::ContactThreshold,
                 cfg.threshold_pct.to_string(),
                 "0–100",
             ),
             (
-                "Min. hold (ms)",
+                crate::i18n::tr(lang, "Min. hold (ms)"),
                 EditField::ContactHold,
                 cfg.hold_ms.to_string(),
                 "0 = immediately",
             ),
             (
-                "Cooldown (ms)",
+                crate::i18n::tr(lang, "Cooldown (ms)"),
                 EditField::ContactCooldown,
                 cfg.cooldown_ms.to_string(),
                 "0 = no delay",
@@ -425,7 +440,7 @@ impl UiState {
             body.muted,
             "Cooldown 0 = no delay. A held touch won’t repeat.",
         );
-        if draw_btn(cv,p,Rect::new(x,606.,218.,36.),"Test call vibration…",false,false,inp) {
+        if draw_btn(cv,p,Rect::new(x,606.,218.,36.),crate::i18n::tr(lang, "Test call vibration"),false,false,inp) {
             self.open_call_sheet();
             return UiAction::None;
         }

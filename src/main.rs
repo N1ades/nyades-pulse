@@ -13,6 +13,7 @@ mod contact;
 mod crypto;
 mod diagnostics;
 mod history;
+mod i18n;
 mod osc;
 mod proto;
 #[cfg_attr(feature="study",path="study_runtime.rs")]

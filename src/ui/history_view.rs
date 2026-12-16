@@ -110,17 +110,25 @@ impl HistoryView {
         p: Paint,
         inp: InputState,
         expanded: bool,
+        lang: crate::i18n::Lang,
     ) -> UiAction {
         if self.end.is_none() {
             self.latest()
         }
         self.collect();
         let top = if expanded { 85. } else { 115. };
+        let periods = [
+            crate::i18n::tr(lang, PERIODS[0]),
+            crate::i18n::tr(lang, PERIODS[1]),
+            crate::i18n::tr(lang, PERIODS[2]),
+            crate::i18n::tr(lang, PERIODS[3]),
+            crate::i18n::tr(lang, PERIODS[4]),
+        ];
         if let Some(i) = liquid::segment(
             cv,
             p,
             Rect::new(34., top, 443., 36.),
-            &PERIODS,
+            &periods,
             self.period.unwrap_or(1),
             inp,
         ) {
@@ -128,9 +136,9 @@ impl HistoryView {
             self.picker = false;
             self.latest();
         }
-        let label = self.metric.map_or("All readings", Metric::label);
+        let label = self.metric.map_or(crate::i18n::tr(lang, "All readings"), Metric::label);
         let filter = if self.picker {
-            "Back to readings".to_owned()
+            crate::i18n::tr(lang, "Back to readings").to_owned()
         } else {
             format!("{label}   ›")
         };
@@ -155,7 +163,7 @@ impl HistoryView {
             } else if newer {
                 "Refresh · new readings"
             } else {
-                "Refresh"
+                crate::i18n::tr(lang, "Refresh")
             },
             false,
             false,

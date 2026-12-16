@@ -73,10 +73,11 @@ impl UiState {
         } else {
             draft.trim()
         };
+        let lang = self.settings.language;
         let empty = value.is_empty();
         let valid = !empty && self.edit_error(EditField::AccountId, value).is_none();
         if valid {
-            if draw_btn(cv, p, save, "Save ID", true, false, inp) {
+            if draw_btn(cv, p, save, crate::i18n::tr(lang, "Save ID"), true, false, inp) {
                 self.commit_edit();
                 if self.active_edit.is_none() {
                     let id = self.account_draft.trim();
@@ -90,16 +91,16 @@ impl UiState {
                 }
             }
         } else {
-            liquid::muted_button(cv, p, save, "Save ID");
+            liquid::muted_button(cv, p, save, crate::i18n::tr(lang, "Save ID"));
         }
         if saved && empty {
-            if draw_btn(cv, p, clear, "Clear ID", false, false, inp) {
+            if draw_btn(cv, p, clear, crate::i18n::tr(lang, "Clear ID"), false, false, inp) {
                 self.confirm = Some((CLEAR.to_owned(), inp.now + Duration::from_secs(10)));
                 self.focus.cancel();
                 return UiAction::None;
             }
         } else {
-            liquid::muted_button(cv, p, clear, "Clear ID");
+            liquid::muted_button(cv, p, clear, crate::i18n::tr(lang, "Clear ID"));
         }
         // Session removal is deliberately not part of either account action.
         let key = "forget_tok";
@@ -107,11 +108,14 @@ impl UiState {
             cv,
             p,
             forget,
-            if self.armed(key, inp.now) {
-                "Confirm forget?"
-            } else {
-                "Forget session"
-            },
+            crate::i18n::tr(
+                lang,
+                if self.armed(key, inp.now) {
+                    "Confirm forget?"
+                } else {
+                    "Forget session"
+                },
+            ),
             false,
             true,
             inp,

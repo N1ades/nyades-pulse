@@ -9,7 +9,7 @@ const NAV_Y: [f32; 11] = [105.,141.,177.,213.,294.,330.,366.,402.,438.,519.,555.
 const NAMES: [&str; 11] = [
     "Pulse",
     "Touch alerts",
-    "VRChat output",
+    "OSC output",
     "History",
     "Connection",
     "Notifications",
@@ -22,7 +22,7 @@ const NAMES: [&str; 11] = [
 const TITLES: [&str; 11] = [
     "Heart rate",
     "Touch alerts",
-    "VRChat",
+    "OSC output",
     "History",
     "Your watch",
     "Notifications",
@@ -460,6 +460,7 @@ impl UiState {
         }
         liquid::glyph(cv, Page::Pulse, x+3., 25., signal(p));
         cv.text(B,17.,x+34.,25.,ink,"Nyades Pulse");
+        let lang = self.settings.language;
         let folded = self.rail_folded;
         for (k, target) in PAGES.iter().copied().enumerate() {
             let g = group(k);
@@ -472,7 +473,7 @@ impl UiState {
                     cv.rounded(h, 8., ink, if inp.down { 36 } else { 15 });
                 }
                 let head_color=if hover {ink}else{p.muted};
-                let title = ["Activity", "Watch", "Personalize"][g];
+                let title = crate::i18n::tr(lang, ["Activity", "Watch", "Personalize"][g]);
                 cv.text(B, 12.5, x + 2., h.y + 7., head_color, title);
                 let (cx, cy) = (h.x + h.w - 14., h.y + 14.);
                 if visible {
@@ -525,13 +526,13 @@ impl UiState {
             } else {
                 liquid::glyph(cv, target, left(25.), center - 9., icon);
             }
-            cv.text(
+            cv.text_clip(
                 if active { B } else { R },
                 15.,
-                left(55.),
-                center - 7.5,
+                Rect::new(left(55.), center - 12., 152., 24.),
                 ink,
-                NAMES[k],
+                crate::i18n::tr(lang, NAMES[k]),
+                false,
             );
             if target == Page::Contacts && self.settings.contact.active {
                 cv.dot(left(209.), center, 3.0, p.ok);
@@ -551,20 +552,20 @@ impl UiState {
             if let Some(status)=self.interval.sidebar(snap){
                 status
             } else if snap.watch.link.connected().is_some_and(|w| w.off_wrist) {
-                "Off wrist"
+                crate::i18n::tr(lang, "Off wrist")
             } else if !self.settings.watch.live_hr {
-                "Live HR off"
+                crate::i18n::tr(lang, "Live HR off")
             } else if snap.watch.link.connected().is_some_and(|w| w.live_wrist_paused) {
-                "Live paused"
+                crate::i18n::tr(lang, "Live paused")
             } else if snap.hr.live {
-                "Connected"
+                crate::i18n::tr(lang, "Connected")
             } else {
-                "No reading"
+                crate::i18n::tr(lang, "No reading")
             }
         } else if self.connection.phase.busy() {
-            "Connecting"
+            crate::i18n::tr(lang, "Connecting")
         } else {
-            "Offline"
+            crate::i18n::tr(lang, "Offline")
         };
         cv.fill(Rect::new(left(20.), 604., 199., 1.), ink, 35);
         #[cfg(feature = "study")]
@@ -673,9 +674,9 @@ impl UiState {
                 self.overlay = Overlay::Updates;
             }
         }
-        cv.text(B, 23., 32., 22., ink, TITLES[i]);
+        cv.text(B, 23., 32., 22., ink, crate::i18n::tr(lang, TITLES[i]));
         if !HINTS[i].is_empty() {
-            cv.text(R, 14., 33., 78., p.muted, HINTS[i]);
+            cv.text(R, 14., 33., 78., p.muted, crate::i18n::tr(lang, HINTS[i]));
         }
         let start = cv.controls.len();
         if live {
@@ -685,15 +686,12 @@ impl UiState {
                 .connected()
                 .and_then(|c| c.battery)
                 .map_or_else(
-                    || "Watch details".to_string(),
+                    || crate::i18n::tr(lang, "Watch details").to_string(),
                     |b| {
-                        format!(
-                            "{}  ·  {b}% battery   ›",
-                            if cfg!(feature = "study") {
-                                "Demo D3"
-                            } else {
-                                "Watch D3"
-                            }
+                        crate::i18n::battery_label(
+                            lang,
+                            if cfg!(feature = "study") { "Demo D3" } else { "Watch D3" },
+                            b,
                         )
                     },
                 );
@@ -707,10 +705,10 @@ impl UiState {
                     if cfg!(feature = "study") {
                         "Demo D3 connected  ›"
                     } else {
-                        "Watch connected  ›"
+                        crate::i18n::tr(lang, "Watch connected  ›")
                     }
                 } else {
-                    "Watch offline  ›"
+                    crate::i18n::tr(lang, "Watch offline  ›")
                 },
                 Page::Device,
             )),
@@ -733,13 +731,13 @@ impl UiState {
         let close = Rect::new(w - 53., 17., 36., 36.);
         let min = Rect::new(w - 94., 17., 36., 36.);
         cv.fill(Rect::new(w - 230., 25., 1., 20.), ink, 39);
-        if label(cv, theme, p, "Appearance", inp) {
+        if label(cv, theme, p, crate::i18n::tr(lang, "Appearance"), inp) {
             self.commit_edit();
             if self.active_edit.is_none() {
                 self.overlay = Overlay::ThemeMenu;
             }
         }
-        if label(cv, tools, p, "Options", inp) {
+        if label(cv, tools, p, crate::i18n::tr(lang, "Options"), inp) {
             self.commit_edit();
             if self.active_edit.is_none() {
                 self.overlay = Overlay::Tools;
@@ -803,8 +801,9 @@ impl UiState {
         // Keep the chart's medical signal red, but do not use its more
         // saturated color for small type on a translucent background.
         cv.text(B, 20., unit, 125., theme::blend(signal(p),ink,0.76), "BPM");
+        let lang = self.settings.language;
         if let Some(age) = hr.age_seconds {
-            cv.text(R, 13., 300., 127., subtle, &format!("Received {age}s ago"));
+            cv.text(R, 13., 300., 127., subtle, &crate::i18n::received_ago(lang, age));
         }
         let count = hr.history.len();
         if count > 1 {
@@ -1197,10 +1196,10 @@ mod tests {
             let mut u=UiState::new(Default::default(),false);
             u.overlay=Overlay::ThemeMenu;
             render(&mut u,&mut cv,scale,&snap,neutral());
-            // Appearance anchor: right edge 866. slider x518..848,
-            // actual track 528..838 in page-local DIP.
-            for (x,a) in [(528.,0),(838.,100),(683.,50)]{
-                let hit=InputState{mx:x,my:461.,..neutral()};
+            // Appearance anchor: right edge 866 -> menu x=222..866, right col x=570..846,
+            // opacity slider track 580..836 at y=244..283 in page-local DIP.
+            for (x,a) in [(580.,0),(836.,100),(708.,50)]{
+                let hit=InputState{mx:x,my:263.,..neutral()};
                 for frame in [InputState{down:true,pressed:true,..hit},InputState{clicked:true,..hit}] {
                     render(&mut u,&mut cv,scale,&snap,frame);
                 }
@@ -1218,13 +1217,13 @@ mod tests {
             u.settings.theme.reduce_transparency=false;
             render(&mut u,&mut cv,scale,&snap,neutral());
             assert_eq!(cv.glass[4],0.);
-            // Reduce transparency removed the focused target. Reverse-tab
-            // through Reset appearance, Blur and Opacity, in that order.
-            for y in [596.,511.,461.] {
+            // Reduce transparency removed the focused target. Reverse-tab through
+            // Reset appearance, Reduce motion, Reduce transparency, Blur, and Opacity.
+            for (x, y) in [(330., 530.), (708., 457.), (708., 413.), (708., 311.), (708., 263.)] {
                 let _=u.on_key(Key::BackTab,None);
                 render(&mut u,&mut cv,scale,&snap,neutral());
-                let target=u.focus.hit(589.,y).expect("enabled appearance target");
-                assert!(u.focus.focused(target),"focus y={y}");
+                let target=u.focus.hit(x,y).expect("enabled appearance target");
+                assert!(u.focus.focused(target),"focus ({x},{y})");
             }
             let _=u.on_key(Key::End,None);
             render(&mut u,&mut cv,scale,&snap,neutral());
@@ -1506,8 +1505,8 @@ mod appearance_checks {
             };
             tap(&mut u,&mut c,810.,35.);
             assert_eq!(u.overlay,Overlay::ThemeMenu);
-            for (x,v) in [(528.,0),(838.,100),(683.,50)]{
-                tap(&mut u,&mut c,x,511.);
+            for (x,v) in [(580.,0),(836.,100),(708.,50)]{
+                tap(&mut u,&mut c,x,311.);
                 assert_eq!(blur(&u.settings),Some(v));
                 assert_eq!((u.settings.theme.background_opacity,u.settings.theme.hue_shift),(20,-78));
             }
@@ -1527,16 +1526,16 @@ mod appearance_checks {
             let _=u.on_key(Key::Left,None);
             frame(&mut u,&mut c,off());
             assert_eq!(blur(&u.settings),Some(98));
-            tap(&mut u,&mut c,814.,368.);
+            tap(&mut u,&mut c,814.,413.);
             assert!(u.settings.theme.reduce_transparency);
             assert_eq!(c.glass[4],1.);
-            tap(&mut u,&mut c,528.,511.);
+            tap(&mut u,&mut c,580.,311.);
             assert_eq!(blur(&u.settings),Some(98));
-            tap(&mut u,&mut c,814.,368.);
+            tap(&mut u,&mut c,814.,413.);
             assert_eq!(u.settings.theme.background_opacity,19);
-            for (x,a) in [(528.,0),(838.,100)]{
-                tap(&mut u,&mut c,x,461.);
-                tap(&mut u,&mut c,683.,511.);
+            for (x,a) in [(580.,0),(836.,100)]{
+                tap(&mut u,&mut c,x,263.);
+                tap(&mut u,&mut c,708.,311.);
                 assert_eq!(u.settings.theme.background_opacity,a);
                 assert_eq!(blur(&u.settings),Some(50));
             }

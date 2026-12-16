@@ -230,15 +230,16 @@ impl UiState {
         inp: InputState,
         control: Rect,
     ) -> bool {
+        let lang = self.settings.language;
         let enabled = self.settings.watch.live_hr;
         if let Some(w) = snap.watch.link.connected()
             && !enabled
             && w.off_wrist
         {
-            liquid::muted_button(cv, p, control, "Watch off wrist");
+            liquid::muted_button(cv, p, control, crate::i18n::tr(lang, "Off wrist"));
             return false;
         }
-        liquid::toggle(cv, p, control, "Live HR from watch", enabled, inp)
+        liquid::toggle(cv, p, control, crate::i18n::tr(lang, "Live HR from watch"), enabled, inp)
     }
 
     #[cfg(test)]
@@ -255,17 +256,21 @@ impl UiState {
         inp: InputState,
         control: Rect,
     ) -> Option<UiAction> {
+        let lang = self.settings.language;
         let active = self.interval.running(snap);
         let paused = state(snap) == PeriodicHr::Paused;
-        let label = if self.interval.open {
-            "Back to pulse"
-        } else if paused {
-            "Interval paused"
-        } else if active {
-            "Interval details"
-        } else {
-            "Interval…"
-        };
+        let label = crate::i18n::tr(
+            lang,
+            if self.interval.open {
+                "Back"
+            } else if paused {
+                "Interval paused"
+            } else if active {
+                "Interval details"
+            } else {
+                "Interval…"
+            },
+        );
         // A second click on Stop must never land on Live HR as the UI
         // changes back to idle. The action at SWITCH is always a safe one.
         let disclosure = if active || paused {

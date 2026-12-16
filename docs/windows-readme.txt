@@ -177,7 +177,7 @@ Stop. If it is quiet, reconnect before starting another test. In Notifications,
 select Details next to Stop to check the latest steps and times. These
 details stay in memory. A lost connection cannot guarantee a final stop.
 
-VRChat output
+OSC output
 VRCOSC, Nyades, Classic, Digits and Chatbox are fixed entries with independent
 switches. A new profile starts with these enabled. Existing saved choices win.
 Chatbox can show your data to other users. Turn it off before connecting if
