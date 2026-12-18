@@ -661,6 +661,9 @@ impl UiState {
         let nav=!self.focus.by_keyboard && self.lens_pos>=0. && (self.lens_pos-target).abs()>0.002;
         !self.settings.theme.reduce_motion && (ripple || nav)
     }
+    pub(crate) fn connection_busy(&self) -> bool {
+        self.connection.phase.busy()
+    }
     pub(crate) fn settle_key(&self)->bool { self.focus.activate }
     fn open_call_sheet(&mut self) {
         self.focus.cancel();

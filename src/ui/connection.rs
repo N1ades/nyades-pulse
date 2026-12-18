@@ -229,6 +229,61 @@ impl Phase {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum StepState {
+    Pending,
+    Active,
+    Done,
+    Failed,
+}
+
+/// Derives the 5-stage visual connection pipeline directly from live transport state.
+///
+/// Stages:
+/// 0. Find Watch D3 in Windows Bluetooth
+/// 1. Windows Bluetooth pairing / link key
+/// 2. Watch RFCOMM channel
+/// 3. Watch D3 confirmation & HiChain auth
+/// 4. Sync watch telemetry & ready
+pub(super) fn connection_steps(link: &LinkState, phase: Phase) -> ([StepState; 5], usize) {
+    use StepState::{Active, Done, Failed, Pending};
+    match phase {
+        Phase::Connected => ([Done, Done, Done, Done, Done], 5),
+        Phase::Idle => ([Pending, Pending, Pending, Pending, Pending], 0),
+        Phase::Missing => ([Failed, Pending, Pending, Pending, Pending], 1),
+        Phase::Windows => ([Done, Active, Pending, Pending, Pending], 2),
+        Phase::WindowsError => ([Done, Failed, Pending, Pending, Pending], 2),
+        Phase::RadioError => ([Done, Done, Failed, Pending, Pending], 3),
+        Phase::PairRequired => ([Done, Done, Pending, Failed, Pending], 4),
+        Phase::Confirmation => ([Done, Done, Done, Active, Pending], 4),
+        Phase::Timeout
+        | Phase::Locked
+        | Phase::Setup
+        | Phase::AccountMissing
+        | Phase::AccountMismatch
+        | Phase::Session
+        | Phase::Unverified => ([Done, Done, Done, Failed, Pending], 4),
+        Phase::Opening => {
+            let msg = link.status_text().to_ascii_lowercase();
+            if msg.contains("syncing") {
+                ([Done, Done, Done, Done, Active], 5)
+            } else if msg.contains("saved pulse")
+                || msg.contains("authenticat")
+                || msg.contains("verif")
+                || msg.contains("session")
+            {
+                ([Done, Done, Done, Active, Pending], 4)
+            } else if msg.contains("rfcomm") {
+                ([Done, Done, Active, Pending, Pending], 3)
+            } else if msg.contains("searching") || msg.contains("resolving") {
+                ([Active, Pending, Pending, Pending, Pending], 1)
+            } else {
+                ([Done, Active, Pending, Pending, Pending], 2)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Flow {
     pub(super) phase: Phase,
@@ -399,5 +454,54 @@ mod tests {
                 assert!(matches!(f.primary(),UiAction::Watch(WatchCmd::Connect)));
             }
         }
+    }
+
+    #[test]
+    fn five_stage_connection_stepper_tracks_every_live_phase() {
+        use StepState::{Active, Done, Failed, Pending};
+        assert_eq!(
+            connection_steps(&LinkState::Disconnected("Idle".into()), Phase::Idle),
+            ([Pending, Pending, Pending, Pending, Pending], 0)
+        );
+        assert_eq!(
+            connection_steps(&LinkState::Disconnected("No paired Huawei Watch found.".into()), Phase::Missing),
+            ([Failed, Pending, Pending, Pending, Pending], 1)
+        );
+        assert_eq!(
+            connection_steps(&LinkState::Connecting("Searching for Watch D3 in Windows Bluetooth…".into()), Phase::Opening),
+            ([Active, Pending, Pending, Pending, Pending], 1)
+        );
+        assert_eq!(
+            connection_steps(&LinkState::Connecting("Resetting old Windows Bluetooth pairing…".into()), Phase::Opening),
+            ([Done, Active, Pending, Pending, Pending], 2)
+        );
+        assert_eq!(
+            connection_steps(&LinkState::Pairing(crate::watch::AWAIT_WINDOWS.into()), Phase::Windows),
+            ([Done, Active, Pending, Pending, Pending], 2)
+        );
+        assert_eq!(
+            connection_steps(&LinkState::Connecting("Opening RFCOMM (attempt 2)…".into()), Phase::Opening),
+            ([Done, Done, Active, Pending, Pending], 3)
+        );
+        assert_eq!(
+            connection_steps(&LinkState::Connecting("Checking the saved Pulse connection.".into()), Phase::Opening),
+            ([Done, Done, Done, Active, Pending], 4)
+        );
+        assert_eq!(
+            connection_steps(&LinkState::Pairing(crate::watch::AWAIT_WATCH.into()), Phase::Confirmation),
+            ([Done, Done, Done, Active, Pending], 4)
+        );
+        assert_eq!(
+            connection_steps(&LinkState::Connecting("Syncing watch telemetry…".into()), Phase::Opening),
+            ([Done, Done, Done, Done, Active], 5)
+        );
+        assert_eq!(
+            connection_steps(&LinkState::Disconnected("RFCOMM connect failed (WSA 10051)".into()), Phase::RadioError),
+            ([Done, Done, Failed, Pending, Pending], 3)
+        );
+        assert_eq!(
+            connection_steps(&LinkState::Connected(Box::default()), Phase::Connected),
+            ([Done, Done, Done, Done, Done], 5)
+        );
     }
 }

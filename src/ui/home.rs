@@ -609,9 +609,12 @@ impl UiState {
         snap: &AppSnapshot,
         inp: InputState,
     ) -> UiAction {
+        use crate::i18n::tr;
+        use connection::{Phase, StepState, connection_steps};
+
         cv.rounded(w, 24., p.panel, 255);
-        let x = w.x + 40.;
-        let y = w.y + 35.;
+        let x = w.x + 32.;
+        let inner_w = (w.w - 64.).max(320.);
         let cw = snap.watch.link.connected();
         let reason = if cfg!(feature = "study") {
             "In-memory demo. No Bluetooth requests, pairing or vibration."
@@ -620,35 +623,357 @@ impl UiState {
         };
         let lang = self.settings.language;
         let phase = self.connection.phase;
-        cv.text(
-            Font::Semibold,
-            27.,
-            x,
-            y,
-            p.fg,
-            if self.connection.cancelling {
-                crate::i18n::tr(lang, "Cancelling…")
+        let (steps, current_step) = connection_steps(&snap.watch.link, phase);
+        let any_failed = steps.contains(&StepState::Failed);
+        let busy = phase.busy();
+
+        // Smooth 0..1 wave for active step animation (completely static when Reduce motion is on)
+        let pulse_t = if p.still || !busy {
+            0.5
+        } else {
+            ((std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis())
+                % 1400) as f32)
+                / 1400.
+        };
+        let breathe = 0.5 - 0.5 * (pulse_t * std::f32::consts::TAU).cos();
+
+        // ── 1. Header zone: live status dot + title + tip + stage badge ──
+        let hy = w.y + 18.;
+        let status_col = if cw.is_some() {
+            p.ok
+        } else if self.connection.cancelling || busy {
+            p.accent
+        } else if any_failed {
+            if matches!(phase, Phase::PairRequired | Phase::Timeout) {
+                p.warn
             } else {
-                crate::i18n::tr(lang, phase.screen_title())
-            },
+                p.err
+            }
+        } else {
+            p.muted
+        };
+        if busy && !p.still {
+            cv.ring_alpha(
+                Rect::new(x - 1. - breathe * 3., hy + 7. - breathe * 3., 16. + breathe * 6., 16. + breathe * 6.),
+                8. + breathe * 3.,
+                1.4,
+                p.accent,
+                ((1.0 - breathe * 0.7) * 180.0) as u8,
+            );
+        }
+        cv.dot(x + 7., hy + 15., 5.2, status_col);
+
+        let title = if self.connection.cancelling {
+            tr(lang, "Cancelling…")
+        } else {
+            tr(lang, phase.screen_title())
+        };
+        let badge_w = 176.;
+        cv.text_clip(
+            Font::Semibold,
+            23.,
+            Rect::new(x + 22., hy, inner_w - badge_w - 32., 30.),
+            p.fg,
+            title,
+            false,
         );
         let help = if self.connection.cancelling {
-            "Your saved pairing won’t be removed."
+            tr(lang, "Your saved pairing won’t be removed.")
         } else {
-            crate::i18n::tr(lang, phase.screen_tip())
+            tr(lang, phase.screen_tip())
         };
-        cv.text(Font::Regular, 16., x, y + 53., p.muted, help);
+        cv.text_clip(
+            Font::Regular,
+            14.,
+            Rect::new(x + 22., hy + 30., inner_w - 22., 22.),
+            p.muted,
+            help,
+            false,
+        );
+
+        // Right stage pill badge
+        let badge_r = Rect::new(x + inner_w - badge_w, hy + 2., badge_w, 28.);
+        let badge_txt = if let Some(dev) = cw {
+            dev.battery.map_or_else(
+                || tr(lang, "Connected").to_owned(),
+                |b| format!("{} · {b}%", tr(lang, "Connected")),
+            )
+        } else if current_step > 0 {
+            crate::i18n::step_progress_badge(lang, current_step, 5)
+        } else {
+            tr(lang, "Offline").to_owned()
+        };
+        cv.rounded(badge_r, 14., theme::blend(p.raised, status_col, 0.14), 255);
+        cv.ring(badge_r, 14., 1.1, status_col);
+        cv.text_clip(Font::Semibold, 12.5, badge_r, status_col, &badge_txt, true);
+
+        // ── 2. Horizontal thin progress bar (2.4px stays opaque semantic ink at 0% glass) ──
+        let bar_y = w.y + 76.;
+        cv.fill(Rect::new(x, bar_y, inner_w, 2.4), p.line, 255);
+        let done_count = steps.iter().filter(|s| **s == StepState::Done).count() as f32;
+        let fill_frac = if cw.is_some() {
+            1.0
+        } else if busy {
+            ((done_count + 0.35 + 0.45 * breathe) / 5.0).clamp(0.08, 0.98)
+        } else if any_failed {
+            ((done_count + 0.5) / 5.0).clamp(0.10, 0.95)
+        } else {
+            0.0
+        };
+        if fill_frac > 0.0 {
+            cv.fill(Rect::new(x, bar_y, inner_w * fill_frac, 2.4), status_col, 255);
+        }
+
+        // ── 3. Five-stage live visual connection pipeline (all on one screen) ──
+        let stage_titles = [
+            "Find Watch D3",
+            "Windows Bluetooth",
+            "Watch RFCOMM link",
+            "Watch D3 confirmation",
+            "Sync & ready",
+        ];
+        let mut inline_action = UiAction::None;
+        let list_y = w.y + 88.;
+        let row_pitch = 52.;
+        let row_h = 46.;
+        for i in 0..5usize {
+            let st = steps.get(i).copied().unwrap_or(StepState::Pending);
+            let ry = list_y + i as f32 * row_pitch;
+            let row_r = Rect::new(x, ry, inner_w, row_h);
+            match st {
+                StepState::Active => {
+                    cv.rounded(row_r, 12., theme::blend(p.raised, p.accent, 0.14), 255);
+                    cv.ring(row_r, 12., 1.2, p.accent);
+                }
+                StepState::Failed => {
+                    cv.rounded(row_r, 12., theme::blend(p.raised, p.err, 0.12), 255);
+                    cv.ring(row_r, 12., 1.2, p.err);
+                }
+                StepState::Done | StepState::Pending => {}
+            }
+
+            // Connector line to next stage node
+            let cx = x + 22.;
+            let cy = ry + row_h * 0.5;
+            if i < 4 {
+                let conn_col = if st == StepState::Done { p.ok } else { p.line };
+                cv.fill(Rect::new(cx - 1.0, cy + 13.0, 2.0, row_pitch - 26.0), conn_col, 255);
+            }
+
+            // Circular node indicator (crisp semantic ink at every opacity)
+            let node_r = Rect::new(cx - 12., cy - 12., 24., 24.);
+            match st {
+                StepState::Done => {
+                    cv.ring(node_r, 12., 1.8, p.ok);
+                    cv.polyline(
+                        &[(cx - 4.5, cy + 0.5), (cx - 1.2, cy + 3.8), (cx + 5.0, cy - 3.6)],
+                        2.0,
+                        p.ok,
+                        false,
+                    );
+                }
+                StepState::Active => {
+                    if !p.still {
+                        let expand = breathe * 3.5;
+                        cv.ring_alpha(
+                            Rect::new(
+                                cx - 12. - expand,
+                                cy - 12. - expand,
+                                24. + expand * 2.,
+                                24. + expand * 2.,
+                            ),
+                            12. + expand,
+                            1.3,
+                            p.accent,
+                            ((1.0 - breathe * 0.75) * 190.0) as u8,
+                        );
+                    }
+                    cv.ring(node_r, 12., 2.0, p.accent);
+                    cv.dot(cx, cy, 4.2, p.accent);
+                }
+                StepState::Failed => {
+                    cv.ring(node_r, 12., 1.8, p.err);
+                    cv.line(cx, cy - 5.2, cx, cy + 1.2, 2.0, p.err);
+                    cv.dot(cx, cy + 4.8, 1.4, p.err);
+                }
+                StepState::Pending => {
+                    cv.ring(node_r, 12., 1.2, p.line);
+                    let num = format!("{}", i + 1);
+                    cv.text_clip(Font::Semibold, 12., node_r, p.muted, &num, true);
+                }
+            }
+
+            // Stage title + live stage-specific subtitle
+            let title_col = match st {
+                StepState::Pending => p.muted,
+                StepState::Failed => p.err,
+                StepState::Active | StepState::Done => p.fg,
+            };
+            let title_key = stage_titles.get(i).copied().unwrap_or("");
+            cv.text_clip(
+                if st == StepState::Pending {
+                    Font::Regular
+                } else {
+                    Font::Semibold
+                },
+                14.,
+                Rect::new(x + 48., ry + 4., inner_w - 252., 20.),
+                title_col,
+                tr(lang, title_key),
+                false,
+            );
+
+            let sub_owned: String;
+            let sub_text: &str = if cfg!(feature = "study") && st == StepState::Active {
+                tr(lang, "Simulation preview — no Bluetooth actions are sent.")
+            } else {
+                match (i, st) {
+                    (0, StepState::Done) => tr(lang, "Watch D3 found in Windows Bluetooth."),
+                    (0, StepState::Failed) => {
+                        tr(lang, "Not found in Windows. Open Bluetooth and add Watch D3.")
+                    }
+                    (0, _) => tr(lang, "Locate Watch D3 in Windows Bluetooth devices."),
+
+                    (1, StepState::Done) => tr(lang, "Windows pairing confirmed with link key."),
+                    (1, StepState::Active) if phase == Phase::Windows => {
+                        tr(lang, "Confirm pairing in Windows or on Watch D3 if prompted.")
+                    }
+                    (1, StepState::Active) => {
+                        sub_owned = reason.to_owned();
+                        &sub_owned
+                    }
+                    (1, StepState::Failed) => {
+                        tr(lang, "Pairing failed or key missing. Use Repair Bluetooth or Open Bluetooth.")
+                    }
+                    (1, StepState::Pending) => {
+                        tr(lang, "Verify encrypted Classic Bluetooth link key with Windows.")
+                    }
+
+                    (2, StepState::Done) => tr(lang, "RFCOMM channel open."),
+                    (2, StepState::Active) => {
+                        sub_owned = reason.to_owned();
+                        &sub_owned
+                    }
+                    (2, StepState::Failed) => {
+                        tr(lang, "Watch didn’t answer RFCOMM. Keep watch nearby or click Repair Bluetooth.")
+                    }
+                    (2, StepState::Pending) => {
+                        tr(lang, "Open the encrypted Bluetooth Classic channel to Watch D3.")
+                    }
+
+                    (3, StepState::Done) => tr(lang, "Watch D3 session authorized."),
+                    (3, StepState::Active) if phase == Phase::Confirmation => {
+                        tr(lang, "Unlock Watch D3 and tap the checkmark within 60 seconds.")
+                    }
+                    (3, StepState::Active) => {
+                        sub_owned = reason.to_owned();
+                        &sub_owned
+                    }
+                    (3, StepState::Failed) => tr(lang, phase.screen_tip()),
+                    (3, StepState::Pending) => {
+                        tr(lang, "Verify encrypted Pulse session and Huawei ID on Watch D3.")
+                    }
+
+                    (4, StepState::Done) => {
+                        if let Some(dev) = cw {
+                            let model = if dev.info.model.is_empty() {
+                                "Watch D3"
+                            } else {
+                                dev.info.model.as_str()
+                            };
+                            sub_owned = match dev.battery {
+                                Some(b) => format!("{model} · {b}% · {}", tr(lang, "Connected and streaming watch telemetry.")),
+                                None => format!("{model} · {}", tr(lang, "Connected and streaming watch telemetry.")),
+                            };
+                            &sub_owned
+                        } else {
+                            tr(lang, "Connected and streaming watch telemetry.")
+                        }
+                    }
+                    (4, StepState::Active) => tr(lang, "Syncing watch data…"),
+                    (4, _) => tr(lang, "Load battery, health, alarms, watch faces, and notifications."),
+                    _ => "",
+                }
+            };
+            cv.text_clip(
+                Font::Regular,
+                12.5,
+                Rect::new(x + 48., ry + 24., inner_w - 252., 18.),
+                if st == StepState::Active { p.fg } else { p.muted },
+                sub_text,
+                false,
+            );
+
+            // Right-side per-stage action button (when failed) or crisp status tag
+            let right_r = Rect::new(x + inner_w - 196., ry + 8., 186., 30.);
+            let stage_fix: Option<(&str, UiAction)> = if st == StepState::Failed && !self.connection.cancelling {
+                match (i, phase) {
+                    (0, Phase::Missing) => Some(("Open Bluetooth", UiAction::OpenBluetooth)),
+                    (1, Phase::WindowsError) => {
+                        Some(("Repair Bluetooth", UiAction::Watch(WatchCmd::RepairBluetooth)))
+                    }
+                    (2, Phase::RadioError) => {
+                        Some(("Repair Bluetooth", UiAction::Watch(WatchCmd::RepairBluetooth)))
+                    }
+                    (3, Phase::AccountMissing | Phase::AccountMismatch) => {
+                        Some(("Open Huawei ID", UiAction::None))
+                    }
+                    (3, Phase::PairRequired | Phase::Timeout) => {
+                        Some(("Pair watch", UiAction::Watch(WatchCmd::PairWatch)))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((btn_lbl, btn_act)) = stage_fix {
+                if draw_btn(cv, p, right_r, tr(lang, btn_lbl), false, false, inp) {
+                    if matches!(phase, Phase::AccountMissing | Phase::AccountMismatch) && i == 3 {
+                        self.go(Page::Media);
+                        self.account_draft.clear();
+                        self.begin_edit(EditField::AccountId, "");
+                        return UiAction::None;
+                    }
+                    inline_action = btn_act;
+                }
+            } else {
+                let (tag_key, tag_col) = match st {
+                    StepState::Done => ("Done", p.ok),
+                    StepState::Active => ("In progress…", p.accent),
+                    StepState::Failed => ("Attention", p.err),
+                    StepState::Pending => ("Waiting", p.muted),
+                };
+                let tag_txt = tr(lang, tag_key);
+                let tw = cv.measure(Font::Semibold, 12.5, tag_txt);
+                cv.text(
+                    if matches!(st, StepState::Active | StepState::Failed | StepState::Done) {
+                        Font::Semibold
+                    } else {
+                        Font::Regular
+                    },
+                    12.5,
+                    x + inner_w - 12. - tw,
+                    ry + 15.,
+                    tag_col,
+                    tag_txt,
+                );
+            }
+        }
+
+        // ── 4. Action bar (stays right on this screen so user watches every step live) ──
+        let btn_y = w.y + 358.;
+        let mut bar_action = UiAction::None;
         if !self.connection.cancelling {
             if let Some(device) = cw {
+                let gap = 12.;
+                let bw = (inner_w - gap * 4.) / 5.;
                 for (i, (label, action)) in [
                     ("Reconnect", UiAction::Watch(WatchCmd::Connect)),
                     ("Sync time", UiAction::Watch(WatchCmd::SyncTime)),
                     (
-                        if device.finding {
-                            "Stop ring"
-                        } else {
-                            "Find watch"
-                        },
+                        if device.finding { "Stop ring" } else { "Find watch" },
                         UiAction::Watch(WatchCmd::FindWatch(!device.finding)),
                     ),
                     ("Reset stats", UiAction::ResetStats),
@@ -660,124 +985,125 @@ impl UiState {
                     if draw_btn(
                         cv,
                         p,
-                        Rect::new(x + i as f32 * 164., y + 99., 151., 41.),
-                        crate::i18n::tr(lang, label),
+                        Rect::new(x + i as f32 * (bw + gap), btn_y, bw, 38.),
+                        tr(lang, label),
                         false,
                         i == 4,
                         inp,
                     ) {
-                        return action;
+                        bar_action = action;
                     }
                 }
             } else {
                 if draw_btn(
                     cv,
                     p,
-                    Rect::new(x, y + 99., 203., 43.),
-                    crate::i18n::tr(lang, phase.primary()),
+                    Rect::new(x, btn_y, 196., 38.),
+                    tr(lang, phase.primary()),
                     true,
                     false,
                     inp,
                 ) {
-                    if !phase.busy() {
-                        self.go(Page::Pulse);
-                    }
-                    return self.connection_primary();
+                    bar_action = self.connection_primary();
                 }
-                if phase.busy() {
+                if busy {
                     if draw_btn(
                         cv,
                         p,
-                        Rect::new(x + 219., y + 99., 239., 43.),
+                        Rect::new(x + 208., btn_y, 196., 38.),
+                        tr(lang, "Open Bluetooth"),
+                        false,
+                        false,
+                        inp,
+                    ) {
+                        bar_action = UiAction::OpenBluetooth;
+                    }
+                    if draw_btn(
+                        cv,
+                        p,
+                        Rect::new(x + 416., btn_y, 244., 38.),
                         if cfg!(feature = "study") {
                             "How does this demo work?"
                         } else {
-                            crate::i18n::tr(lang, "No prompt on your watch?")
+                            tr(lang, "No prompt on your watch?")
                         },
                         false,
                         false,
                         inp,
                     ) {
-                        self.connection.help = true;
-                        self.go(Page::Pulse);
+                        self.connection.help = !self.connection.help;
                     }
-                } else if phase == connection::Phase::Missing {
+                } else if phase == Phase::Missing {
                     if draw_btn(
                         cv,
                         p,
-                        Rect::new(x + 219., y + 99., 176., 43.),
-                        crate::i18n::tr(lang, "I added my watch"),
+                        Rect::new(x + 208., btn_y, 196., 38.),
+                        tr(lang, "I added my watch"),
                         false,
                         false,
                         inp,
                     ) {
-                        self.go(Page::Pulse);
-                        return UiAction::Watch(WatchCmd::Connect);
+                        bar_action = UiAction::Watch(WatchCmd::Connect);
                     }
-                } else if matches!(phase, connection::Phase::Idle | connection::Phase::RadioError) {
-                    if draw_btn(
-                        cv,
-                        p,
-                        Rect::new(x + 219., y + 99., 176., 43.),
-                        crate::i18n::tr(lang, "Pair watch"),
-                        false,
-                        false,
-                        inp,
-                    ) {
-                        self.go(Page::Pulse);
-                        return UiAction::Watch(WatchCmd::PairWatch);
-                    }
-                    if draw_btn(
-                        cv,
-                        p,
-                        Rect::new(x + 411., y + 99., 188., 43.),
-                        crate::i18n::tr(lang, "Repair Bluetooth"),
-                        false,
-                        false,
-                        inp,
-                    ) {
-                        self.go(Page::Pulse);
-                        return UiAction::Watch(WatchCmd::RepairBluetooth);
-                    }
-                } else if phase == connection::Phase::WindowsError {
-                    if draw_btn(
-                        cv,
-                        p,
-                        Rect::new(x + 219., y + 99., 188., 43.),
-                        crate::i18n::tr(lang, "Repair Bluetooth"),
-                        false,
-                        false,
-                        inp,
-                    ) {
-                        self.go(Page::Pulse);
-                        return UiAction::Watch(WatchCmd::RepairBluetooth);
+                } else {
+                    let mut bx = x + 208.;
+                    if !matches!(phase, Phase::PairRequired | Phase::Timeout | Phase::WindowsError) {
+                        if draw_btn(
+                            cv,
+                            p,
+                            Rect::new(bx, btn_y, 166., 38.),
+                            tr(lang, "Pair watch"),
+                            false,
+                            false,
+                            inp,
+                        ) {
+                            bar_action = UiAction::Watch(WatchCmd::PairWatch);
+                        }
+                        bx += 178.;
                     }
                     if draw_btn(
                         cv,
                         p,
-                        Rect::new(x + 423., y + 99., 176., 43.),
-                        crate::i18n::tr(lang, "Open Bluetooth"),
+                        Rect::new(bx, btn_y, 192., 38.),
+                        tr(lang, "Repair Bluetooth"),
                         false,
                         false,
                         inp,
                     ) {
-                        return UiAction::OpenBluetooth;
+                        bar_action = UiAction::Watch(WatchCmd::RepairBluetooth);
+                    }
+                    bx += 204.;
+                    if draw_btn(
+                        cv,
+                        p,
+                        Rect::new(bx, btn_y, 196., 38.),
+                        tr(lang, "Open Bluetooth"),
+                        false,
+                        false,
+                        inp,
+                    ) {
+                        bar_action = UiAction::OpenBluetooth;
                     }
                 }
             }
         }
-        cv.fill(Rect::new(x, y + 185., w.w - 80., 1.), p.line, 255);
-        cv.text(Font::Semibold, 18., x, y + 211., p.fg, crate::i18n::tr(lang, "Connection details"));
-        // Preserve the actual error, including the last WSA code, and wrap on
-        // character boundaries. No tokens, personal identifiers or logs are read.
+
+        // ── 5. Compact technical details footer (preserves exact WSA / diagnostic messages) ──
+        cv.fill(Rect::new(x, w.y + 412., inner_w, 1.), p.line, 255);
+        cv.text(Font::Semibold, 13., x, w.y + 422., p.muted, tr(lang, "Connection details"));
+        let detail_text = if self.connection.help {
+            phase.screen_help()
+        } else {
+            reason
+        };
         let mut line = String::new();
-        let mut ty = y + 250.;
-        for ch in reason.chars() {
-            if ch == '\n' || cv.measure(Font::Regular, 15., &line) >= w.w - 99. {
-                cv.text(Font::Regular, 15., x, ty, p.muted, &line);
-                ty += 23.;
+        let mut ty = w.y + 442.;
+        for ch in detail_text.chars() {
+            if ch == '\n' || cv.measure(Font::Regular, 13.5, &line) >= inner_w - 8. {
+                cv.text(Font::Regular, 13.5, x, ty, p.muted, &line);
+                ty += 19.;
                 line.clear();
-                if ty > y + 440. {
+                if ty > w.y + w.h - 20. {
                     break;
                 }
                 if ch == '\n' {
@@ -786,8 +1112,15 @@ impl UiState {
             }
             line.push(ch);
         }
-        cv.text(Font::Regular, 15., x, ty, p.muted, &line);
-        UiAction::None
+        if ty <= w.y + w.h - 12. {
+            cv.text(Font::Regular, 13.5, x, ty, p.muted, &line);
+        }
+
+        if !matches!(inline_action, UiAction::None) {
+            inline_action
+        } else {
+            bar_action
+        }
     }
 
     pub(super) fn tools(&mut self, cv: &mut Canvas, p: Paint, inp: InputState) -> UiAction {

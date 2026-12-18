@@ -2143,20 +2143,26 @@ fn open_watch(
     store: &mut SessionStore, mode: ConnectMode, ctx: &mut Ctx<'_>, gate: win::ConnectGate<'_>,
 ) -> Result<Session, String> {
     let explicit_pair = mode != ConnectMode::Auto;
-    ctx.snap.link = LinkState::Connecting(if mode == ConnectMode::RepairBluetooth {
-        "Resetting Windows Bluetooth pairing for Watch D3…".into()
-    } else {
-        "Checking Windows Bluetooth for Watch D3.".into()
-    });
+    ctx.snap.link = LinkState::Connecting("Searching for Watch D3 in Windows Bluetooth…".into());
     ctx.push();
     record(Sub::Bluetooth, Op::Resolve, Out::Started);
     let watch = resolve_watch(store, gate);
     record(Sub::Bluetooth, Op::Resolve, diagnostics::result(&watch, Out::Ok));
     let (mac, name) = watch?;
+    ctx.snap.link = LinkState::Connecting(if mode == ConnectMode::RepairBluetooth {
+        "Resetting old Windows Bluetooth pairing…".into()
+    } else {
+        "Checking Windows Bluetooth pairing…".into()
+    });
+    ctx.push();
     record(Sub::Bluetooth, Op::CheckWindowsPairing, Out::Started);
     let windows_bond = if mode == ConnectMode::RepairBluetooth {
-        win::repair_os_pairing(mac, gate, || {
-            ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
+        win::repair_os_pairing(mac, gate, |stage, pairing_prompt| {
+            ctx.snap.link = if pairing_prompt {
+                LinkState::Pairing(AWAIT_WINDOWS.into())
+            } else {
+                LinkState::Connecting(stage.to_owned())
+            };
             ctx.push();
         })
     } else {
@@ -2175,7 +2181,13 @@ fn open_watch(
     ctx.push();
     record(Sub::Bluetooth, Op::OpenChannel, Out::Started);
     let stream = if explicit_pair {
-        RfcommStream::connect_after_repair(mac, gate)
+        RfcommStream::connect_after_repair(mac, gate, |attempt| {
+            if attempt > 1 {
+                ctx.snap.link =
+                    LinkState::Connecting(format!("Opening RFCOMM (attempt {attempt})…"));
+                ctx.push();
+            }
+        })
     } else {
         RfcommStream::connect(mac, gate)
     };
@@ -2189,6 +2201,8 @@ fn open_watch(
     record(Sub::Bluetooth, Op::Authenticate, diagnostics::result(&verified, Out::Ok));
     verified?;
     gate.check()?;
+    ctx.snap.link = LinkState::Connecting("Syncing watch telemetry…".into());
+    ctx.push();
     // ensure_os_paired already verified Classic address, model family and bond.
     // Re-use that evidence only after the encrypted handshake and account checks.
     // A user-facing name is not a second transport authorization.

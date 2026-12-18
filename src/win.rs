@@ -221,10 +221,15 @@ impl RfcommStream {
     /// 10–16 seconds before the dual-mode link key finishes settling (`BTHUSB #8`)
     /// and the watch accepts RFCOMM. Retrying cleanly for up to 35 seconds avoids
     /// timing out right before Windows completes the handshake.
-    pub fn connect_after_repair(mac: u64, gate: ConnectGate<'_>) -> Result<Self, String> {
+    pub fn connect_after_repair(
+        mac: u64,
+        gate: ConnectGate<'_>,
+        mut on_attempt: impl FnMut(u8),
+    ) -> Result<Self, String> {
         gate.sleep(Duration::from_millis(1000))?;
         let overall_deadline = Instant::now() + Duration::from_secs(35);
         let mut last_err = String::new();
+        let mut attempt = 1u8;
         loop {
             gate.check()?;
             let left = overall_deadline.saturating_duration_since(Instant::now());
@@ -235,6 +240,7 @@ impl RfcommStream {
                     last_err
                 });
             }
+            on_attempt(attempt);
             let attempt_timeout = left.min(Duration::from_secs(10));
             match Self::connect_with_timeout(mac, gate, attempt_timeout) {
                 Ok(stream) => return Ok(stream),
@@ -247,6 +253,7 @@ impl RfcommStream {
                     if remain <= Duration::from_millis(1500) {
                         return Err(last_err);
                     }
+                    attempt = attempt.saturating_add(1);
                     gate.sleep(Duration::from_millis(1200))?;
                 }
             }
@@ -415,6 +422,7 @@ fn pair_error(status: DevicePairingResultStatus) -> String {
 #[link(name = "bthprops")]
 unsafe extern "system" {
     fn BluetoothRemoveDevice(address: *const u64) -> u32;
+    fn BluetoothGetDeviceInfo(radio: isize, info: *mut BluetoothDeviceInfo) -> u32;
     fn BluetoothFindFirstDevice(
         params: *const BluetoothDeviceSearchParams,
         info: *mut BluetoothDeviceInfo,
@@ -451,6 +459,15 @@ fn remove_bluetooth_device_win32(mac: u64) -> bool {
     let addr = mac;
     // ERROR_SUCCESS (0) means BTHPORT flushed the stored Classic + CTKD link keys.
     unsafe { BluetoothRemoveDevice(&raw const addr) == 0 }
+}
+
+/// Checks `bthport.sys` directly for a real Classic link key (`fAuthenticated != 0`),
+/// distinguishing a full link-key bond (`BTHUSB #8`) from a keyless personal entry (`BTHUSB #9`).
+fn is_classic_authenticated(mac: u64) -> bool {
+    let mut info: BluetoothDeviceInfo = unsafe { zeroed() };
+    info.size = size_of::<BluetoothDeviceInfo>() as u32;
+    info.address = mac;
+    unsafe { BluetoothGetDeviceInfo(0, &raw mut info) == 0 && info.authenticated != 0 }
 }
 
 /// Runs a short Classic BR/EDR Bluetooth inquiry (~2.5s) so Windows refreshes
@@ -527,27 +544,48 @@ fn pair_custom_level(
 }
 
 fn pair_classic_windows(
+    mac: u64,
     pairing: &DeviceInformationPairing,
     gate: ConnectGate<'_>,
     on_windows_pair: impl FnOnce(),
 ) -> Result<DevicePairingResultStatus, String> {
-    // Unpackaged Win32 apps lack a UWP CoreWindow for basic PairAsync consent UI,
-    // which causes 30s+ hangs on Windows 11. Use Custom SSP pairing with Default
-    // protection level (Watch D3 negotiates Encryption + watch-side confirmation).
+    // Request Encryption protection FIRST (not Default): on Windows 11, Default
+    // can silently add Watch D3 as a keyless personal device (BTHUSB #9) with
+    // no link key, which fails RFCOMM with BTHUSB #16. Encryption forces real
+    // SSP link-key negotiation (BTHUSB #8) matching Windows Settings.
     let mut notified = Some(on_windows_pair);
     let status = pair_custom_level(
         pairing,
-        DevicePairingProtectionLevel::Default,
+        DevicePairingProtectionLevel::Encryption,
         gate,
         &mut notified,
     )?;
-    if status == DevicePairingResultStatus::ProtectionLevelCouldNotBeMet {
-        return pair_custom_level(
+    let status = if status == DevicePairingResultStatus::ProtectionLevelCouldNotBeMet {
+        pair_custom_level(
             pairing,
-            DevicePairingProtectionLevel::Encryption,
+            DevicePairingProtectionLevel::EncryptionAndAuthentication,
             gate,
             &mut notified,
-        );
+        )?
+    } else {
+        status
+    };
+    if status == DevicePairingResultStatus::Paired
+        || status == DevicePairingResultStatus::AlreadyPaired
+    {
+        // Wait up to 18s for BTHPORT to finish recording the Classic link key
+        // (BTHUSB #8) rather than immediately failing against a BTHUSB #9 entry.
+        let key_deadline = Instant::now() + Duration::from_secs(18);
+        while !is_classic_authenticated(mac) {
+            gate.check()?;
+            if Instant::now() >= key_deadline {
+                return Err(
+                    "Windows pairing failed: Watch D3 was added without a link key. Pair Watch D3 in Windows Bluetooth first."
+                        .into(),
+                );
+            }
+            gate.sleep(Duration::from_millis(300))?;
+        }
     }
     Ok(status)
 }
@@ -579,7 +617,7 @@ pub fn ensure_os_paired(
         BondRoute::AskWindows => {}
     }
     gate.check()?;
-    let status = pair_classic_windows(&pairing, gate, on_windows_pair)?;
+    let status = pair_classic_windows(mac, &pairing, gate, on_windows_pair)?;
     if status != DevicePairingResultStatus::Paired && status != DevicePairingResultStatus::AlreadyPaired {
         return Err(pair_error(status));
     }
@@ -594,7 +632,7 @@ pub fn ensure_os_paired(
 pub fn repair_os_pairing(
     mac: u64,
     gate: ConnectGate<'_>,
-    on_windows_pair: impl FnOnce(),
+    mut on_stage: impl FnMut(&str, bool),
 ) -> Result<String, String> {
     gate.check()?;
     let device = windows_result!(gate, BluetoothDevice::FromBluetoothAddressAsync(mac), 8);
@@ -607,6 +645,7 @@ pub fn repair_os_pairing(
         return Err("Windows pairing failed: select Watch D3 in Windows Bluetooth first.".into());
     }
 
+    on_stage("Resetting old Windows Bluetooth pairing…", false);
     let mut did_unpair = false;
     // Purge any stale BLE companion bond STRICTLY BEFORE removing Classic and
     // re-pairing so an older BTHLE LTK cannot collide with the fresh Classic
@@ -642,6 +681,7 @@ pub fn repair_os_pairing(
     }
 
     gate.check()?;
+    on_stage("Scanning nearby Bluetooth for Watch D3…", false);
     refresh_classic_inquiry();
     gate.check()?;
 
@@ -663,7 +703,7 @@ pub fn repair_os_pairing(
             && let Ok(p) = di.Pairing()
         {
             final_name = name;
-            if p.IsPaired().unwrap_or(false) {
+            if p.IsPaired().unwrap_or(false) && is_classic_authenticated(mac) {
                 return Ok(final_name);
             }
             if p.CanPair().unwrap_or(false) {
@@ -679,7 +719,7 @@ pub fn repair_os_pairing(
     let Some(pairing) = ready_pairing else {
         return Err("Windows pairing failed: add Watch D3 in Windows Bluetooth first.".into());
     };
-    let status = pair_classic_windows(&pairing, gate, on_windows_pair)?;
+    let status = pair_classic_windows(mac, &pairing, gate, || on_stage("", true))?;
     if status != DevicePairingResultStatus::Paired && status != DevicePairingResultStatus::AlreadyPaired {
         return Err(pair_error(status));
     }

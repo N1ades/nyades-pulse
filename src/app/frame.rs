@@ -65,6 +65,11 @@ impl Frames {
                 Page::Media => elapsed >= Duration::from_millis(180),
                 Page::History => ui.history.dirty(elapsed),
                 Page::Motion => old.tracker != snap.tracker || motion_busy || self.motion_busy,
+                Page::Device => {
+                    ui.connection_busy()
+                        && !ui.settings.theme.reduce_motion
+                        && elapsed >= Duration::from_millis(80)
+                }
                 Page::Pulse => old.hr != snap.hr || (ui.history_chart_active() && ui.timeline.dirty(now)),
                 _ => {
                     old.hr != snap.hr

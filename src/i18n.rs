@@ -398,6 +398,184 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         "Open Huawei ID" => ["Открыть Huawei ID", "Huawei ID を開く", "打开华为 ID", "Huawei ID 열기"],
         "Connection details" => ["Подробности подключения", "接続の詳細", "连接详情", "연결 세부 정보"],
         "No prompt on your watch?" => ["Нет запроса на часах?", "ウォッチに表示されませんか？", "手表未弹出提示？", "워치에 알림이 없나요?"],
+        "Your saved pairing won’t be removed." => [
+            "Сохранённая пара не будет удалена.",
+            "保存済みのペアリングは削除されません。",
+            "已保存的配对信息不会被删除。",
+            "저장된 페어링은 삭제되지 않습니다.",
+        ],
+        "Save the numeric ID used on your D3, then return to Connection." => [
+            "Сохраните числовой ID с часов D3 и вернитесь в «Подключение».",
+            "D3 で使用している数値 ID を保存し、接続画面へ戻ってください。",
+            "请保存手表 D3 使用的数字 ID，然后返回“连接”。",
+            "D3에서 사용하는 숫자 ID를 저장한 뒤 연결 화면으로 돌아오세요.",
+        ],
+        "Use the ID for the account on your D3. Pulse won’t switch accounts." => [
+            "Укажите ID аккаунта, к которому привязаны D3. Pulse не меняет аккаунт.",
+            "D3 に登録されているアカウントの ID を入力してください。",
+            "请输入 D3 当前绑定账号的 ID，Pulse 不会切换账号。",
+            "D3에 연결된 계정의 ID를 입력하세요. Pulse는 계정을 전환하지 않습니다.",
+        ],
+        "Finish setup in Huawei Health and on the watch, then reconnect." => [
+            "Завершите настройку в Huawei Health и на часах, затем переподключитесь.",
+            "Huawei Health とウォッチで初期設定を完了し、再接続してください。",
+            "请先在华为运动健康和手表上完成初始化设置，然后再重新连接。",
+            "Huawei Health와 워치에서 초기 설정을 마친 뒤 다시 연결하세요.",
+        ],
+        "Unlock your watch, keep it near the PC and try again." => [
+            "Разблокируйте часы, держите их рядом с ПК и попробуйте снова.",
+            "ウォッチのロックを解除して PC の近くに置き、再試行してください。",
+            "请解锁手表，将其放在电脑附近后重试。",
+            "워치 잠금을 해제하고 PC 가까이에 둔 뒤 다시 시도하세요.",
+        ],
+        "Check Connection details. Pulse kept your Windows pairing." => [
+            "Проверьте подробности подключения. Пара Windows сохранена.",
+            "接続の詳細を確認してください。Windows のペアリングは保持されています。",
+            "请查看连接详情，Pulse 保留了您的 Windows 配对。",
+            "연결 세부 정보를 확인하세요. Windows 페어링은 유지됩니다.",
+        ],
+        "Check Connection details and retry. Pulse didn’t reset your watch." => [
+            "Проверьте подробности и повторите. Часы не сбрасывались.",
+            "接続の詳細を確認して再試行してください。ウォッチは初期化されません。",
+            "请查看连接详情并重试，Pulse 不会重置您的手表。",
+            "연결 세부 정보를 확인하고 다시 시도하세요. 워치는 초기화되지 않습니다.",
+        ],
+        "Check Windows for a Bluetooth prompt. Pulse hasn’t sent a watch request yet." => [
+            "Проверьте уведомление Bluetooth в Windows. Запрос на часы ещё не отправлен.",
+            "Windows の Bluetooth 通知を確認してください。ウォッチへの要求はまだ送信されていません。",
+            "请查看 Windows 蓝牙配对弹窗，Pulse 尚未向手表发送请求。",
+            "Windows 블루투스 알림을 확인하세요. 워치 요청은 아직 전송되지 않았습니다.",
+        ],
+        "Pulse sent a request. Unlock your D3 and tap the checkmark within 60 seconds." => [
+            "Запрос отправлен. Разблокируйте Watch D3 и нажмите галочку в течение 60 с.",
+            "要求を送信しました。60 秒以内に Watch D3 のロックを解除してチェックをタップしてください。",
+            "已发送请求。请在 60 秒内解锁 Watch D3 并点击对勾确认。",
+            "요청을 보냈습니다. 60초 안에 Watch D3 잠금을 해제하고 체크를 눌러 주세요.",
+        ],
+        "No reply in 60 seconds. Pulse kept your Windows pairing. Unlock your D3 and retry." => [
+            "Нет ответа за 60 с. Пара Windows сохранена — разблокируйте D3 и повторите.",
+            "60 秒以内に応答がありませんでした。D3 のロックを解除して再試行してください。",
+            "60 秒内未收到回应。Windows 配对已保留，请解锁手表后重试。",
+            "60초 동안 응답이 없습니다. D3 잠금을 해제하고 다시 시도하세요.",
+        ],
+        "Unlock your watch, then choose Pair watch to allow Pulse to connect." => [
+            "Разблокируйте часы и нажмите «Сопрячь часы», чтобы разрешить подключение.",
+            "ウォッチのロックを解除し、「ペアリング」を選んで接続を許可してください。",
+            "请解锁手表，然后点击“配对手表”以允许 Pulse 连接。",
+            "워치 잠금을 해제한 뒤 ‘페어링’을 눌러 Pulse 연결을 허용하세요.",
+        ],
+
+        // 5-stage visual connection pipeline
+        "In progress…" => ["Выполняется…", "進行中…", "进行中…", "진행 중…"],
+        "Attention" => ["Нужно действие", "要確認", "需处理", "확인 필요"],
+        "Waiting" => ["Ожидание", "待機中", "等待中", "대기 중"],
+        "Find Watch D3" => ["Поиск Watch D3", "Watch D3 を検索", "查找 Watch D3", "Watch D3 찾기"],
+        "Windows Bluetooth" => ["Bluetooth в Windows", "Windows Bluetooth", "Windows 蓝牙配对", "Windows 블루투스"],
+        "Watch RFCOMM link" => ["Канал RFCOMM с часами", "ウォッチ RFCOMM 接続", "手表 RFCOMM 通道", "워치 RFCOMM 연결"],
+        "Watch D3 confirmation" => ["Подтверждение на Watch D3", "Watch D3 で認証確認", "Watch D3 会话确认", "Watch D3 세션 확인"],
+        "Sync & ready" => ["Синхронизация и готовность", "同期して準備完了", "同步数据并就绪", "동기화 및 준비 완료"],
+        "Simulation preview — no Bluetooth actions are sent." => [
+            "Режим предпросмотра — команды Bluetooth не отправляются.",
+            "シミュレーション表示 — Bluetooth 通信は行われません。",
+            "模拟预览模式 — 不会发送真实蓝牙请求。",
+            "시뮬레이션 미리보기 — 블루투스 요청은 전송되지 않습니다.",
+        ],
+        "Watch D3 found in Windows Bluetooth." => [
+            "Часы Watch D3 найдены в Bluetooth Windows.",
+            "Windows の Bluetooth で Watch D3 が見つかりました。",
+            "已在 Windows 蓝牙设备中找到 Watch D3。",
+            "Windows 블루투스에서 Watch D3를 찾았습니다.",
+        ],
+        "Not found in Windows. Open Bluetooth and add Watch D3." => [
+            "Не найдены в Windows. Откройте Bluetooth и добавьте Watch D3.",
+            "Windows に登録されていません。Bluetooth 設定から Watch D3 を追加してください。",
+            "在 Windows 中未找到手表。请打开蓝牙设置添加 Watch D3。",
+            "Windows에서 찾을 수 없습니다. 블루투스 설정에서 Watch D3를 추가하세요.",
+        ],
+        "Locate Watch D3 in Windows Bluetooth devices." => [
+            "Найти Watch D3 среди устройств Bluetooth Windows.",
+            "Windows の Bluetooth デバイスから Watch D3 を検出します。",
+            "在 Windows 蓝牙设备列表中定位 Watch D3。",
+            "Windows 블루투스 장치 목록에서 Watch D3를 찾습니다.",
+        ],
+        "Windows pairing confirmed with link key." => [
+            "Сопряжение Windows подтверждено ключом шифрования.",
+            "Windows ペアリングと暗号鍵を確認しました。",
+            "已通过加密链路密钥确认 Windows 配对。",
+            "암호화 링크 키로 Windows 페어링이 확인되었습니다.",
+        ],
+        "Confirm pairing in Windows or on Watch D3 if prompted." => [
+            "Подтвердите сопряжение в Windows или на часах Watch D3, если появится запрос.",
+            "通知が表示されたら Windows または Watch D3 でペアリングを許可してください。",
+            "如弹出提示，请在 Windows 或 Watch D3 上确认配对。",
+            "알림이 표시되면 Windows 또는 Watch D3에서 페어링을 승인하세요.",
+        ],
+        "Pairing failed or key missing. Use Repair Bluetooth or Open Bluetooth." => [
+            "Сбой сопряжения или нет ключа. Нажмите «Починить Bluetooth» или откройте настройки.",
+            "ペアリング失敗または鍵がありません。Bluetooth 修復または設定をお試しください。",
+            "配对失败或缺少密钥。请点击“修复蓝牙”或打开蓝牙设置。",
+            "페어링 실패 또는 키 누락. 블루투스 복구 또는 설정을 열어 보세요.",
+        ],
+        "Verify encrypted Classic Bluetooth link key with Windows." => [
+            "Проверка шифрованного ключа Classic Bluetooth в Windows.",
+            "Windows の暗号化 Classic Bluetooth リンク鍵を確認します。",
+            "验证 Windows 的加密经典蓝牙链路密钥。",
+            "Windows의 암호화된 Classic 블루투스 링크 키를 확인합니다.",
+        ],
+        "RFCOMM channel open." => [
+            "Канал RFCOMM открыт.",
+            "RFCOMM チャネルが開通しました。",
+            "RFCOMM 通道已建立。",
+            "RFCOMM 채널이 열렸습니다.",
+        ],
+        "Watch didn’t answer RFCOMM. Keep watch nearby or click Repair Bluetooth." => [
+            "Часы не ответили по RFCOMM. Держите их рядом или нажмите «Починить Bluetooth».",
+            "RFCOMM 応答がありません。ウォッチを近づけるか Bluetooth 修復を実行してください。",
+            "手表未响应 RFCOMM。请将手表靠近电脑或点击“修复蓝牙”。",
+            "워치가 RFCOMM에 응답하지 않습니다. 가까이 두거나 블루투스 복구를 눌러 주세요.",
+        ],
+        "Open the encrypted Bluetooth Classic channel to Watch D3." => [
+            "Открытие защищённого канала Bluetooth Classic до Watch D3.",
+            "Watch D3 への暗号化 Classic Bluetooth 通信路を開きます。",
+            "建立到 Watch D3 的加密经典蓝牙通道。",
+            "Watch D3와 암호화된 블루투스 Classic 채널을 엽니다.",
+        ],
+        "Watch D3 session authorized." => [
+            "Сессия Watch D3 авторизована.",
+            "Watch D3 セッションの認証が完了しました。",
+            "Watch D3 会话已通过认证。",
+            "Watch D3 세션이 인증되었습니다.",
+        ],
+        "Unlock Watch D3 and tap the checkmark within 60 seconds." => [
+            "Разблокируйте Watch D3 и нажмите галочку в течение 60 секунд.",
+            "60 秒以内に Watch D3 のロックを解除してチェックをタップしてください。",
+            "请在 60 秒内解锁 Watch D3 并点击对勾确认。",
+            "60초 이내에 Watch D3 잠금을 해제하고 체크 표시를 누르세요.",
+        ],
+        "Verify encrypted Pulse session and Huawei ID on Watch D3." => [
+            "Проверка зашифрованной сессии Pulse и Huawei ID на Watch D3.",
+            "Watch D3 の暗号化 Pulse セッションと Huawei ID を検証します。",
+            "在 Watch D3 上验证加密 Pulse 会话与华为 ID。",
+            "Watch D3에서 암호화된 Pulse 세션과 Huawei ID를 확인합니다.",
+        ],
+        "Connected and streaming watch telemetry." => [
+            "Подключено, данные с часов обновляются.",
+            "接続済み・ウォッチデータを受信中。",
+            "已连接并同步手表状态数据。",
+            "연결되어 워치 데이터를 수신 중입니다.",
+        ],
+        "Syncing watch data…" => [
+            "Синхронизация данных часов…",
+            "ウォッチデータを同期中…",
+            "正在同步手表数据…",
+            "워치 데이터 동기화 중…",
+        ],
+        "Load battery, health, alarms, watch faces, and notifications." => [
+            "Загрузка заряда, пульса, будильников, циферблатов и уведомлений.",
+            "バッテリー・健康データ・アラーム・文字盤・通知を読み込みます。",
+            "加载电量、健康、闹钟、表盘与通知状态。",
+            "배터리, 건강, 알람, 워치 페이스 및 알림을 불러옵니다.",
+        ],
 
         // OSC Output page
         "OSC destination" => ["Адрес OSC", "OSC 送信先", "OSC 目标地址", "OSC 대상"],
@@ -732,6 +910,16 @@ pub fn opacity_saved_label(lang: Lang, opacity: u8) -> String {
     }
 }
 
+pub fn step_progress_badge(lang: Lang, step: usize, total: usize) -> String {
+    match lang {
+        Lang::En => format!("Step {step} / {total}"),
+        Lang::Ru => format!("Этап {step} / {total}"),
+        Lang::Ja => format!("ステップ {step} / {total}"),
+        Lang::Zh => format!("步骤 {step} / {total}"),
+        Lang::Ko => format!("단계 {step} / {total}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,6 +1008,33 @@ mod tests {
             (&["Copy preset"], Font::Semibold, 13.0, 130.0),
             (&["Reset hue"], Font::Semibold, 13.0, 72.0),
             (&["Reset appearance"], Font::Semibold, 13.0, 166.0),
+            // 5-stage Connection screen stage titles, right-side status tags, and per-stage fix buttons
+            (
+                &[
+                    "Find Watch D3",
+                    "Windows Bluetooth",
+                    "Watch RFCOMM link",
+                    "Watch D3 confirmation",
+                    "Sync & ready",
+                ],
+                Font::Semibold,
+                14.0,
+                620.0,
+            ),
+            (&["Done", "In progress…", "Attention", "Waiting"], Font::Semibold, 12.5, 170.0),
+            (
+                &["Open Bluetooth", "Repair Bluetooth", "Open Huawei ID", "Pair watch"],
+                Font::Semibold,
+                14.0,
+                180.0,
+            ),
+            (
+                &["Reconnect", "Sync time", "Find watch", "Stop ring", "Reset stats", "Disconnect"],
+                Font::Semibold,
+                14.0,
+                156.0,
+            ),
+            (&["No prompt on your watch?"], Font::Semibold, 14.0, 232.0),
         ];
         let mut bad = Vec::new();
         for &(keys, font, px, max_w) in checks {
