@@ -848,13 +848,17 @@ impl Sink {
             .iter()
             .map(|p| self.has_plain(p))
             .collect::<io::Result<_>>()?;
-        if present[0] {
-            if present[3] {
-                fs::remove_file(&paths[3])?;
+        if present.first().copied().unwrap_or(false) {
+            if present.get(3).copied().unwrap_or(false)
+                && let Some(oldest) = paths.get(3)
+            {
+                fs::remove_file(oldest)?;
             }
             for i in (0..3).rev() {
-                if present[i] {
-                    fs::rename(&paths[i], &paths[i + 1])?;
+                if present.get(i).copied().unwrap_or(false)
+                    && let (Some(src), Some(dst)) = (paths.get(i), paths.get(i + 1))
+                {
+                    fs::rename(src, dst)?;
                 }
             }
         }
@@ -869,7 +873,10 @@ impl Sink {
                 .share_mode(1)
                 .custom_flags(0x0020_0000 | 0x0010_0000);
         }
-        let file = options.open(&paths[0])?;
+        let Some(first_path) = paths.first() else {
+            return Err(denied());
+        };
+        let file = options.open(first_path)?;
         let meta = file.metadata()?;
         if !meta.is_file() || !ordinary(&meta) || meta.len() != 0 {
             return Err(denied());
@@ -890,7 +897,9 @@ impl Sink {
         if self.file.is_none() || self.size + len > self.limit {
             self.open_next()?;
         }
-        let file = self.file.as_mut().expect("opened above");
+        let Some(file) = self.file.as_mut() else {
+            return Err(io::Error::other("diagnostic log unavailable"));
+        };
         if let Err(e) = file.write_all(line.as_bytes()) {
             // Recover a short write without gluing the next JSON record to
             // a partial line. If recovery fails, rotate before the next write.

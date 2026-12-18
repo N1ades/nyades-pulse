@@ -88,14 +88,27 @@ fn no_agreement_request_or_silent_classic_unpair_in_shipping_source() {
             && !watch.contains("run_live_selftest")
     );
     // Regular Connect / ensure_os_paired must never silently unpair Classic
-    // Bluetooth, and win.rs must never unpair BLE CTKD bonds (which strips
-    // the shared link key on Windows 11 with BTHUSB Event 10).
+    // or touch BLE. Inside repair_os_pairing, stale BLE cleanup is allowed
+    // ONLY strictly BEFORE pair_classic_windows — never after pairing, which
+    // triggers Windows 11 BTHUSB Event 10 and wipes the shared CTKD link key.
     let win = include_str!("win.rs");
     let ensure_body = win
         .split_once("pub fn ensure_os_paired(")
         .and_then(|(_, rest)| rest.split_once("pub fn repair_os_pairing("))
         .map(|(body, _)| body)
         .unwrap_or("");
-    assert!(!ensure_body.is_empty() && !ensure_body.contains(".UnpairAsync("));
-    assert!(!win.contains("BluetoothLEDevice"));
+    assert!(!ensure_body.is_empty());
+    assert!(!ensure_body.contains(".UnpairAsync("));
+    assert!(!ensure_body.contains("BluetoothLEDevice"));
+
+    let repair_body = win
+        .split_once("pub fn repair_os_pairing(")
+        .and_then(|(_, rest)| rest.split_once("// Native File Picker"))
+        .map(|(body, _)| body)
+        .unwrap_or("");
+    let pair_pos = repair_body.find("pair_classic_windows(").unwrap_or(0);
+    assert!(pair_pos > 0);
+    let after_pair = &repair_body[pair_pos..];
+    assert!(!after_pair.contains("BluetoothLEDevice"));
+    assert!(!after_pair.contains(".UnpairAsync("));
 }

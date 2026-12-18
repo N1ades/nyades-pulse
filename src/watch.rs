@@ -2174,7 +2174,11 @@ fn open_watch(
     ctx.snap.link = LinkState::Connecting("Opening RFCOMM.".into());
     ctx.push();
     record(Sub::Bluetooth, Op::OpenChannel, Out::Started);
-    let stream = RfcommStream::connect(mac, gate);
+    let stream = if explicit_pair {
+        RfcommStream::connect_after_repair(mac, gate)
+    } else {
+        RfcommStream::connect(mac, gate)
+    };
     record(Sub::Bluetooth, Op::OpenChannel, diagnostics::result(&stream, Out::Ok));
     let stream = stream?;
     let mut sess = Session::new(stream, &store.device_id, mac, name);

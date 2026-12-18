@@ -7,7 +7,7 @@ use std::mem::zeroed;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use windows::Devices::Bluetooth::BluetoothDevice;
+use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
 use windows::Devices::Enumeration::{
     DeviceInformation, DeviceInformationPairing, DevicePairingKinds,
     DevicePairingProtectionLevel, DevicePairingRequestedEventArgs, DevicePairingResultStatus,
@@ -101,7 +101,7 @@ impl ConnectGate<'_> {
         }
     }
 
-    fn sleep(&self, duration: Duration) -> Result<(), String> {
+    pub(crate) fn sleep(&self, duration: Duration) -> Result<(), String> {
         let until = Instant::now() + duration;
         loop {
             self.check()?;
@@ -138,8 +138,8 @@ struct TimeVal {
     micros: i32,
 }
 
-fn wait_for_socket(s: usize, gate: ConnectGate<'_>) -> Result<(), String> {
-    gate.wait(Duration::from_secs(15), "RFCOMM connection", || {
+fn wait_for_socket(s: usize, gate: ConnectGate<'_>, timeout: Duration) -> Result<(), String> {
+    gate.wait(timeout, "RFCOMM connection", || {
         let mut writable = SocketSet { count: 1, sockets: [s; 64] };
         let mut failed = SocketSet { count: 1, sockets: [s; 64] };
         let timeout = TimeVal { seconds: 0, micros: 60_000 };
@@ -212,6 +212,52 @@ impl RfcommStream {
     pub(crate) fn isolated_wrist_fixture() -> Self { Self { sock: INVALID_SOCKET } }
 
     pub fn connect(mac: u64, gate: ConnectGate<'_>) -> Result<Self, String> {
+        Self::connect_with_timeout(mac, gate, Duration::from_secs(15))
+    }
+
+    /// Post-pairing RFCOMM open with bounded retries.
+    ///
+    /// Windows often resolves `PairWithProtectionLevelAsync` (`BTHUSB #9`)
+    /// 10–16 seconds before the dual-mode link key finishes settling (`BTHUSB #8`)
+    /// and the watch accepts RFCOMM. Retrying cleanly for up to 35 seconds avoids
+    /// timing out right before Windows completes the handshake.
+    pub fn connect_after_repair(mac: u64, gate: ConnectGate<'_>) -> Result<Self, String> {
+        gate.sleep(Duration::from_millis(1000))?;
+        let overall_deadline = Instant::now() + Duration::from_secs(35);
+        let mut last_err = String::new();
+        loop {
+            gate.check()?;
+            let left = overall_deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(if last_err.is_empty() {
+                    "RFCOMM connection timed out.".into()
+                } else {
+                    last_err
+                });
+            }
+            let attempt_timeout = left.min(Duration::from_secs(10));
+            match Self::connect_with_timeout(mac, gate, attempt_timeout) {
+                Ok(stream) => return Ok(stream),
+                Err(err) => {
+                    if err == "Connection cancelled." || err == "Shutting down" {
+                        return Err(err);
+                    }
+                    last_err = err;
+                    let remain = overall_deadline.saturating_duration_since(Instant::now());
+                    if remain <= Duration::from_millis(1500) {
+                        return Err(last_err);
+                    }
+                    gate.sleep(Duration::from_millis(1200))?;
+                }
+            }
+        }
+    }
+
+    fn connect_with_timeout(
+        mac: u64,
+        gate: ConnectGate<'_>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         gate.check()?;
         unsafe {
             let mut wsa: WsaData = zeroed();
@@ -230,7 +276,7 @@ impl RfcommStream {
             if connect(s, (&raw const addr).cast(), size_of::<SockAddrBth>() as i32) != 0 {
                 let code = WSAGetLastError();
                 if code != 10035 { return Err(transport_error(code)); } // WSAEWOULDBLOCK
-                wait_for_socket(s, gate)?;
+                wait_for_socket(s, gate, timeout)?;
             }
             gate.check()?;
             Ok(stream)
@@ -562,6 +608,23 @@ pub fn repair_os_pairing(
     }
 
     let mut did_unpair = false;
+    // Purge any stale BLE companion bond STRICTLY BEFORE removing Classic and
+    // re-pairing so an older BTHLE LTK cannot collide with the fresh Classic
+    // CTKD key. Never unpair BLE *after* pairing Classic (causes BTHUSB #10).
+    if let Ok(le_dev) = (|| -> Result<BluetoothLEDevice, String> {
+        Ok(windows_result!(gate, BluetoothLEDevice::FromBluetoothAddressAsync(mac), 5))
+    })() && le_dev.BluetoothAddress().unwrap_or(0) == mac
+        && let Ok(le_info) = le_dev.DeviceInformation()
+        && let Ok(le_pair) = le_info.Pairing()
+        && le_pair.IsPaired().unwrap_or(false)
+    {
+        let _ = (|| -> Result<(), String> {
+            let _ = windows_result!(gate, le_pair.UnpairAsync(), 6);
+            Ok(())
+        })();
+        did_unpair = true;
+    }
+
     let pairing = info.Pairing().map_err(windows_error)?;
     if pairing.IsPaired().map_err(windows_error)? {
         let _ = windows_result!(gate, pairing.UnpairAsync(), 8);
@@ -575,7 +638,7 @@ pub fn repair_os_pairing(
         did_unpair = true;
     }
     if did_unpair {
-        gate.sleep(Duration::from_millis(1200))?;
+        gate.sleep(Duration::from_millis(1500))?;
     }
 
     gate.check()?;
@@ -585,8 +648,12 @@ pub fn repair_os_pairing(
     // Re-query the Classic device until BTHPORT exposes a fresh pairable endpoint.
     let mut ready_pairing = None;
     let mut final_name = paired_name;
-    for attempt in 0..5u8 {
+    for attempt in 0..8u8 {
         gate.check()?;
+        if attempt == 4 {
+            refresh_classic_inquiry();
+            gate.check()?;
+        }
         if let Ok(dev) = (|| -> Result<BluetoothDevice, String> {
             Ok(windows_result!(gate, BluetoothDevice::FromBluetoothAddressAsync(mac), 6))
         })() && dev.BluetoothAddress().unwrap_or(0) == mac
@@ -604,7 +671,7 @@ pub fn repair_os_pairing(
                 break;
             }
         }
-        if attempt < 4 {
+        if attempt < 7 {
             gate.sleep(Duration::from_millis(700))?;
         }
     }
@@ -676,8 +743,9 @@ pub(crate) fn pick_bug_report_destination(owner: isize) -> Option<std::path::Pat
     info.flags = 0x0008_0000 | 0x0000_0800 | 0x0000_0008 | 0x0010_0000;
     if unsafe { GetSaveFileNameW(&raw mut info) } == 0 { return None; }
     let n=buffer.iter().position(|&x| x == 0)?;
+    let wide = buffer.get(..n)?;
     use std::os::windows::ffi::OsStringExt;
-    let path=std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]));
+    let path=std::path::PathBuf::from(std::ffi::OsString::from_wide(wide));
     path.is_absolute().then_some(path)
 }
 
@@ -2564,10 +2632,13 @@ pub(crate) fn is_local_profile_drive(letter: u8) -> bool {
     if len == 0 || len as usize > name.len() {
         return false;
     }
-    let Some(end) = name[..len as usize].iter().position(|&n| n == 0) else {
+    let Some(end) = name.get(..len as usize).and_then(|s| s.iter().position(|&n| n == 0)) else {
         return false;
     };
-    let Ok(target) = String::from_utf16(&name[..end]) else {
+    let Some(slice) = name.get(..end) else {
+        return false;
+    };
+    let Ok(target) = String::from_utf16(slice) else {
         return false;
     };
     let local = target.strip_prefix(r"\Device\HarddiskVolume")

@@ -119,7 +119,9 @@ pub(crate) fn hr_reports(tlv: &Tlv) -> Vec<Report> {
                 return None;
             }
             let epoch = timestamp(&row, 4);
-            let credibility = single(&row, 5).filter(|v| v.len() == 1).map(|v| v[0]);
+            let credibility = single(&row, 5)
+                .filter(|v| v.len() == 1)
+                .and_then(|v| v.first().copied());
             Some(Report {
                 bpm,
                 epoch,

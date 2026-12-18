@@ -215,7 +215,11 @@ fn command_support(reply: &Tlv) -> HashSet<(u8, u8)> {
         let mut svc = 0u8;
         for (k, v) in &t.items {
             match *k {
-                2 if v.len() == 1 => svc = v[0],
+                2 if v.len() == 1 => {
+                    if let Some(&b) = v.first() {
+                        svc = b;
+                    }
+                }
                 4 if svc != 0 => {
                     if let Some(cmds) = commands_for(svc) {
                         for (i, b) in v.iter().enumerate() {

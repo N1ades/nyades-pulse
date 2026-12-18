@@ -599,7 +599,7 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
 
         _ => return key,
     };
-    row[idx]
+    row.get(idx).copied().unwrap_or(key)
 }
 
 pub fn received_ago(lang: Lang, secs: u32) -> String {

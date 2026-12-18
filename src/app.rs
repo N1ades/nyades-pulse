@@ -304,6 +304,7 @@ pub fn run(background: bool, health_stage: Option<std::path::PathBuf>) -> Result
     {
         let original = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            record_panic_location(info);
             diag(DiagSub::App, DiagOp::Panic, DiagResult::Failed);
             let _ = crate::diagnostics::flush(std::time::Duration::from_millis(150));
             original(info);
@@ -850,6 +851,90 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>,
         UiAction::Watch(cmd) => rt.watch_cmd(cmd),
     }
     false
+}
+
+#[cfg(not(feature = "study"))]
+fn format_safe_panic_location(
+    version: &str,
+    thread_name: &str,
+    file: Option<&str>,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> String {
+    let clean_thread: String = thread_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(32)
+        .collect();
+    let thread_lbl = if clean_thread.is_empty() { "unnamed" } else { &clean_thread };
+    let loc = match (file, line, col) {
+        (Some(raw), Some(l), Some(c)) => {
+            let norm = raw.replace('\\', "/");
+            let rel = if let Some(idx) = norm.rfind("/src/") {
+                norm.get(idx + 1..).unwrap_or("unknown")
+            } else if norm.starts_with("src/") {
+                norm.as_str()
+            } else {
+                norm.rsplit('/').next().unwrap_or("unknown")
+            };
+            let safe_rel: String = rel
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-'))
+                .take(80)
+                .collect();
+            format!("{safe_rel}:{l}:{c}")
+        }
+        _ => "unknown".to_owned(),
+    };
+    let utc_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!("utc_s={utc_s} version={version} thread={thread_lbl} loc={loc}\n")
+}
+
+#[cfg(not(any(test, feature = "study")))]
+fn record_panic_location(info: &std::panic::PanicHookInfo<'_>) {
+    let Ok(dir) = crate::config::data_dir() else {
+        return;
+    };
+    let current = std::thread::current();
+    let tname = current.name().unwrap_or("unnamed");
+    let (file, line, col) = info
+        .location()
+        .map_or((None, None, None), |l| (Some(l.file()), Some(l.line()), Some(l.column())));
+    let entry = format_safe_panic_location(env!("CARGO_PKG_VERSION"), tname, file, line, col);
+    let _ = std::fs::write(dir.join("last-panic.txt"), entry.as_bytes());
+}
+
+#[cfg(all(test, not(feature = "study")))]
+mod panic_diag_tests {
+    use super::format_safe_panic_location;
+
+    #[test]
+    fn panic_location_strips_user_paths_and_keeps_relative_source() {
+        let out = format_safe_panic_location(
+            "0.4.2",
+            "watch worker/secret!",
+            Some(r"C:\Users\Alice\Projects\nyades-pulse\src\watch.rs"),
+            Some(1234),
+            Some(17),
+        );
+        assert!(out.contains("version=0.4.2 "));
+        assert!(out.contains("thread=watchworkersecret "));
+        assert!(out.contains("loc=src/watch.rs:1234:17\n"));
+        assert!(!out.contains("Alice"));
+        assert!(!out.contains("Users"));
+
+        let dep = format_safe_panic_location(
+            "0.4.2",
+            "",
+            Some(r"C:\Users\Alice\.cargo\registry\src\crate-1.0\lib.rs"),
+            Some(42),
+            Some(9),
+        );
+        assert!(dep.contains("thread=unnamed "));
+        assert!(!dep.contains("Alice"));
+    }
 }
 
 #[cfg(test)]

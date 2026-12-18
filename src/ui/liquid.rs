@@ -677,7 +677,7 @@ impl UiState {
         let tab_w = (lw - 12.) / 4.;
         for (i, lbl) in ["BG", "Panel", "Text", "Accent"].into_iter().enumerate() {
             let r = Rect::new(lx + i as f32 * (tab_w + 4.), m.y + 256., tab_w, 32.);
-            let c = self.settings.theme.custom[i];
+            let c = self.settings.theme.custom.get(i).copied().unwrap_or(0);
             let active = slot == i;
             let hov = r.contains(inp.mx, inp.my);
             cv.register(r);
