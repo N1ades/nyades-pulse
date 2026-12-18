@@ -5,6 +5,21 @@ pub enum Direction {
     Speaker,
     Mic,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prefs {
+    pub speaker: Option<bool>,
+    pub mic: Option<bool>,
+}
+
+impl Prefs {
+    pub fn get(self, dir: Direction) -> Option<bool> {
+        match dir {
+            Direction::Speaker => self.speaker,
+            Direction::Mic => self.mic,
+        }
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Route {
     #[default]
@@ -53,23 +68,25 @@ pub struct Panel {
     pub note: String,
     pending: Option<(std::time::Instant, Option<Direction>)>,
     connected: bool,
+    session: u64,
 }
 impl Panel {
-    pub fn sync(&mut self, connected: Option<&str>) {
-        if connected.is_none() {
+    pub fn sync(&mut self, connected: Option<(&str, u64)>, prefs: Prefs) {
+        let Some((_, sess)) = connected else {
             *self = Self::default();
             return;
-        }
-        if !self.connected {
+        };
+        if !self.connected || self.session != sess {
             self.connected = true;
+            self.session = sess;
             self.routes = Routes {
                 speaker: Route::Ready {
                     id: "demo-out".into(),
-                    enabled: true,
+                    enabled: prefs.speaker.unwrap_or(true),
                 },
                 mic: Route::Ready {
                     id: "demo-in".into(),
-                    enabled: false,
+                    enabled: prefs.mic.unwrap_or(false),
                 },
             };
             self.note = "Simulation: no Windows audio endpoint changes.".into();
@@ -93,6 +110,9 @@ impl Panel {
     }
     pub fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+    pub fn retry_due(&self, _now: std::time::Instant) -> bool {
+        false
     }
     pub fn run(&mut self, d: Option<Direction>) {
         if self.connected && !self.busy() {

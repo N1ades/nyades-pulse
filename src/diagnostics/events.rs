@@ -39,6 +39,7 @@ pub(crate) enum Operation {
     SaveCallPattern,
     SaveLiveHr,
     SaveLanguage,
+    SaveAudioPrefs,
     Open,
     Connect,
     Pair,

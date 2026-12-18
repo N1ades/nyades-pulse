@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[cfg(not(feature="study"))]
 mod appearance;
 #[cfg(not(feature="study"))]
-pub(crate) use appearance::{AppearanceSave, save_language, save_live_hr, save_pattern};
+pub(crate) use appearance::{AppearanceSave, save_audio_prefs, save_language, save_live_hr, save_pattern};
 #[cfg(not(feature="study"))]
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -375,6 +375,9 @@ impl Default for OscSettings {
 pub struct WatchSettings {
     /// PC subscription. Independent of the watch's all-day HR measurement setting.
     pub live_hr: bool,
+    /// Saved Windows Core Audio toggle preferences for the connected Watch D3 (`None` = unchanged).
+    pub audio_speaker: Option<bool>,
+    pub audio_mic: Option<bool>,
     pub flags: WatchFlags,
     pub locale: String,
     pub weather_city: String,
@@ -389,6 +392,8 @@ impl Default for WatchSettings {
     fn default() -> Self {
         Self {
             live_hr: true,
+            audio_speaker: None,
+            audio_mic: None,
             flags: WatchFlags::DEFAULT,
             locale: "en-US".into(),
             weather_city: "Moscow".into(),
@@ -646,6 +651,12 @@ impl Settings {
         );
         let _ = writeln!(s, "language={}", self.language.code());
         let _ = writeln!(s, "watch_live_hr={}", u8::from(w.live_hr));
+        if let Some(enabled) = w.audio_speaker {
+            let _ = writeln!(s, "watch_audio_speaker={}", u8::from(enabled));
+        }
+        if let Some(enabled) = w.audio_mic {
+            let _ = writeln!(s, "watch_audio_mic={}", u8::from(enabled));
+        }
         let _ = writeln!(s, "call_pattern={}",self.call.encode());
         for r in &o.custom_routes {
             let _ = writeln!(
@@ -781,6 +792,8 @@ impl Settings {
                 }
             }
             "watch_flags" => if let Ok(f) = v.parse::<u16>() { self.watch.flags = WatchFlags(f); },
+            "watch_audio_speaker" => if matches!(v, "0" | "1") { self.watch.audio_speaker = Some(v == "1"); },
+            "watch_audio_mic" => if matches!(v, "0" | "1") { self.watch.audio_mic = Some(v == "1"); },
             "watch_locale" if !v.is_empty() => v.clone_into(&mut self.watch.locale),
             "weather_city" if !v.is_empty() => v.clone_into(&mut self.watch.weather_city),
             "weather_temp" => if let Ok(t) = v.parse::<i8>() { self.watch.weather_temp_c = t.clamp(-40, 50); },
@@ -860,6 +873,26 @@ mod live_hr_settings_tests {
                 assert_eq!(cfg.watch.flags.0, flags);
                 assert_eq!(cfg.osc.flags.0, 25);
                 assert_eq!(Settings::parse(&text).watch, cfg.watch);
+            }
+        }
+    }
+
+    #[test]
+    fn watch_audio_preferences_round_trip_and_ignore_malformed_values() {
+        assert_eq!(Settings::parse("").watch.audio_speaker, None);
+        assert_eq!(Settings::parse("").watch.audio_mic, None);
+        assert_eq!(
+            Settings::parse("watch_audio_speaker=oops\nwatch_audio_mic=2\n").watch.audio_speaker,
+            None
+        );
+        for speaker in [None, Some(false), Some(true)] {
+            for mic in [None, Some(false), Some(true)] {
+                let mut cfg = Settings::default();
+                cfg.watch.audio_speaker = speaker;
+                cfg.watch.audio_mic = mic;
+                let parsed = Settings::parse(&cfg.serialize());
+                assert_eq!(parsed.watch.audio_speaker, speaker);
+                assert_eq!(parsed.watch.audio_mic, mic);
             }
         }
     }

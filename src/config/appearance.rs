@@ -241,6 +241,54 @@ fn write_live_hr(dir: &Path, enabled: bool) -> Result<bool, String> {
     commit(dir, &path, &original, &next, "live-hr")
 }
 
+pub(crate) fn save_audio_prefs(speaker: Option<bool>, mic: Option<bool>) -> Result<(), String> {
+    record_save(Operation::SaveAudioPrefs, || {
+        let _guard = WRITE_LOCK.lock().map_err(|_| "Settings locked.")?;
+        write_audio_prefs(&data_dir()?, speaker, mic)
+    })
+    .map(|_| ())
+}
+
+fn write_audio_prefs(dir: &Path, speaker: Option<bool>, mic: Option<bool>) -> Result<bool, String> {
+    let path = dir.join("settings.ini");
+    let original = read(&path)?;
+    let raw = original.as_deref().unwrap_or_default();
+    let body = raw.trim_start_matches('\u{feff}');
+    let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut next = raw[..raw.len() - body.len()].to_owned();
+    if let Some(enabled) = speaker {
+        next.push_str(if enabled {
+            "watch_audio_speaker=1"
+        } else {
+            "watch_audio_speaker=0"
+        });
+        next.push_str(newline);
+    }
+    if let Some(enabled) = mic {
+        next.push_str(if enabled {
+            "watch_audio_mic=1"
+        } else {
+            "watch_audio_mic=0"
+        });
+        next.push_str(newline);
+    }
+    for line in body.split_inclusive('\n') {
+        if line.split_once('=').is_none_or(|(key, _)| {
+            !matches!(key.trim(), "watch_audio_speaker" | "watch_audio_mic")
+        }) {
+            next.push_str(line);
+        }
+    }
+    if next == raw {
+        return Ok(false);
+    }
+    let parsed = Settings::parse(&next);
+    if parsed.watch.audio_speaker != speaker || parsed.watch.audio_mic != mic {
+        return Err("Invalid watch audio preference.".into());
+    }
+    commit(dir, &path, &original, &next, "audio-prefs")
+}
+
 fn commit(
     dir: &Path,
     path: &Path,
@@ -298,6 +346,37 @@ fn live_hr_autosave_changes_one_key_and_preserves_a_bad_file() -> Result<(), Str
     fs::write(&path, "rule=broken\n").map_err(|e| e.to_string())?;
     write_live_hr(&dir, true)?;
     assert!(fs::read_to_string(&path).map_err(|e| e.to_string())?.contains("rule=broken\n"));
-    fs::remove_file(path).map_err(|e| e.to_string())?;
-    fs::remove_dir(dir).map_err(|e| e.to_string())
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_dir(&dir);
+    Ok(())
+}
+
+#[test]
+fn audio_prefs_autosave_only_updates_its_keys_and_preserves_rest() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!(
+        "pulse-audio-prefs-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("settings.ini");
+    let tail = "watch_live_hr=0\r\nrule=broken\r\nstep_goal=3800";
+    fs::write(&path, format!("\u{feff}{tail}")).map_err(|e| e.to_string())?;
+    assert!(write_audio_prefs(&dir, Some(false), Some(false))?);
+    assert!(!write_audio_prefs(&dir, Some(false), Some(false))?);
+    let saved = read(&path)?.unwrap_or_default();
+    assert_eq!(
+        saved,
+        format!("\u{feff}watch_audio_speaker=0\r\nwatch_audio_mic=0\r\n{tail}")
+    );
+    let parsed = Settings::parse(&saved);
+    assert_eq!(parsed.watch.audio_speaker, Some(false));
+    assert_eq!(parsed.watch.audio_mic, Some(false));
+    assert!(write_audio_prefs(&dir, Some(true), Some(false))?);
+    let parsed2 = Settings::parse(&read(&path)?.unwrap_or_default());
+    assert_eq!(parsed2.watch.audio_speaker, Some(true));
+    assert_eq!(parsed2.watch.audio_mic, Some(false));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_dir(&dir);
+    Ok(())
 }

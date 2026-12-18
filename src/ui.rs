@@ -547,7 +547,7 @@ impl UiState {
     }
 
     pub(crate) fn audio_busy(&self) -> bool {
-        self.audio.busy()
+        self.audio.busy() || self.audio.retry_due(Instant::now())
     }
 
     pub fn on_key(&mut self, key: Key, clip: Option<&str>) -> UiAction {
@@ -838,20 +838,57 @@ impl UiState {
         self.observe_connection(&snap.watch.link);
         self.observe_layout_scope(snap.watch.link.connected());
         let was_audio_busy = self.audio.busy();
-        self.audio.sync(snap.watch.link.connected().map(|v| v.mac_str.as_str()));
+        let audio_prefs = crate::audio::Prefs {
+            speaker: self.settings.watch.audio_speaker,
+            mic: self.settings.watch.audio_mic,
+        };
+        let connected_audio = snap
+            .watch
+            .link
+            .connected()
+            .map(|v| (v.mac_str.as_str(), v.layout_session));
+        self.audio.sync(connected_audio, audio_prefs);
         if was_audio_busy && !self.audio.busy() {
             if let Some(dir) = self.audio_last_dir.take() {
-                if self.audio.note == "Windows confirmed the change." {
-                    let title = match dir {
-                        crate::audio::Direction::Speaker => "Sound to watch",
-                        crate::audio::Direction::Mic => "Watch microphone",
-                    };
-                    self.set_ok(format!("{title}: {}", self.audio.routes.get(dir).label()));
+                if self.audio.note == "Windows confirmed the change."
+                    || self.audio.note.starts_with("Simulated audio")
+                {
+                    if let crate::audio::Route::Ready { enabled, .. } = self.audio.routes.get(dir) {
+                        match dir {
+                            crate::audio::Direction::Speaker => {
+                                self.settings.watch.audio_speaker = Some(*enabled);
+                            }
+                            crate::audio::Direction::Mic => {
+                                self.settings.watch.audio_mic = Some(*enabled);
+                            }
+                        }
+                    }
+                    if self.audio.note == "Windows confirmed the change." {
+                        let lang = self.settings.language;
+                        let title = crate::i18n::tr(
+                            lang,
+                            match dir {
+                                crate::audio::Direction::Speaker => "Sound to watch",
+                                crate::audio::Direction::Mic => "Watch microphone",
+                            },
+                        );
+                        self.set_ok(format!("{title}: {}", self.audio.routes.get(dir).label()));
+                    }
                 } else if !self.audio.note.is_empty() {
                     self.set_err(self.audio.note.clone());
                 }
-            } else if !self.audio.note.is_empty() && !self.audio.note.starts_with("Simulation:") {
-                self.set_err(self.audio.note.clone());
+            } else {
+                #[cfg(not(feature = "study"))]
+                if connected_audio.is_some() {
+                    let adopted = crate::audio::adopt_disabled_prefs(&self.audio.routes, audio_prefs);
+                    if adopted != audio_prefs {
+                        self.settings.watch.audio_speaker = adopted.speaker;
+                        self.settings.watch.audio_mic = adopted.mic;
+                    }
+                }
+                if !self.audio.note.is_empty() && !self.audio.note.starts_with("Simulation:") {
+                    self.set_err(self.audio.note.clone());
+                }
             }
         }
         self.audio_tip = None;
@@ -2364,8 +2401,13 @@ impl UiState {
             cv.register(r);
             let hover = r.contains(inp.mx, inp.my);
             let route = self.audio.routes.get(dir);
+            let saved_pref = match dir {
+                Direction::Speaker => self.settings.watch.audio_speaker,
+                Direction::Mic => self.settings.watch.audio_mic,
+            };
             let ready_on = matches!(route, Route::Ready { enabled: true, .. });
-            let ready_off = matches!(route, Route::Ready { enabled: false, .. });
+            let ready_off = matches!(route, Route::Ready { enabled: false, .. })
+                || (!connected && saved_pref == Some(false));
             let clickable = connected && !self.audio.busy() && route.intent().is_some();
             if ready_on {
                 let alpha = if hover && clickable {

@@ -1,10 +1,17 @@
 //! Windows Core Audio endpoint policy for the specific connected watch. No watch commands or audio capture.
 use std::{
     ffi::c_void,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver},
+    },
     thread,
     time::{Duration, Instant},
 };
+
+static AUDIO_OP_LOCK: Mutex<()> = Mutex::new(());
+static MANUAL_TOGGLE_GEN: AtomicU64 = AtomicU64::new(0);
 use windows::Win32::{
     Devices::{
         DeviceAndDriverInstallation::{
@@ -136,6 +143,54 @@ impl Drop for PropVar {
 pub enum Direction {
     Speaker,
     Mic,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prefs {
+    pub speaker: Option<bool>,
+    pub mic: Option<bool>,
+}
+
+impl Prefs {
+    pub fn get(self, dir: Direction) -> Option<bool> {
+        match dir {
+            Direction::Speaker => self.speaker,
+            Direction::Mic => self.mic,
+        }
+    }
+}
+
+/// If a Watch D3 endpoint is already disabled in Windows (never the Windows default)
+/// and Pulse has no saved preference yet, adopt `Some(false)` so future re-pairs keep it off.
+pub fn adopt_disabled_prefs(routes: &Routes, mut prefs: Prefs) -> Prefs {
+    if prefs.speaker.is_none()
+        && matches!(routes.get(Direction::Speaker), Route::Ready { enabled: false, .. })
+    {
+        prefs.speaker = Some(false);
+    }
+    if prefs.mic.is_none()
+        && matches!(routes.get(Direction::Mic), Route::Ready { enabled: false, .. })
+    {
+        prefs.mic = Some(false);
+    }
+    prefs
+}
+
+fn routes_match_prefs(routes: &Routes, prefs: Prefs) -> bool {
+    for dir in [Direction::Speaker, Direction::Mic] {
+        if let Some(desired) = prefs.get(dir) {
+            match routes.get(dir) {
+                Route::Ready { enabled, .. } if *enabled == desired => {}
+                Route::Ready { .. } | Route::Missing => return false,
+                Route::Multiple | Route::Unavailable => {}
+            }
+        }
+    }
+    true
+}
+
+pub fn manual_toggle_gen() -> u64 {
+    MANUAL_TOGGLE_GEN.load(Ordering::Acquire)
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Route {
@@ -391,6 +446,7 @@ fn set_endpoint(id: &str, enable: bool) -> Result<(), String> {
         .map_err(|e| format!("Windows rejected this endpoint change ({e})."))
 }
 fn change(mac: &str, dir: Direction, shown: &Route) -> Result<(), String> {
+    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = inspect(mac)?;
     let (id, enable) = target(shown, now.get(dir)).ok_or("Endpoint changed. Refresh and retry.")?;
     set_endpoint(id, enable)?;
@@ -405,10 +461,57 @@ fn change(mac: &str, dir: Direction, shown: &Route) -> Result<(), String> {
     Err("Windows has not confirmed the new state. Refresh before retrying.".into())
 }
 
-type Update = (Result<Routes, String>, Option<String>);
+/// Inspects Watch D3 audio endpoints and automatically restores any saved `Prefs`
+/// (for example after Windows recreates `BTHHFPAUDIO` endpoints on re-pair or reconnect).
+/// Backs off immediately if the user triggered a manual toggle (`expected_gen` changed).
+pub fn sync_for_connect(
+    mac: &str,
+    prefs: Prefs,
+    expected_gen: u64,
+) -> Result<(Routes, bool), String> {
+    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let current = inspect(mac)?;
+    if (prefs.speaker.is_none() && prefs.mic.is_none())
+        || MANUAL_TOGGLE_GEN.load(Ordering::Acquire) != expected_gen
+    {
+        return Ok((current, true));
+    }
+    let mut changed_any = false;
+    for dir in [Direction::Speaker, Direction::Mic] {
+        let Some(desired) = prefs.get(dir) else {
+            continue;
+        };
+        let Route::Ready { id, enabled } = current.get(dir) else {
+            continue;
+        };
+        if *enabled == desired {
+            continue;
+        }
+        if MANUAL_TOGGLE_GEN.load(Ordering::Acquire) != expected_gen {
+            return Ok((inspect(mac)?, true));
+        }
+        if set_endpoint(id, desired).is_ok() {
+            changed_any = true;
+            for _ in 0..8 {
+                if inspect(mac).is_ok_and(|r| {
+                    matches!(r.get(dir), Route::Ready { id: live, enabled } if live == id && *enabled == desired)
+                }) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(125));
+            }
+        }
+    }
+    let latest = if changed_any { inspect(mac)? } else { current };
+    let matched = routes_match_prefs(&latest, prefs);
+    Ok((latest, matched))
+}
+
+type Update = (Result<Routes, String>, Option<String>, bool);
 #[derive(Default)]
 pub struct Panel {
     mac: String,
+    session: u64,
     pub routes: Routes,
     pub note: String,
     result: Option<Receiver<Update>>,
@@ -416,22 +519,24 @@ pub struct Panel {
     retries_left: u8,
 }
 impl Panel {
-    pub fn sync(&mut self, connected: Option<&str>) {
-        let addr = connected.unwrap_or_default();
-        if self.mac != addr {
+    pub fn sync(&mut self, connected: Option<(&str, u64)>, prefs: Prefs) {
+        let (addr, sess) = connected.unwrap_or(("", 0));
+        if self.mac != addr || self.session != sess {
             *self = Self {
                 mac: addr.to_string(),
-                retries_left: if addr.is_empty() { 0 } else { 3 },
+                session: sess,
+                retries_left: if addr.is_empty() { 0 } else { 5 },
                 ..Default::default()
             };
             if !addr.is_empty() {
-                self.run(None);
+                self.run_restore(prefs);
             }
         }
         if let Some(rx) = &self.result {
             match rx.try_recv() {
-                Ok((Ok(r), message)) => {
-                    let incomplete = matches!(r.speaker, Route::Missing)
+                Ok((Ok(r), message, matched)) => {
+                    let incomplete = !matched
+                        || matches!(r.speaker, Route::Missing)
                         || matches!(r.mic, Route::Missing);
                     self.routes = r;
                     self.note = message.unwrap_or_default();
@@ -443,7 +548,7 @@ impl Panel {
                         self.retry_at = None;
                     }
                 }
-                Ok((Err(e), message)) => {
+                Ok((Err(e), message, _)) => {
                     self.routes = Routes::default();
                     self.note = message.map_or(e.clone(), |m| format!("{m} {e}"));
                     self.result = None;
@@ -459,15 +564,44 @@ impl Panel {
             }
         } else if self.retry_at.is_some_and(|t| Instant::now() >= t) {
             self.retry_at = None;
-            self.run(None);
+            self.run_restore(prefs);
         }
     }
     pub fn busy(&self) -> bool {
         self.result.is_some()
     }
+    pub fn retry_due(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|t| now >= t)
+    }
+    fn run_restore(&mut self, prefs: Prefs) {
+        if self.busy() || self.mac.is_empty() {
+            return;
+        }
+        let mac = self.mac.clone();
+        let expected_gen = manual_toggle_gen();
+        let (tx, rx) = mpsc::channel();
+        self.result = Some(rx);
+        self.note = "Reading Windows audio devices...".into();
+        thread::spawn(move || {
+            let res = sync_for_connect(&mac, prefs, expected_gen);
+            match res {
+                Ok((routes, matched)) => {
+                    let _ = tx.send((Ok(routes), None, matched));
+                }
+                Err(e) => {
+                    let _ = tx.send((Err(e), None, false));
+                }
+            }
+        });
+    }
     pub fn run(&mut self, dir: Option<Direction>) {
         if self.busy() || self.mac.is_empty() {
             return;
+        }
+        if dir.is_some() {
+            MANUAL_TOGGLE_GEN.fetch_add(1, Ordering::AcqRel);
+            self.retry_at = None;
+            self.retries_left = 0;
         }
         let task = dir.map(|d| (d, self.routes.get(d).clone()));
         let mac = self.mac.clone();
@@ -484,7 +618,7 @@ impl Panel {
                 change(&mac, d, &shown)
                     .map_or_else(|e| e, |()| "Windows confirmed the change.".into())
             });
-            let _ = tx.send((inspect(&mac), msg));
+            let _ = tx.send((inspect(&mac), msg, true));
         });
     }
 }
@@ -593,6 +727,25 @@ mod tests {
         assert!(!is_a2dp_sink_capture(
             Direction::Mic,
             r"BTHHFENUM\BTHHFPAUDIO\B&1A76EDA1&B&97"
+        ));
+    }
+    #[test]
+    fn disabled_adoption_and_pref_matching_behave_safely() {
+        let mut routes = Routes::default();
+        routes.add(Direction::Speaker, endpoint("spk", false));
+        routes.add(Direction::Mic, endpoint("mic", true));
+
+        // Only disabled endpoints are auto-adopted when no preference is saved yet.
+        let adopted = adopt_disabled_prefs(&routes, Prefs::default());
+        assert_eq!(adopted, Prefs { speaker: Some(false), mic: None });
+
+        // Explicit saved prefs are never overwritten by adoption.
+        let explicit = Prefs { speaker: Some(true), mic: Some(false) };
+        assert_eq!(adopt_disabled_prefs(&routes, explicit), explicit);
+        assert!(!routes_match_prefs(&routes, explicit));
+        assert!(routes_match_prefs(
+            &routes,
+            Prefs { speaker: Some(false), mic: Some(true) }
         ));
     }
     #[test]

@@ -176,8 +176,10 @@ impl Runtime {
         let rt = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let weak_cb = weak.clone();
             let emit = Arc::new(move |ev: WatchEvent| {
-                if let Some(this) = weak_cb.upgrade() {
-                    this.on_watch_event(ev);
+                if let Some(this) = weak_cb.upgrade()
+                    && let Some((mac, session)) = this.on_watch_event(ev)
+                {
+                    this.spawn_audio_restore(mac, session);
                 }
             });
             let live_hr = Arc::new(watch::LiveHrGate::new(initial.watch.live_hr));
@@ -226,14 +228,18 @@ impl Runtime {
         rt
     }
 
-    fn on_watch_event(&self, ev: WatchEvent) {
+    fn on_watch_event(&self, ev: WatchEvent) -> Option<(String, u64)> {
         match ev {
             WatchEvent::State(snap) => {
+                let mut connected_now: Option<(String, u64)> = None;
                 if let Ok(mut g) = self.watch_snap.lock() {
                     let previous=g.0.link.connected();
                     let next=snap.link.connected();
                     if previous.map(|w| w.layout_session) != next.map(|w| w.layout_session) {
                         self.live_hr.cancel_periodic();
+                        if let Some(w) = next {
+                            connected_now = Some((w.mac_str.clone(), w.layout_session));
+                        }
                     }
                     if g.0.link.contact_target().ok().map(|w|(&w.mac_str,w.layout_session))
                         != snap.link.contact_target().ok().map(|w|(&w.mac_str,w.layout_session))
@@ -247,6 +253,7 @@ impl Runtime {
                     }
                     g.0 = snap;
                 }
+                return connected_now;
             }
             WatchEvent::LiveBeat { bpm, intervals, ticket, readings } => {
                 // Both consumers use the same guard. An Off commit drains
@@ -296,6 +303,7 @@ impl Runtime {
                 }
             }
         }
+        None
     }
 
     pub fn settings(&self) -> Settings {
@@ -604,6 +612,79 @@ impl Runtime {
             }
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    fn spawn_audio_restore(self: &Arc<Self>, mac: String, session: u64) {
+        let weak = Arc::downgrade(self);
+        let start_gen = crate::audio::manual_toggle_gen();
+        let _ = thread::Builder::new()
+            .name("watch-audio-restore".into())
+            .spawn(move || {
+                for attempt in 0..6u8 {
+                    if attempt > 0 {
+                        for _ in 0..10 {
+                            let Some(rt) = weak.upgrade() else { return };
+                            if rt.stopping.load(Ordering::Acquire)
+                                || crate::audio::manual_toggle_gen() != start_gen
+                            {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                    }
+                    let Some(rt) = weak.upgrade() else { return };
+                    if rt.stopping.load(Ordering::Acquire)
+                        || crate::audio::manual_toggle_gen() != start_gen
+                    {
+                        return;
+                    }
+                    let still_connected = rt.watch_snap.lock().is_ok_and(|g| {
+                        g.0.link
+                            .connected()
+                            .is_some_and(|w| w.layout_session == session && w.mac_str == mac)
+                    });
+                    if !still_connected {
+                        return;
+                    }
+                    let prefs = match rt.settings.read() {
+                        Ok(cfg) => crate::audio::Prefs {
+                            speaker: cfg.watch.audio_speaker,
+                            mic: cfg.watch.audio_mic,
+                        },
+                        Err(_) => return,
+                    };
+                    if let Ok((routes, matched)) =
+                        crate::audio::sync_for_connect(&mac, prefs, start_gen)
+                    {
+                        let adopted = crate::audio::adopt_disabled_prefs(&routes, prefs);
+                        if adopted != prefs
+                            && crate::audio::manual_toggle_gen() == start_gen
+                            && let Ok(mut cfg) = rt.settings.write()
+                        {
+                            if cfg.watch.audio_speaker.is_none() {
+                                cfg.watch.audio_speaker = adopted.speaker;
+                            }
+                            if cfg.watch.audio_mic.is_none() {
+                                cfg.watch.audio_mic = adopted.mic;
+                            }
+                            let _ = crate::config::save_audio_prefs(
+                                cfg.watch.audio_speaker,
+                                cfg.watch.audio_mic,
+                            );
+                        }
+                        let missing = matches!(
+                            routes.get(crate::audio::Direction::Speaker),
+                            crate::audio::Route::Missing
+                        ) || matches!(
+                            routes.get(crate::audio::Direction::Mic),
+                            crate::audio::Route::Missing
+                        );
+                        if matched && !missing {
+                            return;
+                        }
+                    }
+                }
+            });
     }
 }
 

@@ -634,6 +634,16 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
             {
                 ui.set_err(format!("Language changed for this session only. Could not save: {e}"));
             }
+            #[cfg(not(feature="study"))]
+            if (ui.settings.watch.audio_speaker != before.watch.audio_speaker
+                || ui.settings.watch.audio_mic != before.watch.audio_mic)
+                && let Err(e) = config::save_audio_prefs(
+                    ui.settings.watch.audio_speaker,
+                    ui.settings.watch.audio_mic,
+                )
+            {
+                ui.set_err(format!("Audio toggles changed for this session only. Could not save: {e}"));
+            }
             if ui.settings.theme != last_theme {
                 last_theme = ui.settings.theme;
                 style_frameless_dwm(hwnd, last_theme);
