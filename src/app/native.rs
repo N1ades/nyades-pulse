@@ -225,6 +225,13 @@ fn premultiply(px: u32) -> u32 {
     (a << 24) | c(16) | c(8) | c(0)
 }
 
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn DragAcceptFiles(hwnd: H, accept: i32);
+    fn DragQueryFileW(hdrop: usize, index: u32, buf: *mut u16, cch: u32) -> u32;
+    fn DragFinish(hdrop: usize);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Event {
     Down(i32, i32),
@@ -232,6 +239,7 @@ enum Event {
     Wheel(i16),
     Char(u16),
     Press(Key),
+    DropFile,
     Blur,
     LostCapture,
     Repaint,
@@ -240,6 +248,7 @@ enum Event {
 }
 thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const {RefCell::new(VecDeque::new())};
+    static DROPPED_FILES: RefCell<VecDeque<String>> = const {RefCell::new(VecDeque::new())};
 }
 fn post(e: Event) {
     EVENTS.with(|q| q.borrow_mut().push_back(e));
@@ -364,6 +373,26 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
             }
             post(Event::Blur);
         }
+        0x0233 => {
+            // WM_DROPFILES -> accept native Explorer drag-and-drop onto Nyades Pulse
+            let hdrop = w;
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0) };
+            if count > 0 {
+                let len = unsafe { DragQueryFileW(hdrop, 0, std::ptr::null_mut(), 0) };
+                if len > 0 && len < 4096 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let copied = unsafe { DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) };
+                    if copied > 0 {
+                        let path = String::from_utf16_lossy(buf.get(..copied as usize).unwrap_or(&[]));
+                        if !path.is_empty() {
+                            DROPPED_FILES.with(|q| q.borrow_mut().push_back(path));
+                            post(Event::DropFile);
+                        }
+                    }
+                }
+            }
+            unsafe { DragFinish(hdrop); }
+        }
         0x0014 => return 1,
         _ => return unsafe { DefWindowProcW(h, msg, w, l) },
     }
@@ -441,7 +470,11 @@ impl Surface {
         if hwnd == 0 {
             return Err(format!("Window create: {}", unsafe { GetLastError() }));
         }
+        if !preview {
+            unsafe { DragAcceptFiles(hwnd, 1); }
+        }
         EVENTS.with(|q| q.borrow_mut().clear());
+        DROPPED_FILES.with(|q| q.borrow_mut().clear());
         let scene = match compositor::Scene::new(hwnd, w as u32, h as u32) {
             Ok(m) => Some(m),
             Err(e) => {
@@ -624,6 +657,12 @@ impl Surface {
                         self.down = false;
                         input.down = false;
                         ui.window_blur();
+                    }
+                }
+                Event::DropFile => {
+                    if let Some(path) = DROPPED_FILES.with(|q| q.borrow_mut().pop_front()) {
+                        action = UiAction::DropFile(path);
+                        break;
                     }
                 }
                 _ if !focus || cancelled => (),

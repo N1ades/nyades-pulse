@@ -247,3 +247,12 @@ mod worker;
 pub(crate) use capture::{Batch, Source};
 #[cfg(not(feature = "study"))]
 pub(crate) use worker::Recorder;
+
+#[cfg(not(feature = "study"))]
+pub fn export_csv(out_path: &std::path::Path) -> Result<usize, String> {
+    let db_path = crate::config::data_dir()?.join("history.sqlite3");
+    if !db_path.exists() {
+        return Err("No local health history database exists yet.".into());
+    }
+    db::export_history_csv(&db_path, out_path)
+}

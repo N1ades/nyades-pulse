@@ -297,5 +297,9 @@ pub enum WatchCmd {
     DeleteApp(String),
     SaveAccountId(String),
     ClearAccountId,
+    SelectWatch {
+        mac: String,
+        name: String,
+    },
     ForgetSession,
 }

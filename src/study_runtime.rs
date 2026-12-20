@@ -31,6 +31,7 @@ impl Runtime {
     pub fn watch_cmd(&self, cmd: WatchCmd) {
         self.guard().watch_cmd(cmd);
     }
+    pub fn ble_cmd(&self, _cmd: crate::ble_hr::BleCmd) {}
     pub fn reset_stats(&self) {
         self.guard().reset_stats();
     }

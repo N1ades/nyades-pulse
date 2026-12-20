@@ -192,6 +192,29 @@ fn routes_match_prefs(routes: &Routes, prefs: Prefs) -> bool {
 pub fn manual_toggle_gen() -> u64 {
     MANUAL_TOGGLE_GEN.load(Ordering::Acquire)
 }
+
+/// Toggles a connected watch's Windows Core Audio endpoint directly (used by the system tray menu).
+pub fn toggle_direct(mac: &str, dir: Direction, target_enabled: bool) -> Result<bool, String> {
+    MANUAL_TOGGLE_GEN.fetch_add(1, Ordering::AcqRel);
+    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = inspect(mac)?;
+    let Route::Ready { id, enabled } = now.get(dir) else {
+        return Err("Watch audio endpoint is not ready.".into());
+    };
+    if *enabled == target_enabled {
+        return Ok(target_enabled);
+    }
+    set_endpoint(id, target_enabled)?;
+    for _ in 0..8 {
+        if inspect(mac).is_ok_and(|r| {
+            matches!(r.get(dir), Route::Ready { id: live, enabled } if live == id && *enabled == target_enabled)
+        }) {
+            return Ok(target_enabled);
+        }
+        thread::sleep(Duration::from_millis(125));
+    }
+    Err("Windows did not confirm the audio toggle.".into())
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Route {
     #[default]

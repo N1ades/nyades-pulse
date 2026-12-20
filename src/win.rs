@@ -371,24 +371,80 @@ pub(crate) fn is_watch_d3(name: &str) -> bool {
     })
 }
 
+pub(crate) fn is_huawei_watch(name: &str) -> bool {
+    if is_watch_d3(name) {
+        return true;
+    }
+    let low = name.to_ascii_lowercase();
+    low.contains("huawei watch")
+        || low.contains("huawei band")
+        || low.contains("watch gt")
+        || low.contains("watch fit")
+        || low.contains("watch ultimate")
+}
+
+/// Lists all paired Huawei watches/bands in Windows Classic Bluetooth (Watch D3 prioritized first).
+pub fn list_paired_huawei_watches() -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let Ok(selector) = BluetoothDevice::GetDeviceSelectorFromPairingState(true) else {
+        return out;
+    };
+    let Ok(op) = DeviceInformation::FindAllAsyncAqsFilter(&selector) else {
+        return out;
+    };
+    let Ok(list) = op.join() else {
+        return out;
+    };
+    let count = list.Size().unwrap_or(0);
+    for i in 0..count {
+        let Ok(info) = list.GetAt(i) else { continue };
+        let Ok(name_h) = info.Name() else { continue };
+        let name = name_h.to_string();
+        if !is_huawei_watch(&name) {
+            continue;
+        }
+        let Ok(id) = info.Id() else { continue };
+        let Ok(dev_op) = BluetoothDevice::FromIdAsync(&id) else { continue };
+        let Ok(device) = dev_op.join() else { continue };
+        let mac = device.BluetoothAddress().unwrap_or(0);
+        if mac != 0 && !out.iter().any(|(m, _)| *m == mac) {
+            out.push((mac, name));
+        }
+    }
+    // Prioritize Watch D3 first, then alphabetical for stable picker order.
+    out.sort_by(|a, b| {
+        let a_d3 = is_watch_d3(&a.1);
+        let b_d3 = is_watch_d3(&b.1);
+        b_d3.cmp(&a_d3).then_with(|| a.1.cmp(&b.1))
+    });
+    out
+}
+
 pub fn find_paired_d3(gate: ConnectGate<'_>) -> Result<(u64, String), String> {
     let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true).map_err(windows_error)?;
     let list = windows_result!(gate, DeviceInformation::FindAllAsyncAqsFilter(&selector), 6);
-    let mut target = None;
+    let mut d3_target: Option<(u64, String)> = None;
+    let mut huawei_other: Option<(u64, String)> = None;
     for i in 0..list.Size().map_err(windows_error)? {
         let info = list.GetAt(i).map_err(windows_error)?;
         let name = info.Name().map_err(windows_error)?.to_string();
-        if !is_watch_d3(&name) { continue; }
+        if !is_huawei_watch(&name) { continue; }
         let id = info.Id().map_err(windows_error)?;
         let device = windows_result!(gate, BluetoothDevice::FromIdAsync(&id), 6);
         let mac = device.BluetoothAddress().map_err(windows_error)?;
         if mac == 0 { continue; }
-        if let Some((other, _)) = &target && *other != mac {
-            return Err("Windows pairing failed: more than one Watch D3. Select the intended D3 in Windows.".into());
+        if is_watch_d3(&name) {
+            if let Some((other, _)) = &d3_target && *other != mac {
+                return Err("Windows pairing failed: more than one Watch D3. Select the intended watch on Connection.".into());
+            }
+            d3_target = Some((mac, name));
+        } else if huawei_other.is_none() {
+            huawei_other = Some((mac, name));
         }
-        target = Some((mac, name));
     }
-    target.ok_or_else(|| "Windows pairing failed: no Watch D3. Add it in Windows Bluetooth first.".into())
+    d3_target
+        .or(huawei_other)
+        .ok_or_else(|| "Windows pairing failed: no paired Huawei Watch found. Add it in Windows Bluetooth first.".into())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -816,6 +872,106 @@ pub fn pick_file(owner: isize, title: &str, filters: &[(&str, &str)]) -> Option<
     out.get(..end).map(String::from_utf16_lossy)
 }
 
+#[cfg(not(feature = "study"))]
+pub fn save_file(
+    owner: isize,
+    title: &str,
+    default_name: &str,
+    filters: &[(&str, &str)],
+    def_ext: &str,
+) -> Option<String> {
+    let mut fbuf: Vec<u16> = Vec::new();
+    for (desc, pat) in filters {
+        fbuf.extend(desc.encode_utf16());
+        fbuf.push(0);
+        fbuf.extend(pat.encode_utf16());
+        fbuf.push(0);
+    }
+    fbuf.push(0);
+    let tbuf: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let ebuf: Vec<u16> = def_ext.encode_utf16().chain(Some(0)).collect();
+    let mut out = vec![0u16; 4096];
+    for (dst, ch) in out.iter_mut().zip(default_name.encode_utf16()) {
+        *dst = ch;
+    }
+    let mut ofn: OpenFileNameW = unsafe { zeroed() };
+    ofn.struct_size = size_of::<OpenFileNameW>() as u32;
+    ofn.owner = owner;
+    ofn.filter = fbuf.as_ptr();
+    ofn.filter_idx = 1;
+    ofn.def_ext = ebuf.as_ptr();
+    ofn.file = out.as_mut_ptr();
+    ofn.max_file = out.len() as u32;
+    ofn.title = tbuf.as_ptr();
+    ofn.flags = 0x0008_0000 | 0x0000_0800 | 0x0000_0008 | 0x0000_0002;
+    if unsafe { GetSaveFileNameW(&raw mut ofn) } == 0 {
+        return None;
+    }
+    let end = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+    out.get(..end).map(String::from_utf16_lossy)
+}
+
+pub(crate) fn find_newest_image_in_roots(roots: &[std::path::PathBuf]) -> Option<String> {
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    let is_img = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+    };
+    let visit_dir = |dir: &Path, depth: u8, best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>| {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && is_img(&p) {
+                if let Ok(m) = entry.metadata().and_then(|md| md.modified()) {
+                    if best.as_ref().is_none_or(|(t, _)| m > *t) {
+                        *best = Some((m, p));
+                    }
+                }
+            } else if depth == 0 && p.is_dir() {
+                subdirs.push(p);
+            }
+        }
+        if depth == 0 {
+            for sub in subdirs {
+                let Ok(sub_entries) = std::fs::read_dir(&sub) else { continue };
+                for entry in sub_entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() && is_img(&p) {
+                        if let Ok(m) = entry.metadata().and_then(|md| md.modified()) {
+                            if best.as_ref().is_none_or(|(t, _)| m > *t) {
+                                *best = Some((m, p));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    for root in roots {
+        if root.is_dir() {
+            visit_dir(root, 0, &mut best);
+        }
+    }
+    best.map(|(_, p)| p.to_string_lossy().into_owned())
+}
+
+/// Scans standard VRChat screenshot folders (`Pictures\VRChat` and `OneDrive\Pictures\VRChat`,
+/// including `YYYY-MM` subfolders) and returns the newest `.png`/`.jpg`/`.webp` screenshot path.
+pub fn latest_vrchat_photo() -> Option<String> {
+    let mut roots = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let base = std::path::PathBuf::from(profile);
+        roots.push(base.join("Pictures").join("VRChat"));
+        roots.push(base.join("OneDrive").join("Pictures").join("VRChat"));
+    }
+    if let Ok(od) = std::env::var("OneDrive") {
+        roots.push(std::path::PathBuf::from(od).join("Pictures").join("VRChat"));
+    }
+    find_newest_image_in_roots(&roots)
+}
+
 // ---------------------------------------------------------------------------
 // WIC Image Loader + Crop/Zoom + Built-In Nyades + `.hwt` Preview + Video (`ffmpeg`)
 // ---------------------------------------------------------------------------
@@ -1101,11 +1257,12 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn run_ffmpeg_output(args: &[String]) -> Result<Vec<u8>, String> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("ffmpeg")
+    let bin = crate::ffmpeg_setup::resolve_ffmpeg_bin();
+    let out = std::process::Command::new(&bin)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("ffmpeg not found ({e}). Install ffmpeg (`winget install Gyan.FFmpeg`)."))?;
+        .map_err(|e| format!("FFmpeg not found ({e}). Click Install FFmpeg in Screen Studio."))?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
@@ -1768,6 +1925,16 @@ impl Drop for SqliteStmt {
             unsafe { let _ = (self.api.finalize)(self.raw); }
         }
     }
+}
+
+pub fn is_fullscreen_app_active() -> bool {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHQueryUserNotificationState(state: *mut u32) -> i32;
+    }
+    let mut state: u32 = 0;
+    // QUNS_BUSY (2), QUNS_RUNNING_D3D_FULL_SCREEN (3), QUNS_PRESENTATION_MODE (4)
+    unsafe { SHQueryUserNotificationState(&raw mut state) == 0 && matches!(state, 2..=4) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

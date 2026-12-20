@@ -305,8 +305,10 @@ impl UiState {
         }
         if self.archive_plot(snap) {return self.history_plot(cv,p,snap,inp);}
         let wrist_pause = enabled && snap.watch.link.connected().is_some_and(|w| w.live_wrist_paused);
+        let ble_live = self.settings.watch.device_mode == crate::config::DeviceMode::BleHeartRate
+            && crate::ble_hr::snapshot().connected;
         let live = enabled && !wrist_pause && snap.hr.live && snap.hr.bpm > 0;
-        if self.expanded && live && snap.watch.link.connected().is_some()
+        if self.expanded && live && (snap.watch.link.connected().is_some() || ble_live)
         {
             return self.overview(cv, p, snap, inp);
         }
@@ -601,6 +603,178 @@ impl UiState {
         if matches!(act,UiAction::None){list}else{act}
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn device_ble_panel(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        w: Rect,
+        x: f32,
+        inner_w: f32,
+        inp: InputState,
+    ) -> UiAction {
+        use crate::ble_hr::{self, BleCmd};
+        use crate::i18n::tr;
+        let lang = self.settings.language;
+        let ble = ble_hr::snapshot();
+        let mut action = UiAction::None;
+
+        let hy = w.y + 18.;
+        let status_col = if ble.connected {
+            p.ok
+        } else if ble.scanning {
+            p.accent
+        } else {
+            p.muted
+        };
+        cv.dot(x + 7., hy + 15., 5.2, status_col);
+        cv.text_clip(
+            Font::Semibold,
+            23.,
+            Rect::new(x + 22., hy, inner_w - 430., 30.),
+            p.fg,
+            tr(lang, "BLE Heart Rate (0x180D)"),
+            false,
+        );
+        let sub = if ble.status.is_empty() {
+            tr(lang, "Pair Polar, Coospo, Garmin, or Xiaomi BLE HR monitors in Windows Bluetooth first.")
+        } else {
+            ble.status.as_str()
+        };
+        cv.text_clip(
+            Font::Regular,
+            13.5,
+            Rect::new(x + 22., hy + 30., inner_w - 22., 22.),
+            p.muted,
+            sub,
+            false,
+        );
+
+        let badge_w = 176.;
+        let mode_x = x + inner_w - badge_w - 216.;
+        if liquid::selection(cv, p, Rect::new(mode_x, hy + 2., 102., 28.), "Huawei", false, inp) {
+            self.settings.watch.device_mode = crate::config::DeviceMode::HuaweiWatch;
+            return UiAction::Ble(BleCmd::Disconnect);
+        }
+        let _ = liquid::selection(cv, p, Rect::new(mode_x + 106., hy + 2., 102., 28.), "BLE 0x180D", true, inp);
+
+        let badge_r = Rect::new(x + inner_w - badge_w, hy + 2., badge_w, 28.);
+        let badge_txt = if ble.connected {
+            match (ble.last_bpm > 0, ble.battery) {
+                (true, Some(b)) => format!("{} BPM · {b}%", ble.last_bpm),
+                (true, None) => format!("{} BPM", ble.last_bpm),
+                (false, Some(b)) => format!("{} · {b}%", tr(lang, "Connected")),
+                (false, None) => tr(lang, "Connected").to_owned(),
+            }
+        } else if ble.scanning {
+            tr(lang, "Scanning…").to_owned()
+        } else {
+            tr(lang, "Offline").to_owned()
+        };
+        cv.rounded(badge_r, 14., theme::blend(p.raised, status_col, 0.14), 255);
+        cv.ring(badge_r, 14., 1.1, status_col);
+        cv.text_clip(Font::Semibold, 12.5, badge_r, status_col, &badge_txt, true);
+
+        cv.fill(Rect::new(x, w.y + 76., inner_w, 2.4), if ble.connected { p.ok } else { p.line }, 255);
+
+        // Paired BLE 0x180D devices list
+        let list_y = w.y + 92.;
+        cv.text(Font::Semibold, 13.5, x, list_y, p.fg, tr(lang, "Paired BLE Heart Rate monitors (0x180D)"));
+        let box_r = Rect::new(x, list_y + 24., inner_w, 224.);
+        cv.rounded(box_r, 14., p.raised, 255);
+        cv.ring(box_r, 14., 1.0, p.line);
+
+        if ble.devices.is_empty() {
+            cv.text_clip(
+                Font::Regular,
+                13.5,
+                Rect::new(box_r.x + 18., box_r.y + 20., box_r.w - 36., 24.),
+                p.fg,
+                tr(lang, "No paired BLE Heart Rate monitors scanned yet."),
+                false,
+            );
+            cv.text_clip(
+                Font::Regular,
+                12.5,
+                Rect::new(box_r.x + 18., box_r.y + 48., box_r.w - 36., 42.),
+                p.muted,
+                tr(lang, "1. Pair your chest strap or BLE smartwatch in Windows Settings → Bluetooth.  2. Click Scan & Connect below."),
+                false,
+            );
+            cv.text_clip(
+                Font::Regular,
+                12.5,
+                Rect::new(box_r.x + 18., box_r.y + 100., box_r.w - 36., 36.),
+                p.muted,
+                tr(lang, "Streams live BPM, RR-interval HRV, off-wrist status, and battery directly into VRChat OSC, HeartSpike, Chatbox 2.0, History, and Mini-Widget."),
+                false,
+            );
+        } else {
+            for (i, dev) in ble.devices.iter().take(4).enumerate() {
+                let rr = Rect::new(box_r.x + 12., box_r.y + 12. + (i as f32) * 50., box_r.w - 24., 42.);
+                let sel = self.ble_selected == i;
+                let is_live = ble.connected && ble.device_id == dev.id;
+                cv.register(rr);
+                let hov = rr.contains(inp.mx, inp.my);
+                if sel || hov {
+                    cv.rounded(rr, 10., theme::blend(p.panel, p.accent, if sel { 0.16 } else { 0.08 }), 255);
+                }
+                if sel {
+                    cv.ring(rr, 10., 1.2, p.accent);
+                }
+                cv.dot(rr.x + 16., rr.y + 21., 4.0, if is_live { p.ok } else { p.muted });
+                cv.text_clip(Font::Semibold, 14., Rect::new(rr.x + 30., rr.y, rr.w - 160., 42.), p.fg, &dev.name, false);
+                let tag = if is_live {
+                    if ble.contact_lost { tr(lang, "Off wrist") } else { tr(lang, "Streaming") }
+                } else {
+                    "GATT 0x180D"
+                };
+                cv.text_clip(Font::Semibold, 12., Rect::new(rr.x + rr.w - 120., rr.y, 108., 42.), if is_live { p.ok } else { p.muted }, tag, true);
+                if hov && inp.clicked {
+                    self.ble_selected = i;
+                }
+            }
+        }
+
+        // Action row
+        let btn_y = w.y + 358.;
+        let chosen_id = ble.devices.get(self.ble_selected).map(|d| d.id.clone());
+        if draw_btn(cv, p, Rect::new(x, btn_y, 196., 38.), tr(lang, "Scan & Connect"), true, false, inp) {
+            action = UiAction::Ble(BleCmd::Connect(chosen_id));
+        }
+        if draw_btn(cv, p, Rect::new(x + 208., btn_y, 152., 38.), tr(lang, "Scan devices"), false, false, inp) {
+            action = UiAction::Ble(BleCmd::Scan);
+        }
+        if ble.connected && draw_btn(cv, p, Rect::new(x + 372., btn_y, 146., 38.), tr(lang, "Disconnect"), false, true, inp) {
+            action = UiAction::Ble(BleCmd::Disconnect);
+        }
+        if draw_btn(cv, p, Rect::new(x + inner_w - 196., btn_y, 196., 38.), tr(lang, "Open Bluetooth"), false, false, inp) {
+            action = UiAction::OpenBluetooth;
+        }
+
+        // Footer with Bluetooth Adapter Health
+        cv.fill(Rect::new(x, w.y + 412., inner_w, 1.), p.line, 255);
+        cv.text(Font::Semibold, 13., x, w.y + 422., p.muted, tr(lang, "Connection details"));
+        let bt_ok = self.bt_health.optimal;
+        let bt_col = if bt_ok { p.ok } else { p.warn };
+        let bt_lbl = tr(lang, if bt_ok { "BT Health: Optimal" } else if self.bt_health.adapters_power_saving > 0 { "BT Power-Save Active" } else { "BT Service Manual" });
+        let bt_w = cv.measure(Font::Semibold, 12., bt_lbl);
+        if bt_ok {
+            cv.dot(x + inner_w - bt_w - 12., w.y + 429., 3.5, bt_col);
+            cv.text(Font::Semibold, 12., x + inner_w - bt_w, w.y + 422., bt_col, bt_lbl);
+        } else {
+            let fix_r = Rect::new(x + inner_w - 122., w.y + 416., 122., 24.);
+            cv.dot(fix_r.x - bt_w - 18., w.y + 429., 3.5, bt_col);
+            cv.text(Font::Semibold, 12., fix_r.x - bt_w - 8., w.y + 422., bt_col, bt_lbl);
+            if draw_btn(cv, p, fix_r, tr(lang, "Fix BT (UAC)"), false, false, inp) {
+                action = UiAction::OptimizeBluetooth;
+            }
+        }
+        cv.text_clip(Font::Regular, 13., Rect::new(x, w.y + 444., inner_w, 24.), p.muted, sub, false);
+
+        action
+    }
+
     pub(super) fn device(
         &mut self,
         cv: &mut Canvas,
@@ -615,6 +789,13 @@ impl UiState {
         cv.rounded(w, 24., p.panel, 255);
         let x = w.x + 32.;
         let inner_w = (w.w - 64.).max(320.);
+        if self.settings.watch.device_mode == crate::config::DeviceMode::BleHeartRate {
+            return self.device_ble_panel(cv, p, w, x, inner_w, inp);
+        }
+        if !self.paired_watches_checked {
+            self.paired_watches_checked = true;
+            self.paired_watches = crate::win::list_paired_huawei_watches();
+        }
         let cw = snap.watch.link.connected();
         let reason = if cfg!(feature = "study") {
             "In-memory demo. No Bluetooth requests, pairing or vibration."
@@ -671,14 +852,20 @@ impl UiState {
             tr(lang, phase.screen_title())
         };
         let badge_w = 176.;
+        let mode_x = x + inner_w - badge_w - 216.;
         cv.text_clip(
             Font::Semibold,
             23.,
-            Rect::new(x + 22., hy, inner_w - badge_w - 32., 30.),
+            Rect::new(x + 22., hy, (mode_x - (x + 22.) - 12.).max(160.), 30.),
             p.fg,
             title,
             false,
         );
+        let _ = liquid::selection(cv, p, Rect::new(mode_x, hy + 2., 102., 28.), "Huawei", true, inp);
+        if liquid::selection(cv, p, Rect::new(mode_x + 106., hy + 2., 102., 28.), "BLE 0x180D", false, inp) {
+            self.settings.watch.device_mode = crate::config::DeviceMode::BleHeartRate;
+            return UiAction::Ble(crate::ble_hr::BleCmd::Scan);
+        }
         let help = if self.connection.cancelling {
             tr(lang, "Your saved pairing won’t be removed.")
         } else {
@@ -938,6 +1125,26 @@ impl UiState {
                     }
                     inline_action = btn_act;
                 }
+            } else if i == 0 && self.paired_watches.len() > 1 {
+                let lbl = format!("{} ({})", tr(lang, "Switch watch"), self.paired_watches.len());
+                if draw_btn(cv, p, right_r, &lbl, false, false, inp) {
+                    let cur_mac = cw.map(|c| c.mac_str.as_str()).unwrap_or("");
+                    let cur_idx = self
+                        .paired_watches
+                        .iter()
+                        .position(|(m, _)| format!("{m:012X}").eq_ignore_ascii_case(&cur_mac.replace(':', "")))
+                        .unwrap_or(0);
+                    let next_idx = (cur_idx + 1) % self.paired_watches.len();
+                    if let Some((mac_u64, name)) = self.paired_watches.get(next_idx) {
+                        let b = mac_u64.to_be_bytes();
+                        let mac_str = format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", b[2], b[3], b[4], b[5], b[6], b[7]);
+                        self.settings.watch.shape = crate::config::WatchShape::from_model_name(name);
+                        inline_action = UiAction::Watch(WatchCmd::SelectWatch {
+                            mac: mac_str,
+                            name: name.clone(),
+                        });
+                    }
+                }
             } else {
                 let (tag_key, tag_col) = match st {
                     StepState::Done => ("Done", p.ok),
@@ -1088,9 +1295,30 @@ impl UiState {
             }
         }
 
-        // ── 5. Compact technical details footer (preserves exact WSA / diagnostic messages) ──
+        // ── 5. Compact technical details footer + Bluetooth adapter health indicator ──
         cv.fill(Rect::new(x, w.y + 412., inner_w, 1.), p.line, 255);
         cv.text(Font::Semibold, 13., x, w.y + 422., p.muted, tr(lang, "Connection details"));
+        let bt_ok = self.bt_health.optimal;
+        let bt_col = if bt_ok { p.ok } else { p.warn };
+        let bt_lbl = tr(lang, if bt_ok {
+            "BT Health: Optimal"
+        } else if self.bt_health.adapters_power_saving > 0 {
+            "BT Power-Save Active"
+        } else {
+            "BT Service Manual"
+        });
+        let bt_w = cv.measure(Font::Semibold, 12., bt_lbl);
+        if bt_ok {
+            cv.dot(x + inner_w - bt_w - 12., w.y + 429., 3.5, bt_col);
+            cv.text(Font::Semibold, 12., x + inner_w - bt_w, w.y + 422., bt_col, bt_lbl);
+        } else {
+            let fix_r = Rect::new(x + inner_w - 122., w.y + 416., 122., 24.);
+            cv.dot(fix_r.x - bt_w - 18., w.y + 429., 3.5, bt_col);
+            cv.text(Font::Semibold, 12., fix_r.x - bt_w - 8., w.y + 422., bt_col, bt_lbl);
+            if draw_btn(cv, p, fix_r, tr(lang, "Fix BT (UAC)"), false, false, inp) {
+                bar_action = UiAction::OptimizeBluetooth;
+            }
+        }
         let detail_text = if self.connection.help {
             phase.screen_help()
         } else {
@@ -1126,7 +1354,7 @@ impl UiState {
     pub(super) fn tools(&mut self, cv: &mut Canvas, p: Paint, inp: InputState) -> UiAction {
         use crate::i18n::{Lang, tr};
         let lang = self.settings.language;
-        let menu = Rect::new(486., 72., 328., 364.);
+        let menu = Rect::new(486., 72., 328., 446.);
         if inp.clicked && !menu.contains(inp.mx, inp.my) {
             self.overlay = Overlay::None;
             return UiAction::None;
@@ -1281,8 +1509,43 @@ impl UiState {
             return UiAction::OpenFolder;
         }
 
-        cv.fill(Rect::new(x, menu.y + 308., width, 1.), p.line, 255);
-        let quit_row = Rect::new(x - 3., menu.y + 314., width + 6., 39.);
+        let mini_row = Rect::new(x - 3., menu.y + 304., width + 6., 39.);
+        cv.register(mini_row);
+        let mini_hover = mini_row.contains(inp.mx, inp.my);
+        if mini_hover {
+            cv.rounded(mini_row, 12., p.raised, 255);
+        }
+        cv.text(Font::Semibold, 14., x + 8., mini_row.y + 11.5, p.fg, tr(lang, "Mini-Widget"));
+        let mini_on = crate::mini_widget::is_open();
+        let mini_tag = tr(lang, if mini_on { "On" } else { "Off" });
+        let mtw = cv.measure(Font::Regular, 12.5, mini_tag);
+        cv.text(
+            Font::Regular,
+            12.5,
+            mini_row.x + mini_row.w - mtw - 12.,
+            mini_row.y + 12.5,
+            if mini_on { p.ok } else { p.muted },
+            mini_tag,
+        );
+        if mini_hover && inp.clicked {
+            self.overlay = Overlay::None;
+            return UiAction::ToggleMiniWidget;
+        }
+
+        let wiz_row = Rect::new(x - 3., menu.y + 345., width + 6., 39.);
+        cv.register(wiz_row);
+        let wiz_hover = wiz_row.contains(inp.mx, inp.my);
+        if wiz_hover {
+            cv.rounded(wiz_row, 12., p.raised, 255);
+        }
+        cv.text(Font::Semibold, 14., x + 8., wiz_row.y + 11.5, p.fg, tr(lang, "Setup wizard"));
+        if wiz_hover && inp.clicked {
+            self.overlay = Overlay::Onboarding(0);
+            return UiAction::None;
+        }
+
+        cv.fill(Rect::new(x, menu.y + 390., width, 1.), p.line, 255);
+        let quit_row = Rect::new(x - 3., menu.y + 396., width + 6., 39.);
         cv.register(quit_row);
         let quit_hover = quit_row.contains(inp.mx, inp.my);
         if quit_hover {

@@ -284,4 +284,55 @@ impl Store {
         let newer = rows.first().filter(|_| has_newer).map(|r| anchor(r, true));
         Ok(Page { rows, older, newer })
     }
+
+    pub(crate) fn export_csv(&self, out_path: &Path) -> Result<usize, String> {
+        use std::fmt::Write as _;
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Could not create export folder: {e}"))?;
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, received_ms, measured_ms, metric, value, source, quality
+                 FROM observation ORDER BY stamp_ms DESC, id DESC LIMIT 100000",
+            )
+            .map_err(error)?;
+        let mut csv = String::from("id,timestamp_ms,timestamp_kind,metric,value,unit,source,quality\n");
+        let mut count = 0usize;
+        let mut rows = stmt.query([]).map_err(error)?;
+        while let Some(r) = rows.next().map_err(error)? {
+            let id: i64 = r.get(0).map_err(error)?;
+            let received_ms: i64 = r.get(1).map_err(error)?;
+            let measured_ms: Option<i64> = r.get(2).map_err(error)?;
+            let metric_id: i64 = r.get(3).map_err(error)?;
+            let value: i64 = r.get(4).map_err(error)?;
+            let src_id: i64 = r.get(5).map_err(error)?;
+            let quality: Option<i64> = r.get(6).map_err(error)?;
+            let metric = Metric::ALL
+                .into_iter()
+                .find(|m| *m as i64 == metric_id)
+                .unwrap_or(Metric::ALL[0]);
+            let source = Source::label(src_id).unwrap_or("Unknown");
+            let (ts, kind) = match measured_ms {
+                Some(m) => (m, "measured"),
+                None => (received_ms, "received"),
+            };
+            let q = quality.map_or_else(String::new, |v| v.to_string());
+            let _ = writeln!(
+                csv,
+                "{id},{ts},{kind},{},{value},{},\"{}\",{q}",
+                metric.label(),
+                metric.unit(),
+                source.replace('"', "\"\"")
+            );
+            count += 1;
+        }
+        std::fs::write(out_path, csv).map_err(|e| format!("Could not write CSV: {e}"))?;
+        Ok(count)
+    }
+}
+
+pub(crate) fn export_history_csv(db_path: &Path, out_path: &Path) -> Result<usize, String> {
+    let store = Store::open(db_path)?;
+    store.export_csv(out_path)
 }

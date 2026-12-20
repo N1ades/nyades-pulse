@@ -50,6 +50,7 @@ impl Surface {
             feedback: Default::default(),
             pkt_per_sec: 0.,
             channels: Vec::new(),
+            chatbox_preview: String::new(),
             notice_seq: 0,
             notice: String::new(),
         };

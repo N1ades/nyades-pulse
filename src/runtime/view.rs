@@ -11,6 +11,9 @@ pub struct HrSnapshot {
     pub avg_bpm: u16,
     pub min_bpm: u16,
     pub max_bpm: u16,
+    pub baseline_bpm: u16,
+    pub heart_spike: f32,
+    pub heart_spike_active: bool,
     pub hrv_ms: Option<f32>,
     pub beat_pulse: bool,
     pub history: Vec<(u16, u16)>,
@@ -44,6 +47,7 @@ pub struct TrackerSnapshot {
     pub learned_watch_axis: Option<[i16; 3]>,
     pub calibrated_arm: Option<(u16, u16, u16, Option<[i16; 3]>)>,
     pub calibration_seq: u64,
+    pub last_gesture: Option<String>,
     pub note: String,
 }
 
@@ -57,6 +61,7 @@ pub struct AppSnapshot {
     pub feedback: Feedback,
     pub pkt_per_sec: f32,
     pub channels: Vec<ChannelView>,
+    pub chatbox_preview: String,
     pub notice_seq: u64,
     pub notice: String,
 }
@@ -66,11 +71,13 @@ impl AppSnapshot {
         if cfg!(feature = "study") {
             return "Nyades Pulse · Simulation · No devices connected".into();
         }
+        let ble = crate::ble_hr::snapshot();
         let bat = self
             .watch
             .link
             .connected()
             .and_then(|w| w.battery)
+            .or(ble.battery)
             .map_or_else(String::new, |b| format!(" · Bat {b}%"));
         if self.hr.live && self.hr.bpm > 0 {
             let vrc = if self.vrchat_running {
@@ -79,10 +86,13 @@ impl AppSnapshot {
                 ""
             };
             format!("Nyades Pulse — {} BPM{bat}{vrc}", self.hr.bpm)
-        } else if self.watch.link.connected().is_some() {
-            format!("Nyades Pulse — Watch D3 linked{bat}")
+        } else if let Some(w) = self.watch.link.connected() {
+            let name = if w.name.is_empty() { "Huawei Watch" } else { w.name.as_str() };
+            format!("Nyades Pulse — {name} linked{bat}")
+        } else if ble.connected {
+            format!("Nyades Pulse — {} linked{bat}", ble.device_name)
         } else {
-            "Nyades Pulse — Waiting for Watch D3".into()
+            "Nyades Pulse — Waiting for watch".into()
         }
     }
 }

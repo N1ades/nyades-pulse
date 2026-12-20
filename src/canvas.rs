@@ -212,6 +212,10 @@ impl Canvas {
         self.pixels.fill(bg | 0xFF00_0000);
     }
 
+    pub fn clear_transparent(&mut self) {
+        self.pixels.fill(0);
+    }
+
     pub fn chart_area(&mut self,pts:&[(f32,f32)],baseline:f32,rgb:u32){
         let s=self.scale;
         let width=self.w as usize;

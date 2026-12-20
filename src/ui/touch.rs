@@ -213,7 +213,24 @@ impl UiState {
             self.test_capture = None;
         }
         let zone = zone.clone();
-        cv.text(B, 13., x, 119., body.fg, crate::i18n::tr(lang, "VRChat Contact Receiver"));
+        cv.text(B, 13., x, 117., body.fg, crate::i18n::tr(lang, "VRChat Contact Receiver"));
+        let haptic_lbl = format!(
+            "{}: {}",
+            crate::i18n::tr(lang, "Haptic"),
+            crate::i18n::tr(lang, zone.haptic.label())
+        );
+        if draw_btn(
+            cv,
+            p,
+            Rect::new(right - 190., 111., 190., 24.),
+            &haptic_lbl,
+            false,
+            false,
+            inp,
+        ) {
+            self.settings.contact.zones[i].haptic = zone.haptic.next();
+            self.touch_demo = None;
+        }
         self.input(
             cv,
             p,
@@ -440,15 +457,26 @@ impl UiState {
             body.muted,
             "Cooldown 0 = no delay. A held touch won’t repeat.",
         );
-        if draw_btn(cv,p,Rect::new(x,606.,218.,36.),crate::i18n::tr(lang, "Test call vibration"),false,false,inp) {
+        if draw_btn(cv,p,Rect::new(x,606.,186.,36.),crate::i18n::tr(lang, "Test call vibration"),false,false,inp) {
             self.open_call_sheet();
             return UiAction::None;
         }
         if draw_btn(
             cv,
             p,
+            Rect::new(x + 196., 606., 158., 36.),
+            crate::i18n::tr(lang, "VRCFury prefab"),
+            false,
+            false,
+            inp,
+        ) {
+            return UiAction::ExportVrcFury;
+        }
+        if draw_btn(
+            cv,
+            p,
             Rect::new(right - 104., 606., 104., 36.),
-            "Save",
+            crate::i18n::tr(lang, "Save"),
             true,
             false,
             inp,

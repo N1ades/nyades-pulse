@@ -129,7 +129,7 @@ fn poster(content: &[u8]) -> Option<Vec<u8>> {
         process::{Command, Stdio},
     };
     // The source is our own faststart H.264 output, never a remote URL or file.
-    let mut proc = Command::new("ffmpeg")
+    let mut proc = Command::new(crate::ffmpeg_setup::resolve_ffmpeg_bin())
         .creation_flags(0x0800_0000)
         .args([
             "-hide_banner",

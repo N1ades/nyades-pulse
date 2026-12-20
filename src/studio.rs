@@ -292,6 +292,386 @@ impl ScreenDesign {
     }
 }
 
+/// Curated 1-click Screen Studio style presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudioPreset {
+    Minimal,
+    LiquidGlass,
+    NeonHud,
+    PhotoCard,
+}
+
+impl StudioPreset {
+    pub const ALL: [Self; 4] = [
+        Self::Minimal,
+        Self::LiquidGlass,
+        Self::NeonHud,
+        Self::PhotoCard,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Minimal => "Minimal",
+            Self::LiquidGlass => "Liquid Glass",
+            Self::NeonHud => "Neon HUD",
+            Self::PhotoCard => "Photo Card",
+        }
+    }
+
+    /// Applies this visual preset to `design`. When custom media (photo or video) is already
+    /// loaded, preserves the user's media path and crop while updating typography, widgets,
+    /// backings, framing, and dim.
+    pub fn apply(self, design: &mut ScreenDesign) {
+        let has_media =
+            matches!(design.bg_kind, BgKind::Image | BgKind::Video) && !design.bg_path.is_empty();
+        match self {
+            Self::Minimal => {
+                design.name = "Minimal".into();
+                if !has_media {
+                    design.mode = ScreenMode::Photo;
+                    design.bg_kind = BgKind::RadialGlow;
+                    design.bg_color_a = 0x0B_0E14;
+                    design.bg_color_b = 0x47_5569;
+                }
+                design.bg_dim = if has_media { 18 } else { 0 };
+                design.frame_kind = FrameKind::Hairline;
+                design.frame_color = 0xE8_ECF4;
+                design.clock_back = Backdrop {
+                    style: BackStyle::Shadow,
+                    opacity: 44,
+                    tint: 0x00_0000,
+                };
+                design.widgets_back = Backdrop::default();
+                design.layout = WatchFaceLayout {
+                    style: 6,
+                    font: 1,
+                    size: 2,
+                    pos: 1,
+                    color: "#FFFFFFFF".into(),
+                    wrist_switch: design.layout.wrist_switch,
+                    widgets: [
+                        GalleryWidget::Date,
+                        GalleryWidget::Battery,
+                        GalleryWidget::None,
+                        GalleryWidget::None,
+                    ],
+                }
+                .normalized();
+            }
+            Self::LiquidGlass => {
+                design.name = "Liquid Glass".into();
+                if !has_media {
+                    design.mode = ScreenMode::Photo;
+                    design.bg_kind = BgKind::LinearGrad;
+                    design.bg_color_a = 0x08_121E;
+                    design.bg_color_b = 0x1E_4B6B;
+                }
+                design.bg_dim = if has_media { 14 } else { 0 };
+                design.frame_kind = FrameKind::Scrim;
+                design.frame_color = 0x6C_B8FF;
+                design.clock_back = Backdrop {
+                    style: BackStyle::Glass,
+                    opacity: 54,
+                    tint: 0x17_2334,
+                };
+                design.widgets_back = Backdrop {
+                    style: BackStyle::Glass,
+                    opacity: 48,
+                    tint: 0x17_2334,
+                };
+                design.layout = WatchFaceLayout {
+                    style: 2,
+                    font: 1,
+                    size: 2,
+                    pos: 1,
+                    color: "#FFF4F8FF".into(),
+                    wrist_switch: design.layout.wrist_switch,
+                    widgets: [
+                        GalleryWidget::HeartRate,
+                        GalleryWidget::Battery,
+                        GalleryWidget::Steps,
+                        GalleryWidget::Weather,
+                    ],
+                }
+                .normalized();
+            }
+            Self::NeonHud => {
+                design.name = "Neon HUD".into();
+                if !has_media {
+                    design.mode = ScreenMode::Photo;
+                    design.bg_kind = BgKind::Synthwave;
+                    design.bg_color_a = 0x16_0A28;
+                    design.bg_color_b = 0xFF_4D94;
+                }
+                design.bg_dim = if has_media { 22 } else { 10 };
+                design.frame_kind = FrameKind::Reticle;
+                design.frame_color = 0xFF_6B9D;
+                design.clock_back = Backdrop {
+                    style: BackStyle::Plate,
+                    opacity: 46,
+                    tint: 0x50_4460,
+                };
+                design.widgets_back = Backdrop {
+                    style: BackStyle::Shadow,
+                    opacity: 52,
+                    tint: 0x00_0000,
+                };
+                design.layout = WatchFaceLayout {
+                    style: 4,
+                    font: 4,
+                    size: 2,
+                    pos: 6,
+                    color: "#FFFFE6F0".into(),
+                    wrist_switch: design.layout.wrist_switch,
+                    widgets: [
+                        GalleryWidget::HeartRate,
+                        GalleryWidget::SpO2,
+                        GalleryWidget::BloodPressure,
+                        GalleryWidget::Stress,
+                    ],
+                }
+                .normalized();
+            }
+            Self::PhotoCard => {
+                design.name = "Photo Card".into();
+                if !has_media {
+                    design.mode = ScreenMode::Photo;
+                    design.bg_kind = BgKind::RadialGlow;
+                    design.bg_color_a = 0x11_0E1A;
+                    design.bg_color_b = 0xB9_A2FF;
+                }
+                design.bg_dim = if has_media { 16 } else { 8 };
+                design.frame_kind = FrameKind::Scrim;
+                design.frame_color = 0xFF_FFFF;
+                design.clock_back = Backdrop {
+                    style: BackStyle::Glass,
+                    opacity: 52,
+                    tint: 0x00_0000,
+                };
+                design.widgets_back = Backdrop {
+                    style: BackStyle::Shadow,
+                    opacity: 48,
+                    tint: 0x00_0000,
+                };
+                design.layout = WatchFaceLayout {
+                    style: 6,
+                    font: 2,
+                    size: 2,
+                    pos: 3,
+                    color: "#FFFFFFFF".into(),
+                    wrist_switch: design.layout.wrist_switch,
+                    widgets: [
+                        GalleryWidget::None,
+                        GalleryWidget::None,
+                        GalleryWidget::HeartRate,
+                        GalleryWidget::Battery,
+                    ],
+                }
+                .normalized();
+            }
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PulseFaceFile {
+    format: String,
+    name: String,
+    mode: String,
+    bg_kind: String,
+    #[serde(default)]
+    bg_color_a: String,
+    #[serde(default)]
+    bg_color_b: String,
+    #[serde(default)]
+    bg_dim: u8,
+    #[serde(default = "default_zoom")]
+    crop_zoom: f32,
+    #[serde(default)]
+    crop_pan_x: f32,
+    #[serde(default)]
+    crop_pan_y: f32,
+    #[serde(default = "default_clip")]
+    clip_secs: u8,
+    #[serde(default = "default_speed")]
+    speed_pct: u16,
+    #[serde(default)]
+    clock_back: String,
+    #[serde(default)]
+    widgets_back: String,
+    #[serde(default)]
+    frame_kind: String,
+    #[serde(default)]
+    frame_color: String,
+    #[serde(default = "default_one")]
+    style: u8,
+    #[serde(default = "default_one")]
+    font: u8,
+    #[serde(default = "default_two")]
+    size: u8,
+    #[serde(default = "default_one")]
+    pos: u8,
+    #[serde(default = "default_white_hex")]
+    clock_color: String,
+    #[serde(default)]
+    wrist_switch: bool,
+    #[serde(default)]
+    widgets: Vec<String>,
+    #[serde(default)]
+    text: String,
+    #[serde(default = "default_true")]
+    text_brand: bool,
+    #[serde(default = "default_text_size")]
+    text_size: u16,
+    #[serde(default)]
+    text_x: i8,
+    #[serde(default = "default_text_y")]
+    text_y: i8,
+    #[serde(default)]
+    text_color: String,
+    #[serde(default = "default_true")]
+    text_shadow: bool,
+    #[serde(default = "default_sticker_scale")]
+    sticker_scale: u8,
+    #[serde(default)]
+    sticker_x: i8,
+    #[serde(default = "default_sticker_y")]
+    sticker_y: i8,
+}
+
+const fn default_zoom() -> f32 { 1.0 }
+const fn default_clip() -> u8 { 4 }
+const fn default_speed() -> u16 { 100 }
+const fn default_one() -> u8 { 1 }
+const fn default_two() -> u8 { 2 }
+const fn default_true() -> bool { true }
+const fn default_text_size() -> u16 { 24 }
+const fn default_text_y() -> i8 { 48 }
+const fn default_sticker_scale() -> u8 { 42 }
+const fn default_sticker_y() -> i8 { 12 }
+fn default_white_hex() -> String { "#FFFFFFFF".to_owned() }
+
+/// Exports a Screen Studio design to portable `.pulseface` JSON without leaking private local file paths.
+pub fn export_pulseface_json(d: &ScreenDesign) -> Result<String, String> {
+    let l = d.layout.normalized();
+    let doc = PulseFaceFile {
+        format: "nyades-pulseface-v1".into(),
+        name: d.name.clone(),
+        mode: d.mode.key().into(),
+        bg_kind: d.bg_kind.key().into(),
+        bg_color_a: format!("{:06X}", d.bg_color_a & 0xFF_FFFF),
+        bg_color_b: format!("{:06X}", d.bg_color_b & 0xFF_FFFF),
+        bg_dim: d.bg_dim.min(100),
+        crop_zoom: d.crop.zoom.clamp(1.0, MAX_CROP_ZOOM),
+        crop_pan_x: d.crop.pan_x.clamp(-1.0, 1.0),
+        crop_pan_y: d.crop.pan_y.clamp(-1.0, 1.0),
+        clip_secs: d.clip_secs.clamp(*VIDEO_CAPS.start(), *VIDEO_CAPS.end()),
+        speed_pct: d.speed_pct.clamp(25, 300),
+        clock_back: d.clock_back.encode(),
+        widgets_back: d.widgets_back.encode(),
+        frame_kind: d.frame_kind.key().into(),
+        frame_color: format!("{:06X}", d.frame_color & 0xFF_FFFF),
+        style: l.style,
+        font: l.font,
+        size: l.size,
+        pos: l.pos,
+        clock_color: l.color,
+        wrist_switch: l.wrist_switch,
+        widgets: l.widgets.iter().map(|w| w.key().to_owned()).collect(),
+        text: d.text.text.clone(),
+        text_brand: d.text.brand_font,
+        text_size: d.text.size.clamp(12, 56),
+        text_x: d.text.x_pct.clamp(-100, 100),
+        text_y: d.text.y_pct.clamp(-100, 100),
+        text_color: format!("{:06X}", d.text.color & 0xFF_FFFF),
+        text_shadow: d.text.shadow,
+        sticker_scale: d.sticker.scale_pct.min(100),
+        sticker_x: d.sticker.x_pct.clamp(-100, 100),
+        sticker_y: d.sticker.y_pct.clamp(-100, 100),
+    };
+    serde_json::to_string_pretty(&doc).map_err(|e| format!("Serialize .pulseface: {e}"))
+}
+
+/// Imports a `.pulseface` JSON project, preserving any currently loaded local background media
+/// when the imported preset expects a photo or video backdrop.
+pub fn import_pulseface_json(raw: &str, existing: &ScreenDesign) -> Result<ScreenDesign, String> {
+    let doc: PulseFaceFile =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid .pulseface JSON: {e}"))?;
+    if doc.format != "nyades-pulseface-v1" {
+        return Err(format!("Unsupported .pulseface format: {}", doc.format));
+    }
+    let parse_hex = |s: &str, fallback: u32| -> u32 {
+        u32::from_str_radix(s.trim().trim_start_matches('#'), 16)
+            .map_or(fallback, |c| c & 0xFF_FFFF)
+    };
+    let mut d = ScreenDesign::default();
+    if !doc.name.trim().is_empty() {
+        d.name = doc.name.trim().chars().take(48).collect();
+    }
+    d.mode = ScreenMode::parse(&doc.mode);
+    let parsed_bg = BgKind::parse(&doc.bg_kind);
+    d.bg_color_a = parse_hex(&doc.bg_color_a, d.bg_color_a);
+    d.bg_color_b = parse_hex(&doc.bg_color_b, d.bg_color_b);
+    d.bg_dim = doc.bg_dim.min(100);
+    if matches!(parsed_bg, BgKind::Image | BgKind::Video) {
+        if !existing.bg_path.is_empty() {
+            d.bg_kind = parsed_bg;
+            d.bg_path = existing.bg_path.clone();
+        } else {
+            d.bg_kind = BgKind::RadialGlow;
+            d.mode = ScreenMode::Photo;
+        }
+    } else {
+        d.bg_kind = parsed_bg;
+    }
+    d.crop = CropSpec {
+        zoom: if doc.crop_zoom.is_finite() { doc.crop_zoom.clamp(1.0, MAX_CROP_ZOOM) } else { 1.0 },
+        pan_x: if doc.crop_pan_x.is_finite() { doc.crop_pan_x.clamp(-1.0, 1.0) } else { 0.0 },
+        pan_y: if doc.crop_pan_y.is_finite() { doc.crop_pan_y.clamp(-1.0, 1.0) } else { 0.0 },
+    };
+    d.clip_secs = doc.clip_secs.clamp(*VIDEO_CAPS.start(), *VIDEO_CAPS.end());
+    d.speed_pct = doc.speed_pct.clamp(25, 300);
+    d.clock_back = Backdrop::parse(&doc.clock_back).unwrap_or_default();
+    d.widgets_back = Backdrop::parse(&doc.widgets_back).unwrap_or_default();
+    d.frame_kind = FrameKind::parse(&doc.frame_kind);
+    d.frame_color = parse_hex(&doc.frame_color, d.frame_color);
+    let mut widgets = [GalleryWidget::None; 4];
+    for (slot, kw) in widgets.iter_mut().zip(doc.widgets.iter()) {
+        *slot = GalleryWidget::from_key(kw);
+    }
+    let clock_color = if doc.clock_color.starts_with('#') && doc.clock_color.len() == 9 {
+        doc.clock_color
+    } else {
+        "#FFFFFFFF".to_owned()
+    };
+    d.layout = WatchFaceLayout {
+        style: doc.style,
+        font: doc.font,
+        size: doc.size,
+        pos: doc.pos,
+        color: clock_color,
+        wrist_switch: doc.wrist_switch,
+        widgets,
+    }
+    .normalized();
+    d.text = TextLayer {
+        text: doc.text.chars().take(64).collect(),
+        brand_font: doc.text_brand,
+        size: doc.text_size.clamp(12, 56),
+        x_pct: doc.text_x.clamp(-100, 100),
+        y_pct: doc.text_y.clamp(-100, 100),
+        color: parse_hex(&doc.text_color, 0xFF_FFFF),
+        shadow: doc.text_shadow,
+    };
+    d.sticker = StickerLayer {
+        path: existing.sticker.path.clone(),
+        scale_pct: doc.sticker_scale.min(100),
+        x_pct: doc.sticker_x.clamp(-100, 100),
+        y_pct: doc.sticker_y.clamp(-100, 100),
+    };
+    Ok(d)
+}
+
 /// Frozen input for the native export regression test. Never load these into the app.
 #[cfg(test)]
 #[allow(clippy::too_many_lines)]
@@ -1148,6 +1528,38 @@ mod tests {
         let ov = render_overlay_bgra(first, None, 408, 480);
         let png = encode_png_bgra(408, 480, &ov);
         assert_eq!(png.get(..8), Some(&b"\x89PNG\r\n\x1A\n"[..]));
+        Ok(())
+    }
+
+    #[test]
+    fn studio_presets_preserve_loaded_photo_and_pulseface_strips_private_paths() -> Result<(), String> {
+        let mut d = ScreenDesign::default();
+        d.mode = ScreenMode::Photo;
+        d.bg_kind = BgKind::Image;
+        d.bg_path = r"C:\Users\Alice\Pictures\VRChat\shot.png".into();
+        d.sticker.path = r"C:\Users\Alice\logo.png".into();
+        d.text.text = "PULSE".into();
+
+        StudioPreset::PhotoCard.apply(&mut d);
+        assert_eq!(d.bg_kind, BgKind::Image);
+        assert_eq!(d.bg_path, r"C:\Users\Alice\Pictures\VRChat\shot.png");
+        assert_eq!(d.clock_back.style, BackStyle::Glass);
+
+        let json = export_pulseface_json(&d)?;
+        assert!(!json.contains("Alice"));
+        assert!(!json.contains("shot.png"));
+        assert!(json.contains("nyades-pulseface-v1"));
+
+        // Importing onto an existing design with media keeps that media; onto an empty design falls back to procedural
+        let kept = import_pulseface_json(&json, &d)?;
+        assert_eq!(kept.bg_kind, BgKind::Image);
+        assert_eq!(kept.bg_path, d.bg_path);
+        assert_eq!(kept.text.text, "PULSE");
+        assert_eq!(kept.clock_back, d.clock_back);
+
+        let fresh = import_pulseface_json(&json, &ScreenDesign::default())?;
+        assert_eq!(fresh.bg_kind, BgKind::RadialGlow);
+        assert!(fresh.bg_path.is_empty());
         Ok(())
     }
 }

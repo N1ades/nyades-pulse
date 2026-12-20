@@ -19,6 +19,11 @@ pub struct Telemetry {
     pub bpm: u16,
     pub smoothed_bpm: f32,
     pub avg_bpm: u16,
+    pub baseline_bpm: u16,
+    pub heart_spike: f32,
+    pub heart_spike_active: bool,
+    pub off_wrist: bool,
+    pub spo2: Option<u8>,
     pub battery: Option<u8>,
     pub hrv_ms: Option<f32>,
     pub totals_valid: bool,
@@ -26,6 +31,11 @@ pub struct Telemetry {
     pub calories: u32,
     pub beat_pulse: bool,
     pub beat_toggle: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ChatboxExtra<'a> {
+    pub now_playing: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,6 +51,10 @@ impl Telemetry {
             MetricSource::BatteryNorm | MetricSource::BatteryPct => self.battery.is_some(),
             MetricSource::Steps | MetricSource::Calories => self.totals_valid,
             MetricSource::HrvMs => self.hrv_ms.is_some_and(f32::is_finite),
+            MetricSource::OffWrist => self.connected || self.off_wrist,
+            MetricSource::HeartSpike | MetricSource::HeartSpikeBool => {
+                self.connected && self.bpm > 0 && self.baseline_bpm > 0
+            }
             _ => self.connected && self.bpm > 0,
         }
     }
@@ -255,6 +269,9 @@ fn legacy_specs(cfg: &OscSettings, t: Telemetry) -> (Vec<LegacySpec>, i32) {
     }
     if f.has(OscFlags::NYADES) {
         specs.push((MetricSource::BpmNormalised, "/avatar/parameters/NyadesCounter/HeartRateValue".into(), OscVal::Float(norm), true));
+        specs.push((MetricSource::HeartSpike, "/avatar/parameters/Nyades/HeartSpike".into(), OscVal::Float(t.heart_spike.clamp(0.0, 1.0)), true));
+        specs.push((MetricSource::HeartSpikeBool, "/avatar/parameters/Nyades/HeartSpikeActive".into(), OscVal::Bool(t.heart_spike_active), true));
+        specs.push((MetricSource::OffWrist, "/avatar/parameters/Nyades/OffWrist".into(), OscVal::Bool(t.off_wrist), true));
     }
     if f.has(OscFlags::CLASSIC) {
         specs.push((MetricSource::BpmRaw, "/avatar/parameters/HR".into(), OscVal::Int(cal_i), true));
@@ -292,6 +309,8 @@ pub struct OscEngine {
     journal_valid_port: Option<bool>,
     last_sent: HashMap<String, OscVal>,
     last_chat: Instant,
+    last_afk_chat: Option<String>,
+    pending_pulses: Vec<(String, OscVal, Instant)>,
     sent_count: u32,
     rate_start: Instant,
     pub pkt_per_sec: f32,
@@ -320,6 +339,8 @@ impl OscEngine {
             journal_valid_port: None,
             last_sent: HashMap::new(),
             last_chat: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now),
+            last_afk_chat: None,
+            pending_pulses: Vec::new(),
             sent_count: 0,
             rate_start: Instant::now(),
             pkt_per_sec: 0.0,
@@ -341,9 +362,26 @@ impl OscEngine {
 
     pub fn reset_cache(&mut self) {
         self.last_sent.clear();
+        self.last_afk_chat = None;
+    }
+
+    /// Queues a temporary OSC trigger pulse (for example a wrist-gesture avatar toggle or `/input/Voice`).
+    pub(crate) fn queue_pulse(&mut self, addr: String, on: OscVal, off: OscVal, hold: Duration) {
+        self.pending_pulses.push((addr.clone(), on, Instant::now()));
+        self.pending_pulses.push((addr, off, Instant::now() + hold));
     }
 
     pub fn tick_settings(&mut self, settings: &crate::config::Settings, disc: &OscDiscovery, t: Telemetry) {
+        self.tick_settings_with_extra(settings, disc, t, ChatboxExtra::default());
+    }
+
+    pub fn tick_settings_with_extra(
+        &mut self,
+        settings: &crate::config::Settings,
+        disc: &OscDiscovery,
+        t: Telemetry,
+        extra: ChatboxExtra<'_>,
+    ) {
         let cfg = &settings.osc;
         let valid_port = cfg.port != 0 && cfg.port != settings.contact.port;
         // Don't emit a success at idle startup: only a conflict or recovery.
@@ -412,23 +450,52 @@ impl OscEngine {
         // A disabled, removed or Auto-filtered route must resend on return.
         self.last_sent.retain(|address, _| active_paths.contains(address));
 
-        let msg = cfg
-            .chatbox_tpl
-            .replace("{beat}", if t.beat_pulse { "♥" } else { "♡" })
-            .replace("{bpm}", &cal_i.to_string())
-            .replace("{avg}", &t.avg_bpm.to_string())
-            .replace("{bat}", &t.battery.map_or_else(|| "--".into(), |b| b.to_string()))
-            .replace("{hrv}", &t.hrv_ms.map_or_else(|| "--".into(), |h| format!("{h:.0}")));
+        // Drain any due one-shot gesture / VRChat input pulses
+        let now_pulse = Instant::now();
+        let mut idx = 0usize;
+        while idx < self.pending_pulses.len() {
+            if self.pending_pulses[idx].2 <= now_pulse {
+                let (addr, val, _) = self.pending_pulses.remove(idx);
+                let pkt = encode_osc(&addr, val);
+                if self.sock.send_to(&pkt, dest).is_ok() {
+                    transmitted = true;
+                    self.sent_count += 1;
+                } else {
+                    self.output_error = true;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+
+        let msg = format_chatbox(cfg, t, cal_i, extra.now_playing);
         self.chatbox_preview.clone_from(&msg);
-        if f.has(OscFlags::CHATBOX)
-            && t.has(MetricSource::BpmRaw)
-            && self.last_chat.elapsed() >= Duration::from_millis(u64::from(cfg.chatbox_interval_ms))
-        {
-            self.last_chat = Instant::now();
-            if self.sock.send_to(&encode_chatbox(&msg), &dest).is_ok() {
-                transmitted = true;
-                self.sent_count += 1;
-            } else{self.output_error=true;}
+        if f.has(OscFlags::CHATBOX) {
+            if t.off_wrist && f.has(OscFlags::CHATBOX_SMART) {
+                if self.last_afk_chat.as_deref() != Some(msg.as_str())
+                    && self.last_chat.elapsed() >= Duration::from_millis(u64::from(cfg.chatbox_interval_ms))
+                {
+                    self.last_chat = Instant::now();
+                    if self.sock.send_to(&encode_chatbox(&msg), dest).is_ok() {
+                        transmitted = true;
+                        self.sent_count += 1;
+                        self.last_afk_chat = Some(msg);
+                    } else {
+                        self.output_error = true;
+                    }
+                }
+            } else if t.has(MetricSource::BpmRaw)
+                && self.last_chat.elapsed() >= Duration::from_millis(u64::from(cfg.chatbox_interval_ms))
+            {
+                self.last_afk_chat = None;
+                self.last_chat = Instant::now();
+                if self.sock.send_to(&encode_chatbox(&msg), dest).is_ok() {
+                    transmitted = true;
+                    self.sent_count += 1;
+                } else {
+                    self.output_error = true;
+                }
+            }
         }
 
         // The socket accepted at least one datagram. This is not a remote ACK.
@@ -470,6 +537,90 @@ fn diagnostic_send_changes_state_without_relogging_each_datagram() {
     assert_eq!(next(true), None);
 }
 
+pub fn hr_zone_label(bpm: u16, baseline: u16, spike_active: bool) -> &'static str {
+    if bpm == 0 {
+        return "Idle";
+    }
+    if spike_active {
+        return "Spike";
+    }
+    let base = i32::from(if baseline > 0 { baseline } else { 72 });
+    let delta = i32::from(bpm) - base;
+    if delta >= 30 || bpm >= 135 {
+        "Adrenaline"
+    } else if delta >= 15 || bpm >= 105 {
+        "Active"
+    } else if delta >= 6 {
+        "Warm"
+    } else {
+        "Calm"
+    }
+}
+
+pub fn format_chatbox(cfg: &OscSettings, t: Telemetry, cal_i: i32, now_playing: &str) -> String {
+    let track_clean = now_playing.trim();
+    let track_line = if track_clean.is_empty() || track_clean.eq_ignore_ascii_case("idle") {
+        String::new()
+    } else {
+        format!("♪ {track_clean}")
+    };
+    if t.off_wrist && cfg.flags.has(OscFlags::CHATBOX_SMART) {
+        let mut afk = String::from("♡ Watch off wrist · AFK");
+        if cfg.flags.has(OscFlags::CHATBOX_MUSIC) && !track_line.is_empty() {
+            afk.push('\n');
+            afk.push_str(&track_line);
+        }
+        return clamp_chatbox(&afk);
+    }
+    let delta_i = if t.baseline_bpm > 0 && t.bpm > 0 {
+        i32::from(t.bpm) - i32::from(t.baseline_bpm)
+    } else {
+        0
+    };
+    let delta_str = if delta_i > 0 {
+        format!("+{delta_i}")
+    } else {
+        delta_i.to_string()
+    };
+    let zone = hr_zone_label(t.bpm, t.baseline_bpm, t.heart_spike_active);
+    let mut msg = cfg
+        .chatbox_tpl
+        .replace("{beat}", if t.beat_pulse { "♥" } else { "♡" })
+        .replace("{bpm}", &cal_i.to_string())
+        .replace("{avg}", &t.avg_bpm.to_string())
+        .replace("{bat}", &t.battery.map_or_else(|| "--".into(), |b| b.to_string()))
+        .replace("{hrv}", &t.hrv_ms.map_or_else(|| "--".into(), |h| format!("{h:.0}")))
+        .replace("{steps}", &if t.totals_valid { t.steps.to_string() } else { "--".into() })
+        .replace("{spo2}", &t.spo2.map_or_else(|| "--".into(), |v| format!("{v}%")))
+        .replace("{zone}", zone)
+        .replace("{delta}", &delta_str)
+        .replace("{track}", &track_line)
+        .replace("{status}", if t.off_wrist { "AFK" } else { "" });
+
+    if cfg.flags.has(OscFlags::CHATBOX_SMART) && !cfg.chatbox_tpl.contains("{zone}") && t.bpm > 0 {
+        msg.push_str(" · ");
+        msg.push_str(zone);
+    }
+    if cfg.flags.has(OscFlags::CHATBOX_MUSIC)
+        && !cfg.chatbox_tpl.contains("{track}")
+        && !track_line.is_empty()
+    {
+        msg.push('\n');
+        msg.push_str(&track_line);
+    }
+    clamp_chatbox(&msg)
+}
+
+fn clamp_chatbox(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= 144 {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(143).collect();
+    out.push('…');
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_metric(
     src: MetricSource,
@@ -495,6 +646,9 @@ fn eval_metric(
         MetricSource::HrvMs => t.hrv_ms.unwrap_or(0.0),
         MetricSource::Steps => t.steps as f32,
         MetricSource::Calories => t.calories as f32,
+        MetricSource::HeartSpike => t.heart_spike.clamp(0.0, 1.0),
+        MetricSource::HeartSpikeBool => f32::from(u8::from(t.heart_spike_active)),
+        MetricSource::OffWrist => f32::from(u8::from(t.off_wrist)),
     };
     match ty {
         OscParamType::Float => OscVal::Float(raw),
@@ -667,5 +821,32 @@ fn no_default_packets_before_first_signal() -> Result<(), String> {
         data.connected=true;
         assert_eq!(receive(data)?,first);
         Ok(())
+    }
+
+    #[test]
+    fn chatbox_2_formats_steps_spo2_zone_track_and_afk_cleanly() {
+        let mut cfg = OscSettings::default();
+        cfg.flags.0 |= OscFlags::CHATBOX_MUSIC | OscFlags::CHATBOX_SMART;
+        cfg.chatbox_tpl = "{beat} {bpm} ({delta}) · {steps}st · {spo2}".into();
+        let t = Telemetry {
+            connected: true,
+            bpm: 94,
+            baseline_bpm: 72,
+            heart_spike: 0.9,
+            heart_spike_active: true,
+            totals_valid: true,
+            steps: 4321,
+            spo2: Some(98),
+            beat_pulse: true,
+            ..Telemetry::default()
+        };
+        let rendered = format_chatbox(&cfg, t, 94, "Mili - Gone Angels");
+        assert!(rendered.contains("♥ 94 (+22) · 4321st · 98% · Spike"));
+        assert!(rendered.contains("\n♪ Mili - Gone Angels"));
+
+        let afk = Telemetry { off_wrist: true, ..t };
+        let afk_msg = format_chatbox(&cfg, afk, 0, "Mili - Gone Angels");
+        assert!(afk_msg.starts_with("♡ Watch off wrist · AFK"));
+        assert!(afk_msg.contains("♪ Mili - Gone Angels"));
     }
 }

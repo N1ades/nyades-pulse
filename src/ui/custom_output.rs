@@ -14,7 +14,7 @@ const PACKS: [(u16, &str, &str); 5] = [
     (
         OscFlags::NYADES,
         "Nyades",
-        "NyadesCounter/HeartRateValue · normalized rate",
+        "HeartRateValue · HeartSpike · OffWrist",
     ),
     (
         OscFlags::CLASSIC,
@@ -50,6 +50,9 @@ fn signal(source: MetricSource) -> (&'static str, OscParamType) {
         M::HrvMs => ("HRV · ms", Float),
         M::Steps => ("Steps", Int),
         M::Calories => ("Calories · kcal", Int),
+        M::HeartSpike => ("Heart spike · 0 to 1", Float),
+        M::HeartSpikeBool => ("Heart spike · active", Bool),
+        M::OffWrist => ("Watch off wrist", Bool),
     }
 }
 

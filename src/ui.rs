@@ -16,6 +16,7 @@ mod timeline;
 mod pulse_intervals;
 mod motion;
 mod call_test;
+mod onboarding;
 mod studio_sync;
 #[cfg(all(test, feature = "study"))]
 mod studio_ranges;
@@ -99,6 +100,7 @@ pub enum Overlay {
     Updates,
     ColorPicker(usize),
     CallTest,
+    Onboarding(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,9 +131,19 @@ pub enum UiAction {
     PickStudioImage,
     PickStudioVideo,
     PickStudioSticker,
+    PickLastVrchatPhoto,
+    InstallFfmpeg,
+    ExportPulseFace,
+    ImportPulseFace,
+    DropFile(String),
     PickHwt,
     PickMusic,
     PickApp,
+    ExportVrcFury,
+    OptimizeBluetooth,
+    ExportHealthCsv,
+    ToggleMiniWidget,
+    Ble(crate::ble_hr::BleCmd),
     Watch(WatchCmd),
     TestTouch(usize,u64),
     StartCall(u64),
@@ -235,6 +247,7 @@ pub struct UiState {
     audio: crate::audio::Panel,
     audio_tip: Option<(f32, String)>,
     audio_last_dir: Option<crate::audio::Direction>,
+    pub(crate) bt_health: crate::bt_health::BtHealth,
     connection:connection::Flow,
     pub active_edit: Option<EditField>,
     pub edit_buf: String,
@@ -289,6 +302,10 @@ pub struct UiState {
     studio_matte: (u64,Vec<u8>),
     pub studio_sticker_src: (String, u32, u32, Vec<u8>),
     pub studio_preview: (u64, usize, Vec<u8>),
+    pub ffmpeg_was_installing: bool,
+    pub paired_watches: Vec<(u64, String)>,
+    pub paired_watches_checked: bool,
+    pub ble_selected: usize,
 
     pub hwt_path: String,
     pub hwt_preview: (String, Option<HwtPreview>),
@@ -334,6 +351,93 @@ impl UiState {
     pub fn set_studio_sticker(&mut self, path: String) {
         self.studio.sticker.path = path;
         self.studio_preview.0 = 0;
+    }
+
+    pub fn handle_dropped_file(&mut self, path: String) -> UiAction {
+        let ext = std::path::Path::new(&path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match ext.as_str() {
+            "pulseface" => {
+                #[cfg(feature = "study")]
+                {
+                    self.page = Page::Studio;
+                    self.set_info("Simulation · .pulseface import stays in memory.");
+                    UiAction::None
+                }
+                #[cfg(not(feature = "study"))]
+                match std::fs::read_to_string(&path)
+                    .map_err(|e| format!("Read .pulseface: {e}"))
+                    .and_then(|raw| studio::import_pulseface_json(&raw, &self.studio))
+                {
+                    Ok(design) => {
+                        self.studio_player.clear();
+                        self.studio = design;
+                        self.studio_preview.0 = 0;
+                        self.page = Page::Studio;
+                        self.set_ok(format!("Imported watch face preset \"{}\".", self.studio.name));
+                        UiAction::None
+                    }
+                    Err(e) => {
+                        self.set_err(e);
+                        UiAction::None
+                    }
+                }
+            }
+            "mp4" | "webm" | "mov" | "mkv" | "avi" => {
+                self.page = Page::Studio;
+                self.studio_tab = StudioTab::Bg;
+                self.set_studio_video(path);
+                self.set_info("Dropped video into Screen Studio · drag preview to crop & push.");
+                UiAction::None
+            }
+            "gif" => {
+                self.page = Page::Studio;
+                self.studio_tab = StudioTab::Bg;
+                if crate::ffmpeg_setup::is_available() {
+                    self.set_studio_video(path);
+                    self.set_info("Dropped GIF into Screen Studio as Video Screen.");
+                } else {
+                    self.set_studio_image(path);
+                    self.set_info("Dropped GIF as static image · install FFmpeg in Studio for animated Video Screen.");
+                }
+                UiAction::None
+            }
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" => {
+                if self.page == Page::Studio && self.studio_tab == StudioTab::Layers {
+                    self.set_studio_sticker(path);
+                    self.set_info("Dropped PNG sticker into Screen Studio Layers.");
+                } else {
+                    self.page = Page::Studio;
+                    self.studio_tab = StudioTab::Bg;
+                    self.set_studio_image(path);
+                    self.set_info("Dropped image into Screen Studio · drag preview to crop or scroll to zoom.");
+                }
+                UiAction::None
+            }
+            "hwt" => {
+                self.page = Page::Faces;
+                self.hwt_path = path;
+                self.set_info("Dropped .hwt watch face · ready to Replace Slot.");
+                UiAction::None
+            }
+            "mp3" | "wav" | "aac" | "m4a" | "flac" | "ogg" | "opus" => {
+                self.page = Page::Media;
+                self.set_info("Uploading dropped audio track to watch…");
+                UiAction::Watch(WatchCmd::UploadMusic(path))
+            }
+            "hap" => {
+                self.page = Page::Media;
+                self.set_info("Installing dropped watch app…");
+                UiAction::Watch(WatchCmd::InstallApp(path))
+            }
+            _ => {
+                self.set_info("Drop a photo, GIF/MP4, .pulseface, .hwt, or audio file.");
+                UiAction::None
+            }
+        }
     }
 
     fn studio_render_hash(&self) -> u64 {
@@ -429,17 +533,19 @@ impl UiState {
 
     pub fn new(settings: Settings, startup: bool) -> Self {
         let studio = studio::load_draft();
+        let onboarding_done = settings.onboarding_done;
         Self {
             page: Page::Pulse,
             settings,
             startup,
-            overlay: Overlay::None,
+            overlay: if onboarding_done { Overlay::None } else { Overlay::Onboarding(0) },
             updater: crate::updater::Snapshot::default(),
             appearance_undo: None,
             color_slot: 3,
             audio: crate::audio::Panel::default(),
             audio_tip: None,
             audio_last_dir: None,
+            bt_health: crate::bt_health::check(),
             connection:Default::default(),
             active_edit: None,
             edit_buf: String::new(),
@@ -479,6 +585,10 @@ impl UiState {
             studio_media_src: (String::new(), 0, 0, Vec::new()),
             studio_sticker_src: (String::new(), 0, 0, Vec::new()),
             studio_preview: (0, 0, Vec::new()),
+            ffmpeg_was_installing: false,
+            paired_watches: Vec::new(),
+            paired_watches_checked: false,
+            ble_selected: 0,
             studio_player: Default::default(), studio_matte:Default::default(),
             hwt_path: String::new(),
             hwt_preview: (String::new(), None),
@@ -1015,6 +1125,7 @@ impl UiState {
             if self.overlay==Overlay::CallTest {act=self.call_test(cv,p,snap,modal);}
             else if self.overlay==Overlay::Tools {act=self.tools(cv,p,modal);}
             else if self.overlay==Overlay::Updates {act=self.updates_sheet(cv,p,modal);}
+            else if let Overlay::Onboarding(step) = self.overlay {act=self.draw_onboarding(cv,p,step,modal);}
             else {self.draw_overlay(cv, p, theme_anchor,modal);}
         }
         self.hover_button=cv.controls.iter().any(|r|r.contains(inp.mx,inp.my));
@@ -1079,16 +1190,69 @@ impl UiState {
         cv.text(Font::Regular, 12.0, st_r.x + st_r.w - rtw - 18.0, st_r.y + 14.0, if snap.vrchat_running { p.ok } else { p.muted }, &rate_s);
 
         let tpl = self.settings.osc.chatbox_tpl.clone();
-        self.input(cv, p, EditField::ChatboxTpl, Rect::new(st_r.x + 18.0, st_r.y + 42.0, st_r.w - 36.0, 34.0), &tpl, tr(lang, "Chatbox template"), inp);
+        self.input(cv, p, EditField::ChatboxTpl, Rect::new(st_r.x + 18.0, st_r.y + 40.0, st_r.w - 36.0, 32.0), &tpl, tr(lang, "Chatbox template"), inp);
+
+        let music_on = self.settings.osc.flags.has(OscFlags::CHATBOX_MUSIC);
+        let smart_on = self.settings.osc.flags.has(OscFlags::CHATBOX_SMART);
+        if liquid::selection(
+            cv,
+            p,
+            Rect::new(st_r.x + 18.0, st_r.y + 78.0, 96.0, 28.0),
+            tr(lang, "+ Track"),
+            music_on,
+            inp,
+        ) {
+            self.settings.osc.flags.toggle(OscFlags::CHATBOX_MUSIC);
+        }
+        if liquid::selection(
+            cv,
+            p,
+            Rect::new(st_r.x + 120.0, st_r.y + 78.0, 110.0, 28.0),
+            tr(lang, "AFK + Zone"),
+            smart_on,
+            inp,
+        ) {
+            self.settings.osc.flags.toggle(OscFlags::CHATBOX_SMART);
+        }
+        let spike_txt = if snap.hr.live && snap.hr.baseline_bpm > 0 {
+            let zone = crate::osc::hr_zone_label(snap.hr.bpm, snap.hr.baseline_bpm, snap.hr.heart_spike_active);
+            format!("{zone} · {:.0}%", snap.hr.heart_spike * 100.0)
+        } else if cfg!(feature="study") {
+            "Demo".into()
+        } else if snap.legacy_error {
+            tr(lang, "Check destination").into()
+        } else if snap.vrchat_running {
+            tr(lang, "VRChat open").into()
+        } else {
+            tr(lang, "Offline").into()
+        };
+        cv.text_clip(
+            Font::Regular,
+            12.0,
+            Rect::new(st_r.x + 236.0, st_r.y + 82.0, (st_r.w - 252.0).max(40.0), 22.0),
+            if snap.legacy_error { p.err } else if snap.hr.heart_spike_active { p.accent } else { p.muted },
+            &spike_txt,
+            false,
+        );
 
         let norm = if snap.hr.live && self.settings.osc.norm_max > 0 {
             format!("{:.3}", (snap.hr.smoothed_bpm / f32::from(self.settings.osc.norm_max)).clamp(0.0, 1.0))
         } else {
             "0.000".into()
         };
-        let vrc_st = if cfg!(feature="study"){"Simulation only"}else if snap.legacy_error {tr(lang, "Check destination")}else if snap.vrchat_running { tr(lang, "VRChat open") } else { tr(lang, "VRChat not detected") };
-        cv.text_clip(Font::Regular,13.,Rect::new(st_r.x+18.,st_r.y+82.,st_r.w-36.,24.),if snap.legacy_error{p.err}else{p.muted},vrc_st,false);
-        cv.text(Font::Regular,13.,st_r.x+18.,st_r.y+116.,p.muted,&crate::i18n::normalized_hr_label(lang, &norm));
+        let footer_line = if !snap.chatbox_preview.is_empty() && snap.hr.live {
+            snap.chatbox_preview.replace('\n', " · ")
+        } else {
+            crate::i18n::normalized_hr_label(lang, &norm)
+        };
+        cv.text_clip(
+            Font::Regular,
+            12.5,
+            Rect::new(st_r.x + 18.0, st_r.y + 114.0, st_r.w - 36.0, 28.0),
+            p.muted,
+            &footer_line,
+            false,
+        );
 
         UiAction::None
     }
@@ -1275,11 +1439,33 @@ impl UiState {
             self.settings.watch.flags.toggle(WatchFlags::IMPERIAL);
             return UiAction::Watch(WatchCmd::SetLanguage { locale: self.settings.watch.locale.clone(), imperial: !imp });
         }
-        cv.fill(Rect::new(c4.x + 18.0, c4.y + 128.0, c4.w - 36.0, 1.0), p.line, 200);
-        cv.text(Font::Semibold, 13.0, c4.x + 18.0, c4.y + 138.0, p.fg, tr(lang, "Playing on this PC · synced to watch"));
+        cv.fill(Rect::new(c4.x + 18.0, c4.y + 126.0, c4.w - 36.0, 1.0), p.line, 200);
+        let msg_only = self.settings.watch.flags.has(WatchFlags::NOTIF_MESSENGERS_ONLY);
+        let dnd_fs = self.settings.watch.flags.has(WatchFlags::NOTIF_DND_FULLSCREEN);
+        if liquid::selection(
+            cv,
+            p,
+            Rect::new(c4.x + 18.0, c4.y + 132.0, hw, 28.0),
+            tr(lang, "Messengers only"),
+            msg_only,
+            inp,
+        ) {
+            self.settings.watch.flags.toggle(WatchFlags::NOTIF_MESSENGERS_ONLY);
+        }
+        if liquid::selection(
+            cv,
+            p,
+            Rect::new(c4.x + 28.0 + hw, c4.y + 132.0, hw, 28.0),
+            tr(lang, "DND fullscreen"),
+            dnd_fs,
+            inp,
+        ) {
+            self.settings.watch.flags.toggle(WatchFlags::NOTIF_DND_FULLSCREEN);
+        }
+        cv.text(Font::Semibold, 12.5, c4.x + 18.0, c4.y + 166.0, p.fg, tr(lang, "Playing on this PC · synced to watch"));
         let np = cw.map_or("Idle", |c| if c.now_playing.is_empty() { "Idle" } else { &c.now_playing });
-        cv.text_clip(Font::Regular, 13.0, Rect::new(c4.x + 18.0, c4.y + 156.0, c4.w - 36.0, 24.0), p.fg, np, false);
-        cv.text(Font::Semibold, 13.0, c4.x + 18.0, c4.y + 188.0, p.fg, tr(lang, "Windows notifications on your watch"));
+        cv.text_clip(Font::Regular, 12.5, Rect::new(c4.x + 18.0, c4.y + 183.0, c4.w - 36.0, 20.0), p.fg, np, false);
+        cv.text(Font::Semibold, 12.5, c4.x + 18.0, c4.y + 206.0, p.fg, tr(lang, "Windows notifications on your watch"));
         let wn_status = if wn_on {
             cw.map_or("Waiting for Watch D3 connection…", |c| {
                 if c.last_win_notif.is_empty() { "Listening for Windows toasts…" } else { &c.last_win_notif }
@@ -1287,7 +1473,7 @@ impl UiState {
         } else {
             "Off · turn on PC alerts to forward Windows notifications."
         };
-        cv.text_clip(Font::Regular, 13.0, Rect::new(c4.x + 18.0, c4.y + 206.0, c4.w - 36.0, 24.0), if wn_on { p.fg } else { p.muted }, wn_status, false);
+        cv.text_clip(Font::Regular, 12.5, Rect::new(c4.x + 18.0, c4.y + 223.0, c4.w - 36.0, 20.0), if wn_on { p.fg } else { p.muted }, wn_status, false);
 
         UiAction::None
     }
@@ -1302,12 +1488,21 @@ impl UiState {
         let tot = cw.map_or(crate::proto::FitnessTotals::default(), |c| c.totals);
         let steps_s = tot.steps.to_string();
         let kcal_s = format!("{} kcal", tot.calories);
-        let dist_s = if tot.distance_m >= 1000 { format!("{:.1} km", tot.distance_m as f32 / 1000.0) } else { format!("{} m", tot.distance_m) };
-        let (l4, v4) = cw.and_then(|c| c.spo2).map_or_else(
-            || ("REST HR", cw.and_then(|c| c.rest_hr).map_or_else(|| "—".into(), |r| format!("{r} bpm"))),
-            |sp| ("SPO2", format!("{sp}%")),
+        let spo2_s = cw.and_then(|c| c.spo2).map_or_else(|| "—".into(), |sp| format!("{sp}%"));
+        let rest_s = cw.and_then(|c| c.rest_hr).map_or_else(|| "—".into(), |r| format!("{r} bpm"));
+        let hrv_s = snap.hr.hrv_ms.map_or_else(|| "—".into(), |v| format!("{v:.0} ms"));
+        draw_metric_tiles(
+            cv,
+            p,
+            Rect::new(w.x, w.y, w.w, 72.0),
+            &[
+                ("Steps", &steps_s, p.fg),
+                ("Calories", &kcal_s, p.fg),
+                ("SpO2", &spo2_s, p.fg),
+                ("Rest HR", &rest_s, p.fg),
+                ("HRV", &hrv_s, p.fg),
+            ],
         );
-        draw_metric_tiles(cv, p, Rect::new(w.x, w.y, w.w, 72.0), &[("Steps", &steps_s, p.fg), ("Calories", &kcal_s, p.fg), ("Distance", &dist_s, p.fg), (l4, &v4, p.fg)]);
 
         let by = w.y + 86.0;
         let bh = w.h - 86.0;
@@ -1319,6 +1514,9 @@ impl UiState {
         let c1 = Rect::new(w.x, by, lw, bh);
         cv.surface(c1, p.panel, p.line);
         cv.text(Font::Semibold, 14.0, c1.x + 18.0, c1.y + 16.0, p.fg, tr(lang, "Sensors and goals"));
+        if draw_btn(cv, p, Rect::new(c1.x + c1.w - 224.0, c1.y + 9.0, 100.0, 28.0), tr(lang, "Export CSV"), false, false, inp) {
+            return UiAction::ExportHealthCsv;
+        }
         if draw_btn(cv, p, Rect::new(c1.x + c1.w - 118.0, c1.y + 9.0, 100.0, 28.0), tr(lang, "Sync Health"), false, false, inp) {
             return UiAction::Watch(WatchCmd::SyncHealth);
         }
@@ -1545,7 +1743,22 @@ impl UiState {
             ScreenMode::Video=>"Needs video push · background and effects",
             ScreenMode::Photo=>"Needs photo push · background and effects",
         };
-        cv.text_clip(Font::Regular,12.5,Rect::new(c1.x+10.,c1.y+49.,c1.w-20.,26.),p.muted,media_help,true);
+        cv.text_clip(Font::Regular,12.0,Rect::new(c1.x+14.,c1.y+49.,c1.w-108.,24.),p.muted,media_help,false);
+        let is_round = self.settings.watch.shape == crate::config::WatchShape::Round466x466;
+        if liquid::selection(
+            cv,
+            p,
+            Rect::new(c1.x + c1.w - 92., c1.y + 49., 76., 24.),
+            if is_round { "Round" } else { "D3 Rect" },
+            is_round,
+            inp,
+        ) {
+            self.settings.watch.shape = if is_round {
+                crate::config::WatchShape::Rect408x480
+            } else {
+                crate::config::WatchShape::Round466x466
+            };
+        }
 
         // Centered 238×280 (exact 408:480) Watch D3 WYSIWYG stage + subtle side crown accent
         let prev_r = Rect::new(c1.x + (c1.w - 238.0) * 0.5, c1.y + 88.0, 238.0, 280.0);
@@ -1554,6 +1767,12 @@ impl UiState {
         // Media is content, never a tintable window surface.
         cv.blit_plane(prev_r, pw, ph, &self.studio_preview.2);
         let hit_corner = self.draw_studio_clock_and_corners(cv, p, prev_r, inp);
+        if is_round {
+            let circ = Rect::new(prev_r.x, prev_r.y + 21.0, 238.0, 238.0);
+            cv.fill(Rect::new(prev_r.x, prev_r.y, prev_r.w, 21.0), p.panel, 235);
+            cv.fill(Rect::new(prev_r.x, prev_r.y + 259.0, prev_r.w, 21.0), p.panel, 235);
+            cv.ring(circ, 119.0, 2.4, if self.drag_crop.is_some() { p.accent } else { p.edge });
+        }
 
         // Interactive crop pan & scroll zoom for Photo/Video backgrounds
         if !hit_corner && matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video) {
@@ -1645,78 +1864,141 @@ impl UiState {
         UiAction::None
     }
 
+    fn draw_studio_preset_and_io_bar(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState, show_presets: bool) -> UiAction {
+        use crate::ffmpeg_setup::{self, FfmpegStatus};
+        use crate::i18n::tr;
+        let lang = self.settings.language;
+
+        let ff_status = ffmpeg_setup::status();
+        let ff_installing = matches!(ff_status, FfmpegStatus::Installing(_));
+        if self.ffmpeg_was_installing && matches!(ff_status, FfmpegStatus::Ready) {
+            self.ffmpeg_was_installing = false;
+            self.studio_player.clear();
+            self.studio_preview.0 = 0;
+            self.set_ok("FFmpeg installed — animated Video / GIF preview & upload ready!");
+        } else if ff_installing {
+            self.ffmpeg_was_installing = true;
+        }
+
+        if show_presets {
+            cv.fill(Rect::new(r.x, r.y + 356.0, r.w, 1.0), p.line, 255);
+            cv.text(Font::Semibold, 12.5, r.x, r.y + 365.0, p.fg, tr(lang, "Style presets"));
+            let pw = (r.w - 24.0) * 0.25;
+            for (i, preset) in studio::StudioPreset::ALL.into_iter().enumerate() {
+                let pr = Rect::new(r.x + (i as f32) * (pw + 8.0), r.y + 385.0, pw, 30.0);
+                let active = self.studio.name == preset.label();
+                if liquid::selection(cv, p, pr, preset.label(), active, inp) {
+                    preset.apply(&mut self.studio);
+                    self.studio_preview.0 = 0;
+                    self.set_info(format!("Applied \"{}\" Screen Studio style.", preset.label()));
+                }
+            }
+        } else {
+            cv.fill(Rect::new(r.x, r.y + 412.0, r.w, 1.0), p.line, 255);
+        }
+
+        let by = r.y + 422.0;
+        let btn_w = 154.0;
+        if draw_btn(cv, p, Rect::new(r.x, by, btn_w, 30.0), tr(lang, "Import .pulseface…"), false, false, inp) {
+            return UiAction::ImportPulseFace;
+        }
+        if draw_btn(cv, p, Rect::new(r.x + btn_w + 8.0, by, btn_w, 30.0), tr(lang, "Export .pulseface…"), false, false, inp) {
+            return UiAction::ExportPulseFace;
+        }
+        let right_x = r.x + (btn_w + 8.0) * 2.0;
+        let right_w = (r.w - (btn_w + 8.0) * 2.0).max(80.0);
+        match ff_status {
+            FfmpegStatus::Ready => {
+                cv.text_clip(Font::Regular, 12.0, Rect::new(right_x, by, right_w, 30.0), p.muted, tr(lang, "Drop media or .pulseface"), false);
+            }
+            FfmpegStatus::Installing(msg) => {
+                cv.text_clip(Font::Semibold, 12.0, Rect::new(right_x, by, right_w, 30.0), p.accent, &msg, false);
+            }
+            FfmpegStatus::Missing | FfmpegStatus::Failed(_) => {
+                if draw_btn(cv, p, Rect::new(right_x, by, right_w, 30.0), tr(lang, "Install FFmpeg"), true, false, inp) {
+                    return UiAction::InstallFfmpeg;
+                }
+            }
+        }
+        UiAction::None
+    }
+
     fn draw_studio_bg_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) -> UiAction {
-        cv.text(Font::Semibold, 13.0, r.x, r.y, p.fg, "Background");
-        let bw = (r.w - 16.0) / 3.0;
+        use crate::i18n::tr;
+        let lang = self.settings.language;
+        cv.text(Font::Semibold, 13.0, r.x, r.y, p.fg, tr(lang, "Background"));
+        let bw = (r.w - 24.0) * 0.25;
         let is_proc = !matches!(self.studio.bg_kind, BgKind::Image | BgKind::Video);
-        if liquid::selection(cv, p, Rect::new(r.x, r.y + 22.0, bw, 34.0), "Photo / GIF…", self.studio.bg_kind == BgKind::Image, inp) {
+        if liquid::selection(cv, p, Rect::new(r.x, r.y + 22.0, bw, 34.0), tr(lang, "Photo…"), self.studio.bg_kind == BgKind::Image, inp) {
             return UiAction::PickStudioImage;
         }
-        if liquid::selection(cv, p, Rect::new(r.x + bw + 8.0, r.y + 22.0, bw, 34.0), "Video / GIF…", self.studio.bg_kind == BgKind::Video, inp) {
+        if liquid::selection(cv, p, Rect::new(r.x + bw + 8.0, r.y + 22.0, bw, 34.0), tr(lang, "Video / GIF…"), self.studio.bg_kind == BgKind::Video, inp) {
             return UiAction::PickStudioVideo;
         }
-        if liquid::selection(cv, p, Rect::new(r.x + (bw + 8.0) * 2.0, r.y + 22.0, bw, 34.0), "Procedural", is_proc, inp) && !is_proc {
+        if draw_btn(cv, p, Rect::new(r.x + (bw + 8.0) * 2.0, r.y + 22.0, bw, 34.0), tr(lang, "VRChat photo"), false, false, inp) {
+            return UiAction::PickLastVrchatPhoto;
+        }
+        if liquid::selection(cv, p, Rect::new(r.x + (bw + 8.0) * 3.0, r.y + 22.0, bw, 34.0), tr(lang, "Procedural"), is_proc, inp) && !is_proc {
             self.studio.mode = ScreenMode::Photo;
             self.studio.bg_kind = BgKind::StudioGrid;
             self.studio_preview.0 = 0;
         }
 
         if is_proc {
-            cv.text(Font::Semibold, 13.0, r.x, r.y + 72.0, p.fg, "Pattern");
+            cv.text(Font::Semibold, 13.0, r.x, r.y + 70.0, p.fg, "Pattern");
             let gw = (r.w - 24.0) * 0.25;
             for (i, &kind) in BgKind::PROCEDURAL.iter().enumerate() {
                 let col = (i % 4) as f32;
                 let row = (i / 4) as f32;
-                let br = Rect::new(r.x + col * (gw + 8.0), r.y + 94.0 + row * 40.0, gw, 32.0);
+                let br = Rect::new(r.x + col * (gw + 8.0), r.y + 92.0 + row * 38.0, gw, 30.0);
                 if liquid::selection(cv, p, br, kind.label(), self.studio.bg_kind == kind, inp) {
                     self.studio.mode = ScreenMode::Photo;
                     self.studio.bg_kind = kind;
                 }
             }
-            cv.text(Font::Semibold, 13.0, r.x, r.y + 188.0, p.fg, "Base color");
-            if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 210.0, r.w, 30.0), self.studio.bg_color_a, inp) {
+            cv.text(Font::Semibold, 13.0, r.x, r.y + 178.0, p.fg, "Base color");
+            if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 198.0, r.w, 28.0), self.studio.bg_color_a, inp) {
                 self.studio.bg_color_a = c;
             }
-            cv.text(Font::Semibold, 13.0, r.x, r.y + 256.0, p.fg, "Accent color");
-            if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 278.0, r.w, 30.0), self.studio.bg_color_b, inp) {
+            cv.text(Font::Semibold, 13.0, r.x, r.y + 236.0, p.fg, "Accent color");
+            if let Some(c) = draw_color_swatches(cv, p, Rect::new(r.x, r.y + 256.0, r.w, 28.0), self.studio.bg_color_b, inp) {
                 self.studio.bg_color_b = c;
             }
-            cv.text(Font::Semibold, 13.0, r.x, r.y + 324.0, p.fg, "Dim the background for a clearer clock");
             let mut dim = f32::from(self.studio.bg_dim);
-            if self.slider(cv, p, "st_dim", Rect::new(r.x, r.y + 346.0, r.w, 32.0), "Backdrop dim", &format!("{}%", dim.round() as u8), &mut dim, 0.0, 100.0, inp) {
+            if self.slider(cv, p, "st_dim", Rect::new(r.x, r.y + 298.0, r.w, 34.0), "Backdrop dim", &format!("{}%", dim.round() as u8), &mut dim, 0.0, 100.0, inp) {
                 self.studio.bg_dim = dim.round() as u8;
             }
-            cv.text_clip(Font::Regular, 12.5, Rect::new(r.x, r.y + 394.0, r.w, 24.0), p.muted, "Renders at native 408×480 · Combine with HUD frames, text & stickers in Layers.", false);
+            return self.draw_studio_preset_and_io_bar(cv, p, r, inp, true);
         } else {
             let fname = if self.studio.bg_path.is_empty() {
-                "No media selected yet · click Choose Photo or Choose Video above.".to_owned()
+                "No media selected · drop a file or pick Photo / Video / VRChat photo.".to_owned()
             } else {
                 let base = std::path::Path::new(&self.studio.bg_path).file_name().map_or_else(|| self.studio.bg_path.clone(), |s| s.to_string_lossy().into_owned());
                 format!("Media: {base}")
             };
-            cv.text(Font::Semibold, 13.0, r.x, r.y + 72.0, p.fg, "Position and contrast");
-            cv.text_clip(Font::Semibold, 13.0, Rect::new(r.x, r.y + 94.0, r.w - 110.0, 30.0), p.fg, &fname, false);
-            if draw_btn(cv, p, Rect::new(r.x + r.w - 102.0, r.y + 94.0, 102.0, 30.0), "Reset Crop", false, false, inp) {
+            cv.text(Font::Semibold, 13.0, r.x, r.y + 70.0, p.fg, "Position and contrast");
+            cv.text_clip(Font::Semibold, 13.0, Rect::new(r.x, r.y + 92.0, r.w - 110.0, 30.0), p.fg, &fname, false);
+            if draw_btn(cv, p, Rect::new(r.x + r.w - 102.0, r.y + 92.0, 102.0, 30.0), "Reset Crop", false, false, inp) {
                 self.studio.crop = CropSpec::default();
             }
             let mut z = self.studio.crop.zoom;
-            if self.slider(cv, p, "st_zoom", Rect::new(r.x, r.y + 136.0, r.w, 32.0), "Crop zoom 1–4× (or scroll preview)", &format!("{z:.2}×"), &mut z, 1.0, studio::MAX_CROP_ZOOM, inp) {
+            if self.slider(cv, p, "st_zoom", Rect::new(r.x, r.y + 132.0, r.w, 32.0), "Crop zoom 1–4× (or scroll preview)", &format!("{z:.2}×"), &mut z, 1.0, studio::MAX_CROP_ZOOM, inp) {
                 self.studio.crop.zoom = z;
             }
             let mut px = self.studio.crop.pan_x;
-            if self.slider(cv, p, "st_panx", Rect::new(r.x, r.y + 178.0, r.w, 32.0), "Horizontal pan", &format!("{:+.0}%", px * 100.0), &mut px, -1.0, 1.0, inp) {
+            if self.slider(cv, p, "st_panx", Rect::new(r.x, r.y + 174.0, r.w, 32.0), "Horizontal pan", &format!("{:+.0}%", px * 100.0), &mut px, -1.0, 1.0, inp) {
                 self.studio.crop.pan_x = px;
             }
             let mut py = self.studio.crop.pan_y;
-            if self.slider(cv, p, "st_pany", Rect::new(r.x, r.y + 220.0, r.w, 32.0), "Vertical pan", &format!("{:+.0}%", py * 100.0), &mut py, -1.0, 1.0, inp) {
+            if self.slider(cv, p, "st_pany", Rect::new(r.x, r.y + 216.0, r.w, 32.0), "Vertical pan", &format!("{:+.0}%", py * 100.0), &mut py, -1.0, 1.0, inp) {
                 self.studio.crop.pan_y = py;
             }
             let mut dim = f32::from(self.studio.bg_dim);
-            if self.slider(cv, p, "st_dim2", Rect::new(r.x, r.y + 262.0, r.w, 32.0), "Darken background", &format!("{}%", dim.round() as u8), &mut dim, 0.0, 100.0, inp) {
+            if self.slider(cv, p, "st_dim2", Rect::new(r.x, r.y + 258.0, r.w, 32.0), "Darken background", &format!("{}%", dim.round() as u8), &mut dim, 0.0, 100.0, inp) {
                 self.studio.bg_dim = dim.round() as u8;
             }
             if self.studio.mode == ScreenMode::Video {
-                cv.text(Font::Semibold,13.,r.x,r.y+307.,p.fg,"Export limit · H.264 at 30 fps");
+                cv.text(Font::Semibold, 13., r.x, r.y + 307., p.fg, "Export limit · H.264 at 30 fps");
                 let count = studio::VIDEO_CAPS.len() as f32;
                 let gap = 6.;
                 let dw = (r.w - gap * (count - 1.)) / count;
@@ -1726,19 +2008,18 @@ impl UiState {
                         self.studio.clip_secs = secs;
                     }
                 }
-                let mut rate=f32::from(self.studio.speed_pct);
-                if self.slider(cv,p,"clip_speed",Rect::new(r.x,r.y+378.,r.w-104.,34.),"Playback speed",&format!("{:.2}×",rate/100.),&mut rate,25.,300.,inp){
-                    self.studio.speed_pct=rate.round()as u16;
+                let mut rate = f32::from(self.studio.speed_pct);
+                if self.slider(cv, p, "clip_speed", Rect::new(r.x, r.y + 374., r.w - 104., 32.), "Playback speed", &format!("{:.2}×", rate / 100.), &mut rate, 25., 300., inp) {
+                    self.studio.speed_pct = rate.round() as u16;
                 }
-                if draw_btn(cv,p,Rect::new(r.x+r.w-96.,r.y+378.,96.,34.),"Reset 1×",false,false,inp){
-                    self.studio.speed_pct=100;
+                if draw_btn(cv, p, Rect::new(r.x + r.w - 96., r.y + 374., 96., 32.), "Reset 1×", false, false, inp) {
+                    self.studio.speed_pct = 100;
                 }
-                cv.text_clip(Font::Regular,12.5,Rect::new(r.x,r.y+421.,r.w,22.),p.muted,"Speed affects preview and upload. Short clips stop at the end of the source.",false);
-            } else {
-                cv.text_clip(Font::Regular, 12.5, Rect::new(r.x, r.y + 316.0, r.w, 24.0), p.muted, "Drag on watch preview to frame · Switch to Video Screen for animated MP4/GIF.", false);
+                return self.draw_studio_preset_and_io_bar(cv, p, r, inp, false);
             }
+            cv.text_clip(Font::Regular, 12.0, Rect::new(r.x, r.y + 306.0, r.w, 22.0), p.muted, "Drag on watch preview to frame · Style presets keep your loaded photo.", false);
+            return self.draw_studio_preset_and_io_bar(cv, p, r, inp, true);
         }
-        UiAction::None
     }
 
     fn draw_studio_clock_tab(&mut self, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) {
@@ -2568,7 +2849,7 @@ impl UiState {
         let menu_r = match self.overlay {
             Overlay::ThemeMenu => Rect::new((anchor.x + anchor.w - 644.0).max(16.0), 72.0, 644.0, 486.0),
             Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
-            Overlay::CallTest|Overlay::Tools|Overlay::Updates|Overlay::None => return,
+            Overlay::CallTest|Overlay::Tools|Overlay::Updates|Overlay::Onboarding(_)|Overlay::None => return,
         };
         if inp.clicked && !menu_r.contains(inp.mx, inp.my) {
             self.commit_edit();
@@ -2613,7 +2894,7 @@ impl UiState {
                     cv.line(sample.x+12.,sample.y+14.,sample.x+sample.w-12.,sample.y+14.,2.5,cur);
                 }
             }
-            Overlay::CallTest|Overlay::Tools|Overlay::Updates|Overlay::None => {}
+            Overlay::CallTest|Overlay::Tools|Overlay::Updates|Overlay::Onboarding(_)|Overlay::None => {}
         }
     }
 
@@ -2990,6 +3271,7 @@ mod contact_entrypoint_tests {
             feedback:Default::default(),
             pkt_per_sec: 0.0,
             channels: Vec::new(),
+            chatbox_preview: String::new(),
             notice_seq: 0,
             notice: String::new(),
         }

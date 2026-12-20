@@ -87,6 +87,7 @@ fn media_stage() -> Result<(), String> {
         feedback: Default::default(),
         pkt_per_sec: 0.,
         channels: vec![],
+        chatbox_preview: String::new(),
         notice_seq: 0,
         notice: String::new(),
     };
@@ -564,6 +565,7 @@ fn preview_timing() -> Result<(), String> {
         feedback: Default::default(),
         pkt_per_sec: 0.,
         channels: vec![],
+        chatbox_preview: String::new(),
         notice_seq: 0,
         notice: String::new(),
     };

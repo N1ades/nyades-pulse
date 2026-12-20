@@ -118,6 +118,14 @@ pub fn extract_hwt_preview(_: &Path) -> Option<HwtPreview> {
         bgra: generate_nyades_bgra(68, 80),
     })
 }
+
+pub fn latest_vrchat_photo() -> Option<String> {
+    None
+}
+
+pub fn list_paired_huawei_watches() -> Vec<(u64, String)> {
+    Vec::new()
+}
 pub fn load_image_bgra_source(p: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let mut px = generate_nyades_bgra(600, 540);
     for (i, c) in px.chunks_exact_mut(4).enumerate() {

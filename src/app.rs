@@ -51,6 +51,13 @@ const IDM_OPEN: u32 = 1001;
 const IDM_STARTUP: u32 = 1002;
 const IDM_QUIT: u32 = 1003;
 const IDM_GITHUB: u32 = 1004;
+const IDM_MINI: u32 = 1005;
+const IDM_LIVE_HR: u32 = 1006;
+const IDM_SPEAKER: u32 = 1007;
+const IDM_MIC: u32 = 1008;
+const IDM_FIND: u32 = 1009;
+const IDM_RECONNECT: u32 = 1010;
+const IDM_STATUS: u32 = 1011;
 
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const HTCAPTION: usize = 2;
@@ -391,6 +398,7 @@ pub fn run(background: bool, health_stage: Option<std::path::PathBuf>) -> Result
     let _ = set_tray_icon(hwnd, icon, NIM_DELETE, "");
     unsafe { let _ = DestroyWindow(hwnd); }
     diag(DiagSub::App, DiagOp::Shutdown, DiagResult::Started);
+    crate::mini_widget::close();
     updater.shutdown();
     rt.shutdown();
     // A tray quit may bypass the UI window. Only persist applied settings;
@@ -405,11 +413,43 @@ pub fn run(background: bool, health_stage: Option<std::path::PathBuf>) -> Result
 
 fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) {
     unsafe {
-        let lang = rt.settings().language;
+        let cfg = rt.settings();
+        let snap = rt.snapshot();
+        let lang = cfg.language;
         let menu = CreatePopupMenu();
         if menu == 0 { return; }
+
+        // Status header line (disabled info row)
+        let cw = snap.watch.link.connected();
+        let status_line = if snap.hr.live && snap.hr.bpm > 0 {
+            let bat = cw.and_then(|w| w.battery).map_or_else(String::new, |b| format!(" · {b}%"));
+            format!("♥ {} BPM{bat}", snap.hr.bpm)
+        } else if let Some(w) = cw {
+            w.battery.map_or_else(|| "Watch D3 · Connected".into(), |b| format!("Watch D3 · {b}%"))
+        } else {
+            format!("Watch D3 · {}", crate::i18n::tr(lang, "Offline"))
+        };
+        let _ = AppendMenuW(menu, 0x0003, IDM_STATUS as usize, wide(&status_line).as_ptr()); // MF_GRAYED | MF_DISABLED
+        let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
+
         let open_lbl = crate::i18n::tr(lang, if cfg!(feature="study"){"Open Pulse simulation"}else{"Open Nyades Pulse"});
         let _ = AppendMenuW(menu, 0, IDM_OPEN as usize, wide(open_lbl).as_ptr());
+        let mini_flags = if crate::mini_widget::is_open() { 0x0008 } else { 0 };
+        let _ = AppendMenuW(menu, mini_flags, IDM_MINI as usize, wide(crate::i18n::tr(lang, "Mini-Widget")).as_ptr());
+        let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
+
+        // Quick watch & audio toggles right from tray
+        let hr_flags = if cfg.watch.live_hr { 0x0008 } else { 0 };
+        let _ = AppendMenuW(menu, hr_flags, IDM_LIVE_HR as usize, wide(crate::i18n::tr(lang, "Live HR from watch")).as_ptr());
+        let connected = cw.is_some();
+        let spk_flags = (if cfg.watch.audio_speaker.unwrap_or(true) { 0x0008 } else { 0 }) | if connected { 0 } else { 0x0003 };
+        let mic_flags = (if cfg.watch.audio_mic.unwrap_or(true) { 0x0008 } else { 0 }) | if connected { 0 } else { 0x0003 };
+        let _ = AppendMenuW(menu, spk_flags, IDM_SPEAKER as usize, wide(crate::i18n::tr(lang, "Sound to watch")).as_ptr());
+        let _ = AppendMenuW(menu, mic_flags, IDM_MIC as usize, wide(crate::i18n::tr(lang, "Watch microphone")).as_ptr());
+        let _ = AppendMenuW(menu, if connected { 0 } else { 0x0003 }, IDM_FIND as usize, wide(crate::i18n::tr(lang, "Find watch")).as_ptr());
+        let _ = AppendMenuW(menu, 0, IDM_RECONNECT as usize, wide(crate::i18n::tr(lang, "Reconnect")).as_ptr());
+        let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
+
         let st_flags = if win::startup_enabled() { 0x0008 } else { 0 };
         let st_lbl = crate::i18n::tr(lang, if cfg!(feature="study"){"Simulate startup"}else{"Start with Windows"});
         let _ = AppendMenuW(menu, st_flags, IDM_STARTUP as usize, wide(st_lbl).as_ptr());
@@ -425,6 +465,49 @@ fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>, updater: &Arc<crate::updater::Serv
         let _ = DestroyMenu(menu);
         match cmd {
             IDM_OPEN => open_or_focus_window(rt, updater),
+            IDM_MINI => {
+                crate::mini_widget::toggle(rt, Arc::new(|| {
+                    let h = TRAY_HWND.load(Ordering::Relaxed);
+                    if h != 0 { let _ = PostMessageW(h, WM_REOPEN, 0, 0); }
+                }));
+            }
+            IDM_LIVE_HR => {
+                let mut next = rt.settings();
+                next.watch.live_hr = !next.watch.live_hr;
+                rt.update_settings(next.clone());
+                #[cfg(not(feature = "study"))]
+                let _ = config::save_live_hr(next.watch.live_hr);
+            }
+            IDM_SPEAKER | IDM_MIC => {
+                if let Some(w) = snap.watch.link.connected() {
+                    let mac = w.mac_str.clone();
+                    let dir = if cmd == IDM_SPEAKER {
+                        crate::audio::Direction::Speaker
+                    } else {
+                        crate::audio::Direction::Mic
+                    };
+                    let mut next = rt.settings();
+                    let target = if cmd == IDM_SPEAKER {
+                        !next.watch.audio_speaker.unwrap_or(true)
+                    } else {
+                        !next.watch.audio_mic.unwrap_or(true)
+                    };
+                    let rt_bg = Arc::clone(rt);
+                    let _ = thread::Builder::new().name("tray-audio-toggle".into()).spawn(move || {
+                        if let Ok(confirmed) = crate::audio::toggle_direct(&mac, dir, target) {
+                            match dir {
+                                crate::audio::Direction::Speaker => next.watch.audio_speaker = Some(confirmed),
+                                crate::audio::Direction::Mic => next.watch.audio_mic = Some(confirmed),
+                            }
+                            rt_bg.update_settings(next.clone());
+                            #[cfg(not(feature = "study"))]
+                            let _ = config::save_audio_prefs(next.watch.audio_speaker, next.watch.audio_mic);
+                        }
+                    });
+                }
+            }
+            IDM_FIND => rt.watch_cmd(WatchCmd::FindWatch(true)),
+            IDM_RECONNECT => rt.watch_cmd(WatchCmd::Connect),
             IDM_STARTUP => { let _ = win::set_startup(!win::startup_enabled()); }
             IDM_GITHUB => {
                 #[cfg(not(feature = "study"))]
@@ -516,6 +599,8 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
     let mut last_theme = ui.settings.theme;
     #[cfg(not(feature="study"))]
     let mut saved_tracker = ui.settings.tracker;
+    #[cfg(not(feature="study"))]
+    let mut saved_gesture = ui.settings.gesture.clone();
     #[cfg(not(feature="study"))]
     let mut save_appearance = {
         let mut save = config::AppearanceSave::new(last_theme);
@@ -650,8 +735,9 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
             }
         }
         #[cfg(not(feature="study"))]
-        if !inp.down && ui.settings.tracker != saved_tracker {
+        if !inp.down && (ui.settings.tracker != saved_tracker || ui.settings.gesture != saved_gesture) {
             saved_tracker = ui.settings.tracker;
+            saved_gesture = ui.settings.gesture.clone();
             if let Err(e) = ui.settings.save() {
                 ui.set_err(format!("Tracker settings not saved: {e}"));
             }
@@ -770,11 +856,71 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>,
                 ui.set_err(format!("Open {}", crate::updater::RELEASES_WEB));
             }
         }
+        UiAction::ToggleMiniWidget => {
+            crate::mini_widget::toggle(rt, Arc::new(|| {
+                let h = TRAY_HWND.load(Ordering::Relaxed);
+                if h != 0 { unsafe { let _ = PostMessageW(h, WM_REOPEN, 0, 0); } }
+            }));
+        }
+        UiAction::Ble(cmd) => {
+            rt.ble_cmd(cmd);
+        }
+        UiAction::OptimizeBluetooth => {
+            match crate::bt_health::optimize_elevated(hwnd) {
+                Ok(()) => {
+                    ui.bt_health = crate::bt_health::check();
+                    ui.set_ok("Bluetooth power-saving fix started (UAC). Reboot or toggle BT adapter once to apply.");
+                }
+                Err(e) => ui.set_info(e),
+            }
+        }
+        #[cfg(feature="study")] UiAction::ExportHealthCsv => ui.set_info("Simulation · CSV export is disabled in demo mode."),
+        #[cfg(not(feature="study"))] UiAction::ExportHealthCsv => {
+            match config::data_dir().and_then(|dir| {
+                let path = dir.join("exports").join("NyadesPulse_Health.csv");
+                let rows = crate::history::export_csv(&path)?;
+                Ok((path, rows))
+            }) {
+                Ok((path, rows)) => {
+                    let arg = format!("/select,\"{}\"", path.display());
+                    let _ = Command::new("explorer.exe").arg(arg).spawn();
+                    ui.set_ok(format!("Exported {rows} health readings to NyadesPulse_Health.csv."));
+                }
+                Err(e) => ui.set_err(e),
+            }
+        }
+        #[cfg(feature="study")] UiAction::ExportVrcFury=>ui.set_info("Simulation · VRCFury .unitypackage export stays in memory."),
+        #[cfg(not(feature="study"))] UiAction::ExportVrcFury => {
+            match config::data_dir().and_then(|dir| {
+                crate::vrcfury::export_to_dir(
+                    &dir.join("exports"),
+                    &ui.settings.contact,
+                    &ui.settings.gesture.osc_param,
+                )
+            }) {
+                Ok(path) => {
+                    let arg = format!("/select,\"{}\"", path.display());
+                    let _ = Command::new("explorer.exe").arg(arg).spawn();
+                    ui.set_ok("Exported NyadesPulse_VRCFury.unitypackage — drag into Unity & run Tools → Nyades Pulse.");
+                }
+                Err(e) => ui.set_err(e),
+            }
+        }
         #[cfg(feature="study")] UiAction::OpenBluetooth=>ui.set_info("Simulation · Windows Bluetooth settings stay closed."),
         #[cfg(feature="study")] UiAction::OpenFolder=>ui.set_info("Simulation · files are kept in memory."),
         #[cfg(feature="study")] UiAction::PickStudioImage=>ui.set_studio_image("study-image.png".into()),
         #[cfg(feature="study")] UiAction::PickStudioVideo=>ui.set_studio_video("study-loop.mp4".into()),
         #[cfg(feature="study")] UiAction::PickStudioSticker=>ui.set_studio_sticker("study-mark.png".into()),
+        #[cfg(feature="study")] UiAction::PickLastVrchatPhoto=>ui.set_info("Simulation · VRChat screenshot scan is disabled in demo mode."),
+        #[cfg(feature="study")] UiAction::InstallFfmpeg=>ui.set_info("Simulation · FFmpeg download is disabled in demo mode."),
+        #[cfg(feature="study")] UiAction::ExportPulseFace=>ui.set_info("Simulation · .pulseface export stays in memory."),
+        #[cfg(feature="study")] UiAction::ImportPulseFace=>ui.set_info("Simulation · .pulseface import stays in memory."),
+        UiAction::DropFile(path) => {
+            let follow = ui.handle_dropped_file(path);
+            if !matches!(follow, UiAction::None) {
+                return handle_ui_action(follow, hwnd, ui, rt, updater);
+            }
+        }
         #[cfg(feature="study")] UiAction::PickHwt=>ui.hwt_path="Aurora-study.hwt".into(),
         #[cfg(feature="study")] UiAction::PickMusic=>rt.watch_cmd(WatchCmd::UploadMusic("Rain sample.mp3".into())),
         #[cfg(feature="study")] UiAction::PickApp=>rt.watch_cmd(WatchCmd::InstallApp("Study Clock.hap".into())),
@@ -806,6 +952,71 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>,
             if let Some(p) = win::pick_file(hwnd, "Choose PNG Sticker / Logo", &[("PNG & Images", "*.png;*.webp;*.jpg;*.bmp"), ("All", "*.*")]) {
                 ui.set_studio_sticker(p);
                 ui.set_info("Sticker added · drag preview in Layers tab or adjust scale/position.");
+            }
+        }
+        #[cfg(not(feature="study"))] UiAction::PickLastVrchatPhoto => {
+            if let Some(p) = win::latest_vrchat_photo() {
+                let name = std::path::Path::new(&p)
+                    .file_name()
+                    .map_or_else(|| p.clone(), |s| s.to_string_lossy().into_owned());
+                ui.set_studio_image(p);
+                ui.set_ok(format!("Loaded latest VRChat photo: {name}"));
+            } else {
+                ui.set_err("No VRChat screenshots found in Pictures\\VRChat.");
+            }
+        }
+        #[cfg(not(feature="study"))] UiAction::InstallFfmpeg => {
+            if crate::ffmpeg_setup::start_install() {
+                ui.ffmpeg_was_installing = true;
+                ui.set_info("Downloading portable FFmpeg into %LOCALAPPDATA%\\NyadesPulse\\tools\\…");
+            } else if crate::ffmpeg_setup::is_available() {
+                ui.set_ok("FFmpeg is already ready.");
+            }
+        }
+        #[cfg(not(feature="study"))] UiAction::ExportPulseFace => {
+            let slug: String = ui
+                .studio
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+                .collect();
+            let def_name = format!(
+                "{}.pulseface",
+                if slug.trim_matches('_').is_empty() { "NyadesFace" } else { slug.trim_matches('_') }
+            );
+            if let Some(dest) = win::save_file(
+                hwnd,
+                "Export Screen Studio Design",
+                &def_name,
+                &[("Nyades Pulse Face", "*.pulseface"), ("JSON", "*.json")],
+                "pulseface",
+            ) {
+                match crate::studio::export_pulseface_json(&ui.studio)
+                    .and_then(|json| std::fs::write(&dest, json).map_err(|e| format!("Save .pulseface: {e}")))
+                {
+                    Ok(()) => ui.set_ok("Exported shareable .pulseface design (local file paths omitted)."),
+                    Err(e) => ui.set_err(e),
+                }
+            }
+        }
+        #[cfg(not(feature="study"))] UiAction::ImportPulseFace => {
+            if let Some(src) = win::pick_file(
+                hwnd,
+                "Import Screen Studio Design",
+                &[("Nyades Pulse Face", "*.pulseface;*.json"), ("All", "*.*")],
+            ) {
+                match std::fs::read_to_string(&src)
+                    .map_err(|e| format!("Read .pulseface: {e}"))
+                    .and_then(|raw| crate::studio::import_pulseface_json(&raw, &ui.studio))
+                {
+                    Ok(design) => {
+                        ui.studio_player.clear();
+                        ui.studio = design;
+                        ui.studio_preview.0 = 0;
+                        ui.set_ok(format!("Imported watch face design \"{}\".", ui.studio.name));
+                    }
+                    Err(e) => ui.set_err(e),
+                }
             }
         }
         #[cfg(not(feature="study"))] UiAction::PickHwt => {

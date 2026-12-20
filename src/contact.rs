@@ -53,10 +53,106 @@ impl Trigger {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HapticPreset {
+    #[default]
+    Tap,
+    DoubleTap,
+    SoftWave,
+    StrongPulse,
+    Heartbeat,
+}
+
+impl HapticPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Tap,
+        Self::DoubleTap,
+        Self::SoftWave,
+        Self::StrongPulse,
+        Self::Heartbeat,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Tap => "tap",
+            Self::DoubleTap => "double",
+            Self::SoftWave => "soft",
+            Self::StrongPulse => "strong",
+            Self::Heartbeat => "heartbeat",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "double" => Self::DoubleTap,
+            "soft" => Self::SoftWave,
+            "strong" => Self::StrongPulse,
+            "heartbeat" => Self::Heartbeat,
+            _ => Self::Tap,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tap => "Tap",
+            Self::DoubleTap => "Double tap",
+            Self::SoftWave => "Soft wave",
+            Self::StrongPulse => "Strong pulse",
+            Self::Heartbeat => "Heartbeat",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&h| h == self).unwrap_or(0);
+        *Self::ALL
+            .get((i + 1) % Self::ALL.len())
+            .unwrap_or(&Self::Tap)
+    }
+
+    /// Returns a short bounded call-state vibration sequence (`None` = standard notification tap).
+    pub fn pulse_pattern(self) -> Option<crate::call::Pattern> {
+        match self {
+            Self::Tap => None,
+            Self::DoubleTap => Some(crate::call::Pattern {
+                on_ms: 210,
+                gap_ms: 190,
+                repeats: 2,
+            }),
+            Self::SoftWave => Some(crate::call::Pattern {
+                on_ms: 420,
+                gap_ms: 0,
+                repeats: 1,
+            }),
+            Self::StrongPulse => Some(crate::call::Pattern {
+                on_ms: 720,
+                gap_ms: 0,
+                repeats: 1,
+            }),
+            Self::Heartbeat => Some(crate::call::Pattern {
+                on_ms: 170,
+                gap_ms: 130,
+                repeats: 2,
+            }),
+        }
+    }
+
+    pub fn default_for_zone(zone: usize) -> Self {
+        match zone {
+            0 => Self::SoftWave,    // Headpat: gentle caress
+            1 => Self::Heartbeat,   // Chest: ba-dum heartbeat
+            2 => Self::StrongPulse, // Back: clear firm tap
+            3 => Self::SoftWave,    // Hips: gentle wave
+            4 | 5 => Self::DoubleTap, // Hands: crisp double tap
+            _ => Self::Tap,         // Feet: light single tap
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneRoute {
     pub enabled: bool,
     pub address: String,
+    pub haptic: HapticPreset,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,9 +175,10 @@ impl Default for ContactSettings {
             threshold_pct: 65,
             hold_ms: 0,
             trigger: Trigger::Touch,
-            zones: BODY_ZONES.map(|(_, slug)| ZoneRoute {
+            zones: std::array::from_fn(|i| ZoneRoute {
                 enabled: false,
-                address: format!("{PREFIX}Nyades/Contact/{slug}"),
+                address: format!("{PREFIX}Nyades/Contact/{}", BODY_ZONES[i].1),
+                haptic: HapticPreset::default_for_zone(i),
             }),
         }
     }
@@ -157,6 +254,7 @@ impl Drop for Pending {
 pub struct ContactDelivery {
     zone: usize,
     pub title: &'static str,
+    haptic: HapticPreset,
     expires: Instant,
     epoch: Arc<AtomicU64>,
     generation: u64,
@@ -168,6 +266,10 @@ impl ContactDelivery {
         BODY_ZONES
             .get(self.zone)
             .map_or("Avatar contact", |(label, _)| *label)
+    }
+
+    pub fn haptic(&self) -> HapticPreset {
+        self.haptic
     }
 
     pub fn valid_at(&self, now: Instant) -> bool {
@@ -282,9 +384,14 @@ impl Gate {
             return Err("A watch notification is still pending.");
         }
         self.last = Some(now);
+        let haptic = cfg
+            .zones
+            .get(zone)
+            .map_or(HapticPreset::Tap, |z| z.haptic);
         Ok(ContactDelivery {
             zone,
             title,
+            haptic,
             expires: now + TTL,
             epoch: Arc::clone(&self.epoch),
             generation: self.epoch.load(Ordering::Acquire),

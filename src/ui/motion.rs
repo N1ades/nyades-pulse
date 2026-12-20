@@ -348,17 +348,59 @@ impl UiState {
             cfg.arm_scale_pct = (cfg.arm_scale_pct + 5).clamp(80, 120);
         }
 
-        // ── 3. SteamVR & input readiness ───────────────────────────────────
-        cv.surface(Rect::new(32., 518., 896., 96.), p.panel, p.line);
+        // ── 3. Wrist gestures (Watch D3 IMU → VRChat OSC / media / recalibrate) ──
+        let g = &mut self.settings.gesture;
+        cv.surface(Rect::new(32., 512., 896., 60.), p.panel, p.line);
+        if liquid::toggle(
+            cv,
+            p,
+            Rect::new(52., 525., 184., 34.),
+            crate::i18n::tr(lang, "Wrist gestures"),
+            g.enabled,
+            inp,
+        ) {
+            g.enabled = !g.enabled;
+        }
+        let twist_lbl = format!(
+            "{}: {}",
+            crate::i18n::tr(lang, "Twist"),
+            crate::i18n::tr(lang, g.twist_action.label())
+        );
+        if draw_btn(cv, p, Rect::new(252., 526., 234., 32.), &twist_lbl, false, false, inp) {
+            g.twist_action = g.twist_action.next();
+        }
+        let shake_lbl = format!(
+            "{}: {}",
+            crate::i18n::tr(lang, "Shake"),
+            crate::i18n::tr(lang, g.shake_action.label())
+        );
+        if draw_btn(cv, p, Rect::new(498., 526., 234., 32.), &shake_lbl, false, false, inp) {
+            g.shake_action = g.shake_action.next();
+        }
+        let gest_hint = t
+            .last_gesture
+            .as_deref()
+            .unwrap_or(if g.enabled { "Ready" } else { "Off" });
+        cv.text_clip(
+            R,
+            12.5,
+            Rect::new(744., 530., 168., 24.),
+            if t.last_gesture.is_some() { p.ok } else { p.muted },
+            gest_hint,
+            false,
+        );
+
+        // ── 4. SteamVR & input readiness ───────────────────────────────────
+        cv.surface(Rect::new(32., 582., 896., 70.), p.panel, p.line);
 
         // Col 1: SteamVR
-        cv.text(R, 13., 58., 533., p.muted, "SteamVR");
-        cv.dot(64., 572., 4.5, if t.steamvr_connected { p.ok } else { p.muted });
+        cv.text(R, 12.5, 58., 592., p.muted, "SteamVR");
+        cv.dot(64., 626., 4.5, if t.steamvr_connected { p.ok } else { p.muted });
         cv.text(
             B,
-            16.,
+            15.,
             78.,
-            562.,
+            617.,
             p.fg,
             if t.steamvr_connected {
                 "Connected"
@@ -369,10 +411,10 @@ impl UiState {
             },
         );
 
-        cv.line(316., 534., 316., 598., 1., p.line);
+        cv.line(316., 594., 316., 640., 1., p.line);
 
         // Col 2: Virtual driver
-        cv.text(R, 13., 342., 533., p.muted, "Virtual driver");
+        cv.text(R, 12.5, 342., 592., p.muted, "Virtual driver");
         let (drv_color, drv_text) = if t.driver_v2_qpc {
             (p.ok, "Active · QPC")
         } else if t.driver_active {
@@ -382,36 +424,26 @@ impl UiState {
         } else {
             (p.warn, "Not installed")
         };
-        cv.dot(348., 572., 4.5, drv_color);
-        cv.text(B, 16., 362., 562., p.fg, drv_text);
+        cv.dot(348., 626., 4.5, drv_color);
+        cv.text(B, 15., 362., 617., p.fg, drv_text);
         if !t.driver_installed {
-            if draw_btn(cv, p, Rect::new(492., 555., 116., 32.), crate::i18n::tr(lang, "Install driver"), true, false, inp) {
+            if draw_btn(cv, p, Rect::new(492., 606., 116., 32.), crate::i18n::tr(lang, "Install driver"), true, false, inp) {
                 action = UiAction::InstallVrDriver;
             }
         }
 
-        cv.line(626., 534., 626., 598., 1., p.line);
+        cv.line(626., 594., 626., 640., 1., p.line);
 
         // Col 3: Active inputs
-        cv.text(R, 13., 652., 533., p.muted, "Active inputs");
+        cv.text(R, 12.5, 652., 592., p.muted, "Active inputs");
         let inputs = active_inputs_summary(t);
         cv.text_clip(
             B,
-            15.,
-            Rect::new(652., 556., 256., 34.),
+            14.5,
+            Rect::new(652., 613., 256., 30.),
             p.fg,
             &inputs,
             false,
-        );
-
-        // Footer hint
-        cv.text(
-            R,
-            13.5,
-            36.,
-            628.,
-            p.muted,
-            "Stays active in VRChat and the system tray. Open VRChat FBT Calibration to lock your avatar to the tracker.",
         );
 
         action

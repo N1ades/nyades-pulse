@@ -184,10 +184,13 @@ pub enum MetricSource {
     HrvMs,
     Steps,
     Calories,
+    HeartSpike,
+    HeartSpikeBool,
+    OffWrist,
 }
 
 impl MetricSource {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 16] = [
         Self::BpmNormalised,
         Self::BpmRange,
         Self::BpmRaw,
@@ -201,6 +204,9 @@ impl MetricSource {
         Self::HrvMs,
         Self::Steps,
         Self::Calories,
+        Self::HeartSpike,
+        Self::HeartSpikeBool,
+        Self::OffWrist,
     ];
 
     pub fn key(self) -> &'static str {
@@ -218,6 +224,9 @@ impl MetricSource {
             Self::HrvMs => "hrv",
             Self::Steps => "steps",
             Self::Calories => "kcal",
+            Self::HeartSpike => "spike",
+            Self::HeartSpikeBool => "spike_bool",
+            Self::OffWrist => "off_wrist",
         }
     }
 
@@ -286,6 +295,10 @@ impl OscFlags {
     pub const CLASSIC: u16 = 1 << 3;
     pub const DIGITS: u16 = 1 << 4;
     pub const CHATBOX: u16 = 1 << 5;
+    /// Append live Windows SMTC track (`♪ Artist - Title`) to VRChat Chatbox.
+    pub const CHATBOX_MUSIC: u16 = 1 << 6;
+    /// Show dynamic heart-rate zone badge & send clean AFK message when watch is off-wrist.
+    pub const CHATBOX_SMART: u16 = 1 << 7;
 
     pub const DEFAULT: Self = Self(Self::OSCQUERY | Self::VRCOSC | Self::NYADES | Self::CLASSIC | Self::DIGITS | Self::CHATBOX);
 
@@ -316,6 +329,10 @@ impl WatchFlags {
     pub const LOW_HR: u16 = 1 << 8;
     pub const AUTO_WEATHER: u16 = 1 << 10;
     pub const WIN_NOTIFS: u16 = 1 << 11;
+    /// Forward only messenger & email notifications (skip OS/browser/system noise).
+    pub const NOTIF_MESSENGERS_ONLY: u16 = 1 << 12;
+    /// Pause PC toast forwarding while a fullscreen game/D3D app is active.
+    pub const NOTIF_DND_FULLSCREEN: u16 = 1 << 13;
 
     pub const DEFAULT: Self = Self(
         Self::MEDIA_BRIDGE
@@ -371,6 +388,68 @@ impl Default for OscSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceMode {
+    #[default]
+    HuaweiWatch,
+    BleHeartRate,
+}
+
+impl DeviceMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HuaweiWatch => "huawei",
+            Self::BleHeartRate => "ble_hr",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("ble_hr") {
+            Self::BleHeartRate
+        } else {
+            Self::HuaweiWatch
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WatchShape {
+    #[default]
+    Rect408x480,
+    Round466x466,
+}
+
+impl WatchShape {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rect408x480 => "rect",
+            Self::Round466x466 => "round",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("round") {
+            Self::Round466x466
+        } else {
+            Self::Rect408x480
+        }
+    }
+
+    pub fn from_model_name(name: &str) -> Self {
+        let low = name.to_ascii_lowercase();
+        if low.contains("watch gt")
+            || low.contains("watch 4")
+            || low.contains("watch 5")
+            || low.contains("ultimate")
+            || low.contains("buds")
+        {
+            Self::Round466x466
+        } else {
+            Self::Rect408x480
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchSettings {
     /// PC subscription. Independent of the watch's all-day HR measurement setting.
@@ -378,6 +457,8 @@ pub struct WatchSettings {
     /// Saved Windows Core Audio toggle preferences for the connected Watch D3 (`None` = unchanged).
     pub audio_speaker: Option<bool>,
     pub audio_mic: Option<bool>,
+    pub device_mode: DeviceMode,
+    pub shape: WatchShape,
     pub flags: WatchFlags,
     pub locale: String,
     pub weather_city: String,
@@ -394,6 +475,8 @@ impl Default for WatchSettings {
             live_hr: true,
             audio_speaker: None,
             audio_mic: None,
+            device_mode: DeviceMode::HuaweiWatch,
+            shape: WatchShape::Rect408x480,
             flags: WatchFlags::DEFAULT,
             locale: "en-US".into(),
             weather_city: "Moscow".into(),
@@ -524,17 +607,36 @@ fn parse_q14_csv(raw: &str) -> Option<[i16; 3]> {
     decode_unit_q14([x, y, z]).and_then(encode_unit_q14)
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Passive INI preservation only. No rule parser or execution engine is linked.
     pub(crate) archived_rules: Vec<String>,
     pub language: crate::i18n::Lang,
+    pub onboarding_done: bool,
     pub call: crate::call::Pattern,
     pub contact: crate::contact::ContactSettings,
     pub theme: Theme,
     pub osc: OscSettings,
     pub watch: WatchSettings,
     pub tracker: TrackerSettings,
+    pub gesture: crate::gesture::GestureSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            archived_rules: Vec::new(),
+            language: crate::i18n::Lang::default(),
+            onboarding_done: true,
+            call: crate::call::Pattern::default(),
+            contact: crate::contact::ContactSettings::default(),
+            theme: Theme::default(),
+            osc: OscSettings::default(),
+            watch: WatchSettings::default(),
+            tracker: TrackerSettings::default(),
+            gesture: crate::gesture::GestureSettings::default(),
+        }
+    }
 }
 
 use crate::diagnostics::{Operation, Outcome, Subsystem, record as diagnose};
@@ -565,11 +667,16 @@ impl Settings {
                 settings
             }
             Err(error) => {
+                let not_found = error.kind() == std::io::ErrorKind::NotFound;
                 diagnose(
                     Subsystem::Settings, Operation::Load,
-                    if error.kind() == std::io::ErrorKind::NotFound { Outcome::Defaulted } else { Outcome::Failed },
+                    if not_found { Outcome::Defaulted } else { Outcome::Failed },
                 );
-                Self::default()
+                let mut cfg = Self::default();
+                if not_found && !cfg!(feature = "study") && !AUDIT.load(std::sync::atomic::Ordering::Relaxed) {
+                    cfg.onboarding_done = false;
+                }
+                cfg
             }
         }
     }
@@ -650,7 +757,10 @@ impl Settings {
             w.step_goal,
         );
         let _ = writeln!(s, "language={}", self.language.code());
+        let _ = writeln!(s, "onboarding_done={}", u8::from(self.onboarding_done));
         let _ = writeln!(s, "watch_live_hr={}", u8::from(w.live_hr));
+        let _ = writeln!(s, "device_mode={}", w.device_mode.as_str());
+        let _ = writeln!(s, "watch_shape={}", w.shape.as_str());
         if let Some(enabled) = w.audio_speaker {
             let _ = writeln!(s, "watch_audio_speaker={}", u8::from(enabled));
         }
@@ -678,7 +788,13 @@ impl Settings {
             u8::from(c.active), c.port, c.cooldown_ms, c.threshold_pct);
         let _ = writeln!(s, "contact_hold_ms={}\ncontact_trigger={}", c.hold_ms, c.trigger.key());
         for (i, zone) in c.zones.iter().enumerate() {
-            let _ = writeln!(s, "contact_zone={i}|{}|{}", u8::from(zone.enabled), zone.address);
+            let _ = writeln!(
+                s,
+                "contact_zone={i}|{}|{}|{}",
+                u8::from(zone.enabled),
+                zone.address,
+                zone.haptic.key()
+            );
         }
         let t = &self.tracker;
         let _ = writeln!(
@@ -701,6 +817,16 @@ impl Settings {
         if let Some([x, y, z]) = t.waist_fwd_q14 {
             let _ = writeln!(s, "tracker_waist_fwd={x},{y},{z}");
         }
+        let g = &self.gesture;
+        let _ = writeln!(
+            s,
+            "gesture_enabled={}\ngesture_twist={}\ngesture_shake={}\ngesture_osc_param={}\ngesture_sensitivity={}",
+            u8::from(g.enabled),
+            g.twist_action.key(),
+            g.shake_action.key(),
+            g.osc_param.replace(['\r', '\n'], ""),
+            g.sensitivity_pct,
+        );
         s
     }
 
@@ -760,6 +886,9 @@ impl Settings {
         }
         match k {
             "language" => self.language = crate::i18n::Lang::parse(v),
+            "onboarding_done" => self.onboarding_done = v != "0",
+            "device_mode" => self.watch.device_mode = DeviceMode::parse(v),
+            "watch_shape" => self.watch.shape = WatchShape::parse(v),
             "contact_active" => self.contact.active = v == "1",
             "contact_port" => if let Ok(port) = v.parse::<u16>() && port > 0 { self.contact.port = port; },
             "contact_cooldown_ms" => if let Ok(ms) = v.parse::<u64>() { self.contact.cooldown_ms = ms; },
@@ -769,13 +898,19 @@ impl Settings {
             "contact_zone" => {
                 if let Some((index, tail)) = v.split_once('|')
                     && let Ok(i) = index.parse::<usize>()
-                    && let Some((enabled, address)) = tail.split_once('|')
+                    && let Some((enabled, rest)) = tail.split_once('|')
                     && matches!(enabled, "0" | "1")
-                    && crate::contact::valid_address(address)
-                    && let Some(zone) = self.contact.zones.get_mut(i)
                 {
-                    address.clone_into(&mut zone.address);
-                    zone.enabled = enabled == "1";
+                    let (address, haptic_raw) = rest.split_once('|').map_or((rest, None), |(a, h)| (a, Some(h)));
+                    if crate::contact::valid_address(address)
+                        && let Some(zone) = self.contact.zones.get_mut(i)
+                    {
+                        address.clone_into(&mut zone.address);
+                        zone.enabled = enabled == "1";
+                        if let Some(h) = haptic_raw {
+                            zone.haptic = crate::contact::HapticPreset::parse(h);
+                        }
+                    }
                 }
             }
             "theme" => if let Ok(i) = v.parse::<u8>() { self.theme.index = i.min(6); },
@@ -813,6 +948,11 @@ impl Settings {
             "tracker_forearm_mm" => if let Ok(n) = v.parse::<u16>() { self.tracker.forearm_mm = n.clamp(180, 360); },
             "tracker_watch_axis" => self.tracker.watch_axis_q14 = parse_q14_csv(v),
             "tracker_waist_fwd" => self.tracker.waist_fwd_q14 = parse_q14_csv(v),
+            "gesture_enabled" => self.gesture.enabled = v == "1",
+            "gesture_twist" => self.gesture.twist_action = crate::gesture::GestureAction::parse(v),
+            "gesture_shake" => self.gesture.shake_action = crate::gesture::GestureAction::parse(v),
+            "gesture_osc_param" if !v.is_empty() => v.clone_into(&mut self.gesture.osc_param),
+            "gesture_sensitivity" => if let Ok(n) = v.parse::<u8>() { self.gesture.sensitivity_pct = n.clamp(20, 100); },
             _ => {}
         }
     }
@@ -895,5 +1035,25 @@ mod live_hr_settings_tests {
                 assert_eq!(parsed.watch.audio_mic, mic);
             }
         }
+    }
+
+    #[test]
+    fn device_mode_watch_shape_and_onboarding_round_trip() {
+        assert!(Settings::default().onboarding_done);
+        assert!(Settings::parse("theme=0\n").onboarding_done);
+        assert!(!Settings::parse("onboarding_done=0\n").onboarding_done);
+        assert_eq!(WatchShape::from_model_name("HUAWEI WATCH GT 5-123"), WatchShape::Round466x466);
+        assert_eq!(WatchShape::from_model_name("HUAWEI WATCH 4 Pro"), WatchShape::Round466x466);
+        assert_eq!(WatchShape::from_model_name("HUAWEI WATCH D3-ABC"), WatchShape::Rect408x480);
+        assert_eq!(WatchShape::from_model_name("HUAWEI WATCH FIT 3"), WatchShape::Rect408x480);
+
+        let mut cfg = Settings::default();
+        cfg.onboarding_done = false;
+        cfg.watch.device_mode = DeviceMode::BleHeartRate;
+        cfg.watch.shape = WatchShape::Round466x466;
+        let parsed = Settings::parse(&cfg.serialize());
+        assert!(!parsed.onboarding_done);
+        assert_eq!(parsed.watch.device_mode, DeviceMode::BleHeartRate);
+        assert_eq!(parsed.watch.shape, WatchShape::Round466x466);
     }
 }

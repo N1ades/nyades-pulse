@@ -21,6 +21,8 @@ struct HrTracker {
     live: bool,
     bpm: u16,
     smoothed: f32,
+    baseline_bpm: f32,
+    spike_active: bool,
     min_bpm: u16,
     max_bpm: u16,
     rr_ring: VecDeque<f32>,
@@ -37,6 +39,8 @@ impl Default for HrTracker {
             live: false,
             bpm: 0,
             smoothed: 0.0,
+            baseline_bpm: 0.0,
+            spike_active: false,
             min_bpm: 0,
             max_bpm: 0,
             rr_ring: VecDeque::with_capacity(24),
@@ -71,6 +75,20 @@ impl HrTracker {
         } else {
             self.smoothed + (f32::from(bpm) - self.smoothed) * alpha
         };
+        if self.baseline_bpm <= 1.0 {
+            self.baseline_bpm = f32::from(bpm);
+        } else {
+            // Track personal baseline slowly; resist rapid upward pull during spikes so HeartSpike stays expressive.
+            let delta = self.smoothed - self.baseline_bpm;
+            let base_alpha = if delta > 8.0 { 0.004 } else { 0.015 };
+            self.baseline_bpm += delta * base_alpha;
+        }
+        let spike_delta = (self.smoothed - self.baseline_bpm).max(0.0);
+        if !self.spike_active && spike_delta >= 12.0 {
+            self.spike_active = true;
+        } else if self.spike_active && spike_delta < 8.0 {
+            self.spike_active = false;
+        }
         if self.min_bpm == 0 || bpm < self.min_bpm {
             self.min_bpm = bpm;
         }
@@ -122,12 +140,15 @@ impl HrTracker {
             self.live = false;
             self.bpm = 0;
             self.smoothed = 0.0;
+            self.spike_active = false;
         }
     }
 
     fn reset(&mut self) {
         self.min_bpm = if self.live { self.bpm } else { 0 };
         self.max_bpm = self.min_bpm;
+        self.baseline_bpm = if self.live { f32::from(self.bpm) } else { 0.0 };
+        self.spike_active = false;
         self.history.clear();
         self.avg_win.clear();
         self.rr_ring.clear();
@@ -135,6 +156,12 @@ impl HrTracker {
     }
 
     fn snapshot(&self, beat_pulse: bool) -> HrSnapshot {
+        let spike_delta = if self.live && self.baseline_bpm > 1.0 {
+            (self.smoothed - self.baseline_bpm).max(0.0)
+        } else {
+            0.0
+        };
+        let heart_spike = ((spike_delta - 4.0) / 14.0).clamp(0.0, 1.0);
         HrSnapshot {
             age_seconds: self.last_beat.map(|t| t.elapsed().as_secs().min(40) as u32),
             live: self.live,
@@ -143,6 +170,9 @@ impl HrTracker {
             avg_bpm: self.avg(),
             min_bpm: self.min_bpm,
             max_bpm: self.max_bpm,
+            baseline_bpm: self.baseline_bpm.round() as u16,
+            heart_spike,
+            heart_spike_active: self.live && self.spike_active,
             hrv_ms: self.hrv_ms,
             beat_pulse,
             history: self.history.iter().copied().collect(),
@@ -157,11 +187,13 @@ pub struct Runtime {
     watch_snap: Mutex<(WatchSnapshot, u64, String)>,
     app_snap: Mutex<AppSnapshot>,
     watch_ctrl: WatchControl,
+    ble_hr: crate::ble_hr::BleHrControl,
     history: crate::history::Recorder,
     stopping: AtomicBool,
     contact_epoch: Arc<AtomicU64>,
     receiver:Mutex<ContactInput>,
     feedback:Mutex<Feedback>,
+    gesture_osc_queue: Mutex<Vec<(String, crate::osc::OscVal, crate::osc::OscVal, Duration)>>,
     tracker: crate::vr_tracker::Service,
 }
 
@@ -170,6 +202,7 @@ impl Runtime {
         let initial_flags = initial.watch.flags;
         let initial_city = initial.watch.weather_city.clone();
         let initial_tracker = initial.tracker;
+        let initial_gesture = initial.gesture.clone();
         let hr = Mutex::new(HrTracker::default());
         let watch_snap = Mutex::new((WatchSnapshot::default(), 0u64, String::new()));
 
@@ -185,11 +218,19 @@ impl Runtime {
             let live_hr = Arc::new(watch::LiveHrGate::new(initial.watch.live_hr));
             let history = crate::history::Recorder::start();
             let watch_ctrl = watch::spawn(Arc::clone(&live_hr), initial_flags, initial_city, emit);
+            let weak_ble = weak.clone();
+            let ble_hr = crate::ble_hr::BleHrControl::spawn(Arc::new(move |sample| {
+                if let Some(this) = weak_ble.upgrade() {
+                    this.on_ble_hr_sample(sample);
+                }
+            }));
             let epoch=Arc::new(AtomicU64::new(0));
             let weak_sess = weak.clone();
             let weak_arm = weak.clone();
+            let weak_gest = weak.clone();
             let tracker = crate::vr_tracker::Service::start(
                 initial_tracker,
+                initial_gesture,
                 Arc::new(move || {
                     let this = weak_sess.upgrade()?;
                     let g = this.watch_snap.lock().ok()?;
@@ -199,6 +240,11 @@ impl Runtime {
                     let this = weak_arm.upgrade()?;
                     this.start_arm(sess).ok()
                 }),
+                Arc::new(move |kind, action| {
+                    if let Some(this) = weak_gest.upgrade() {
+                        this.on_wrist_gesture(kind, action);
+                    }
+                }),
             );
             Self {
                 settings: RwLock::new(initial),
@@ -207,10 +253,12 @@ impl Runtime {
                 watch_snap,
                 app_snap: Mutex::new(AppSnapshot::default()),
                 watch_ctrl,
+                ble_hr,
                 history,
                 stopping: AtomicBool::new(false),
                 receiver:Mutex::new(ContactInput::with_epoch(Arc::clone(&epoch))),
                 feedback:Mutex::new(Feedback::default()),
+                gesture_osc_queue: Mutex::new(Vec::new()),
                 contact_epoch: epoch,
                 tracker,
             }
@@ -325,15 +373,67 @@ impl Runtime {
             self.contact_epoch.fetch_add(1, Ordering::AcqRel);
         }
         let next_tracker = next.tracker;
+        let next_gesture = next.gesture.clone();
         let changed_tracker = g.tracker != next_tracker;
+        let changed_gesture = g.gesture != next_gesture;
         *g = next;
         drop(g);
         if changed_tracker {
             self.tracker.update(next_tracker);
         }
+        if changed_gesture {
+            self.tracker.update_gesture(next_gesture);
+        }
         if changed_watch {
             self.watch_ctrl.send(WatchCmd::SetWatchPrefs { flags: wflags, weather_city: wcity });
         }
+    }
+
+    fn on_wrist_gesture(&self, kind: crate::gesture::GestureKind, action: crate::gesture::GestureAction) {
+        use crate::gesture::GestureAction as A;
+        use crate::osc::OscVal;
+        match action {
+            A::None => return,
+            A::MediaPlayPause | A::MediaNext => {
+                crate::gesture::send_media_key(action);
+            }
+            A::RecalibrateTracker => {
+                self.tracker.start_tpose();
+            }
+            A::VrchatMute => {
+                if let Ok(mut q) = self.gesture_osc_queue.lock() {
+                    q.push((
+                        "/input/Voice".into(),
+                        OscVal::Int(1),
+                        OscVal::Int(0),
+                        Duration::from_millis(120),
+                    ));
+                }
+            }
+            A::VrchatOscParam => {
+                let addr = self
+                    .settings
+                    .read()
+                    .ok()
+                    .map(|s| s.gesture.osc_param.clone())
+                    .unwrap_or_else(|| "/avatar/parameters/Nyades/GestureTwist".into());
+                if let Ok(norm_addr) = crate::osc::custom_address(&addr, crate::config::OscParamType::Bool)
+                    && let Ok(mut q) = self.gesture_osc_queue.lock()
+                {
+                    q.push((
+                        norm_addr,
+                        OscVal::Bool(true),
+                        OscVal::Bool(false),
+                        Duration::from_millis(450),
+                    ));
+                }
+            }
+        }
+        let _ = self.on_watch_event(WatchEvent::Notice(format!(
+            "Gesture: {} → {}",
+            kind.label(),
+            action.label()
+        )));
     }
 
     pub fn zero_tracker_watch(&self) {
@@ -373,6 +473,42 @@ impl Runtime {
             }
         }
         self.watch_ctrl.start_arm(session)
+    }
+
+    fn on_ble_hr_sample(&self, sample: crate::ble_hr::BleHrSample) {
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(cfg) = self.settings.read() else { return };
+        if !cfg.watch.live_hr || cfg.watch.device_mode != crate::config::DeviceMode::BleHeartRate {
+            return;
+        }
+        if sample.contact_supported && !sample.contact_detected {
+            return;
+        }
+        if sample.bpm == 0 {
+            return;
+        }
+        let ble_dev = crate::ble_hr::snapshot().device_id;
+        let mut batch = crate::history::Batch::new(if ble_dev.is_empty() { "ble-hr-0x180d" } else { &ble_dev });
+        batch.push(crate::history::Metric::Bpm, i64::from(sample.bpm), crate::history::Source::Direct);
+        for &rr in &sample.rr_ms {
+            batch.push(crate::history::Metric::Rr, i64::from(rr), crate::history::Source::Interval);
+        }
+        self.history.record(batch);
+        if let Ok(mut h) = self.hr.lock() {
+            if sample.rr_ms.is_empty() {
+                h.ingest(sample.bpm, 0, cfg.osc.smooth_pct);
+            } else {
+                for rr in sample.rr_ms {
+                    h.ingest(sample.bpm, rr, cfg.osc.smooth_pct);
+                }
+            }
+        }
+    }
+
+    pub fn ble_cmd(&self, cmd: crate::ble_hr::BleCmd) {
+        self.ble_hr.send(cmd);
     }
 
     pub fn watch_cmd(&self, cmd: WatchCmd) {
@@ -418,7 +554,10 @@ impl Runtime {
         }
         // A slow OSC discovery must not freeze the receipt age or keep a
         // stale BPM on screen. Read the PC input independently of that loop.
-        if self.live_hr.ticket().is_none() || snap.watch.link.connected().is_none() {
+        let ble_connected = crate::ble_hr::snapshot().connected;
+        let hr_allowed = ble_connected
+            || (self.live_hr.ticket().is_some() && snap.watch.link.connected().is_some());
+        if !hr_allowed {
             snap.hr = HrSnapshot::default();
         } else if let Ok(mut h) = self.hr.lock() {
             h.check_stale();
@@ -507,6 +646,7 @@ impl Runtime {
         let _guard=self.settings.write().ok();
         self.contact_epoch.fetch_add(1, Ordering::AcqRel);
         self.live_hr.cancel_periodic();
+        self.ble_hr.stop();
         self.watch_ctrl.stop();
         drop(_guard);
         let start=Instant::now();
@@ -566,12 +706,28 @@ impl Runtime {
                 HrSnapshot::default()
             };
 
-            let (bat, totals) = watch_snap
+            let ble = crate::ble_hr::snapshot();
+            let (bat, totals, off_wrist, spo2, now_playing) = watch_snap
                 .link
                 .connected()
-                .map_or((None, crate::proto::FitnessTotals::default()), |w| (w.battery, w.totals));
+                .map_or(
+                    (
+                        ble.battery,
+                        crate::proto::FitnessTotals::default(),
+                        ble.connected && ble.contact_lost,
+                        None,
+                        String::new(),
+                    ),
+                    |w| (w.battery, w.totals, w.off_wrist, w.spo2, w.now_playing.clone()),
+                );
 
-            osc.tick_settings(
+            if let Ok(mut q) = self.gesture_osc_queue.lock() {
+                for (addr, on, off, hold) in q.drain(..) {
+                    osc.queue_pulse(addr, on, off, hold);
+                }
+            }
+
+            osc.tick_settings_with_extra(
                 &cfg,
                 &disc,
                 Telemetry {
@@ -579,6 +735,11 @@ impl Runtime {
                     bpm: hr_snap.bpm,
                     smoothed_bpm: hr_snap.smoothed_bpm,
                     avg_bpm: hr_snap.avg_bpm,
+                    baseline_bpm: hr_snap.baseline_bpm,
+                    heart_spike: hr_snap.heart_spike,
+                    heart_spike_active: hr_snap.heart_spike_active,
+                    off_wrist,
+                    spo2,
                     battery: bat,
                     hrv_ms: hr_snap.hrv_ms.filter(|_|hr_snap.live),
                     totals_valid: watch_snap.link.connected().is_some_and(|w| w.totals_valid),
@@ -586,6 +747,9 @@ impl Runtime {
                     calories: totals.calories,
                     beat_pulse: hr_snap.beat_pulse,
                     beat_toggle,
+                },
+                crate::osc::ChatboxExtra {
+                    now_playing: &now_playing,
                 },
             );
 
@@ -598,6 +762,7 @@ impl Runtime {
                 feedback:Feedback::default(),
                 pkt_per_sec: osc.pkt_per_sec,
                 channels: osc.channels.clone(),
+                chatbox_preview: osc.chatbox_preview.clone(),
                 notice_seq,
                 notice,
             };

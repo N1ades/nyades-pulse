@@ -2,7 +2,7 @@
 
 # Nyades Pulse
 
-**Native Windows desktop & system-tray studio for Huawei Watch D3 and VRChat.**
+**Native Windows Liquid Glass companion for Huawei Watches, BLE Heart Rate (`0x180D`), and VRChat.**
 
 [![Latest Release](https://img.shields.io/github/v/release/N1ades/nyades-pulse?style=flat-square&label=Release&color=ff617e)](https://github.com/N1ades/nyades-pulse/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078d4?style=flat-square)](#download--install)
@@ -14,35 +14,36 @@
 
 ---
 
-Nyades Pulse connects directly to a **Huawei Watch D3** from Windows over its encrypted Bluetooth Classic RFCOMM link (LinkLayer + HiChain) — no phone bridge or extra runtime required. It streams live heart rate & HRV to **VRChat OSC**, forwards avatar contact touches to your wrist, drives a virtual **SteamVR forearm/elbow tracker**, designs photo & video watch faces in **Screen Studio**, and manages watch audio, media, alarms, and apps from a single native binary.
+Nyades Pulse connects directly to **Huawei Watches** (`Watch D3`, `GT 4/5`, `Fit 3`, `Watch 4/5`, `Band 9`) over encrypted Bluetooth Classic RFCOMM (LinkLayer + HiChain) — **or** any standard **Bluetooth LE Heart Rate (`0x180D`)** strap/watch (Polar H10, Coospo, Garmin, Xiaomi) — with zero phone bridge or extra runtime. It streams live heart rate, HRV, and `HeartSpike` telemetry to **VRChat OSC**, drives reactive **Chatbox 2.0**, forwards 8-zone avatar touches to distinct wrist haptic patterns, turns your watch into a **SteamVR forearm/elbow tracker** + **wrist gesture remote**, designs watch faces in **Screen Studio 2.0**, and keeps a floating **Liquid Glass Mini-Widget** on your desktop.
 
 ![Nyades Pulse — Live Heart Rate & Liquid Glass Workspace](docs/images/overview.png)
 
 ## Highlights
 
-- **Direct Huawei Watch D3 Link** — Encrypted Bluetooth Classic RFCOMM transport with reliable WinRT custom pairing, **Repair Bluetooth** recovery for stale Windows link keys (without breaking dual-mode CTKD bonds), and local Huawei ID preservation so re-pairing doesn't reset the watch.
-- **Live Heart Rate, HRV & Local History** — Background Watch D3 live BPM and millisecond RR-interval RMSSD HRV (plus BLE `0x180D` fallback), automatic off-wrist pause & resume, scheduled interval measurements, and searchable local SQLite history.
-- **OSC Output** — Zero-conflict OSCQuery discovery, independent `VRCOSC`, `Nyades`, `Classic`, `Digits`, and `Chatbox` packs (with `{steps}` and `{hrv}` placeholders), smoothing/normalization, and custom parameter routes.
-- **VRChat Touch Alerts** — 8-zone body contact map (`Head`, `Chest`, `Back`, `Hips`, `LeftHand`, `RightHand`, `LeftFoot`, `RightFoot`) listening on loopback OSC with per-zone thresholds, hold time, cooldowns, local simulation, and wrist haptic alerts.
-- **SteamVR Forearm / Elbow Tracker** — Built-in SteamVR driver with 6-DOF Watch D3 gyro fusion, T-pose & waist calibration, configurable wrist-to-elbow position, IK estimate, and smoothing sliders, plus one-click driver install.
-- **Screen Studio & Watch Faces** — Build custom `408×480` photo or looping video watch faces (native Huawei BGR24 RLE and H.264), customize clock fonts, backings, complications, stickers, and crop/zoom in real time, and manage gallery slots or `.hwt` packages.
-- **Watch Control, Audio & Apps** — Send wrist notifications and live weather, control Windows playback (SMTC) from the watch, manage up to 5 watch alarms, toggle the watch's Windows speaker/microphone endpoints from the header bar, and transfer music tracks or `.hap` apps.
-- **Native Liquid Glass UI, Multi-Language & System Tray** — Hardware-accelerated translucent Windows surface with a 2-column theme studio (7 presets with 4-color swatches, inline 4-role RGB/Hex customizer, Hue Shift, opacity & blur sliders, reduced-transparency/high-contrast support), 5 UI languages (**English**, **Русский**, **日本語**, **中文**, **한국어**), and quiet background tray operation.
+- **5-Stage Visual Connection, Multi-Huawei & BLE `0x180D`** — Live single-screen 5-stage connection pipeline (`Find Watch` → `Windows Bluetooth` → `RFCOMM link` → `Confirmation` → `Sync & ready`), multi-Huawei watch switching, **Repair Bluetooth** link-key recovery, built-in **Bluetooth Adapter Health Check** (with 1-click power-save optimizer), and full standalone **BLE Heart Rate (`0x180D` / `0x2A37`)** mode with millisecond RR-interval HRV and battery.
+- **VRChat Pro OSC & Reactive Chatbox 2.0** — Zero-conflict OSCQuery discovery, independent `VRCOSC`, `Nyades`, `Classic`, `Digits`, and `Chatbox` packs, rolling-baseline **`HeartSpike`** (`/avatar/parameters/Nyades/HeartSpike`, `HeartSpikeActive`, `OffWrist`), rich Chatbox 2.0 placeholders (`{bpm}`, `{hrv}`, `{steps}`, `{spo2}`, `{zone}`, `{delta}`, `{track}` via Windows SMTC, `{status}`), and custom parameter routes.
+- **VRChat Touch Alerts + 1-Click VRCFury Exporter** — 8-zone body contact map (`Head`, `Chest`, `Back`, `Hips`, `LeftHand`, `RightHand`, `LeftFoot`, `RightFoot`) with per-zone **haptic patterns** (`Tap`, `Double tap`, `Soft wave`, `Strong pulse`, `Heartbeat`), configurable thresholds, hold times, cooldowns, and a 1-click **`NyadesPulse_VRCFury.unitypackage`** generator that bakes your exact OSC paths straight into Unity.
+- **SteamVR Elbow Tracker & Watch Wrist Gestures** — Built-in SteamVR driver with 6-DOF gyro fusion, T-pose & waist calibration, and standalone **Wrist Gestures** (`DoubleTwist` / `DoubleShake`) mapped to VRChat OSC pulse, VRChat mic mute, Windows media Play/Pause, Next Track, or T-pose recalibration (works even with SteamVR off).
+- **Screen Studio 2.0 & Watch Faces** — Design `408×480` rectangular or `466×466` round photo/looping-video watch faces with **1-click automatic portable FFmpeg setup**, native Windows **Drag & Drop** (photos, GIFs, MP4s, `.pulseface`, `.hwt`, audio, `.hap`), 1-click **VRChat photo** loader (`Pictures\VRChat`), 4 curated **Style Presets** (`Minimal`, `Liquid Glass`, `Neon HUD`, `Photo Card`), and privacy-safe **`.pulseface`** JSON import/export.
+- **Health Dashboard, Smart Notifications & Persistent Audio** — 5-tile Health overview (`Steps`, `Calories`, `SpO2`, `Rest HR`, `HRV`) with **Export CSV** from local SQLite history, smart notification filtering (**Messengers only** + **DND fullscreen**), up to 5 watch alarms, live weather, SMTC media controls, and persistent header/tray **Watch Speaker & Microphone** toggles remembered across reconnects and re-pairs.
+- **Liquid Glass UI, Mini-Widget, 5 Languages & First-Run Wizard** — Hardware-accelerated translucent Windows surface, compact always-on-top draggable **Mini-Widget**, rich system tray controls, 3-step first-run onboarding wizard, 7 themes + inline 4-role customizer + Hue Shift, and **English**, **Русский**, **日本語**, **中文**, **한국어**.
 
 <table>
   <tr>
-    <td><img src="docs/images/touch.png" alt="VRChat Touch Alerts body map" /></td>
-    <td><img src="docs/images/studio.png" alt="Screen Studio watch face editor" /></td>
+    <td><img src="docs/images/connection.png" alt="5-Stage Watch Connection and BLE 0x180D" /></td>
+    <td><img src="docs/images/studio.png" alt="Screen Studio 2.0 watch face editor" /></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>VRChat Touch Alerts</b> — 8-zone contact map &amp; haptic feedback (Dark)</sub></td>
-    <td align="center"><sub><b>Screen Studio</b> — Photo &amp; video watch face composer (Light)</sub></td>
+    <td align="center"><sub><b>Connection &amp; BLE 0x180D</b> — 5-stage live pipeline, BT adapter health &amp; BLE mode</sub></td>
+    <td align="center"><sub><b>Screen Studio 2.0</b> — Drag &amp; drop, VRChat photo, presets, FFmpeg setup &amp; .pulseface</sub></td>
   </tr>
   <tr>
-    <td colspan="2"><img src="docs/images/elbow-tracker.png" alt="SteamVR Elbow and Forearm Tracker" /></td>
+    <td><img src="docs/images/touch.png" alt="VRChat Touch Alerts body map and VRCFury export" /></td>
+    <td><img src="docs/images/elbow-tracker.png" alt="SteamVR Elbow Tracker and Wrist Gestures" /></td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><sub><b>SteamVR Elbow &amp; Forearm Tracker</b> — 6-DOF Watch D3 gyro fusion &amp; one-click driver install</sub></td>
+    <td align="center"><sub><b>VRChat Touch Alerts</b> — 8-zone contact map, per-zone haptics &amp; 1-click VRCFury export</sub></td>
+    <td align="center"><sub><b>Elbow Tracker &amp; Gestures</b> — 6-DOF gyro fusion &amp; wrist twist/shake shortcuts</sub></td>
   </tr>
 </table>
 
@@ -57,10 +58,10 @@ Download from [**GitHub Releases**](https://github.com/N1ades/nyades-pulse/relea
 | **`SHA256SUMS.txt`** | Verifying release checksums before running |
 
 1. Place `Nyades-Pulse-Windows-x64.exe` (or extract the ZIP as `Nyades Pulse.exe`) into a private local folder inside your Windows user profile, such as `%LOCALAPPDATA%\Programs\NyadesPulse\`.
-2. Launch the app. Close the window at any time to keep Pulse running in the Windows system tray.
-3. Optional: enable **Start with Windows** from **Options** or the tray icon menu. Use `--manual-connect` to launch without initiating an automatic watch connection.
+2. Launch the app and walk through the quick 3-step onboarding wizard (language/theme, Huawei Watch or BLE `0x180D`, quick toggles). Close the window at any time to keep Pulse running in the Windows system tray.
+3. Optional: enable **Start with Windows** or launch the always-on-top **Mini-Widget** from **Options** or the system tray menu. Use `--manual-connect` to launch without initiating an automatic watch connection.
 
-> **Requirements:** Windows 10/11 x64 with Bluetooth Classic support. Optional: [FFmpeg](https://ffmpeg.org/) (`libx264`) on `PATH` for video/GIF watch-face export in Screen Studio; SteamVR for the virtual forearm/elbow tracker.
+> **Requirements:** Windows 10/11 x64 with Bluetooth Classic or Bluetooth LE support. Screen Studio can download portable FFmpeg automatically in 1 click (`%LOCALAPPDATA%\NyadesPulse\tools\ffmpeg.exe`) for animated video/GIF watch faces. SteamVR is optional for the virtual elbow tracker.
 
 ## Portable Auto-Updates
 
@@ -71,24 +72,24 @@ Nyades Pulse checks the latest published stable GitHub Release (`N1ades/nyades-p
 - **Safe local path policy:** Automatic updates run only in a non-elevated Windows session when the executable is named `Nyades Pulse.exe`, `nyades-pulse.exe`, or `Nyades-Pulse-Windows-x64.exe` inside a privately owned, non-shared local folder under your Windows user profile (no network drives or reparse points).
 - **Atomic swap & automatic rollback:** The update is staged in a sibling `.pulse-update-vX.Y.Z-*` directory alongside a durable `update-journal.json` and `previous.exe` backup, swapped atomically via `ReplaceFileW`, verified with `--pulse-update-identity`, and confirmed live via a startup health handshake. If anything fails after closing, the helper restores `previous.exe` automatically.
 
-## VRChat Touch Alerts Setup
+## VRChat Touch Alerts & VRCFury Setup
 
-The **Touch alerts** workspace is off by default. Enable the zones you want, enter each avatar's exact OSC output parameter path, and switch **Watch alerts** on:
+The **Touch alerts** workspace is off by default. Enable the zones you want, pick a haptic pattern per zone, and switch **Watch alerts** on:
 
+- Click **VRCFury prefab** to generate a ready-to-import `NyadesPulse_VRCFury.unitypackage` containing an automated Unity setup script (`Tools → Nyades Pulse → Setup VRCFury Contacts`) pre-populated with your exact 8 OSC receiver addresses and wrist gesture parameter.
 - The local OSC listener binds only to IPv4 loopback (`127.0.0.1`, default port `9001`, separate from Pulse's OSC output to VRChat on `9000`).
-- Each zone expects a VRChat Contact Receiver on your avatar exposed as an OSC output (Constant `Bool` or Proximity `0–1 Float`). Default paths use `/avatar/parameters/Nyades/Contact/{Head,Chest,Back,Hips,LeftHand,RightHand,LeftFoot,RightFoot}`.
-- Pulse waits for a release/low sample before arming, then sends a single haptic notification on rising touch with configurable hold time and cooldown.
+- Default paths use `/avatar/parameters/Nyades/Contact/{Head,Chest,Back,Hips,LeftHand,RightHand,LeftFoot,RightFoot}`.
 
-## Windows Watch Audio Toggle
+## Persistent Watch Audio Toggle
 
-Use the headphone and microphone icons in the top-right header (or **Audio & apps**, shortcuts `1`, `2`, `R`) to toggle the connected Watch D3's Windows Bluetooth playback and microphone endpoints directly. Click twice (confirming the UAC prompt when Windows applies the device state) to block or restore an audio route without unpairing the watch or touching other headsets.
+Use the headphone and microphone icons in the top-right header (or the Windows system tray menu, or **Audio & apps**, shortcuts `1`, `2`, `R`) to toggle the connected Huawei Watch's Windows Bluetooth playback and microphone endpoints with a single click — no UAC prompt required. Your choices are saved in `settings.ini` and automatically restored after reconnects, re-pairs, or tray startups.
 
 ## Privacy & Local Data
 
 Nyades Pulse is completely local-first and sends no telemetry or analytics:
 
-- Settings, local heart-rate history (`history.sqlite3`), watch session credentials, and rotating local diagnostics (`pulse.log`, 4 × 1 MiB JSONL, stripped of raw samples, device addresses, messages, and credentials) live under `%LOCALAPPDATA%\NyadesPulse\`.
-- Network requests occur only for explicit user actions or features: checking/downloading GitHub Releases (`api.github.com` / `github.com`) and optional Watch Weather lookups.
+- Settings, local heart-rate history (`history.sqlite3`), exported `.csv`/`.unitypackage`/`.pulseface` files (with local paths stripped from `.pulseface`), watch session credentials, and rotating local diagnostics (`pulse.log`, 4 × 1 MiB JSONL, stripped of raw samples, device addresses, messages, and credentials) live under `%LOCALAPPDATA%\NyadesPulse\`.
+- Network requests occur only for explicit user actions or features: checking/downloading GitHub Releases (`api.github.com` / `github.com`), 1-click portable FFmpeg installation (strict HTTPS allowlist), and optional Watch Weather lookups.
 
 ## Build & Test
 

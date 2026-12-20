@@ -1964,6 +1964,7 @@ struct ServiceSignals {
 
 pub(crate) struct Service {
     cfg: Arc<Mutex<TrackerSettings>>,
+    gesture_cfg: Arc<Mutex<crate::gesture::GestureSettings>>,
     snap: Arc<Mutex<TrackerSnapshot>>,
     signals: Arc<ServiceSignals>,
 }
@@ -1971,10 +1972,13 @@ pub(crate) struct Service {
 impl Service {
     pub(crate) fn start(
         initial: TrackerSettings,
+        initial_gesture: crate::gesture::GestureSettings,
         watch_session: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
         start_arm: Arc<dyn Fn(u64) -> Option<crate::watch::arm_api::ArmRequest> + Send + Sync>,
+        on_gesture: Arc<dyn Fn(crate::gesture::GestureKind, crate::gesture::GestureAction) + Send + Sync>,
     ) -> Self {
         let cfg = Arc::new(Mutex::new(initial));
+        let gesture_cfg = Arc::new(Mutex::new(initial_gesture));
         let snap = Arc::new(Mutex::new(TrackerSnapshot {
             enabled: initial.enabled,
             driver_installed: is_driver_installed(),
@@ -1983,20 +1987,32 @@ impl Service {
         let signals = Arc::new(ServiceSignals::default());
 
         let c2 = Arc::clone(&cfg);
+        let g2 = Arc::clone(&gesture_cfg);
         let s2 = Arc::clone(&snap);
         let sig2 = Arc::clone(&signals);
 
         let _ = std::thread::Builder::new()
             .name("vr-elbow-tracker".into())
             .spawn(move || {
-                run_loop(&c2, &s2, &sig2, &*watch_session, &*start_arm);
+                run_loop(&c2, &g2, &s2, &sig2, &*watch_session, &*start_arm, &*on_gesture);
             });
 
-        Self { cfg, snap, signals }
+        Self {
+            cfg,
+            gesture_cfg,
+            snap,
+            signals,
+        }
     }
 
     pub(crate) fn update(&self, next: TrackerSettings) {
         if let Ok(mut g) = self.cfg.lock() {
+            *g = next;
+        }
+    }
+
+    pub(crate) fn update_gesture(&self, next: crate::gesture::GestureSettings) {
+        if let Ok(mut g) = self.gesture_cfg.lock() {
             *g = next;
         }
     }
@@ -2035,10 +2051,12 @@ impl Drop for Service {
 #[cfg(not(windows))]
 fn run_loop(
     _cfg: &Mutex<TrackerSettings>,
+    _gesture_cfg: &Mutex<crate::gesture::GestureSettings>,
     _snap: &Mutex<TrackerSnapshot>,
     _signals: &ServiceSignals,
     _watch_session: &(dyn Fn() -> Option<u64> + Send + Sync),
     _start_arm: &(dyn Fn(u64) -> Option<crate::watch::arm_api::ArmRequest> + Send + Sync),
+    _on_gesture: &(dyn Fn(crate::gesture::GestureKind, crate::gesture::GestureAction) + Send + Sync),
 ) {
 }
 
@@ -2073,12 +2091,15 @@ impl Drop for HighResTimer {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_loop(
     cfg_lock: &Mutex<TrackerSettings>,
+    gesture_lock: &Mutex<crate::gesture::GestureSettings>,
     snap_lock: &Mutex<TrackerSnapshot>,
     signals: &ServiceSignals,
     watch_session: &(dyn Fn() -> Option<u64> + Send + Sync),
     start_arm: &(dyn Fn(u64) -> Option<crate::watch::arm_api::ArmRequest> + Send + Sync),
+    on_gesture: &(dyn Fn(crate::gesture::GestureKind, crate::gesture::GestureAction) + Send + Sync),
 ) {
     let _timer_guard = HighResTimer::acquire();
     let mut shm = shm::ShmWriter::open();
@@ -2090,6 +2111,8 @@ fn run_loop(
     let mut left_solver = ArmSolver::default();
     let mut right_solver = ArmSolver::default();
     let mut watch_imu = WatchImuFilter::default();
+    let mut gesture_det = crate::gesture::GestureDetector::default();
+    let mut last_gesture: Option<String> = None;
     let mut tpose = TposeCalibrator::default();
     if let Ok(g) = cfg_lock.lock()
         && let Some(ax) = g.watch_axis_q14
@@ -2107,6 +2130,7 @@ fn run_loop(
     while !signals.stopping.load(Ordering::Acquire) {
         let now = Instant::now();
         let mut cfg = cfg_lock.lock().map(|g| *g).unwrap_or_default();
+        let gcfg = gesture_lock.lock().map(|g| g.clone()).unwrap_or_default();
 
         if shm.is_none() {
             shm = shm::ShmWriter::open();
@@ -2135,36 +2159,9 @@ fn run_loop(
             cal_note = "Stand straight in a T-pose looking forward...".into();
         }
 
-        if !cfg.enabled {
-            if was_enabled {
-                was_enabled = false;
-                if let Some(w) = &shm {
-                    w.clear_all();
-                }
-                arm_req = None;
-                vr = None;
-                left_solver.reset();
-                right_solver.reset();
-                watch_imu.reset();
-                tpose = TposeCalibrator::default();
-            }
-            if let Ok(mut s) = snap_lock.lock() {
-                *s = TrackerSnapshot {
-                    enabled: false,
-                    steamvr_connected: driver_active,
-                    driver_installed,
-                    driver_active,
-                    driver_v2_qpc,
-                    ..TrackerSnapshot::default()
-                };
-            }
-            std::thread::sleep(Duration::from_millis(120));
-            continue;
-        }
-        was_enabled = true;
-
-        // Manage Watch D3 IMU stream cleanly in background when requested & watch connected.
-        if cfg.use_watch_imu {
+        // Manage Watch D3 IMU stream cleanly for Elbow Tracker and/or standalone Wrist Gestures.
+        let want_watch_imu = (cfg.enabled && cfg.use_watch_imu) || gcfg.any_active();
+        if want_watch_imu {
             let current_sess = watch_session();
             if let Some((owned_sess, req)) = &arm_req {
                 let view = req.view(now);
@@ -2178,10 +2175,22 @@ fn run_loop(
                 if dead {
                     arm_req = None;
                     watch_imu.reset();
+                    gesture_det.reset();
                 } else {
                     let rows = req.drain(now);
                     if !rows.is_empty() {
-                        watch_imu.ingest(&rows, cfg.smoothing_pct, now);
+                        if cfg.enabled && cfg.use_watch_imu {
+                            watch_imu.ingest(&rows, cfg.smoothing_pct, now);
+                        }
+                        if gcfg.any_active()
+                            && let Some(kind) = gesture_det.ingest(&rows, gcfg.sensitivity_pct)
+                        {
+                            let act = gcfg.action_for(kind);
+                            if act != crate::gesture::GestureAction::None {
+                                last_gesture = Some(format!("{} → {}", kind.label(), act.label()));
+                                on_gesture(kind, act);
+                            }
+                        }
                     }
                 }
             } else if let Some(sess) = current_sess
@@ -2195,7 +2204,37 @@ fn run_loop(
         } else if arm_req.is_some() {
             arm_req = None;
             watch_imu.reset();
+            gesture_det.reset();
         }
+
+        if !cfg.enabled {
+            if was_enabled {
+                was_enabled = false;
+                if let Some(w) = &shm {
+                    w.clear_all();
+                }
+                vr = None;
+                left_solver.reset();
+                right_solver.reset();
+                watch_imu.reset();
+                tpose = TposeCalibrator::default();
+            }
+            if let Ok(mut s) = snap_lock.lock() {
+                *s = TrackerSnapshot {
+                    enabled: false,
+                    steamvr_connected: driver_active,
+                    driver_installed,
+                    driver_active,
+                    driver_v2_qpc,
+                    watch_imu_active: arm_req.is_some(),
+                    last_gesture: last_gesture.clone(),
+                    ..TrackerSnapshot::default()
+                };
+            }
+            std::thread::sleep(Duration::from_millis(if gcfg.any_active() { 25 } else { 120 }));
+            continue;
+        }
+        was_enabled = true;
 
         // Connect to SteamVR (background role: never launches SteamVR).
         if vr.is_none() && now.saturating_duration_since(last_vr_try) >= Duration::from_millis(750) {
@@ -2216,6 +2255,7 @@ fn run_loop(
             learned_watch_axis,
             calibrated_arm,
             calibration_seq,
+            last_gesture: last_gesture.clone(),
             note: cal_note.clone(),
             ..TrackerSnapshot::default()
         };

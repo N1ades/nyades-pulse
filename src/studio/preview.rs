@@ -248,7 +248,7 @@ fn decode(
         if flag.load(Ordering::Acquire) {
             return Err(());
         }
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(crate::ffmpeg_setup::resolve_ffmpeg_bin());
         cmd.creation_flags(0x0800_0000)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

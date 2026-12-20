@@ -20,6 +20,10 @@ impl Prefs {
         }
     }
 }
+pub fn toggle_direct(_mac: &str, _dir: Direction, target_enabled: bool) -> Result<bool, String> {
+    Ok(target_enabled)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Route {
     #[default]

@@ -6,14 +6,19 @@ mod app;
 #[cfg(feature="study")]#[path="study_audio.rs"]mod audio;
 #[cfg(not(feature="study"))]
 mod audio;
+mod ble_hr;
+mod bt_health;
 mod call;
 mod canvas;
 mod config;
 mod contact;
 mod crypto;
 mod diagnostics;
+mod ffmpeg_setup;
+mod gesture;
 mod history;
 mod i18n;
+mod mini_widget;
 mod osc;
 mod proto;
 #[cfg_attr(feature="study",path="study_runtime.rs")]
@@ -22,6 +27,7 @@ mod studio;
 mod theme;
 mod ui;
 mod updater;
+mod vrcfury;
 #[cfg(not(feature="study"))]
 mod vr_tracker;
 mod wear_layout;

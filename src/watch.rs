@@ -1306,6 +1306,39 @@ impl Session {
         Ok(format!("Watch D3 replied to the {} notification. Check your watch.", style.label()))
     }
 
+    /// Plays a short, bounded per-zone tactile haptic pattern on Watch D3 using the
+    /// proven `02/01` incoming->offhook->idle->delete sequence so every contact zone
+    /// feels distinct without leaving a lingering call prompt on the watch screen.
+    fn play_touch_haptic(
+        &mut self,
+        pat: crate::call::Pattern,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), String> {
+        let reps = pat.repeats.clamp(1, 2);
+        let on_ms = u64::from(pat.on_ms.clamp(120, 800));
+        let gap_ms = u64::from(pat.gap_ms.min(350));
+        for rep in 0..reps {
+            self.notif_seq = self.notif_seq.wrapping_add(1).max(100);
+            let id = self.notif_seq;
+            let ring = proto::build_call_state(id, 0x01, unix_secs(), unix_millis());
+            if let Err(e) = self.request_ok(0x02, 0x01, &ring, true, Duration::from_secs(3), ctx) {
+                self.call_ambiguous = true;
+                return Err(e);
+            }
+            thread::sleep(Duration::from_millis(on_ms));
+            let offhook = proto::build_call_state(id, 0x0C, unix_secs(), unix_millis());
+            let _ = self.request_ok(0x02, 0x01, &offhook, true, Duration::from_secs(2), ctx);
+            let idle = proto::build_call_state(id, 0x0D, unix_secs(), unix_millis());
+            let _ = self.request_ok(0x02, 0x01, &idle, true, Duration::from_secs(2), ctx);
+            let del = proto::build_delete_notification(id);
+            let _ = self.request_ok(0x02, 0x06, &del, true, Duration::from_secs(2), ctx);
+            if rep + 1 < reps && gap_ms > 0 {
+                thread::sleep(Duration::from_millis(gap_ms));
+            }
+        }
+        Ok(())
+    }
+
     fn send_win_toast(&mut self, toast: &win::WinToast, ctx: &mut Ctx<'_>) -> Result<(), String> {
         self.notif_seq = self.notif_seq.wrapping_add(1).max(100);
         let t = if toast.title.trim().is_empty() { toast.app.as_str() } else { toast.title.trim() };
@@ -1444,8 +1477,17 @@ impl Session {
             return;
         }
         self.last_notif_poll = Instant::now();
+        if ctx.flags.has(WatchFlags::NOTIF_DND_FULLSCREEN) && win::is_fullscreen_app_active() {
+            let _ = self.notif_watcher.poll(); // advance watermark so queued toasts don't flood after exiting game
+            return;
+        }
         let toasts = self.notif_watcher.poll();
         for toast in toasts {
+            if ctx.flags.has(WatchFlags::NOTIF_MESSENGERS_ONLY)
+                && !matches!(toast.cat, "msg" | "email")
+            {
+                continue;
+            }
             self.ensure_app_registered(&toast.pkg, ctx);
             self.ensure_app_icon(&toast, ctx);
             let short_title: String = toast.title.chars().take(40).collect();
@@ -2327,6 +2369,16 @@ fn worker_loop(
                         Err(e)=>ctx.notice(e),
                     }
                 }
+                WatchCmd::SelectWatch { mac, name } => {
+                    store.last_addr = mac;
+                    store.last_name = name.clone();
+                    let _ = save_session(&mut store);
+                    auto = true;
+                    if let Some(s) = active.take() { s.close_link(); }
+                    connecting = Op::Reconnect;
+                    next_try = Instant::now();
+                    ctx.notice(format!("Selected {name} — connecting…"));
+                }
                 WatchCmd::ForgetSession => {
                     let mut candidate=store.clone();
                     let selected=candidate.last_addr.clone();
@@ -2406,8 +2458,27 @@ fn worker_loop(
                             ctx.notice("Alert expired while preparing notifications. Nothing sent. Try again.");
                             continue;
                         }
-                        match s.send_notification(NotifStyle::App, event.title, event.label(), &mut ctx) {
-                            Ok(_) => ctx.notice(format!("D3 replied to {}: {}. Check your wrist; vibration follows watch settings.", event.title, event.label())),
+                        let res = if let Some(pat) = event.haptic().pulse_pattern() {
+                            s.play_touch_haptic(pat, &mut ctx).map(|()| {
+                                format!(
+                                    "D3 played {} haptic for {}: {}.",
+                                    event.haptic().label(),
+                                    event.title,
+                                    event.label()
+                                )
+                            })
+                        } else {
+                            s.send_notification(NotifStyle::App, event.title, event.label(), &mut ctx)
+                                .map(|_| {
+                                    format!(
+                                        "D3 replied to {}: {}. Check your wrist; vibration follows watch settings.",
+                                        event.title,
+                                        event.label()
+                                    )
+                                })
+                        };
+                        match res {
+                            Ok(msg) => ctx.notice(msg),
                             Err(e) => ctx.notice(format!("Watch contact alert failed: {e}")),
                         }
                     } else if event.title == "VRChat touch test" {

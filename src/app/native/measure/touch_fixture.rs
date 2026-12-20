@@ -34,6 +34,7 @@ fn touch_native_proof() -> Result<(), String> {
         feedback: Default::default(),
         pkt_per_sec: 0.,
         channels: vec![],
+        chatbox_preview: String::new(),
         notice_seq: 0,
         notice: String::new(),
     };
@@ -197,6 +198,7 @@ fn live_hr_release_native_proof() -> Result<(), String> {
         feedback: Default::default(),
         pkt_per_sec: 0.,
         channels: vec![],
+        chatbox_preview: String::new(),
         notice_seq: 0,
         notice: String::new(),
     };
@@ -319,6 +321,7 @@ fn pulse_call_native_proof() -> Result<(), String> {
         feedback: Default::default(),
         pkt_per_sec: 0.,
         channels: vec![],
+        chatbox_preview: String::new(),
         notice_seq: 0,
         notice: String::new(),
     };
@@ -427,6 +430,7 @@ fn motion_native_proof() -> Result<(), String> {
         feedback: Default::default(),
         pkt_per_sec: 0.,
         channels: vec![],
+        chatbox_preview: String::new(),
         notice_seq: 0,
         notice: String::new(),
     };
