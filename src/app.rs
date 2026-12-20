@@ -685,7 +685,7 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
         cv.begin(pw as u32,ph as u32,scale,ui.settings.theme.palette()[0]);
         cv.start_workspace(surface.focused());
         cv.accessibility=surface.constraints;
-        #[cfg(feature="rust-glass-ui")] { cv.rg_fallback=!surface.material_ready(); }
+        #[cfg(feature="rust-glass-ui")] { cv.rg_fallback = !surface.material_ready(); }
         let settle_key=ui.settle_key();
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
         #[cfg(not(feature="study"))]

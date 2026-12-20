@@ -259,7 +259,6 @@ fn connect_ble_hr(
     preferred_id: Option<&str>,
     on_sample: &Arc<dyn Fn(BleHrSample) + Send + Sync>,
 ) -> Result<(ActiveBleConn, String, String, Option<u8>), String> {
-    use windows::Devices::Bluetooth::BluetoothLEDevice;
     use windows::Devices::Bluetooth::GenericAttributeProfile::{
         GattCharacteristic, GattClientCharacteristicConfigurationDescriptorValue,
         GattCommunicationStatus, GattDeviceService, GattValueChangedEventArgs,
