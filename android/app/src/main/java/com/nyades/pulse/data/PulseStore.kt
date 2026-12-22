@@ -48,6 +48,28 @@ data class PulseConfig(
     val notifMessengersOnly: Boolean = true,
     val weatherCity: String = "Tokyo",
     val mediaRemoteEnabled: Boolean = true,
+    // Google Fit / Android Health Connect integration
+    val healthConnectAutoSync: Boolean = true,
+    val lastHcSyncMs: Long = 0L,
+    val lastHcSyncSummary: String = "",
+    // Watch D3 Sensor & Profile Controls
+    val watchAutoHr: Boolean = true,
+    val watchTruSleep: Boolean = true,
+    val watchAutoSpo2: Boolean = true,
+    val watchAutoSkinTemp: Boolean = true,
+    val watchAutoStress: Boolean = true,
+    val watchHighHrAlert: Boolean = false,
+    val watchHighHrBpm: Int = 150,
+    val watchLowHrAlert: Boolean = false,
+    val watchLowHrBpm: Int = 45,
+    val watchLowSpo2Alert: Boolean = false,
+    val watchLowSpo2Pct: Int = 90,
+    val watchStepGoal: Int = 10000,
+    val watchHeightCm: Int = 175,
+    val watchWeightKg: Int = 70,
+    val watchAge: Int = 25,
+    val watchMale: Boolean = true,
+    val watchImperial: Boolean = false,
 )
 
 fun defaultTouchZones(): List<TouchZoneConfig> = listOf(
@@ -145,6 +167,26 @@ class PulseStore(context: Context) {
             notifMessengersOnly = prefs.getBoolean("notif_msg_only", true),
             weatherCity = prefs.getString("weather_city", "Tokyo") ?: "Tokyo",
             mediaRemoteEnabled = prefs.getBoolean("media_remote", true),
+            healthConnectAutoSync = prefs.getBoolean("hc_auto_sync", true),
+            lastHcSyncMs = prefs.getLong("hc_last_sync_ms", 0L),
+            lastHcSyncSummary = prefs.getString("hc_last_sync_summary", "") ?: "",
+            watchAutoHr = prefs.getBoolean("w_auto_hr", true),
+            watchTruSleep = prefs.getBoolean("w_trusleep", true),
+            watchAutoSpo2 = prefs.getBoolean("w_auto_spo2", true),
+            watchAutoSkinTemp = prefs.getBoolean("w_auto_temp", true),
+            watchAutoStress = prefs.getBoolean("w_auto_stress", true),
+            watchHighHrAlert = prefs.getBoolean("w_hi_hr_en", false),
+            watchHighHrBpm = prefs.getInt("w_hi_hr_bpm", 150).coerceIn(100, 180),
+            watchLowHrAlert = prefs.getBoolean("w_lo_hr_en", false),
+            watchLowHrBpm = prefs.getInt("w_lo_hr_bpm", 45).coerceIn(40, 70),
+            watchLowSpo2Alert = prefs.getBoolean("w_lo_spo2_en", false),
+            watchLowSpo2Pct = prefs.getInt("w_lo_spo2_pct", 90).coerceIn(70, 95),
+            watchStepGoal = prefs.getInt("w_step_goal", 10000).coerceIn(1000, 50000),
+            watchHeightCm = prefs.getInt("w_height", 175).coerceIn(100, 230),
+            watchWeightKg = prefs.getInt("w_weight", 70).coerceIn(30, 220),
+            watchAge = prefs.getInt("w_age", 25).coerceIn(10, 110),
+            watchMale = prefs.getBoolean("w_male", true),
+            watchImperial = prefs.getBoolean("w_imperial", false),
         )
     }
 
@@ -182,6 +224,26 @@ class PulseStore(context: Context) {
             .putBoolean("notif_msg_only", cfg.notifMessengersOnly)
             .putString("weather_city", cfg.weatherCity)
             .putBoolean("media_remote", cfg.mediaRemoteEnabled)
+            .putBoolean("hc_auto_sync", cfg.healthConnectAutoSync)
+            .putLong("hc_last_sync_ms", cfg.lastHcSyncMs)
+            .putString("hc_last_sync_summary", cfg.lastHcSyncSummary)
+            .putBoolean("w_auto_hr", cfg.watchAutoHr)
+            .putBoolean("w_trusleep", cfg.watchTruSleep)
+            .putBoolean("w_auto_spo2", cfg.watchAutoSpo2)
+            .putBoolean("w_auto_temp", cfg.watchAutoSkinTemp)
+            .putBoolean("w_auto_stress", cfg.watchAutoStress)
+            .putBoolean("w_hi_hr_en", cfg.watchHighHrAlert)
+            .putInt("w_hi_hr_bpm", cfg.watchHighHrBpm)
+            .putBoolean("w_lo_hr_en", cfg.watchLowHrAlert)
+            .putInt("w_lo_hr_bpm", cfg.watchLowHrBpm)
+            .putBoolean("w_lo_spo2_en", cfg.watchLowSpo2Alert)
+            .putInt("w_lo_spo2_pct", cfg.watchLowSpo2Pct)
+            .putInt("w_step_goal", cfg.watchStepGoal)
+            .putInt("w_height", cfg.watchHeightCm)
+            .putInt("w_weight", cfg.watchWeightKg)
+            .putInt("w_age", cfg.watchAge)
+            .putBoolean("w_male", cfg.watchMale)
+            .putBoolean("w_imperial", cfg.watchImperial)
         for (z in cfg.touchZones) {
             ed.putBoolean("tz_en_${z.index}", z.enabled)
                 .putString("tz_addr_${z.index}", z.address)

@@ -52,12 +52,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.health.connect.client.PermissionController
+import com.nyades.pulse.health.HealthConnectManager
 import com.nyades.pulse.service.PulseController
 import com.nyades.pulse.ui.BridgeTabScreen
+import com.nyades.pulse.ui.HealthHubScreen
 import com.nyades.pulse.ui.LiquidBackdrop
 import com.nyades.pulse.ui.NyadesPulseTheme
 import com.nyades.pulse.ui.PulseColors
-import com.nyades.pulse.ui.PulseTabScreen
 import com.nyades.pulse.ui.StatusPill
 import com.nyades.pulse.ui.Strings
 import com.nyades.pulse.ui.StudioTabScreen
@@ -69,6 +71,15 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         PulseController.refreshBondedWatches()
+    }
+
+    private val healthConnectPermissionLauncher = registerForActivityResult(
+        PermissionController.createRequestPermissionResultContract(),
+    ) { granted ->
+        PulseController.refreshHealthConnectStatus()
+        if (granted.isNotEmpty()) {
+            PulseController.syncToHealthConnect(silent = false)
+        }
     }
 
     private val photoPickerLauncher = registerForActivityResult(
@@ -95,6 +106,13 @@ class MainActivity : ComponentActivity() {
             NyadesPulseTheme {
                 NyadesPulseRoot(
                     onRequestBtPermissions = { requestRuntimePermissions() },
+                    onRequestHealthPermissions = {
+                        runCatching {
+                            healthConnectPermissionLauncher.launch(HealthConnectManager.REQUIRED_PERMISSIONS)
+                        }.onFailure {
+                            PulseController.openHealthConnectSettings()
+                        }
+                    },
                     onPickPhoto = {
                         photoPickerLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
@@ -108,6 +126,11 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        PulseController.refreshHealthConnectStatus()
     }
 
     private fun requestRuntimePermissions() {
@@ -130,6 +153,7 @@ private data class NavTab(val title: String, val icon: ImageVector)
 @Composable
 private fun NyadesPulseRoot(
     onRequestBtPermissions: () -> Unit,
+    onRequestHealthPermissions: () -> Unit,
     onPickPhoto: () -> Unit,
     onExportCsv: () -> Unit,
 ) {
@@ -236,7 +260,7 @@ private fun NyadesPulseRoot(
                     .padding(innerPadding),
             ) {
                 when (selectedTab) {
-                    0 -> PulseTabScreen(state, s, onExportCsv)
+                    0 -> HealthHubScreen(state, s, onRequestHealthPermissions, onExportCsv)
                     1 -> BridgeTabScreen(state, s, onRequestBtPermissions)
                     2 -> VrchatTabScreen(state, s)
                     3 -> StudioTabScreen(state, s, onPickPhoto)

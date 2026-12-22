@@ -26,12 +26,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Watch
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -43,8 +46,14 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -263,6 +272,8 @@ fun StudioTabScreen(state: PulseUiState, s: Strings, onPickPhoto: () -> Unit) {
 fun WatchTabScreen(state: PulseUiState, s: Strings) {
     val ctx = LocalContext.current
     val cfg = state.config
+    var showAddAlarm by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -306,6 +317,152 @@ fun WatchTabScreen(state: PulseUiState, s: Strings) {
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp),
                 ) { Text(s.syncHealth, color = PulseColors.TextPrimary, fontSize = 13.sp) }
+            }
+        }
+
+        // Watch D3 Sensors, Alerts & Step Goal (Full Parity with Desktop)
+        GlassCard(accentBorder = state.watchConnected) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.HealthAndSafety, null, tint = PulseColors.Emerald, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.sensorsTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            }
+            Spacer(Modifier.height(6.dp))
+            ToggleRow(s.sensorAutoHr, cfg.watchAutoHr) { en ->
+                PulseController.updateConfig { it.copy(watchAutoHr = en) }
+            }
+            ToggleRow(s.sensorTruSleep, cfg.watchTruSleep) { en ->
+                PulseController.updateConfig { it.copy(watchTruSleep = en) }
+            }
+            ToggleRow(s.sensorAutoSpo2, cfg.watchAutoSpo2) { en ->
+                PulseController.updateConfig { it.copy(watchAutoSpo2 = en) }
+            }
+            ToggleRow(s.sensorSkinTemp, cfg.watchAutoSkinTemp) { en ->
+                PulseController.updateConfig { it.copy(watchAutoSkinTemp = en) }
+            }
+            ToggleRow(s.sensorAutoStress, cfg.watchAutoStress) { en ->
+                PulseController.updateConfig { it.copy(watchAutoStress = en) }
+            }
+            ToggleRow("${s.sensorHighHr} (${cfg.watchHighHrBpm} BPM)", cfg.watchHighHrAlert) { en ->
+                PulseController.updateConfig { it.copy(watchHighHrAlert = en) }
+            }
+            if (cfg.watchHighHrAlert) {
+                Slider(
+                    value = cfg.watchHighHrBpm.toFloat(),
+                    onValueChange = { v -> PulseController.updateConfig { it.copy(watchHighHrBpm = v.toInt()) } },
+                    valueRange = 100f..180f,
+                )
+            }
+            ToggleRow("${s.sensorLowHr} (${cfg.watchLowHrBpm} BPM)", cfg.watchLowHrAlert) { en ->
+                PulseController.updateConfig { it.copy(watchLowHrAlert = en) }
+            }
+            if (cfg.watchLowHrAlert) {
+                Slider(
+                    value = cfg.watchLowHrBpm.toFloat(),
+                    onValueChange = { v -> PulseController.updateConfig { it.copy(watchLowHrBpm = v.toInt()) } },
+                    valueRange = 40f..70f,
+                )
+            }
+            ToggleRow("${s.sensorLowSpo2} (${cfg.watchLowSpo2Pct}%)", cfg.watchLowSpo2Alert) { en ->
+                PulseController.updateConfig { it.copy(watchLowSpo2Alert = en) }
+            }
+            if (cfg.watchLowSpo2Alert) {
+                Slider(
+                    value = cfg.watchLowSpo2Pct.toFloat(),
+                    onValueChange = { v -> PulseController.updateConfig { it.copy(watchLowSpo2Pct = v.toInt()) } },
+                    valueRange = 75f..95f,
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("${s.stepGoalLabel}: ${cfg.watchStepGoal}", color = PulseColors.TextSecondary, fontSize = 12.sp)
+            Slider(
+                value = cfg.watchStepGoal.toFloat(),
+                onValueChange = { v ->
+                    val rounded = ((v.toInt() + 250) / 500) * 500
+                    PulseController.updateConfig { it.copy(watchStepGoal = rounded.coerceIn(2000, 30000)) }
+                },
+                valueRange = 2000f..30000f,
+            )
+            Button(
+                onClick = { PulseController.applyWatchSensors() },
+                enabled = state.watchConnected,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Emerald, contentColor = Color(0xFF04131E)),
+                shape = RoundedCornerShape(14.dp),
+            ) { Text(s.applySensors, fontWeight = FontWeight.Bold) }
+        }
+
+        // Body Profile & Watch Units
+        GlassCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Person, null, tint = PulseColors.Cyan, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.profileTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = cfg.watchHeightCm.toString(),
+                    onValueChange = { v -> v.toIntOrNull()?.let { h -> PulseController.updateConfig { it.copy(watchHeightCm = h.coerceIn(100, 230)) } } },
+                    label = { Text(if (s.ru) "Рост см" else "Height cm") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = cfg.watchWeightKg.toString(),
+                    onValueChange = { v -> v.toIntOrNull()?.let { w -> PulseController.updateConfig { it.copy(watchWeightKg = w.coerceIn(30, 220)) } } },
+                    label = { Text(if (s.ru) "Вес кг" else "Weight kg") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = cfg.watchAge.toString(),
+                    onValueChange = { v -> v.toIntOrNull()?.let { a -> PulseController.updateConfig { it.copy(watchAge = a.coerceIn(10, 110)) } } },
+                    label = { Text(if (s.ru) "Возраст" else "Age") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = cfg.watchMale,
+                    onClick = { PulseController.updateConfig { it.copy(watchMale = true) } },
+                    label = { Text(if (s.ru) "Муж" else "Male") },
+                )
+                FilterChip(
+                    selected = !cfg.watchMale,
+                    onClick = { PulseController.updateConfig { it.copy(watchMale = false) } },
+                    label = { Text(if (s.ru) "Жен" else "Female") },
+                )
+                FilterChip(
+                    selected = !cfg.watchImperial,
+                    onClick = { PulseController.updateConfig { it.copy(watchImperial = false) } },
+                    label = { Text("Metric") },
+                )
+                FilterChip(
+                    selected = cfg.watchImperial,
+                    onClick = { PulseController.updateConfig { it.copy(watchImperial = true) } },
+                    label = { Text("Imperial") },
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { PulseController.applyUserProfile() },
+                    enabled = state.watchConnected,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text(s.applyProfile, color = PulseColors.Cyan, fontSize = 12.sp) }
+                OutlinedButton(
+                    onClick = { PulseController.applyWatchLanguage() },
+                    enabled = state.watchConnected,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text(s.applyWatchLang, color = PulseColors.TextPrimary, fontSize = 12.sp) }
             }
         }
 
@@ -385,19 +542,9 @@ fun WatchTabScreen(state: PulseUiState, s: Strings) {
                     }
                     if (state.alarms.size < 5) {
                         OutlinedButton(
-                            onClick = {
-                                val next = state.alarms + WatchAlarmModel(
-                                    index = state.alarms.size + 1,
-                                    enabled = true,
-                                    hour = 7,
-                                    minute = 30,
-                                    repeat = 0x1F,
-                                    name = "Pulse",
-                                )
-                                PulseController.addOrSaveAlarms(next)
-                            },
+                            onClick = { showAddAlarm = true },
                             shape = RoundedCornerShape(12.dp),
-                        ) { Text("+ 07:30", fontSize = 11.sp, color = PulseColors.TextPrimary) }
+                        ) { Text(s.addAlarm, fontSize = 11.sp, color = PulseColors.TextPrimary) }
                     }
                 }
             }
@@ -463,5 +610,77 @@ fun WatchTabScreen(state: PulseUiState, s: Strings) {
             )
         }
         Spacer(Modifier.height(20.dp))
+    }
+
+    if (showAddAlarm) {
+        var hourTxt by remember { mutableStateOf("07") }
+        var minTxt by remember { mutableStateOf("30") }
+        var labelTxt by remember { mutableStateOf("Wake up") }
+        var repeatMode by remember { mutableStateOf(0x1F) } // Mon-Fri
+        AlertDialog(
+            onDismissRequest = { showAddAlarm = false },
+            containerColor = PulseColors.GlassElevated,
+            title = { Text(s.addAlarm.removePrefix("+ "), color = PulseColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = hourTxt,
+                            onValueChange = { hourTxt = it.filter(Char::isDigit).take(2) },
+                            label = { Text("HH") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = minTxt,
+                            onValueChange = { minTxt = it.filter(Char::isDigit).take(2) },
+                            label = { Text("MM") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(0 to (if (s.ru) "1 раз" else "Once"), 0x1F to (if (s.ru) "Будни" else "Weekdays"), 0x7F to (if (s.ru) "Каждый день" else "Daily")).forEach { (mask, lbl) ->
+                            FilterChip(
+                                selected = repeatMode == mask,
+                                onClick = { repeatMode = mask },
+                                label = { Text(lbl, fontSize = 11.sp) },
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = labelTxt,
+                        onValueChange = { labelTxt = it.take(24) },
+                        label = { Text(if (s.ru) "Название" else "Label") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val h = (hourTxt.toIntOrNull() ?: 7).coerceIn(0, 23)
+                        val m = (minTxt.toIntOrNull() ?: 30).coerceIn(0, 59)
+                        val next = state.alarms + WatchAlarmModel(
+                            index = state.alarms.size + 1,
+                            enabled = true,
+                            hour = h,
+                            minute = m,
+                            repeat = repeatMode,
+                            name = labelTxt.ifBlank { "Pulse" },
+                        )
+                        PulseController.addOrSaveAlarms(next)
+                        showAddAlarm = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Cyan, contentColor = Color(0xFF04131E)),
+                ) { Text(s.bpSave, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddAlarm = false }) { Text(s.cancel, color = PulseColors.TextSecondary) }
+            },
+        )
     }
 }

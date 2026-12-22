@@ -13,10 +13,19 @@ import com.nyades.pulse.ble.BleHrClient
 import com.nyades.pulse.ble.BleHrDevice
 import com.nyades.pulse.ble.BleHrListener
 import com.nyades.pulse.bridge.PcBridgeServer
+import com.nyades.pulse.data.ArchivePointRow
+import com.nyades.pulse.data.BloodPressureRow
+import com.nyades.pulse.data.DailyTotalRow
 import com.nyades.pulse.data.PulseConfig
 import com.nyades.pulse.data.PulseDatabase
 import com.nyades.pulse.data.PulseStore
+import com.nyades.pulse.data.SkinTempRow
+import com.nyades.pulse.data.SleepSessionRow
+import com.nyades.pulse.data.StressRow
 import com.nyades.pulse.data.TouchZoneConfig
+import com.nyades.pulse.data.WorkoutRow
+import com.nyades.pulse.health.HealthConnectManager
+import com.nyades.pulse.health.HealthConnectStatus
 import com.nyades.pulse.studio.StudioDesign
 import com.nyades.pulse.watch.BondedWatch
 import com.nyades.pulse.watch.HuaweiWatchClient
@@ -24,10 +33,14 @@ import com.nyades.pulse.watch.InstalledFaceModel
 import com.nyades.pulse.watch.WatchAlarmModel
 import com.nyades.pulse.watch.WatchListener
 import com.nyades.pulse.weather.WeatherFetcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -72,9 +85,22 @@ data class PulseUiState(
     val charging: Boolean = false,
     val steps: Int? = null,
     val calories: Int? = null,
+    val distanceM: Int? = null,
     val spo2: Int? = null,
     val rhr: Int? = null,
     val totalSavedSamples: Int = 0,
+    // Full Health Suite (24h Archive, TruSleep, Blood Pressure, Stress, Skin Temp, Workouts)
+    val archivePoints: List<ArchivePointRow> = emptyList(),
+    val sleepSessions: List<SleepSessionRow> = emptyList(),
+    val bloodPressures: List<BloodPressureRow> = emptyList(),
+    val stressRecords: List<StressRow> = emptyList(),
+    val skinTemps: List<SkinTempRow> = emptyList(),
+    val workouts: List<WorkoutRow> = emptyList(),
+    val dailyTotals: List<DailyTotalRow> = emptyList(),
+    val watchSyncing: Boolean = false,
+    // Google Fit / Android Health Connect
+    val healthConnect: HealthConnectStatus = HealthConnectStatus(),
+    val healthSyncing: Boolean = false,
     // VRChat OSC & Touch
     val oscPacketsSent: Long = 0L,
     val oscChatboxPreview: String = "",
@@ -100,6 +126,7 @@ object PulseController : WatchListener, BleHrListener {
     private lateinit var bridgeServer: PcBridgeServer
 
     private val ioPool = Executors.newCachedThreadPool()
+    private val hcScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val initialized = AtomicBoolean(false)
     private val tickerRunning = AtomicBoolean(false)
     private val bridgeGen = java.util.concurrent.atomic.AtomicLong(0L)
@@ -193,10 +220,155 @@ object PulseController : WatchListener, BleHrListener {
             )
         }
         refreshBondedWatches()
+        reloadHealthCacheFromDb()
+        refreshHealthConnectStatus()
         if (cfg.bridgeEnabled) {
             bridgeServer.start()
         }
         startTicker()
+    }
+
+    fun reloadHealthCacheFromDb() {
+        ioPool.execute {
+            runCatching {
+                val archive = db.recentArchivePoints(hoursBack = 24)
+                val sleeps = db.recentSleepSessions(30)
+                val bps = db.recentBloodPressure(60)
+                val stress = db.recentStressRecords(hoursBack = 48)
+                val temps = db.recentSkinTemp(60)
+                val workouts = db.recentWorkouts(30)
+                val totals = db.recentDailyTotals(14)
+                val latestSpo2 = archive.lastOrNull { it.spo2 != null }?.spo2
+                val latestRhr = archive.lastOrNull { it.restHr != null }?.restHr
+                val today = totals.firstOrNull()
+                _state.update { s ->
+                    s.copy(
+                        archivePoints = archive,
+                        sleepSessions = sleeps,
+                        bloodPressures = bps,
+                        stressRecords = stress,
+                        skinTemps = temps,
+                        workouts = workouts,
+                        dailyTotals = totals,
+                        spo2 = s.spo2 ?: latestSpo2,
+                        rhr = s.rhr ?: latestRhr,
+                        steps = s.steps ?: today?.steps,
+                        calories = s.calories ?: today?.calories,
+                        distanceM = s.distanceM ?: today?.distanceM,
+                        totalSavedSamples = db.totalCount(),
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshHealthConnectStatus() {
+        val ctx = appContext ?: return
+        hcScope.launch {
+            val status = HealthConnectManager.checkStatus(ctx)
+            _state.update { it.copy(healthConnect = status) }
+        }
+    }
+
+    fun syncToHealthConnect(silent: Boolean = false) {
+        val ctx = appContext ?: return
+        if (_state.value.healthSyncing) return
+        _state.update { it.copy(healthSyncing = true) }
+        hcScope.launch {
+            try {
+                val res = HealthConnectManager.syncAll(ctx, db, _state.value.watchModel)
+                val status = HealthConnectManager.checkStatus(ctx)
+                if (res.ok) {
+                    val now = System.currentTimeMillis()
+                    updateConfig { it.copy(lastHcSyncMs = now, lastHcSyncSummary = res.summary) }
+                    if (res.importedBpCount > 0) reloadHealthCacheFromDb()
+                }
+                _state.update { it.copy(healthConnect = status, healthSyncing = false) }
+                if (!silent || !res.ok) {
+                    postNotice(res.summary)
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(healthSyncing = false) }
+                postNotice("Google Fit sync error: ${e.message}")
+            }
+        }
+    }
+
+    fun logBloodPressure(
+        systolic: Int,
+        diastolic: Int,
+        pulse: Int?,
+        posture: String,
+        location: String,
+        irregular: Boolean,
+        note: String,
+    ) {
+        if (systolic !in 50..260 || diastolic !in 30..180 || systolic <= diastolic) {
+            postNotice("Enter valid SYS / DIA values (e.g. 120 / 80)")
+            return
+        }
+        ioPool.execute {
+            val row = BloodPressureRow(
+                tsMs = System.currentTimeMillis(),
+                systolic = systolic,
+                diastolic = diastolic,
+                pulse = pulse?.takeIf { it in 30..230 },
+                posture = posture,
+                location = location,
+                irregularPulse = irregular,
+                note = note.trim(),
+                source = "manual",
+            )
+            db.upsertBloodPressure(row)
+            reloadHealthCacheFromDb()
+            postNotice("Saved BP: $systolic/$diastolic mmHg")
+            if (_state.value.config.healthConnectAutoSync && _state.value.healthConnect.grantedCount > 0) {
+                syncToHealthConnect(silent = true)
+            }
+        }
+    }
+
+    fun deleteBloodPressure(tsMs: Long) {
+        ioPool.execute {
+            db.deleteBloodPressure(tsMs)
+            reloadHealthCacheFromDb()
+        }
+    }
+
+    fun openGoogleFit() {
+        val ctx = appContext ?: return
+        HealthConnectManager.openGoogleFit(ctx)
+    }
+
+    fun openHealthConnectSettings() {
+        val ctx = appContext ?: return
+        HealthConnectManager.openHealthConnectSettings(ctx)
+    }
+
+    fun applyWatchSensors() {
+        val cfg = _state.value.config
+        ioPool.execute {
+            runCatching { watchClient.applyWatchSensors(cfg) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 first") }
+        }
+    }
+
+    fun applyUserProfile() {
+        val cfg = _state.value.config
+        ioPool.execute {
+            runCatching {
+                watchClient.applyUserProfile(cfg.watchHeightCm, cfg.watchWeightKg, cfg.watchAge, cfg.watchMale)
+            }.onFailure { postNotice(it.message ?: "Connect Watch D3 first") }
+        }
+    }
+
+    fun applyWatchLanguage() {
+        val cfg = _state.value.config
+        val locale = if (cfg.language == "ru") "ru-RU" else "en-US"
+        ioPool.execute {
+            runCatching { watchClient.applyWatchLanguage(locale, cfg.watchImperial) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 first") }
+        }
     }
 
     fun ensureForegroundService() {
@@ -313,7 +485,19 @@ object PulseController : WatchListener, BleHrListener {
     }
 
     fun syncTime() = ioPool.execute { runCatching { watchClient.syncTime() }.onFailure { postNotice(it.message ?: "Error") } }
-    fun syncHealth() = ioPool.execute { runCatching { watchClient.syncHealth() }.onFailure { postNotice(it.message ?: "Error") } }
+    fun syncHealth() {
+        if (_state.value.watchSyncing) return
+        _state.update { it.copy(watchSyncing = true) }
+        ioPool.execute {
+            try {
+                watchClient.syncHealth()
+            } catch (e: Exception) {
+                postNotice(e.message ?: "Watch sync error")
+            } finally {
+                _state.update { it.copy(watchSyncing = false) }
+            }
+        }
+    }
     fun findWatch(start: Boolean) = ioPool.execute { runCatching { watchClient.findWatch(start) }.onFailure { postNotice(it.message ?: "Error") } }
 
     fun sendTestNotification() {
@@ -625,6 +809,7 @@ object PulseController : WatchListener, BleHrListener {
         battery: Int?,
         steps: Int?,
         calories: Int?,
+        distanceM: Int?,
         spo2: Int?,
         rhr: Int?,
         charging: Boolean?,
@@ -633,17 +818,79 @@ object PulseController : WatchListener, BleHrListener {
             ingestHeartSample(bpm ?: 0, rrMs, "watch_d3")
         }
         _state.update {
+            val nextSteps = steps ?: it.steps
+            val nextCal = calories ?: it.calories
+            val nextDist = distanceM ?: it.distanceM
             it.copy(
                 battery = battery ?: it.battery,
-                steps = steps ?: it.steps,
-                calories = calories ?: it.calories,
+                steps = nextSteps,
+                calories = nextCal,
+                distanceM = nextDist,
                 spo2 = spo2 ?: it.spo2,
                 rhr = rhr ?: it.rhr,
                 charging = charging ?: it.charging,
                 offWrist = false,
             )
         }
+        if (steps != null || calories != null || distanceM != null) {
+            val cur = _state.value
+            ioPool.execute {
+                runCatching {
+                    db.upsertDailyTotal(cur.steps ?: 0, cur.calories ?: 0, cur.distanceM ?: 0)
+                }
+            }
+        }
         notifyForegroundService()
+    }
+
+    override fun onWatchArchivePoints(points: List<ArchivePointRow>) {
+        runCatching {
+            db.upsertArchivePoints(points)
+            reloadHealthCacheFromDb()
+        }
+    }
+
+    override fun onWatchSleepSessions(sessions: List<SleepSessionRow>) {
+        runCatching {
+            db.upsertSleepSessions(sessions)
+            reloadHealthCacheFromDb()
+        }
+    }
+
+    override fun onWatchStressRecords(records: List<StressRow>) {
+        runCatching {
+            db.upsertStressRecords(records)
+            reloadHealthCacheFromDb()
+        }
+    }
+
+    override fun onWatchBloodPressure(readings: List<BloodPressureRow>) {
+        runCatching {
+            for (r in readings) db.upsertBloodPressure(r)
+            reloadHealthCacheFromDb()
+        }
+    }
+
+    override fun onWatchSkinTemp(readings: List<SkinTempRow>) {
+        runCatching {
+            for (r in readings) db.upsertSkinTemp(r)
+            reloadHealthCacheFromDb()
+        }
+    }
+
+    override fun onWatchWorkouts(workouts: List<WorkoutRow>) {
+        runCatching {
+            db.upsertWorkouts(workouts)
+            reloadHealthCacheFromDb()
+        }
+    }
+
+    override fun onWatchSyncFinished(summary: String) {
+        postNotice(summary)
+        reloadHealthCacheFromDb()
+        if (_state.value.config.healthConnectAutoSync && _state.value.healthConnect.grantedCount > 0) {
+            syncToHealthConnect(silent = false)
+        }
     }
 
     override fun onWatchAlarms(alarms: List<WatchAlarmModel>) {

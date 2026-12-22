@@ -167,6 +167,45 @@ object NativeCore {
     external fun nativeTouchPoll(configJson: String): String
     external fun nativeTouchStop()
 
+    // Watch D3 Health Suite (24h archive, 0x2C TruSleep & Stress, Workouts, DictSync, Watch Sensors)
+    external fun nativeBuildArchiveCountReq(startSecs: Long, endSecs: Long): ByteArray
+    external fun nativeBuildArchiveFrameReq(idx: Int): ByteArray
+    external fun nativeParseArchiveCount(body: ByteArray): Int
+    external fun nativeParseArchiveSamples(body: ByteArray): String
+    external fun nativeBuildFileInitReq(
+        filename: String,
+        fileType: Int,
+        startSecs: Long,
+        endSecs: Long,
+        dictId: Int,
+    ): ByteArray
+    external fun nativeParseFileInitReply(body: ByteArray): String
+    external fun nativeBuildFileParamsReq(fileId: Int): ByteArray
+    external fun nativeParseFileParamsReply(body: ByteArray): String
+    external fun nativeBuildFileChunkReq(
+        fileId: Int,
+        offset: Int,
+        length: Int,
+        fileType: Int,
+        dictId: Int,
+    ): ByteArray
+    external fun nativeParseFileChunkMeta(rawBody: ByteArray): String
+    external fun nativeBuildFileDoneReq(fileId: Int): ByteArray
+    external fun nativeParseTruSleepSequence(fileBytes: ByteArray): String
+    external fun nativeParseStressBin(fileBytes: ByteArray): String
+    external fun nativeBuildWorkoutCountReq(startSecs: Long, endSecs: Long): ByteArray
+    external fun nativeParseWorkoutIndices(body: ByteArray): String
+    external fun nativeBuildWorkoutDetailReq(idx: Int): ByteArray
+    external fun nativeParseWorkoutDetail(idx: Int, body: ByteArray): String
+    external fun nativeBuildP2pPing(seq: Int): ByteArray
+    external fun nativeBuildDictSyncQuery(seq: Int, dictClass: Int, startMs: Long, endMs: Long): ByteArray
+    external fun nativeBuildP2pAck(seq: Int, src: String, dst: String, code: Int): ByteArray
+    external fun nativeBuildSensorToggle(enabled: Boolean): ByteArray
+    external fun nativeBuildThresholdAlert(enabled: Boolean, threshold: Int): ByteArray
+    external fun nativeBuildStepGoal(goal: Int): ByteArray
+    external fun nativeBuildUserProfile(heightCm: Int, weightKg: Int, age: Int, male: Boolean): ByteArray
+    external fun nativeBuildWatchLanguage(locale: String, imperial: Boolean): ByteArray
+
     fun hexToBytes(hex: String): ByteArray = ByteCodec.hexToBytes(hex)
     fun bytesToHex(bytes: ByteArray): String = ByteCodec.bytesToHex(bytes)
     fun rrListToBeBytes(rr: List<Int>): ByteArray = ByteCodec.rrListToBeBytes(rr)

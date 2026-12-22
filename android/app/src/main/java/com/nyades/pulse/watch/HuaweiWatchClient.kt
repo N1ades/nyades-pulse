@@ -7,7 +7,15 @@ import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.util.Log
 import com.nyades.pulse.NativeCore
+import com.nyades.pulse.data.ArchivePointRow
+import com.nyades.pulse.data.BloodPressureRow
+import com.nyades.pulse.data.PulseConfig
 import com.nyades.pulse.data.PulseStore
+import com.nyades.pulse.data.SkinTempRow
+import com.nyades.pulse.data.SleepSessionRow
+import com.nyades.pulse.data.SleepStagePoint
+import com.nyades.pulse.data.StressRow
+import com.nyades.pulse.data.WorkoutRow
 import com.nyades.pulse.studio.StudioDesign
 import com.nyades.pulse.studio.StudioRenderer
 import com.nyades.pulse.weather.WeatherData
@@ -70,10 +78,18 @@ interface WatchListener {
         battery: Int? = null,
         steps: Int? = null,
         calories: Int? = null,
+        distanceM: Int? = null,
         spo2: Int? = null,
         rhr: Int? = null,
         charging: Boolean? = null,
     )
+    fun onWatchArchivePoints(points: List<ArchivePointRow>)
+    fun onWatchSleepSessions(sessions: List<SleepSessionRow>)
+    fun onWatchStressRecords(records: List<StressRow>)
+    fun onWatchBloodPressure(readings: List<BloodPressureRow>)
+    fun onWatchSkinTemp(readings: List<SkinTempRow>)
+    fun onWatchWorkouts(workouts: List<WorkoutRow>)
+    fun onWatchSyncFinished(summary: String)
     fun onWatchAlarms(alarms: List<WatchAlarmModel>)
     fun onWatchFaces(faces: List<InstalledFaceModel>)
     fun onWatchMediaButton(btnCode: Int)
@@ -112,11 +128,14 @@ class HuaweiWatchClient(
     private val cancelRequested = AtomicBoolean(false)
     private val pausedForBridge = AtomicBoolean(false)
     private val notifSeq = AtomicInteger(100)
+    private val p2pSeq = AtomicInteger(1)
     private val writeLock = Any()
     private val parserLock = Any()
+    private val syncLock = Any()
 
     private val inbox = LinkedBlockingQueue<DecodedPacket>()
     private val uploadInbox = LinkedBlockingQueue<DecodedPacket>()
+    private val downloadInbox = LinkedBlockingQueue<DecodedPacket>()
     private var readerThread: Thread? = null
 
     fun isConnected(): Boolean = connected.get()
@@ -295,6 +314,7 @@ class HuaweiWatchClient(
         sessionKey = ByteArray(0)
         inbox.clear()
         uploadInbox.clear()
+        downloadInbox.clear()
     }
 
     private fun startReaderThread() {
@@ -352,6 +372,10 @@ class HuaweiWatchClient(
             uploadInbox.offer(pkt)
             return
         }
+        if (pkt.sid == 0x2C && pkt.cid == 0x05) {
+            downloadInbox.offer(pkt)
+            return
+        }
         when ((pkt.sid shl 8) or pkt.cid) {
             0x1903 -> {
                 val j = JSONObject(NativeCore.nativeParseTelemetry(0x19, 0x03, pkt.body))
@@ -385,16 +409,32 @@ class HuaweiWatchClient(
             0x0F03, 0x0F04 -> sendPacket(0x0F, pkt.cid, okTlv(), encrypt = true, sliced = false)
             0x3401 -> {
                 val j = JSONObject(NativeCore.nativeParseTelemetry(0x34, 0x01, pkt.body))
-                if (j.optString("p2p") == "battery") {
-                    val bat = if (j.isNull("battery")) null else j.optInt("battery", -1).takeIf { it in 0..100 }
-                    val chg = when (j.optString("charging")) {
-                        "ON" -> true
-                        "OFF" -> false
-                        else -> null
+                when (j.optString("p2p")) {
+                    "battery" -> {
+                        val bat = if (j.isNull("battery")) null else j.optInt("battery", -1).takeIf { it in 0..100 }
+                        val chg = when (j.optString("charging")) {
+                            "ON" -> true
+                            "OFF" -> false
+                            else -> null
+                        }
+                        if (bat != null || chg != null) {
+                            listener.onWatchTelemetry(battery = bat, charging = chg)
+                        }
                     }
-                    if (bat != null || chg != null) {
-                        listener.onWatchTelemetry(battery = bat, charging = chg)
+                    "dict_sync" -> {
+                        val seq = j.optInt("seq", 0)
+                        val src = j.optString("src", "hw.watch.health.filesync")
+                        val dst = j.optString("dst", "hw.unitedevice.datadictionarysync")
+                        runCatching {
+                            val ack = NativeCore.nativeBuildP2pAck(seq, dst, src, 0xCF)
+                            sendPacket(0x34, 0x01, ack, encrypt = true, sliced = false)
+                        }
+                        val recs = j.optJSONArray("records")
+                        if (recs != null && recs.length() > 0) {
+                            handleDictSyncRecords(recs)
+                        }
                     }
+                    else -> inbox.offer(pkt)
                 }
             }
             0x0110 -> {
@@ -640,35 +680,374 @@ class HuaweiWatchClient(
         listener.onWatchNotice("Watch time synced")
     }
 
+    private fun handleDictSyncRecords(recs: JSONArray) {
+        val bpList = mutableListOf<BloodPressureRow>()
+        val tempList = mutableListOf<SkinTempRow>()
+        for (i in 0 until recs.length()) {
+            val r = recs.optJSONObject(i) ?: continue
+            val dictClass = r.optInt("dict_class", 0)
+            val tsMs = r.optLong("start_ms", 0L)
+            val vals = r.optJSONArray("values") ?: continue
+            val map = mutableMapOf<Int, Double>()
+            for (k in 0 until vals.length()) {
+                val pair = vals.optJSONArray(k) ?: continue
+                if (pair.length() >= 2) {
+                    map[pair.optInt(0)] = pair.optDouble(1)
+                }
+            }
+            Log.d(TAG, "DictSync class=$dictClass ts=$tsMs fields=$map")
+            when (dictClass) {
+                10002 -> {
+                    // Blood Pressure: 2006=systolic, 2007=diastolic, 2002/2018/2008=pulse
+                    val sys = (map[2006] ?: map[100021] ?: map[1])?.toInt() ?: continue
+                    val dia = (map[2007] ?: map[100022] ?: map[2])?.toInt() ?: continue
+                    val pulse = (map[2002] ?: map[2018] ?: map[2008] ?: map[100023])?.toInt()?.takeIf { it in 30..230 }
+                    if (sys in 60..250 && dia in 35..170 && sys > dia) {
+                        bpList.add(
+                            BloodPressureRow(
+                                tsMs = tsMs,
+                                systolic = sys,
+                                diastolic = dia,
+                                pulse = pulse,
+                                posture = "sitting",
+                                location = "left_wrist",
+                                source = "watch_d3",
+                            ),
+                        )
+                    }
+                }
+                400012 -> {
+                    // Skin Temperature (Celsius)
+                    val temp = (map[4000121] ?: map[2104] ?: map.values.firstOrNull())?.toFloat() ?: continue
+                    val norm = if (temp > 100f) temp / 10f else temp
+                    if (norm in 28f..43f) {
+                        tempList.add(SkinTempRow(tsMs = tsMs, tempC = norm, source = "watch_d3"))
+                    }
+                }
+            }
+        }
+        if (bpList.isNotEmpty()) listener.onWatchBloodPressure(bpList)
+        if (tempList.isNotEmpty()) listener.onWatchSkinTemp(tempList)
+    }
+
     fun syncHealth() {
         if (!connected.get()) return
-        runCatching {
-            val bp = request(0x01, 0x08, byteArrayOf(0x01, 0x00), true, false, 4000L)
-            val bj = JSONObject(NativeCore.nativeParseTelemetry(0x01, 0x08, bp.body))
-            val bat = if (bj.isNull("battery")) null else bj.optInt("battery", -1).takeIf { it in 0..100 }
-            if (bat != null) listener.onWatchTelemetry(battery = bat)
+        synchronized(syncLock) {
+            if (!connected.get()) return
+            val nowSecs = System.currentTimeMillis() / 1000L
+            var gotArchive = 0
+            var gotSleep = 0
+            var gotStress = 0
+            var gotWorkouts = 0
+
+            // 1. Battery (01/08)
+            runCatching {
+                val bp = request(0x01, 0x08, byteArrayOf(0x01, 0x00), true, false, 4000L)
+                val bj = JSONObject(NativeCore.nativeParseTelemetry(0x01, 0x08, bp.body))
+                val bat = if (bj.isNull("battery")) null else bj.optInt("battery", -1).takeIf { it in 0..100 }
+                if (bat != null) listener.onWatchTelemetry(battery = bat)
+            }
+
+            // 2. Today's Activity Totals (07/03: steps, calories, distance)
+            runCatching {
+                val fp = request(0x07, 0x03, byteArrayOf(0x01, 0x00), true, false, 4000L)
+                val fj = JSONObject(NativeCore.nativeParseTelemetry(0x07, 0x03, fp.body))
+                val steps = if (fj.isNull("steps")) null else fj.optInt("steps")
+                val cal = if (fj.isNull("calories")) null else fj.optInt("calories")
+                val dist = if (fj.isNull("distance")) null else fj.optInt("distance")
+                if (steps != null || cal != null || dist != null) {
+                    listener.onWatchTelemetry(steps = steps, calories = cal, distanceM = dist)
+                }
+            }
+
+            // 3. 24h Continuous Archive HR / Resting HR / SpO2 (07/0A + 07/0B)
+            runCatching {
+                val cntReq = NativeCore.nativeBuildArchiveCountReq(nowSecs - 86_400L, nowSecs)
+                val cntPkt = request(0x07, 0x0A, cntReq, true, false, 4000L)
+                val totalFrames = NativeCore.nativeParseArchiveCount(cntPkt.body)
+                if (totalFrames > 0) {
+                    val startIdx = (totalFrames - 32).coerceAtLeast(0)
+                    val points = mutableListOf<ArchivePointRow>()
+                    var latestSpo2: Int? = null
+                    var latestRhr: Int? = null
+                    for (idx in startIdx until totalFrames) {
+                        if (!connected.get()) break
+                        val fReq = NativeCore.nativeBuildArchiveFrameReq(idx)
+                        val sp = runCatching { request(0x07, 0x0B, fReq, true, false, 3500L) }.getOrNull() ?: continue
+                        val arr = JSONArray(NativeCore.nativeParseArchiveSamples(sp.body))
+                        for (i in 0 until arr.length()) {
+                            val o = arr.getJSONObject(i)
+                            val bpm = if (o.isNull("bpm")) null else o.optInt("bpm")
+                            val rhr = if (o.isNull("rest_hr")) null else o.optInt("rest_hr")
+                            val spo2 = if (o.isNull("spo2")) null else o.optInt("spo2")
+                            points.add(ArchivePointRow(o.getLong("epoch_secs"), bpm, rhr, spo2))
+                            if (spo2 != null) latestSpo2 = spo2
+                            if (rhr != null) latestRhr = rhr
+                        }
+                    }
+                    gotArchive = points.size
+                    if (points.isNotEmpty()) listener.onWatchArchivePoints(points)
+                    if (latestSpo2 != null || latestRhr != null) {
+                        listener.onWatchTelemetry(spo2 = latestSpo2, rhr = latestRhr)
+                    }
+                }
+            }
+
+            // 4. TruSleep (0x2C sequence_data, fileType=0x16, dictId=700013, last 14 days)
+            runCatching {
+                val sleepBytes = download2cFile(
+                    filename = "sequence_data",
+                    fileType = 0x16,
+                    startSecs = nowSecs - 14L * 86_400L,
+                    endSecs = nowSecs,
+                    dictId = 700013,
+                )
+                if (sleepBytes != null && sleepBytes.size >= 32) {
+                    val arr = JSONArray(NativeCore.nativeParseTruSleepSequence(sleepBytes))
+                    val nights = mutableListOf<SleepSessionRow>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val stArr = o.optJSONArray("stages") ?: JSONArray()
+                        val stages = mutableListOf<SleepStagePoint>()
+                        for (k in 0 until stArr.length()) {
+                            val so = stArr.getJSONObject(k)
+                            stages.add(SleepStagePoint(so.getLong("start_secs"), so.getLong("end_secs"), so.getInt("stage")))
+                        }
+                        nights.add(
+                            SleepSessionRow(
+                                startSecs = o.getLong("start_secs"),
+                                endSecs = o.getLong("end_secs"),
+                                bedSecs = if (o.isNull("bed_time_secs")) null else o.optLong("bed_time_secs"),
+                                wakeSecs = if (o.isNull("wakeup_time_secs")) null else o.optLong("wakeup_time_secs"),
+                                score = if (o.isNull("score")) null else o.optInt("score"),
+                                efficiency = if (o.isNull("efficiency")) null else o.optInt("efficiency"),
+                                latencyMin = if (o.isNull("latency_min")) null else o.optInt("latency_min"),
+                                deepMin = o.optInt("deep_min", 0),
+                                lightMin = o.optInt("light_min", 0),
+                                remMin = o.optInt("rem_min", 0),
+                                awakeMin = o.optInt("awake_min", 0),
+                                napMin = o.optInt("nap_min", 0),
+                                totalSleepMin = o.optInt("total_sleep_min", 0),
+                                avgHr = if (o.isNull("avg_hr")) null else o.optInt("avg_hr"),
+                                minHr = if (o.isNull("min_hr")) null else o.optInt("min_hr"),
+                                maxHr = if (o.isNull("max_hr")) null else o.optInt("max_hr"),
+                                avgSpo2 = if (o.isNull("avg_spo2")) null else o.optInt("avg_spo2"),
+                                minSpo2 = if (o.isNull("min_spo2")) null else o.optInt("min_spo2"),
+                                maxSpo2 = if (o.isNull("max_spo2")) null else o.optInt("max_spo2"),
+                                avgHrv = if (o.isNull("avg_hrv")) null else o.optInt("avg_hrv"),
+                                avgBreathRate = if (o.isNull("avg_breath_rate")) null else o.optInt("avg_breath_rate"),
+                                rdi = if (o.isNull("rdi")) null else o.optDouble("rdi").toFloat(),
+                                wakeCount = if (o.isNull("wake_count")) null else o.optInt("wake_count"),
+                                turnoverCount = if (o.isNull("turnover_count")) null else o.optInt("turnover_count"),
+                                stages = stages,
+                            ),
+                        )
+                    }
+                    gotSleep = nights.size
+                    if (nights.isNotEmpty()) listener.onWatchSleepSessions(nights)
+                }
+            }
+
+            // 5. Continuous Stress (0x2C rrisqi_data.bin, fileType=0x10, last 72h)
+            runCatching {
+                val stressBytes = download2cFile(
+                    filename = "rrisqi_data.bin",
+                    fileType = 0x10,
+                    startSecs = nowSecs - 72L * 3600L,
+                    endSecs = nowSecs,
+                    dictId = 0,
+                )
+                if (stressBytes != null && stressBytes.size >= 48 + 66) {
+                    val arr = JSONArray(NativeCore.nativeParseStressBin(stressBytes))
+                    val rows = mutableListOf<StressRow>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        rows.add(
+                            StressRow(
+                                startSecs = o.getLong("start_secs"),
+                                endSecs = o.getLong("end_secs"),
+                                score = o.getInt("score"),
+                                level = o.getInt("level"),
+                                measureType = o.optInt("measure_type", 0),
+                            ),
+                        )
+                    }
+                    gotStress = rows.size
+                    if (rows.isNotEmpty()) listener.onWatchStressRecords(rows)
+                }
+            }
+
+            // 6. Workouts (17/07 + 17/08, last 30 days)
+            runCatching {
+                val wReq = NativeCore.nativeBuildWorkoutCountReq(nowSecs - 30L * 86_400L, nowSecs)
+                val wPkt = request(0x17, 0x07, wReq, true, false, 4000L)
+                val idxArr = JSONArray(NativeCore.nativeParseWorkoutIndices(wPkt.body))
+                val workouts = mutableListOf<WorkoutRow>()
+                val startI = (idxArr.length() - 12).coerceAtLeast(0)
+                for (i in startI until idxArr.length()) {
+                    val wn = idxArr.getInt(i)
+                    val dReq = NativeCore.nativeBuildWorkoutDetailReq(wn)
+                    val dp = runCatching { request(0x17, 0x08, dReq, true, false, 3500L) }.getOrNull() ?: continue
+                    val jsonStr = NativeCore.nativeParseWorkoutDetail(wn, dp.body)
+                    if (jsonStr.isNotEmpty()) {
+                        val o = JSONObject(jsonStr)
+                        workouts.add(
+                            WorkoutRow(
+                                startSecs = o.getLong("start_secs"),
+                                endSecs = o.getLong("end_secs"),
+                                sportType = o.optInt("sport_type", 0),
+                                durationSecs = o.optInt("duration_secs", 0),
+                                calories = o.optInt("calories", 0),
+                                distanceM = o.optInt("distance_m", 0),
+                                steps = o.optInt("steps", 0),
+                                avgHr = if (o.isNull("avg_hr")) null else o.optInt("avg_hr"),
+                                maxHr = if (o.isNull("max_hr")) null else o.optInt("max_hr"),
+                            ),
+                        )
+                    }
+                }
+                gotWorkouts = workouts.size
+                if (workouts.isNotEmpty()) listener.onWatchWorkouts(workouts)
+            }
+
+            // 7. P2P DataDictionarySync (34/01) ping + Blood Pressure (10002) & Skin Temp (400012)
+            runCatching {
+                val nowMs = System.currentTimeMillis()
+                val pingBody = NativeCore.nativeBuildP2pPing(p2pSeq.getAndIncrement())
+                sendPacket(0x34, 0x01, pingBody, encrypt = true, sliced = true)
+                Thread.sleep(250L)
+                for (dcls in listOf(10002, 400012)) {
+                    val qBody = NativeCore.nativeBuildDictSyncQuery(
+                        p2pSeq.getAndIncrement(),
+                        dcls,
+                        nowMs - 14L * 86_400_000L,
+                        nowMs,
+                    )
+                    sendPacket(0x34, 0x01, qBody, encrypt = true, sliced = true)
+                    Thread.sleep(300L)
+                }
+            }
+
+            val summary = "Synced: $gotSleep sleep · $gotArchive HR pts · $gotStress stress · $gotWorkouts workouts"
+            Log.i(TAG, summary)
+            listener.onWatchSyncFinished(summary)
         }
-        runCatching {
-            val fp = request(0x07, 0x03, byteArrayOf(0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00), true, false, 5000L)
-            val fj = JSONObject(NativeCore.nativeParseTelemetry(0x07, 0x03, fp.body))
-            val steps = if (fj.isNull("steps")) null else fj.optInt("steps")
-            val cal = if (fj.isNull("calories")) null else fj.optInt("calories")
-            if (steps != null || cal != null) listener.onWatchTelemetry(steps = steps, calories = cal)
+    }
+
+    private fun download2cFile(
+        filename: String,
+        fileType: Int,
+        startSecs: Long,
+        endSecs: Long,
+        dictId: Int,
+    ): ByteArray? {
+        val initReq = NativeCore.nativeBuildFileInitReq(filename, fileType, startSecs, endSecs, dictId)
+        val initPkt = request(0x2C, 0x01, initReq, encrypt = true, sliced = false, timeoutMs = 5000L)
+        val initInfo = JSONObject(NativeCore.nativeParseFileInitReply(initPkt.body))
+        if (!initInfo.optBoolean("ok")) return null
+        val fileId = initInfo.optInt("file_id", -1)
+        val fileSize = initInfo.optInt("file_size", 0)
+        if (fileId < 0 || fileSize <= 0 || fileSize > 2_000_000) return null
+
+        val pReq = NativeCore.nativeBuildFileParamsReq(fileId)
+        val pPkt = runCatching { request(0x2C, 0x03, pReq, encrypt = true, sliced = false, timeoutMs = 4000L) }.getOrNull()
+        val pInfo = pPkt?.let { JSONObject(NativeCore.nativeParseFileParamsReply(it.body)) }
+        val maxBlock = pInfo?.optInt("max_block", 1024)?.coerceIn(128, 4096) ?: 1024
+        val noEncrypt = pInfo?.optBoolean("no_encrypt", false) ?: false
+
+        val out = ByteArray(fileSize)
+        var off = 0
+        try {
+            while (off < fileSize && connected.get()) {
+                val reqLen = (fileSize - off).coerceAtMost(maxBlock)
+                downloadInbox.clear()
+                val cReq = NativeCore.nativeBuildFileChunkReq(fileId, off, reqLen, fileType, dictId)
+                sendPacket(0x2C, 0x04, cReq, encrypt = !noEncrypt, sliced = false)
+                var gotBlock = 0
+                val deadline = System.currentTimeMillis() + 6000L
+                while (gotBlock < reqLen && System.currentTimeMillis() < deadline && connected.get()) {
+                    val pkt = downloadInbox.poll(350L, TimeUnit.MILLISECONDS) ?: continue
+                    val meta = JSONObject(NativeCore.nativeParseFileChunkMeta(pkt.body))
+                    if (!meta.optBoolean("ok")) continue
+                    val boff = meta.optInt("offset", -1)
+                    val dOff = meta.optInt("data_offset", 6)
+                    val dLen = meta.optInt("data_len", 0)
+                    if (boff < 0 || dLen <= 0 || dOff + dLen > pkt.body.size) continue
+                    val copyLen = dLen.coerceAtMost(fileSize - boff).coerceAtLeast(0)
+                    if (copyLen > 0) {
+                        System.arraycopy(pkt.body, dOff, out, boff, copyLen)
+                        gotBlock += copyLen
+                    }
+                }
+                if (gotBlock == 0) break
+                off += gotBlock
+            }
+        } finally {
+            runCatching {
+                sendPacket(0x2C, 0x06, NativeCore.nativeBuildFileDoneReq(fileId), encrypt = true, sliced = false)
+            }
         }
-        runCatching {
-            val sp = request(0x07, 0x0B, byteArrayOf(0x01, 0x00), true, false, 5000L)
-            val sj = JSONObject(NativeCore.nativeParseTelemetry(0x07, 0x0B, sp.body))
-            val spo2 = if (sj.isNull("spo2")) null else sj.optInt("spo2")
-            val rhr = if (sj.isNull("rhr")) null else sj.optInt("rhr")
-            if (spo2 != null || rhr != null) listener.onWatchTelemetry(spo2 = spo2, rhr = rhr)
-        }
+        return if (off > 0) out else null
     }
 
     fun findWatch(start: Boolean) {
         if (!connected.get()) return
         val body = NativeCore.nativeBuildFindWatch(start)
-        sendPacket(0x09, 0x03, body, encrypt = true, sliced = false)
+        // Watch D3 uses 0x37/0x01 (hw.unitedevice.finddevice)
+        sendPacket(0x37, 0x01, body, encrypt = true, sliced = false)
         listener.onWatchNotice(if (start) "Ringing Watch D3…" else "Stopped Watch ring")
+    }
+
+    fun applyWatchSensors(cfg: PulseConfig) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            runCatching { request(0x07, 0x17, NativeCore.nativeBuildSensorToggle(cfg.watchAutoHr), true, false, 4000L) }
+            runCatching { request(0x07, 0x16, NativeCore.nativeBuildSensorToggle(cfg.watchTruSleep), true, false, 4000L) }
+            runCatching { request(0x07, 0x24, NativeCore.nativeBuildSensorToggle(cfg.watchAutoSpo2), true, false, 4000L) }
+            runCatching {
+                request(
+                    0x07, 0x25,
+                    NativeCore.nativeBuildThresholdAlert(cfg.watchLowSpo2Alert, cfg.watchLowSpo2Pct),
+                    true, false, 4000L,
+                )
+            }
+            runCatching { request(0x07, 0x2A, NativeCore.nativeBuildSensorToggle(cfg.watchAutoSkinTemp), true, false, 4000L) }
+            runCatching { request(0x20, 0x09, NativeCore.nativeBuildSensorToggle(cfg.watchAutoStress), true, false, 4000L) }
+            runCatching {
+                request(
+                    0x07, 0x1D,
+                    NativeCore.nativeBuildThresholdAlert(cfg.watchHighHrAlert, cfg.watchHighHrBpm),
+                    true, false, 4000L,
+                )
+            }
+            runCatching {
+                request(
+                    0x07, 0x22,
+                    NativeCore.nativeBuildThresholdAlert(cfg.watchLowHrAlert, cfg.watchLowHrBpm),
+                    true, false, 4000L,
+                )
+            }
+            runCatching { request(0x07, 0x01, NativeCore.nativeBuildStepGoal(cfg.watchStepGoal), true, false, 4000L) }
+            listener.onWatchNotice("Applied Watch D3 sensors & ${cfg.watchStepGoal} step goal")
+        }
+    }
+
+    fun applyUserProfile(heightCm: Int, weightKg: Int, age: Int, male: Boolean) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            val body = NativeCore.nativeBuildUserProfile(heightCm, weightKg, age, male)
+            request(0x07, 0x02, body, encrypt = true, sliced = false, timeoutMs = 4000L)
+            listener.onWatchNotice("Body profile synced to Watch D3")
+        }
+    }
+
+    fun applyWatchLanguage(locale: String, imperial: Boolean) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            val body = NativeCore.nativeBuildWatchLanguage(locale, imperial)
+            request(0x0C, 0x01, body, encrypt = true, sliced = false, timeoutMs = 5000L)
+            listener.onWatchNotice("Watch language set: $locale (${if (imperial) "Imperial" else "Metric"})")
+        }
     }
 
     fun sendNotification(pkg: String, appName: String, title: String, text: String, silent: Boolean = false) {

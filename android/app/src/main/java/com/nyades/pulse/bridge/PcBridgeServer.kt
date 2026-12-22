@@ -63,6 +63,7 @@ class PcBridgeServer(
     @Volatile
     private var activeClientMode: Int = 0
     private val txLock = Any()
+    private val clientLock = Any()
 
     fun isRunning(): Boolean = running.get()
 
@@ -81,7 +82,16 @@ class PcBridgeServer(
                     } catch (_: IOException) {
                         break
                     }
-                    handleClient(client)
+                    // Preempt any stale half-open PC connection immediately so instant reconnect works
+                    runCatching { activeClientSocket?.close() }
+                    Thread({
+                        synchronized(clientLock) {
+                            handleClient(client)
+                        }
+                    }, "npb1-client").apply {
+                        isDaemon = true
+                        start()
+                    }
                 }
             } catch (e: Exception) {
                 if (running.get()) {

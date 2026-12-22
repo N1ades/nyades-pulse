@@ -300,10 +300,26 @@ pub fn encrypt_body(raw: &[u8], key: &[u8], gcm: bool) -> Result<Vec<u8>, String
 }
 
 pub fn decrypt_packet(pkt: Packet, key: Option<&[u8]>, gcm: bool) -> Packet {
-    let (Some(k), Some(tlv)) = (key, pkt.tlv.as_ref()) else {
+    let Some(k) = key else {
         return pkt;
     };
-    if !pkt.is_encrypted() {
+    let parsed_tlv;
+    let tlv = if let Some(t) = pkt.tlv.as_ref() {
+        t
+    } else if pkt.raw_body.len() >= 3
+        && pkt.raw_body[0] == 0x7C
+        && pkt.raw_body[1] == 0x01
+        && pkt.raw_body[2] == 0x01
+    {
+        parsed_tlv = Tlv::parse(&pkt.raw_body);
+        match parsed_tlv.as_ref() {
+            Some(t) => t,
+            None => return pkt,
+        }
+    } else {
+        return pkt;
+    };
+    if tlv.get(0x7C) != Some(&[1]) {
         return pkt;
     }
     let (Some(iv), Some(ct)) = (tlv.get(0x7D), tlv.get(0x7E)) else {

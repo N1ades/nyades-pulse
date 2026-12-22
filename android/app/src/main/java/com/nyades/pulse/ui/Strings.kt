@@ -1,17 +1,93 @@
 package com.nyades.pulse.ui
 
-class Strings(private val ru: Boolean) {
-    val tabPulse get() = if (ru) "Пульс" else "Pulse"
+class Strings(val ru: Boolean) {
+    val tabPulse get() = if (ru) "Здоровье" else "Health"
     val tabBridge get() = if (ru) "Мост ПК" else "Bridge"
     val tabVrchat get() = "VRChat"
     val tabStudio get() = if (ru) "Студия" else "Studio"
     val tabWatch get() = if (ru) "Часы" else "Watch"
 
+    // Health Hub sections
+    val secOverview get() = if (ru) "Обзор" else "Overview"
+    val secHeart get() = if (ru) "Пульс" else "Heart"
+    val secSleep get() = if (ru) "Сон" else "Sleep"
+    val secBp get() = if (ru) "Давление" else "BP"
+    val secVitals get() = if (ru) "Стресс" else "Stress"
+    val secFit get() = "Google Fit"
+
+    val readinessTitle get() = if (ru) "Готовность организма" else "Daily Readiness"
+    val syncWatchNow get() = if (ru) "Синхр. часы" else "Sync Watch"
+    val syncing get() = if (ru) "Синхронизация…" else "Syncing…"
     val liveHr get() = if (ru) "Пульс в реальном времени" else "Live HR from watch"
     val activeRri get() = if (ru) "Точный HRV (RR-интервалы)" else "Active HRV (RR intervals)"
     val exportCsv get() = if (ru) "Экспорт CSV" else "Export CSV"
     val resetSession get() = if (ru) "Сброс" else "Reset"
 
+    // Heart
+    val heartTitle get() = if (ru) "Пульс и HRV" else "Heart Rate & HRV"
+    val heart24h get() = if (ru) "Архив пульса за 24ч" else "24h Watch HR Archive"
+    val restingHr get() = if (ru) "В покое" else "Resting"
+
+    // Sleep
+    val sleepTitle get() = if (ru) "Сон · TruSleep™" else "Sleep · TruSleep™"
+    val sleepScoreShort get() = if (ru) "Оценка" else "Score"
+    val sleepEfficiency get() = if (ru) "Эффективность" else "Efficiency"
+    val stageDeep get() = if (ru) "Глубокий" else "Deep"
+    val stageLight get() = if (ru) "Лёгкий" else "Light"
+    val stageRem get() = "REM"
+    val stageAwake get() = if (ru) "Бодрств." else "Awake"
+    val stageNap get() = if (ru) "Дневной" else "Nap"
+    val breathRate get() = if (ru) "Дыхание" else "Breath"
+    val noSleepYet get() = if (ru) {
+        "Подключите Watch D3 и нажмите «Синхр. часы», чтобы загрузить фазы сна TruSleep."
+    } else {
+        "Connect Watch D3 and tap Sync Watch to pull TruSleep nights & stages."
+    }
+
+    // Blood Pressure
+    val bpTitle get() = if (ru) "Давление" else "Blood Pressure"
+    val bpLogBtn get() = if (ru) "+ Записать" else "+ Log Reading"
+    val bpDialogTitle get() = if (ru) "Новое измерение давления" else "Log Blood Pressure"
+    val bpSys get() = if (ru) "Систолическое (верхнее)" else "Systolic (mmHg)"
+    val bpDia get() = if (ru) "Диастолическое (нижнее)" else "Diastolic (mmHg)"
+    val bpPulse get() = if (ru) "Пульс (уд/мин)" else "Pulse (BPM)"
+    val bpNote get() = if (ru) "Заметка (необяз.)" else "Note (optional)"
+    val bpSave get() = if (ru) "Сохранить" else "Save"
+    val bpEmpty get() = if (ru) {
+        "Измерьте давление манжетой Watch D3 или добавьте замер вручную — данные сразу синхронизируются с Google Fit."
+    } else {
+        "Measure with Watch D3 cuff or log a reading — synced straight to Google Fit via Health Connect."
+    }
+
+    fun bpCategory(sys: Int, dia: Int): Pair<String, Long> = when {
+        sys >= 180 || dia >= 120 -> (if (ru) "Криз" else "Crisis") to 0xFFEF4444
+        sys >= 140 || dia >= 90 -> (if (ru) "Высокое II" else "High Stage 2") to 0xFFFB7185
+        sys >= 130 || dia >= 80 -> (if (ru) "Высокое I" else "High Stage 1") to 0xFFF97316
+        sys >= 120 && dia < 80 -> (if (ru) "Повышенное" else "Elevated") to 0xFFFBBF24
+        sys < 90 || dia < 60 -> (if (ru) "Пониженное" else "Low") to 0xFF38BDF8
+        else -> (if (ru) "Норма" else "Optimal") to 0xFF34D399
+    }
+
+    // Stress, SpO2, Activity
+    val stressTitle get() = if (ru) "Стресс (48ч)" else "Stress (48h)"
+    fun stressLevelLabel(level: Int): String = when (level) {
+        1 -> if (ru) "Спокойствие" else "Relaxed"
+        2 -> if (ru) "Норма" else "Normal"
+        3 -> if (ru) "Умеренный" else "Moderate"
+        else -> if (ru) "Высокий" else "High"
+    }
+    val spo2TempTitle get() = if (ru) "SpO2 и Температура" else "SpO2 & Skin Temp"
+    val activityTitle get() = if (ru) "Активность и Тренировки" else "Activity & Workouts"
+
+    // Google Fit / Health Connect
+    val fitTitle get() = if (ru) "Google Fit и Health Connect" else "Google Fit & Health Connect"
+    val fitConnect get() = if (ru) "Подключить Google Fit" else "Connect Google Fit"
+    val fitSyncNow get() = if (ru) "Синхр. в Google Fit" else "Sync to Google Fit"
+    val fitOpen get() = if (ru) "Открыть Google Fit" else "Open Google Fit"
+    val fitAutoSync get() = if (ru) "Авто-синхронизация после часов" else "Auto-sync after Watch sync"
+    val fitSettings get() = if (ru) "Настройки Health Connect" else "Health Connect Settings"
+
+    // Bridge / Pairing
     val pcBridgeTitle get() = if (ru) "Мост к ПК (Windows)" else "PC Bridge (Windows)"
     val pcBridgeDesc get() = if (ru) {
         "Позволяет ПК-версии Nyades Pulse подключиться к часам через этот телефон по Wi-Fi или USB (AES-256-GCM)."
@@ -36,22 +112,40 @@ class Strings(private val ru: Boolean) {
         "Required by Watch D3 (Huawei Health → Me → Profile, or copy from Windows Pulse)."
     }
 
+    // VRChat
     val vrchatOsc get() = if (ru) "Отправка VRChat OSC" else "VRChat OSC Output"
     val vrchatHost get() = if (ru) "IP адрес ПК / Quest с VRChat" else "VRChat PC / Quest IP"
     val touchAlerts get() = if (ru) "Вибрация от касаний (8 зон)" else "VRChat Touch Alerts (8 Zones)"
     val chatboxTitle get() = if (ru) "Реактивный Chatbox 2.0" else "Reactive Chatbox 2.0"
 
+    // Studio
     val studioTitle get() = if (ru) "Студия циферблатов Watch D3" else "Watch D3 Screen Studio"
     val pickPhoto get() = if (ru) "Выбрать фото" else "Pick Photo"
     val clearPhoto get() = if (ru) "Убрать фото" else "Clear Photo"
     val pushToWatch get() = if (ru) "Загрузить на часы" else "Push to Watch D3"
     val installedFaces get() = if (ru) "Циферблаты на часах" else "Installed Watch Faces"
 
+    // Watch Tab & Sensors
     val quickActions get() = if (ru) "Управление часами" else "Watch Controls"
     val findWatch get() = if (ru) "Найти часы" else "Find Watch"
     val stopRing get() = if (ru) "Стоп" else "Stop Ring"
     val syncTime get() = if (ru) "Синхр. время" else "Sync Time"
-    val syncHealth get() = if (ru) "Синхр. здоровье" else "Sync Health"
+    val syncHealth get() = if (ru) "Полная синхр." else "Full Sync"
+    val sensorsTitle get() = if (ru) "Датчики и мониторинг Watch D3" else "Watch D3 Sensors & Alerts"
+    val sensorAutoHr get() = if (ru) "Непрерывный пульс 24/7" else "24/7 Continuous HR"
+    val sensorTruSleep get() = if (ru) "Мониторинг сна TruSleep™" else "Huawei TruSleep™"
+    val sensorAutoSpo2 get() = if (ru) "Авто-измерение SpO2" else "Auto SpO2 Monitoring"
+    val sensorSkinTemp get() = if (ru) "Непрерывная темп. кожи" else "Continuous Skin Temp"
+    val sensorAutoStress get() = if (ru) "Авто-тест стресса" else "Auto Stress Tracking"
+    val sensorHighHr get() = if (ru) "Тревога высокого пульса" else "High HR Alert"
+    val sensorLowHr get() = if (ru) "Тревога низкого пульса" else "Low HR Alert"
+    val sensorLowSpo2 get() = if (ru) "Тревога низкого SpO2" else "Low SpO2 Alert"
+    val stepGoalLabel get() = if (ru) "Цель шагов в день" else "Daily Step Goal"
+    val applySensors get() = if (ru) "Применить на Watch D3" else "Apply to Watch D3"
+    val profileTitle get() = if (ru) "Профиль тела и единицы" else "Body Profile & Units"
+    val applyProfile get() = if (ru) "Синхр. профиль" else "Sync Profile"
+    val applyWatchLang get() = if (ru) "Язык и единицы на часы" else "Sync Watch Locale"
+
     val phoneNotifs get() = if (ru) "Уведомления с телефона на часы" else "Mirror Phone Notifications"
     val messengersOnly get() = if (ru) "Только мессенджеры и почта" else "Messengers & email only"
     val grantNotifAccess get() = if (ru) "Разрешить доступ к уведомлениям" else "Open Notification Access"
@@ -59,5 +153,6 @@ class Strings(private val ru: Boolean) {
     val weatherTitle get() = if (ru) "Живая погода (Open-Meteo)" else "Live Weather (Open-Meteo)"
     val pushWeather get() = if (ru) "Отправить погоду" else "Fetch & Push"
     val alarmsTitle get() = if (ru) "Будильники часов (до 5)" else "Watch Alarms (up to 5)"
+    val addAlarm get() = if (ru) "+ Добавить" else "+ Add Alarm"
     val languageLabel get() = if (ru) "Язык приложения" else "App Language"
 }

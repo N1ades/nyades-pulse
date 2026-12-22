@@ -4,6 +4,7 @@
 pub mod bridge;
 pub mod crypto;
 pub mod engine;
+pub mod health_proto;
 pub mod proto;
 
 use bridge::BridgeCrypto;
@@ -799,19 +800,31 @@ pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseTelemetry<'lo
         (0x27, 0x08) => serde_json::json!({ "gallery": engine::parse_gallery_read(&tlv) }),
         (0x34, 0x01) => {
             let src = tlv.get_str(0x03);
+            let dst = tlv.get_str(0x04);
+            let cmd = tlv.get_u64(0x01);
+            let seq = tlv.get_u64(0x02);
             let data = tlv.get(0x07).unwrap_or_default();
             if src == "com.huawei.BatteryEventMgr" {
                 serde_json::json!({
                     "p2p": "battery",
-                    "cmd": tlv.get_u64(0x01),
-                    "seq": tlv.get_u64(0x02),
+                    "cmd": cmd,
+                    "seq": seq,
                     "src": src,
-                    "dst": tlv.get_str(0x04),
+                    "dst": dst,
                     "battery": proto::json_i64(data, "powerValue"),
                     "charging": proto::json_str(data, "chargingStatus"),
                 })
+            } else if src.contains("filesync") && cmd == Some(2) {
+                serde_json::json!({
+                    "p2p": "dict_sync",
+                    "cmd": cmd,
+                    "seq": seq,
+                    "src": src,
+                    "dst": dst,
+                    "records": health_proto::parse_dict_sync_payload(data),
+                })
             } else {
-                serde_json::json!({ "p2p": src })
+                serde_json::json!({ "p2p": src, "cmd": cmd, "seq": seq, "code": tlv.get_u64(0x08) })
             }
         }
         _ => serde_json::json!({}),
@@ -1074,6 +1087,337 @@ pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeTouchStop<'local>(
     }
 }
 
+// ============================================================================
+// Watch D3 Health Suite Parsers & Sensor Control Builders
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildArchiveCountReq<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    start_secs: jlong,
+    end_secs: jlong,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_archive_count_req(start_secs as u32, end_secs as u32))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildArchiveFrameReq<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    idx: jint,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_archive_frame_req(idx.max(0) as u16))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseArchiveCount<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jint {
+    let raw = read_jbytes(&env, body);
+    Tlv::parse(&raw)
+        .and_then(|t| health_proto::parse_archive_count(&t))
+        .map(i32::from)
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseArchiveSamples<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, body);
+    let samples = Tlv::parse(&raw)
+        .map(|t| health_proto::parse_archive_samples(&t))
+        .unwrap_or_default();
+    jstr(&mut env, &serde_json::to_string(&samples).unwrap_or_else(|_| "[]".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildFileInitReq<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    filename: JString<'local>,
+    file_type: jint,
+    start_secs: jlong,
+    end_secs: jlong,
+    dict_id: jint,
+) -> jbyteArray {
+    let fname = read_jstr(&mut env, filename);
+    let bytes = health_proto::build_file_init_req(
+        &fname,
+        file_type as u8,
+        start_secs as u32,
+        end_secs as u32,
+        dict_id.max(0) as u32,
+    );
+    jbytes(&env, &bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseFileInitReply<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, body);
+    let info = Tlv::parse(&raw)
+        .map(|t| health_proto::parse_file_init_reply(&t))
+        .unwrap_or_default();
+    jstr(&mut env, &serde_json::to_string(&info).unwrap_or_default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildFileParamsReq<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    file_id: jint,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_file_params_req(file_id as u8))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseFileParamsReply<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, body);
+    let info = Tlv::parse(&raw)
+        .map(|t| health_proto::parse_file_params_reply(&t))
+        .unwrap_or(health_proto::FileParamsInfo {
+            max_block: 1024,
+            no_encrypt: false,
+        });
+    jstr(&mut env, &serde_json::to_string(&info).unwrap_or_default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildFileChunkReq<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    file_id: jint,
+    offset: jint,
+    length: jint,
+    file_type: jint,
+    dict_id: jint,
+) -> jbyteArray {
+    let bytes = health_proto::build_file_chunk_req(
+        file_id as u8,
+        offset.max(0) as u32,
+        length.max(0) as u32,
+        file_type as u8,
+        dict_id.max(0) as u32,
+    );
+    jbytes(&env, &bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseFileChunkMeta<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    raw_body: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, raw_body);
+    let j = match health_proto::parse_file_chunk(&raw) {
+        Some((fid, off, data)) => serde_json::json!({
+            "ok": true,
+            "file_id": fid,
+            "offset": off,
+            "data_offset": 6,
+            "data_len": data.len(),
+        }),
+        None => serde_json::json!({ "ok": false }),
+    };
+    jstr(&mut env, &j.to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildFileDoneReq<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    file_id: jint,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_file_done_req(file_id as u8))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseTruSleepSequence<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    file_bytes: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, file_bytes);
+    let sessions = health_proto::parse_trusleep_sequence(&raw);
+    jstr(&mut env, &serde_json::to_string(&sessions).unwrap_or_else(|_| "[]".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseStressBin<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    file_bytes: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, file_bytes);
+    let entries = health_proto::parse_stress_bin(&raw);
+    jstr(&mut env, &serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildWorkoutCountReq<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    start_secs: jlong,
+    end_secs: jlong,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_workout_count_req(start_secs as u32, end_secs as u32))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseWorkoutIndices<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, body);
+    let idx = Tlv::parse(&raw)
+        .map(|t| health_proto::parse_workout_indices(&t))
+        .unwrap_or_default();
+    jstr(&mut env, &serde_json::to_string(&idx).unwrap_or_else(|_| "[]".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildWorkoutDetailReq<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    idx: jint,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_workout_detail_req(idx.max(0) as u16))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseWorkoutDetail<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    idx: jint,
+    body: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, body);
+    let w = Tlv::parse(&raw).and_then(|t| health_proto::parse_workout_detail(idx.max(0) as u16, &t));
+    match w {
+        Some(item) => jstr(&mut env, &serde_json::to_string(&item).unwrap_or_default()),
+        None => jstr(&mut env, ""),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildP2pPing<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    seq: jint,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_p2p_ping(seq as u16))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildDictSyncQuery<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    seq: jint,
+    dict_class: jint,
+    start_ms: jlong,
+    end_ms: jlong,
+) -> jbyteArray {
+    jbytes(
+        &env,
+        &health_proto::build_dict_sync_query(
+            seq as u16,
+            dict_class.max(0) as u32,
+            start_ms.max(0) as u64,
+            end_ms.max(0) as u64,
+        ),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildP2pAck<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    seq: jint,
+    src: JString<'local>,
+    dst: JString<'local>,
+    code: jint,
+) -> jbyteArray {
+    let s = read_jstr(&mut env, src);
+    let d = read_jstr(&mut env, dst);
+    jbytes(&env, &health_proto::build_p2p_ack(seq as u16, &s, &d, code as u32))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildSensorToggle<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    enabled: jboolean,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_sensor_toggle(enabled != 0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildThresholdAlert<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    enabled: jboolean,
+    threshold: jint,
+) -> jbyteArray {
+    jbytes(
+        &env,
+        &health_proto::build_threshold_alert(enabled != 0, threshold.clamp(30, 220) as u8),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildStepGoal<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    goal: jint,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_step_goal(goal.max(1000) as u32))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildUserProfile<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    height_cm: jint,
+    weight_kg: jint,
+    age: jint,
+    male: jboolean,
+) -> jbyteArray {
+    jbytes(
+        &env,
+        &health_proto::build_user_profile(
+            height_cm.clamp(100, 230) as u8,
+            weight_kg.clamp(30, 220) as u8,
+            age.clamp(10, 110) as u8,
+            male != 0,
+        ),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildWatchLanguage<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    locale: JString<'local>,
+    imperial: jboolean,
+) -> jbyteArray {
+    let loc = read_jstr(&mut env, locale);
+    jbytes(&env, &health_proto::build_watch_language(&loc, imperial != 0))
+}
+
 // Suppress dead-code warnings on helper structs when building cdylib
 #[allow(dead_code)]
 fn _keep_types(_: GalleryReadInfo) {}
@@ -1266,5 +1610,105 @@ mod tests {
         let ev = touch.poll(&cfg).unwrap().expect("expected Head touch trigger");
         assert_eq!(ev.zone_index, 0);
         assert_eq!(ev.haptic, "soft");
+    }
+
+    #[test]
+    fn health_proto_archive_sleep_stress_dict_and_sensors() {
+        // 1. Archive HR + SpO2 + RHR (07/0B)
+        let base_ts: u32 = 1_797_800_000;
+        let row1 = Tlv::new()
+            .u8(5, 10) // +10 min
+            .add(6, vec![0xC0, 0x03, 74, 98, 62]); // lo=0x80|0x40 (bpm), hi=0x03 (spo2+rhr)
+        let outer = Tlv::new().u32(3, base_ts).sub(0x84, &row1);
+        let frame = Tlv::new().sub(0x81, &outer);
+        let samples = health_proto::parse_archive_samples(&frame);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].epoch_secs, u64::from(base_ts) + 600);
+        assert_eq!(samples[0].bpm, Some(74));
+        assert_eq!(samples[0].spo2, Some(98));
+        assert_eq!(samples[0].rest_hr, Some(62));
+
+        // 2. TruSleep sequence_data (700013) with sentinel SpO2=0xFFFFFFFF filtered out
+        let mut sbuf = vec![0u8; 32];
+        let st_ts: u32 = 1_797_810_000;
+        let en_ts: u32 = st_ts + 28_800; // 8h
+        let mk_field = |id: u32, dtype: u8, val: Vec<u8>| {
+            Tlv::new().sub(0x82, &Tlv::new().u32(3, id).u8(4, dtype).add(5, val))
+        };
+        let mut inner = Tlv::new();
+        for (id, dt, v) in [
+            (700_013_245u32, 2u8, 88u32.to_be_bytes().to_vec()),
+            (700_013_232, 2, 94u32.to_be_bytes().to_vec()),
+            (700_013_580, 2, 68u32.to_be_bytes().to_vec()),
+            (700_013_468, 2, u32::MAX.to_be_bytes().to_vec()), // sentinel -> must become None!
+            (700_013_878, 2, 54u32.to_be_bytes().to_vec()),
+            (700_013_886, 2, 13u32.to_be_bytes().to_vec()),
+        ] {
+            inner = inner.sub(0x81, &mk_field(id, dt, v));
+        }
+        let summary = inner.serialize();
+        let mut details = Vec::new();
+        for (dur_min, stage) in [(60u32, 1u8), (60, 1), (110, 2), (90, 3), (20, 4)] {
+            details.extend_from_slice(&(dur_min * 60).to_le_bytes());
+            details.push(stage);
+            details.extend_from_slice(&[0, 0, 0]);
+        }
+        let mut hdr = vec![0u8; 32];
+        hdr[0..4].copy_from_slice(&st_ts.to_be_bytes());
+        hdr[4..8].copy_from_slice(&en_ts.to_be_bytes());
+        hdr[10..12].copy_from_slice(&(summary.len() as u16).to_be_bytes());
+        hdr[12..16].copy_from_slice(&(details.len() as u32).to_be_bytes());
+        sbuf.extend_from_slice(&hdr);
+        sbuf.extend_from_slice(&summary);
+        sbuf.extend_from_slice(&details);
+        let nights = health_proto::parse_trusleep_sequence(&sbuf);
+        assert_eq!(nights.len(), 1);
+        let n = &nights[0];
+        assert_eq!(n.score, Some(88));
+        assert_eq!(n.efficiency, Some(94));
+        assert_eq!(n.avg_hr, Some(68));
+        assert_eq!(n.avg_spo2, None);
+        assert_eq!(n.avg_hrv, Some(54));
+        assert_eq!(n.avg_breath_rate, Some(13));
+        assert_eq!((n.light_min, n.deep_min, n.rem_min, n.awake_min), (120, 110, 90, 20));
+        // Consecutive Light segments coalesced -> 4 total segments instead of 5
+        assert_eq!(n.stages.len(), 4);
+
+        // 3. Stress rrisqi_data.bin (version 3, 48B header + 66B record)
+        let mut rbuf = vec![0u8; 48 + 66];
+        let mut rec = vec![0u8; 66];
+        rec[0..4].copy_from_slice(&st_ts.to_be_bytes());
+        rec[4..8].copy_from_slice(&(st_ts + 60).to_be_bytes());
+        rec[12] = 42;
+        rec[13] = 2;
+        rec[15] = 1;
+        rbuf[48..48 + 66].copy_from_slice(&rec);
+        let stress = health_proto::parse_stress_bin(&rbuf);
+        assert_eq!(stress.len(), 1);
+        assert_eq!((stress[0].score, stress[0].level), (42, 2));
+
+        // 4. DictSync Blood Pressure (10002)
+        let bp_vals = Tlv::new()
+            .sub(0x88, &Tlv::new().u16(9, 2006).add(0x0A, 118u16.to_be_bytes().to_vec()))
+            .sub(0x88, &Tlv::new().u16(9, 2007).add(0x0A, 76u16.to_be_bytes().to_vec()));
+        let bp_rec = Tlv::new()
+            .u64(5, u64::from(st_ts) * 1000)
+            .u64(6, u64::from(st_ts) * 1000)
+            .sub(0x87, &bp_vals);
+        let bp_root = Tlv::new()
+            .u16(2, 10002)
+            .sub(0x83, &Tlv::new().sub(0x84, &bp_rec))
+            .serialize();
+        let mut payload = vec![0x01];
+        payload.extend_from_slice(&bp_root);
+        let recs = health_proto::parse_dict_sync_payload(&payload);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].dict_class, 10002);
+        assert_eq!(recs[0].values, vec![(2006, 118.0), (2007, 76.0)]);
+
+        // 5. Sensor & profile builders
+        assert!(!health_proto::build_step_goal(10_000).is_empty());
+        assert!(!health_proto::build_user_profile(175, 70, 26, true).is_empty());
+        assert!(!health_proto::build_watch_language("ru-RU", false).is_empty());
     }
 }
