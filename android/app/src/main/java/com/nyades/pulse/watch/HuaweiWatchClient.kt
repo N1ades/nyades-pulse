@@ -1,11 +1,11 @@
 package com.nyades.pulse.watch
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
+import android.util.Log
 import com.nyades.pulse.NativeCore
 import com.nyades.pulse.data.PulseStore
 import com.nyades.pulse.studio.StudioDesign
@@ -57,6 +57,13 @@ data class DecodedPacket(
 
 interface WatchListener {
     fun onWatchStatus(connected: Boolean, status: String, model: String = "", firmware: String = "")
+    fun onWatchStage(
+        stage: Int, // 0=idle, 1=BT, 2=ID, 3=RFCOMM, 4=Confirm/Auth, 5=Sync/Ready
+        detail: String,
+        waitingConfirm: Boolean = false,
+        confirmSecondsLeft: Int = 0,
+        failed: Boolean = false,
+    )
     fun onWatchTelemetry(
         bpm: Int? = null,
         rrMs: List<Int> = emptyList(),
@@ -81,6 +88,7 @@ class HuaweiWatchClient(
     private val listener: WatchListener,
 ) {
     companion object {
+        private const val TAG = "NyadesWatch"
         // Exact Huawei Watch Classic RFCOMM Service UUID (verified with Watch D3 & desktop src/win.rs)
         val HUAWEI_RFCOMM_UUID: UUID = UUID.fromString("82FF3820-8411-400C-B85A-55BDB32CF060")
     }
@@ -100,15 +108,19 @@ class HuaweiWatchClient(
 
     private val running = AtomicBoolean(false)
     private val connected = AtomicBoolean(false)
+    private val connecting = AtomicBoolean(false)
+    private val cancelRequested = AtomicBoolean(false)
     private val pausedForBridge = AtomicBoolean(false)
     private val notifSeq = AtomicInteger(100)
     private val writeLock = Any()
+    private val parserLock = Any()
 
     private val inbox = LinkedBlockingQueue<DecodedPacket>()
     private val uploadInbox = LinkedBlockingQueue<DecodedPacket>()
     private var readerThread: Thread? = null
 
     fun isConnected(): Boolean = connected.get()
+    fun isConnecting(): Boolean = connecting.get()
 
     @SuppressLint("MissingPermission")
     fun listBondedDevices(): List<BondedWatch> {
@@ -124,50 +136,130 @@ class HuaweiWatchClient(
         }.getOrDefault(emptyList())
     }
 
-    @SuppressLint("MissingPermission")
-    fun connect(mac: String, huaweiId: String, explicitPair: Boolean, liveHr: Boolean, activeRri: Boolean) {
+    fun cancelConnect() {
+        cancelRequested.set(true)
         disconnect()
-        pausedForBridge.set(false)
-        val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
-        if (adapter == null || !adapter.isEnabled) {
-            listener.onWatchStatus(false, "Bluetooth is off")
+        listener.onWatchStage(0, "Cancelled", failed = false)
+        listener.onWatchStatus(false, "Disconnected")
+    }
+
+    @SuppressLint("MissingPermission")
+    fun connect(mac: String, huaweiId: String, forceRepair: Boolean, liveHr: Boolean, activeRri: Boolean) {
+        if (!connecting.compareAndSet(false, true)) {
+            Log.i(TAG, "Ignoring duplicate connect tap while handshake is already running")
             return
         }
-        val cleanMac = mac.trim().uppercase()
-        if (cleanMac.isEmpty()) {
-            listener.onWatchStatus(false, "Select a paired Huawei Watch first")
-            return
-        }
-        listener.onWatchStatus(false, "Connecting RFCOMM to $cleanMac…")
         try {
+            cancelRequested.set(false)
+            pausedForBridge.set(false)
+            disconnectInternal()
+
+            // ── Stage 1: Bluetooth & Watch pre-check (BEFORE touching RFCOMM!) ──
+            listener.onWatchStage(1, "Checking Bluetooth & paired watch…")
+            val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+            if (adapter == null || !adapter.isEnabled) {
+                failStage(1, "Turn on Bluetooth first")
+                return
+            }
+            val cleanMac = mac.trim().uppercase()
+            if (cleanMac.isEmpty()) {
+                failStage(1, "Select your paired Huawei Watch first")
+                return
+            }
+            val bonded = runCatching { adapter.bondedDevices.orEmpty().any { it.address.equals(cleanMac, true) } }.getOrDefault(false)
+            if (!bonded) {
+                failStage(1, "Pair your watch in Android Bluetooth Settings first")
+                return
+            }
+
+            // ── Stage 2: Huawei ID pre-check (NEVER open RFCOMM without valid Huawei ID!) ──
+            listener.onWatchStage(2, "Checking Huawei ID…")
+            val cleanId = huaweiId.trim()
+            if (cleanId.length !in 6..32 || !cleanId.all { it.isDigit() }) {
+                failStage(2, "Enter your numeric Huawei ID (6–32 digits) first — required by Watch D3")
+                return
+            }
+
+            if (forceRepair) {
+                Log.i(TAG, "Force re-pair requested: rotating device_id & clearing cached HiChain token")
+                store.clearHiChainToken(cleanMac)
+                store.rotateDeviceId()
+            }
+
+            // ── Stage 3: Open RFCOMM channel ──
+            listener.onWatchStage(3, "Opening encrypted RFCOMM channel…")
+            listener.onWatchStatus(false, "Opening RFCOMM channel…")
             val device: BluetoothDevice = adapter.getRemoteDevice(cleanMac)
             connectedMac = cleanMac
             connectedName = device.name ?: cleanMac
-            runCatching { adapter.cancelDiscovery() }
-            val sock = device.createRfcommSocketToServiceRecord(HUAWEI_RFCOMM_UUID)
-            sock.connect()
-            socket = sock
-            input = sock.inputStream
-            output = sock.outputStream
-            parserHandle = NativeCore.nativeParserCreate()
-            sessionKey = ByteArray(0)
-            inbox.clear()
-            uploadInbox.clear()
-            running.set(true)
 
-            startReaderThread()
-            handshakeAndPostAuth(huaweiId.trim(), explicitPair, liveHr, activeRri)
+            var attempt = 0
+            while (attempt < 2) {
+                if (cancelRequested.get()) throw IOException("Cancelled")
+                attempt++
+                runCatching { adapter.cancelDiscovery() }
+                Log.i(TAG, "Opening RFCOMM attempt #$attempt to $connectedName")
+                val sock = device.createRfcommSocketToServiceRecord(HUAWEI_RFCOMM_UUID)
+                sock.connect()
+                socket = sock
+                input = sock.inputStream
+                output = sock.outputStream
+                synchronized(parserLock) {
+                    if (parserHandle != 0L) NativeCore.nativeParserClose(parserHandle)
+                    parserHandle = NativeCore.nativeParserCreate()
+                }
+                sessionKey = ByteArray(0)
+                inbox.clear()
+                uploadInbox.clear()
+                running.set(true)
+                startReaderThread()
+
+                // Brief settle so Watch D3 RFCOMM mux is ready for 01/01
+                Thread.sleep(160L)
+                if (cancelRequested.get()) throw IOException("Cancelled")
+
+                val retryWithFreshDeviceId = handshakeAndPostAuth(cleanId, liveHr, activeRri)
+                if (retryWithFreshDeviceId && attempt == 1) {
+                    Log.i(TAG, "Watch asked for Reconnect but phone had no token — rotating device_id and retrying fresh pair")
+                    disconnectInternal()
+                    store.clearHiChainToken(cleanMac)
+                    store.rotateDeviceId()
+                    Thread.sleep(450L)
+                    continue
+                }
+                return
+            }
         } catch (e: Exception) {
-            val msg = e.message ?: "RFCOMM connection failed"
-            disconnect()
-            listener.onWatchStatus(false, msg)
+            val msg = e.message ?: "Connection failed"
+            Log.e(TAG, "Connect failed: $msg")
+            disconnectInternal()
+            if (cancelRequested.get()) {
+                listener.onWatchStage(0, "Cancelled", failed = false)
+                listener.onWatchStatus(false, "Disconnected")
+            } else {
+                val stage = when {
+                    msg.contains("Huawei ID", ignoreCase = true) -> 2
+                    msg.contains("confirm", ignoreCase = true) || msg.contains("HiChain", ignoreCase = true) || msg.contains("PIN", ignoreCase = true) -> 4
+                    msg.contains("RFCOMM", ignoreCase = true) || msg.contains("01/01", ignoreCase = true) || msg.contains("socket", ignoreCase = true) -> 3
+                    else -> 5
+                }
+                failStage(stage, msg)
+            }
+        } finally {
+            connecting.set(false)
         }
+    }
+
+    private fun failStage(stage: Int, msg: String) {
+        listener.onWatchStage(stage, msg, waitingConfirm = false, confirmSecondsLeft = 0, failed = true)
+        listener.onWatchStatus(false, msg)
     }
 
     /** Yields the Bluetooth RFCOMM link cleanly so PcBridgeServer can tunnel raw bytes to Windows PC. */
     fun releaseForBridge() {
         pausedForBridge.set(true)
-        disconnect()
+        disconnectInternal()
+        listener.onWatchStage(0, "PC Bridge owns Watch RFCOMM")
         listener.onWatchStatus(false, "Paused — PC Bridge owns Watch RFCOMM")
     }
 
@@ -178,6 +270,13 @@ class HuaweiWatchClient(
     }
 
     fun disconnect() {
+        cancelRequested.set(true)
+        disconnectInternal()
+        listener.onWatchStage(0, "Disconnected")
+        listener.onWatchStatus(false, "Disconnected")
+    }
+
+    private fun disconnectInternal() {
         running.set(false)
         connected.set(false)
         runCatching { socket?.close() }
@@ -186,9 +285,11 @@ class HuaweiWatchClient(
         output = null
         readerThread?.interrupt()
         readerThread = null
-        if (parserHandle != 0L) {
-            NativeCore.nativeParserClose(parserHandle)
-            parserHandle = 0L
+        synchronized(parserLock) {
+            if (parserHandle != 0L) {
+                NativeCore.nativeParserClose(parserHandle)
+                parserHandle = 0L
+            }
         }
         sessionKey = ByteArray(0)
         inbox.clear()
@@ -196,15 +297,18 @@ class HuaweiWatchClient(
     }
 
     private fun startReaderThread() {
+        val stream = input ?: return
         readerThread = Thread({
             val buf = ByteArray(4096)
             while (running.get()) {
                 try {
-                    val stream = input ?: break
                     val n = stream.read(buf)
                     if (n <= 0) break
                     val chunk = buf.copyOf(n)
-                    val jsonStr = NativeCore.nativeParserFeed(parserHandle, chunk, sessionKey, useGcm)
+                    val jsonStr = synchronized(parserLock) {
+                        if (parserHandle == 0L) "[]"
+                        else NativeCore.nativeParserFeed(parserHandle, chunk, sessionKey, useGcm)
+                    }
                     val arr = JSONArray(jsonStr)
                     for (i in 0 until arr.length()) {
                         val obj = arr.getJSONObject(i)
@@ -216,6 +320,7 @@ class HuaweiWatchClient(
                             resultCode = if (obj.isNull("result_code")) null else obj.getLong("result_code"),
                             body = NativeCore.hexToBytes(obj.getString("body_hex")),
                         )
+                        Log.d(TAG, "RX %02X/%02X enc=%b ok=%b len=%d".format(pkt.sid, pkt.cid, pkt.encrypted, pkt.ok, pkt.body.size))
                         dispatchIncoming(pkt)
                     }
                 } catch (_: IOException) {
@@ -226,7 +331,8 @@ class HuaweiWatchClient(
             }
             if (running.getAndSet(false)) {
                 connected.set(false)
-                if (!pausedForBridge.get()) {
+                if (!pausedForBridge.get() && !connecting.get()) {
+                    listener.onWatchStage(0, "Watch disconnected")
                     listener.onWatchStatus(false, "Watch disconnected")
                 }
             }
@@ -241,7 +347,6 @@ class HuaweiWatchClient(
             inbox.offer(pkt)
             return
         }
-        // Upload channel 0x28 always routed to uploadInbox
         if (pkt.sid == 0x28) {
             uploadInbox.offer(pkt)
             return
@@ -275,12 +380,8 @@ class HuaweiWatchClient(
                     listener.onWatchMediaButton(btn)
                 }
             }
-            0x2705 -> {
-                sendPacket(0x27, 0x05, okTlv(), encrypt = true, sliced = false)
-            }
-            0x0F03, 0x0F04 -> {
-                sendPacket(0x0F, pkt.cid, okTlv(), encrypt = true, sliced = false)
-            }
+            0x2705 -> sendPacket(0x27, 0x05, okTlv(), encrypt = true, sliced = false)
+            0x0F03, 0x0F04 -> sendPacket(0x0F, pkt.cid, okTlv(), encrypt = true, sliced = false)
             0x3401 -> {
                 val j = JSONObject(NativeCore.nativeParseTelemetry(0x34, 0x01, pkt.body))
                 if (j.optString("p2p") == "battery") {
@@ -295,9 +396,13 @@ class HuaweiWatchClient(
                     }
                 }
             }
-            0x1A06 -> {
-                listener.onWatchNotice("Safety: ignored account-reset prompt (1A/06)")
+            0x0110 -> {
+                // 01/10 PhoneInfo query from Watch D3 -> reply cleanly like desktop src/watch.rs
+                if (pkt.body.size > 6) {
+                    sendPacket(0x01, 0x10, byteArrayOf(0x08, 0x02, '1'.code.toByte(), '4'.code.toByte()), encrypt = true, sliced = false)
+                }
             }
+            0x1A06 -> listener.onWatchNotice("Safety: ignored account-reset prompt (1A/06)")
             else -> inbox.offer(pkt)
         }
     }
@@ -308,7 +413,8 @@ class HuaweiWatchClient(
         val frames = NativeCore.nativeBuildFrames(
             sid, cid, body, sessionKey, useGcm, encrypt, sliced, sliceSize,
         )
-        if (frames.isEmpty()) throw IOException("Failed to encode LinkLayer frame")
+        if (frames.isEmpty()) throw IOException("Failed to encode LinkLayer frame %02X/%02X".format(sid, cid))
+        Log.d(TAG, "TX %02X/%02X enc=%b sliced=%b bytes=%d".format(sid, cid, encrypt, sliced, frames.size))
         synchronized(writeLock) {
             val out = output ?: throw IOException("RFCOMM output closed")
             out.write(frames)
@@ -316,13 +422,27 @@ class HuaweiWatchClient(
         }
     }
 
-    private fun waitFor(sid: Int, cid: Int, timeoutMs: Long): DecodedPacket {
+    private fun waitFor(
+        sid: Int,
+        cid: Int,
+        timeoutMs: Long,
+        onTickSecondsLeft: ((Int) -> Unit)? = null,
+    ): DecodedPacket {
         val deadline = System.currentTimeMillis() + timeoutMs
-        while (running.get() && System.currentTimeMillis() < deadline) {
-            val left = (deadline - System.currentTimeMillis()).coerceAtLeast(10L)
-            val pkt = inbox.poll(left.coerceAtMost(250L), TimeUnit.MILLISECONDS) ?: continue
+        var lastSec = -1
+        while (running.get() && !cancelRequested.get() && System.currentTimeMillis() < deadline) {
+            val remMs = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+            if (onTickSecondsLeft != null) {
+                val sec = ((remMs + 999L) / 1000L).toInt()
+                if (sec != lastSec) {
+                    lastSec = sec
+                    onTickSecondsLeft(sec)
+                }
+            }
+            val pkt = inbox.poll(remMs.coerceAtMost(250L), TimeUnit.MILLISECONDS) ?: continue
             if (pkt.sid == sid && pkt.cid == cid) return pkt
         }
+        if (cancelRequested.get()) throw IOException("Cancelled")
         throw IOException("Timeout waiting for watch reply %02X/%02X".format(sid, cid))
     }
 
@@ -339,88 +459,121 @@ class HuaweiWatchClient(
         return waitFor(sid, cid, timeoutMs)
     }
 
+    /** Returns `true` only when caller should rotate device_id and retry once cleanly. */
     private fun handshakeAndPostAuth(
         huaweiId: String,
-        explicitPair: Boolean,
         liveHr: Boolean,
         activeRri: Boolean,
-    ) {
+    ): Boolean {
         val nowSecs = System.currentTimeMillis() / 1000L
         val tzSecs = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000
         val devId = store.getOrCreateDeviceId()
 
-        // 1. 01/01 LinkParams
-        listener.onWatchStatus(false, "Negotiating LinkLayer v2…")
+        // 1. 01/01 LinkParams (retry once on brief wake-up lag)
+        listener.onWatchStage(3, "Negotiating LinkLayer v2 (01/01)…")
         val lpReq = NativeCore.nativeBuildD3PostAuth(0, "", ByteArray(0), nowSecs, tzSecs)
-        val lp = request(0x01, 0x01, lpReq, encrypt = false, sliced = false)
+        val lp = try {
+            request(0x01, 0x01, lpReq, encrypt = false, sliced = false, timeoutMs = 4000L)
+        } catch (_: IOException) {
+            Log.w(TAG, "01/01 first try timed out, retrying once…")
+            request(0x01, 0x01, lpReq, encrypt = false, sliced = false, timeoutMs = 6000L)
+        }
         val linkJson = JSONObject(NativeCore.nativeParseLinkInfo(lp.body))
-        if (!linkJson.optBoolean("ok")) throw IOException("Malformed LinkParams")
+        if (!linkJson.optBoolean("ok")) throw IOException("Malformed LinkParams from watch")
         sliceSize = linkJson.optInt("slice_size", 244)
         authVersion = linkJson.optInt("auth_version", 1)
         encryptMethod = linkJson.optInt("encrypt_method", 0)
         useGcm = linkJson.optBoolean("uses_gcm", true)
+        Log.i(TAG, "LinkInfo: slice=$sliceSize authVer=$authVersion encMethod=$encryptMethod gcm=$useGcm")
 
         // 2. 01/33 SecurityNeg
+        listener.onWatchStage(3, "Negotiating Watch security route (01/33)…")
         val snBody = NativeCore.nativeBuildSecurityNeg(devId, encryptMethod)
         var route = -1
         for (attempt in 0..1) {
             val sn = request(0x01, 0x33, snBody, encrypt = false, sliced = false)
             route = NativeCore.nativeParseAuthRoute(sn.body)
+            Log.i(TAG, "SecurityNeg attempt=$attempt route=$route ok=${sn.ok}")
             if (route == 3 && attempt == 0) continue
             break
         }
-        if (route == 4) throw IOException("Watch D3 is locked — unlock watch screen")
+        if (route == 4) throw IOException("Watch screen is locked — unlock your Watch and tap Connect")
 
         val savedTok = store.getHiChainToken(connectedMac)
-        val needsPair = when (route) {
+        val doFreshPair = when (route) {
             1 -> true
-            2 -> savedTok.isEmpty()
+            2 -> {
+                if (savedTok.isEmpty()) {
+                    return true // Ask outer loop to rotate device_id & re-run fresh pair cleanly
+                }
+                false
+            }
             else -> throw IOException("Watch declined connection route ($route)")
         }
 
-        val derivedKey: ByteArray = if (needsPair) {
-            if (!explicitPair) {
-                throw IOException("Tap 'Pair Watch' to confirm pairing on Watch D3")
-            }
-            if (huaweiId.length !in 6..32 || !huaweiId.all { it.isDigit() }) {
-                throw IOException("Enter your numeric Huawei ID (6–32 digits) before pairing")
-            }
-            listener.onWatchStatus(false, "Confirm pairing ✓ on Watch D3 screen…")
+        // ── Stage 4: Watch Confirmation & HiChain Auth ──
+        val derivedKey: ByteArray = if (doFreshPair) {
+            Log.i(TAG, "Starting fresh HiChain pair: sending 01/2C watch confirmation prompt")
+            listener.onWatchStage(4, "Tap ✓ on your Watch screen to confirm!", waitingConfirm = true, confirmSecondsLeft = 60)
+            listener.onWatchStatus(false, "Tap ✓ on Watch screen to confirm!")
+            inbox.clear()
             sendPacket(0x01, 0x2C, byteArrayOf(0x01, 0x00), encrypt = false, sliced = false)
-            val pinPkt = waitFor(0x01, 0x2C, 60_000L)
-            listener.onWatchStatus(false, "Running HiChain ISO pairing…")
+            val pinPkt = waitFor(0x01, 0x2C, 60_000L) { sec ->
+                listener.onWatchStage(4, "Tap ✓ on your Watch screen to confirm!", waitingConfirm = true, confirmSecondsLeft = sec)
+            }
+            Log.i(TAG, "Watch confirmed 01/2C! Running HiChain op=1 + op=2")
+            listener.onWatchStage(4, "Watch confirmed! Deriving encrypted session…", waitingConfirm = false)
             val op1Key = NativeCore.nativeDerivePinKey(authVersion, encryptMethod, pinPkt.body)
-            if (op1Key.isEmpty()) throw IOException("Failed to decrypt Watch PIN")
+            if (op1Key.isEmpty()) throw IOException("Failed to decrypt Watch PIN reply")
             val tok = runHiChain(1, op1Key, devId)
             store.saveHiChainToken(connectedMac, tok)
             runHiChain(2, tok, devId)
         } else {
-            listener.onWatchStatus(false, "Resuming encrypted HiChain session…")
-            runHiChain(2, savedTok, devId)
+            Log.i(TAG, "Resuming saved HiChain session (op=2)")
+            listener.onWatchStage(4, "Resuming encrypted HiChain session…")
+            try {
+                runHiChain(2, savedTok, devId)
+            } catch (e: Exception) {
+                if ((e.message ?: "").contains("rejected", ignoreCase = true)) {
+                    Log.w(TAG, "Saved HiChain token rejected — rotating device_id for fresh pair")
+                    return true
+                }
+                throw e
+            }
         }
         sessionKey = derivedKey
+        Log.i(TAG, "HiChain session key established (${sessionKey.size} bytes)")
 
-        // 3. Mandatory D3 Post-Auth sequence (01/07, 01/05, 01/02, 01/03, 01/37, 01/12, 26/01, 1A/05, 01/31)
-        listener.onWatchStatus(false, "Verifying Watch D3 session…")
+        // ── Stage 5: Mandatory D3 Post-Auth Sync ──
+        listener.onWatchStage(5, "Verifying Watch firmware & syncing clock…")
         val vPkt = request(0x01, 0x07, NativeCore.nativeBuildD3PostAuth(1, "", ByteArray(0), nowSecs, tzSecs), true, false)
         val pInfo = JSONObject(NativeCore.nativeParseProductInfo(vPkt.body))
         val model = pInfo.optString("model", connectedName).ifBlank { connectedName }
         val fw = pInfo.optString("firmware", "")
+        Log.i(TAG, "01/07 ProductInfo: model=$model fw=$fw")
 
         request(0x01, 0x05, NativeCore.nativeBuildD3PostAuth(2, "", ByteArray(0), nowSecs, tzSecs), true, false)
         val svPkt = request(0x01, 0x02, NativeCore.nativeBuildD3PostAuth(3, "", ByteArray(0), nowSecs, tzSecs), true, false)
         val cmdReq = NativeCore.nativeBuildD3PostAuth(4, "", svPkt.body, nowSecs, tzSecs)
         request(0x01, 0x03, cmdReq, true, true)
-        runCatching { request(0x01, 0x37, NativeCore.nativeBuildD3PostAuth(5, "", ByteArray(0), nowSecs, tzSecs), true, false, 4000L) }
-        runCatching { request(0x01, 0x12, NativeCore.nativeBuildD3PostAuth(6, "", ByteArray(0), nowSecs, tzSecs), true, false, 4000L) }
-        runCatching { request(0x26, 0x01, NativeCore.nativeBuildD3PostAuth(7, "", ByteArray(0), nowSecs, tzSecs), true, false, 4000L) }
+        runCatching { request(0x01, 0x37, NativeCore.nativeBuildD3PostAuth(5, "", ByteArray(0), nowSecs, tzSecs), true, false, 3000L) }
 
-        if (huaweiId.length in 6..32 && huaweiId.all { it.isDigit() }) {
-            request(0x1A, 0x05, NativeCore.nativeBuildD3PostAuth(8, huaweiId, ByteArray(0), nowSecs, tzSecs), true, false)
+        listener.onWatchStage(5, "Confirming Huawei ID binding…")
+        val bindPkt = request(0x1A, 0x05, NativeCore.nativeBuildD3PostAuth(8, huaweiId, ByteArray(0), nowSecs, tzSecs), true, false)
+        val bindRes = NativeCore.nativeCheckBinding(bindPkt.body)
+        Log.i(TAG, "1A/05 Huawei ID binding result=$bindRes")
+        if (bindRes == 1) {
+            throw IOException("Huawei ID mismatch — enter the exact numeric Huawei ID bound to this watch")
         }
-        runCatching { request(0x01, 0x31, NativeCore.nativeBuildD3PostAuth(9, "", ByteArray(0), nowSecs, tzSecs), true, false, 4000L) }
+        if (bindRes != 0) {
+            throw IOException("Watch did not confirm Huawei ID binding")
+        }
+
+        request(0x01, 0x31, NativeCore.nativeBuildD3PostAuth(9, "", ByteArray(0), nowSecs, tzSecs), true, false, 5000L)
+        Log.i(TAG, "01/31 setup status confirmed! Watch session READY.")
 
         connected.set(true)
+        listener.onWatchStage(5, "Connected · $model ($fw)")
         listener.onWatchStatus(true, "Connected · $model", model, fw)
 
         // Register built-in notification packages + enable push channel (02/08 {01:1})
@@ -430,13 +583,13 @@ class HuaweiWatchClient(
             sendPacket(0x02, 0x08, byteArrayOf(0x01, 0x01, 0x01), encrypt = true, sliced = false)
         }
 
-        // Initial health & battery snapshot + start Live HR if enabled
         runCatching { syncHealth() }
         if (liveHr) {
             runCatching { setLiveHr(true, activeRri) }
         }
         runCatching { refreshAlarms() }
         runCatching { refreshFaces() }
+        return false
     }
 
     private fun runHiChain(op: Int, key: ByteArray, devId: String): ByteArray {
@@ -450,6 +603,7 @@ class HuaweiWatchClient(
         var step = 0
         while (step < 6) {
             val timeout = if (op == 1 && step == 0) 90_000L else 12_000L
+            Log.i(TAG, "HiChain op=$op step=${step + 1} sending…")
             val reply = request(0x01, 0x28, nextTlv, encrypt = false, sliced = true, timeoutMs = timeout)
             val stepJson = JSONObject(NativeCore.nativeHiChainStep(handle, reply.body))
             if (!stepJson.optBoolean("ok")) {
@@ -457,6 +611,7 @@ class HuaweiWatchClient(
             }
             val data = NativeCore.hexToBytes(stepJson.getString("data_hex"))
             if (stepJson.optBoolean("done")) {
+                Log.i(TAG, "HiChain op=$op completed cleanly!")
                 return data
             }
             nextTlv = data
@@ -468,9 +623,9 @@ class HuaweiWatchClient(
     fun setLiveHr(enable: Boolean, activeRri: Boolean) {
         if (!connected.get()) return
         val body = when {
-            !enable -> byteArrayOf(0x01, 0x01, 0x02) // Close live HR
-            activeRri -> byteArrayOf(0x01, 0x01, 0x03) // Active RRI/HRV (19/05)
-            else -> byteArrayOf(0x01, 0x01, 0x01, 0x02, 0x01, 0x02) // Silent continuous BPM (19/03)
+            !enable -> byteArrayOf(0x01, 0x01, 0x02)
+            activeRri -> byteArrayOf(0x01, 0x01, 0x03)
+            else -> byteArrayOf(0x01, 0x01, 0x01, 0x02, 0x01, 0x02)
         }
         sendPacket(0x19, 0x01, body, encrypt = true, sliced = false)
     }
@@ -525,13 +680,10 @@ class HuaweiWatchClient(
         sendPacket(0x02, 0x01, body, encrypt = true, sliced = true)
     }
 
-    /** Executes one of the 5 per-zone VRChat haptic patterns on Watch D3. */
     fun fireTouchHaptic(label: String, haptic: String) {
         if (!connected.get()) return
         when (haptic) {
-            "tap" -> {
-                sendNotification("com.nyades.pulse", "VRChat Touch", label, "Avatar contact", silent = false)
-            }
+            "tap" -> sendNotification("com.nyades.pulse", "VRChat Touch", label, "Avatar contact", silent = false)
             "double" -> runCallPulse(label, onMs = 210L, gapMs = 190L, repeats = 2)
             "soft" -> runCallPulse(label, onMs = 420L, gapMs = 0L, repeats = 1)
             "strong" -> runCallPulse(label, onMs = 720L, gapMs = 0L, repeats = 1)
@@ -582,8 +734,8 @@ class HuaweiWatchClient(
 
     fun refreshAlarms() {
         if (!connected.get()) return
-        val pkt = request(0x08, 0x01, byteArrayOf(0x81.toByte(), 0x00), true, false, 5000L)
-        val j = JSONObject(NativeCore.nativeParseTelemetry(0x08, 0x01, pkt.body))
+        val pkt = request(0x08, 0x03, byteArrayOf(0x01, 0x00), true, false, 4000L)
+        val j = JSONObject(NativeCore.nativeParseTelemetry(0x08, 0x03, pkt.body))
         val arr = j.optJSONArray("alarms") ?: return
         val list = mutableListOf<WatchAlarmModel>()
         for (i in 0 until arr.length()) {
@@ -618,7 +770,7 @@ class HuaweiWatchClient(
             )
         }
         val body = NativeCore.nativeBuildAlarmsTlv(arr.toString())
-        request(0x08, 0x03, body, encrypt = true, sliced = true, timeoutMs = 6000L)
+        request(0x08, 0x01, body, encrypt = true, sliced = false, timeoutMs = 5000L)
         listener.onWatchNotice("Alarms saved to Watch D3")
         refreshAlarms()
     }
@@ -673,7 +825,6 @@ class HuaweiWatchClient(
         val rgba = StudioRenderer.bitmapToRgbaBytes(bmp)
         bmp.recycle()
 
-        // 1. Read Watch Gallery (27/08)
         val readReq = byteArrayOf(
             0x01, 0, 0x02, 0, 0x03, 0, 0x04, 0, 0x08, 0, 0x09, 0,
             0x0A, 0, 0x0B, 0, 0x11, 0, 0x12, 0, 0x13, 0,
@@ -691,11 +842,9 @@ class HuaweiWatchClient(
         val photoName = "${System.currentTimeMillis()}.png"
         names.add(photoName)
 
-        // 2. Encode BGR24/BGRA32 RLE .bin in Rust
         listener.onWatchTransferProgress("Encoding RLE…", 12)
         val binData = NativeCore.nativeEncodePhotoBinRgba(408, 480, rgba, option)
 
-        // 3. Save Gallery layout (27/09)
         val saveArgs = JSONObject().apply {
             put("names", JSONArray(names))
             put("style", design.clockStyle)
@@ -709,7 +858,6 @@ class HuaweiWatchClient(
         val saveTlv = NativeCore.nativeBuildGallerySave(saveArgs.toString())
         request(0x27, 0x09, saveTlv, encrypt = true, sliced = true, timeoutMs = 8000L)
 
-        // 4. Wait for Watch 28/01 file request & ACK
         val freq = uploadInbox.poll(10, TimeUnit.SECONDS)
             ?: throw IOException("Watch did not request photo upload (28/01)")
         val parsedReq = parseSimpleTlv(freq.body)
@@ -718,7 +866,6 @@ class HuaweiWatchClient(
         val ack2801 = buildUploadAck2801(rname, rtype, parsedReq[5])
         sendPacket(0x28, 0x01, ack2801, encrypt = true, sliced = false)
 
-        // 5. Run 28/02..28/07 chunked upload
         uploadFile(binData, rname, rtype, "Uploading ${design.name}")
         listener.onWatchTransferProgress("", 0)
         listener.onWatchNotice("Watch face '${design.name}' uploaded!")
@@ -750,7 +897,7 @@ class HuaweiWatchClient(
                 ?: throw IOException("Watch upload stalled")
             val tlv = parseSimpleTlv(pkt.body)
             when (pkt.cid) {
-                0x02 -> Unit // 28/02 ACK
+                0x02 -> Unit
                 0x03 -> {
                     fid = tlv[1]?.firstOrNull()?.toInt()?.and(0xFF) ?: 0
                     val rep = ByteArray(3 + 2 + hash.size)

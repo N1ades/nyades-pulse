@@ -3,6 +3,8 @@ package com.nyades.pulse.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -25,16 +27,22 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Vibration
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -46,6 +54,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,8 +68,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nyades.pulse.service.PulseController
@@ -345,7 +361,11 @@ fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Uni
 @Composable
 fun BridgeTabScreen(state: PulseUiState, s: Strings, onRequestBtPermissions: () -> Unit) {
     val ctx = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val cfg = state.config
+    var showAllBt by remember { mutableStateOf(false) }
+    var showHuaweiId by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -353,17 +373,284 @@ fun BridgeTabScreen(state: PulseUiState, s: Strings, onRequestBtPermissions: () 
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Flagship PC Bridge Card
+        // ── 1. Watch Connection Card (Primary, 5-Stage Visual Stepper) ──
+        GlassCard(accentBorder = state.watchConnected || state.watchWaitingConfirm) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.Bluetooth, null, tint = PulseColors.Cyan, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(s.watchSource, color = PulseColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+                IconButton(onClick = {
+                    onRequestBtPermissions()
+                    PulseController.refreshBondedWatches()
+                }) {
+                    Icon(Icons.Rounded.Refresh, s.refresh, tint = PulseColors.Cyan)
+                }
+            }
+
+            // Full-width mode selector (never wraps onto multiple lines)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = cfg.deviceMode == "huawei",
+                    onClick = { PulseController.updateConfig { it.copy(deviceMode = "huawei") } },
+                    label = { Text("Huawei Watch", maxLines = 1) },
+                    modifier = Modifier.weight(1f),
+                )
+                FilterChip(
+                    selected = cfg.deviceMode == "ble",
+                    onClick = { PulseController.updateConfig { it.copy(deviceMode = "ble") } },
+                    label = { Text("BLE 0x180D", maxLines = 1) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+
+            if (cfg.deviceMode == "huawei") {
+                val watchList = if (showAllBt) {
+                    state.bondedWatches
+                } else {
+                    state.bondedWatches.filter { it.likelyHuawei }.ifEmpty { state.bondedWatches }
+                }
+                if (watchList.isEmpty()) {
+                    Text(
+                        "Pair your Huawei Watch in Android Bluetooth Settings first, then tap Refresh.",
+                        color = PulseColors.TextMuted,
+                        fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = { runCatching { ctx.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) } },
+                        shape = RoundedCornerShape(12.dp),
+                    ) { Text(s.openBtSettings, color = PulseColors.Cyan, fontSize = 12.sp) }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        watchList.take(5).forEach { w ->
+                            val selected = w.address.equals(cfg.watchMac, ignoreCase = true)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) PulseColors.CyanSoft else Color(0x550A101E))
+                                    .border(
+                                        1.dp,
+                                        if (selected) PulseColors.Cyan else Color(0x1FFFFFFF),
+                                        RoundedCornerShape(12.dp),
+                                    )
+                                    .clickable { PulseController.selectWatch(w) }
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(w.name, color = PulseColors.TextPrimary, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                    Text(w.address, color = PulseColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                                }
+                                if (selected) {
+                                    StatusPill(
+                                        text = if (state.watchConnected) "Connected" else "Selected",
+                                        color = if (state.watchConnected) PulseColors.Emerald else PulseColors.Cyan,
+                                    )
+                                }
+                            }
+                        }
+                        if (state.bondedWatches.size > watchList.size || showAllBt) {
+                            Text(
+                                text = if (showAllBt) "Hide non-watch Bluetooth devices" else "Show all ${state.bondedWatches.size} paired Bluetooth devices",
+                                color = PulseColors.TextMuted,
+                                fontSize = 11.sp,
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .clickable { showAllBt = !showAllBt },
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                val idValid = cfg.huaweiId.trim().length in 6..32
+                OutlinedTextField(
+                    value = cfg.huaweiId,
+                    onValueChange = { v -> PulseController.updateConfig { it.copy(huaweiId = v.filter { ch -> ch.isDigit() }) } },
+                    label = { Text(s.huaweiIdLabel) },
+                    visualTransformation = if (showHuaweiId) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    trailingIcon = {
+                        IconButton(onClick = { showHuaweiId = !showHuaweiId }) {
+                            Icon(
+                                if (showHuaweiId) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle visibility",
+                                tint = PulseColors.TextSecondary,
+                            )
+                        }
+                    },
+                    supportingText = {
+                        Text(
+                            s.huaweiIdHint,
+                            color = if (!idValid) PulseColors.Amber else PulseColors.TextMuted,
+                            fontSize = 11.sp,
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // Live 5-Stage Visual Connection Stepper (ALWAYS visible right above Connect!)
+                if (state.watchStage > 0 || state.watchConnected || state.watchStageFailed) {
+                    Spacer(Modifier.height(8.dp))
+                    WatchConnectionStepper(state)
+                }
+
+                // Huge impossible-to-miss watch confirmation banner during 01/2C prompt
+                if (state.watchWaitingConfirm) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(PulseColors.EmeraldSoft)
+                            .border(1.5.dp, PulseColors.Emerald, RoundedCornerShape(14.dp))
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            color = PulseColors.Emerald,
+                            strokeWidth = 2.5.dp,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Tap ✓ on your Watch screen now!",
+                                color = PulseColors.Emerald,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                            )
+                            Text(
+                                "Waiting for wrist confirmation (${state.watchConfirmSeconds}s left)…",
+                                color = PulseColors.TextPrimary,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when {
+                        state.watchConnecting -> {
+                            OutlinedButton(
+                                onClick = { PulseController.cancelWatchConnect() },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(14.dp),
+                            ) { Text(s.cancel, color = PulseColors.Rose, fontWeight = FontWeight.SemiBold) }
+                        }
+                        state.watchConnected -> {
+                            OutlinedButton(
+                                onClick = { PulseController.disconnectWatch() },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(14.dp),
+                            ) { Text(s.disconnect, color = PulseColors.Rose, fontWeight = FontWeight.SemiBold) }
+                            OutlinedButton(
+                                onClick = {
+                                    onRequestBtPermissions()
+                                    PulseController.connectWatch(forceRepair = true)
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                            ) { Text(s.repairWatch, color = PulseColors.TextPrimary) }
+                        }
+                        else -> {
+                            Button(
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    onRequestBtPermissions()
+                                    PulseController.connectWatch(forceRepair = false)
+                                },
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Cyan, contentColor = Color(0xFF04131E)),
+                                shape = RoundedCornerShape(14.dp),
+                            ) {
+                                Text(
+                                    if (state.watchHasSavedToken) s.connect else s.pairAndConnect,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            if (state.watchHasSavedToken) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onRequestBtPermissions()
+                                        PulseController.connectWatch(forceRepair = true)
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                ) { Text(s.repairWatch, color = PulseColors.TextPrimary) }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text(state.bleStatus, color = if (state.bleConnected) PulseColors.Emerald else PulseColors.TextSecondary, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            onRequestBtPermissions()
+                            PulseController.scanBle()
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Cyan, contentColor = Color(0xFF04131E)),
+                        shape = RoundedCornerShape(14.dp),
+                    ) { Text(s.scanBle, fontWeight = FontWeight.SemiBold) }
+                    if (state.bleConnected) {
+                        OutlinedButton(
+                            onClick = { PulseController.disconnectBle() },
+                            shape = RoundedCornerShape(14.dp),
+                        ) { Text(s.disconnect, color = PulseColors.Rose) }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                state.bleDevices.forEach { d ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x550A101E))
+                            .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(12.dp))
+                            .clickable { PulseController.connectBle(d) }
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column {
+                            Text(d.name, color = PulseColors.TextPrimary, fontWeight = FontWeight.Medium)
+                            Text("${d.address} · ${d.rssi} dBm", color = PulseColors.TextMuted, fontSize = 11.sp)
+                        }
+                        StatusPill("Connect", PulseColors.Cyan)
+                    }
+                }
+            }
+        }
+
+        // ── 2. Flagship PC Bridge Card (Windows Nyades Pulse <-> Phone) ──
         GlassCard(accentBorder = state.bridgeRunning) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Icon(Icons.Rounded.Router, null, tint = PulseColors.Cyan, modifier = Modifier.size(22.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text(s.pcBridgeTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(s.pcBridgeTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1)
                 }
                 Switch(
                     checked = cfg.bridgeEnabled,
@@ -387,7 +674,6 @@ fun BridgeTabScreen(state: PulseUiState, s: Strings, onRequestBtPermissions: () 
             )
             Spacer(Modifier.height(12.dp))
 
-            // LAN endpoint & 6-digit PIN display
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -398,7 +684,7 @@ fun BridgeTabScreen(state: PulseUiState, s: Strings, onRequestBtPermissions: () 
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(Modifier.weight(1f)) {
                     Text("Wi-Fi Bridge Address", color = PulseColors.TextMuted, fontSize = 11.sp)
                     Text(
                         "${state.localIp}:${cfg.bridgePort}",
@@ -449,168 +735,83 @@ fun BridgeTabScreen(state: PulseUiState, s: Strings, onRequestBtPermissions: () 
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                "USB option: adb forward tcp:${cfg.bridgePort} tcp:${cfg.bridgePort}  →  PC host 127.0.0.1",
+                "USB option: adb forward tcp:${cfg.bridgePort} tcp:${cfg.bridgePort} → PC host 127.0.0.1",
                 color = PulseColors.TextMuted,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 10.sp,
             )
         }
+        Spacer(Modifier.height(20.dp))
+    }
+}
 
-        // Watch Source Selection (Huawei Classic RFCOMM vs BLE 0x180D)
-        GlassCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Bluetooth, null, tint = PulseColors.Cyan, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(s.watchSource, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+@Composable
+private fun WatchConnectionStepper(state: PulseUiState) {
+    val stages = listOf("BT", "ID", "Link", "Confirm", "Ready")
+    val active = if (state.watchConnected) 6 else state.watchStage
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0x77060B14))
+            .border(
+                1.dp,
+                when {
+                    state.watchStageFailed -> PulseColors.Rose.copy(alpha = 0.55f)
+                    state.watchConnected -> PulseColors.Emerald.copy(alpha = 0.5f)
+                    else -> PulseColors.Cyan.copy(alpha = 0.4f)
+                },
+                RoundedCornerShape(14.dp),
+            )
+            .padding(10.dp),
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            stages.forEachIndexed { idx, label ->
+                val step = idx + 1
+                val done = active > step
+                val current = active == step
+                val failed = current && state.watchStageFailed
+                val c = when {
+                    failed -> PulseColors.Rose
+                    done -> PulseColors.Emerald
+                    current -> PulseColors.Cyan
+                    else -> PulseColors.TextMuted
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = cfg.deviceMode == "huawei",
-                        onClick = { PulseController.updateConfig { it.copy(deviceMode = "huawei") } },
-                        label = { Text("Huawei Watch") },
-                    )
-                    FilterChip(
-                        selected = cfg.deviceMode == "ble",
-                        onClick = { PulseController.updateConfig { it.copy(deviceMode = "ble") } },
-                        label = { Text("BLE 0x180D") },
-                    )
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-
-            if (cfg.deviceMode == "huawei") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(state.watchStatus, color = if (state.watchConnected) PulseColors.Emerald else PulseColors.TextSecondary, fontSize = 13.sp)
-                    IconButton(onClick = {
-                        onRequestBtPermissions()
-                        PulseController.refreshBondedWatches()
-                    }) {
-                        Icon(Icons.Rounded.Refresh, s.refresh, tint = PulseColors.Cyan)
-                    }
-                }
-
-                if (state.bondedWatches.isEmpty()) {
-                    Text(
-                        "Pair your Huawei Watch in Android Bluetooth Settings first, then tap Refresh.",
-                        color = PulseColors.TextMuted,
-                        fontSize = 12.sp,
-                    )
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        state.bondedWatches.take(6).forEach { w ->
-                            val selected = w.address.equals(cfg.watchMac, ignoreCase = true)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (selected) PulseColors.CyanSoft else Color(0x550A101E))
-                                    .border(
-                                        1.dp,
-                                        if (selected) PulseColors.Cyan else Color(0x1FFFFFFF),
-                                        RoundedCornerShape(12.dp),
-                                    )
-                                    .clickable { PulseController.selectWatch(w) }
-                                    .padding(10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column {
-                                    Text(w.name, color = PulseColors.TextPrimary, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                                    Text(w.address, color = PulseColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-                                }
-                                if (selected) StatusPill("Selected", PulseColors.Cyan)
-                            }
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = cfg.huaweiId,
-                    onValueChange = { v -> PulseController.updateConfig { it.copy(huaweiId = v.filter { ch -> ch.isDigit() }) } },
-                    label = { Text(s.huaweiIdLabel) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            onRequestBtPermissions()
-                            PulseController.connectWatch(explicitPair = false)
-                        },
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Cyan, contentColor = Color(0xFF04131E)),
-                        shape = RoundedCornerShape(14.dp),
-                    ) { Text(s.connect, fontWeight = FontWeight.SemiBold) }
-
-                    OutlinedButton(
-                        onClick = {
-                            onRequestBtPermissions()
-                            PulseController.connectWatch(explicitPair = true)
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                    ) { Text(s.pairWatch, color = PulseColors.TextPrimary) }
-
-                    if (state.watchConnected) {
-                        OutlinedButton(
-                            onClick = { PulseController.disconnectWatch() },
-                            shape = RoundedCornerShape(14.dp),
-                        ) { Text(s.disconnect, color = PulseColors.Rose) }
-                    }
-                }
-            } else {
-                Text(state.bleStatus, color = if (state.bleConnected) PulseColors.Emerald else PulseColors.TextSecondary, fontSize = 13.sp)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            onRequestBtPermissions()
-                            PulseController.scanBle()
-                        },
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Cyan, contentColor = Color(0xFF04131E)),
-                        shape = RoundedCornerShape(14.dp),
-                    ) { Text(s.scanBle, fontWeight = FontWeight.SemiBold) }
-                    if (state.bleConnected) {
-                        OutlinedButton(
-                            onClick = { PulseController.disconnectBle() },
-                            shape = RoundedCornerShape(14.dp),
-                        ) { Text(s.disconnect, color = PulseColors.Rose) }
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                state.bleDevices.forEach { d ->
-                    Row(
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 3.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0x550A101E))
-                            .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(12.dp))
-                            .clickable { PulseController.connectBle(d) }
-                            .padding(10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(c.copy(alpha = if (done || current) 0.22f else 0.08f))
+                            .border(1.dp, c, CircleShape),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Column {
-                            Text(d.name, color = PulseColors.TextPrimary, fontWeight = FontWeight.Medium)
-                            Text("${d.address} · ${d.rssi} dBm", color = PulseColors.TextMuted, fontSize = 11.sp)
+                        if (done) {
+                            Icon(Icons.Rounded.CheckCircle, null, tint = PulseColors.Emerald, modifier = Modifier.size(14.dp))
+                        } else if (failed) {
+                            Icon(Icons.Rounded.ErrorOutline, null, tint = PulseColors.Rose, modifier = Modifier.size(14.dp))
+                        } else {
+                            Text("$step", color = c, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                         }
-                        StatusPill("Connect", PulseColors.Cyan)
                     }
+                    Spacer(Modifier.height(3.dp))
+                    Text(label, color = c, fontSize = 10.sp, maxLines = 1)
                 }
             }
         }
-        Spacer(Modifier.height(20.dp))
+        if (state.watchStageDetail.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                state.watchStageDetail,
+                color = when {
+                    state.watchStageFailed -> PulseColors.Rose
+                    state.watchConnected -> PulseColors.Emerald
+                    else -> PulseColors.TextPrimary
+                },
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
     }
 }
 

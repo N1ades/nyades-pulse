@@ -70,11 +70,17 @@ class PulseStore(context: Context) {
 
     fun getOrCreateDeviceId(): String {
         val cur = prefs.getString("device_id", null)
-        if (!cur.isNullOrBlank() && cur.length >= 16) return cur
+        if (!cur.isNullOrBlank() && cur.length == 32) return cur
+        return rotateDeviceId()
+    }
+
+    fun rotateDeviceId(): String {
         val fresh = NativeCore.nativeRandomHex(16).lowercase()
         prefs.edit().putString("device_id", fresh).apply()
         return fresh
     }
+
+    fun hasHiChainToken(mac: String): Boolean = getHiChainToken(mac).isNotEmpty()
 
     fun getHiChainToken(mac: String): ByteArray {
         val hex = prefs.getString("tok_${mac.uppercase()}", "") ?: ""

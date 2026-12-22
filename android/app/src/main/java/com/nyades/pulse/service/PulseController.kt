@@ -39,6 +39,13 @@ data class PulseUiState(
     val bondedWatches: List<BondedWatch> = emptyList(),
     val bleDevices: List<BleHrDevice> = emptyList(),
     val watchConnected: Boolean = false,
+    val watchConnecting: Boolean = false,
+    val watchHasSavedToken: Boolean = false,
+    val watchStage: Int = 0, // 0=idle, 1=BT, 2=ID, 3=RFCOMM, 4=Confirm, 5=Sync/Ready
+    val watchStageDetail: String = "",
+    val watchStageFailed: Boolean = false,
+    val watchWaitingConfirm: Boolean = false,
+    val watchConfirmSeconds: Int = 0,
     val watchStatus: String = "Disconnected",
     val watchModel: String = "",
     val watchFirmware: String = "",
@@ -159,6 +166,7 @@ object PulseController : WatchListener, BleHrListener {
             it.copy(
                 rustVersion = rustVer,
                 config = cfg,
+                watchHasSavedToken = cfg.watchMac.isNotBlank() && store.hasHiChainToken(cfg.watchMac),
                 localIp = bridgeServer.getLocalWifiIp(),
                 totalSavedSamples = runCatching { db.totalCount() }.getOrDefault(0),
             )
@@ -227,13 +235,28 @@ object PulseController : WatchListener, BleHrListener {
 
     fun selectWatch(watch: BondedWatch) {
         updateConfig { it.copy(watchMac = watch.address, watchName = watch.name) }
+        _state.update { it.copy(watchHasSavedToken = store.hasHiChainToken(watch.address)) }
     }
 
-    fun connectWatch(explicitPair: Boolean) {
+    fun connectWatch(forceRepair: Boolean = false) {
         ensureForegroundService()
         val cfg = _state.value.config
+        _state.update { it.copy(watchConnecting = true, watchStageFailed = false) }
         ioPool.execute {
-            watchClient.connect(cfg.watchMac, cfg.huaweiId, explicitPair, cfg.liveHrEnabled, cfg.liveHrActiveRri)
+            watchClient.connect(cfg.watchMac, cfg.huaweiId, forceRepair, cfg.liveHrEnabled, cfg.liveHrActiveRri)
+            _state.update {
+                it.copy(
+                    watchConnecting = watchClient.isConnecting(),
+                    watchHasSavedToken = cfg.watchMac.isNotBlank() && store.hasHiChainToken(cfg.watchMac),
+                )
+            }
+        }
+    }
+
+    fun cancelWatchConnect() {
+        ioPool.execute {
+            watchClient.cancelConnect()
+            _state.update { it.copy(watchConnecting = false, watchWaitingConfirm = false, watchConfirmSeconds = 0) }
         }
     }
 
@@ -546,12 +569,33 @@ object PulseController : WatchListener, BleHrListener {
         _state.update {
             it.copy(
                 watchConnected = connected,
+                watchConnecting = watchClient.isConnecting(),
+                watchHasSavedToken = it.config.watchMac.isNotBlank() && store.hasHiChainToken(it.config.watchMac),
                 watchStatus = status,
                 watchModel = if (model.isNotBlank()) model else it.watchModel,
                 watchFirmware = if (firmware.isNotBlank()) firmware else it.watchFirmware,
             )
         }
         notifyForegroundService()
+    }
+
+    override fun onWatchStage(
+        stage: Int,
+        detail: String,
+        waitingConfirm: Boolean,
+        confirmSecondsLeft: Int,
+        failed: Boolean,
+    ) {
+        _state.update {
+            it.copy(
+                watchStage = stage,
+                watchStageDetail = detail,
+                watchWaitingConfirm = waitingConfirm,
+                watchConfirmSeconds = confirmSecondsLeft,
+                watchStageFailed = failed,
+                watchConnecting = watchClient.isConnecting(),
+            )
+        }
     }
 
     override fun onWatchTelemetry(

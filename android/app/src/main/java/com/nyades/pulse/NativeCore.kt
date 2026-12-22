@@ -98,6 +98,7 @@ object NativeCore {
     ): ByteArray
 
     external fun nativeParseProductInfo(body: ByteArray): String
+    external fun nativeCheckBinding(body: ByteArray): Int
     external fun nativeBuildNotification(
         id: Int,
         pkg: String,

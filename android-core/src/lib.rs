@@ -624,6 +624,25 @@ pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseProductInfo<'
     jstr(&mut env, &serde_json::to_string(&info).unwrap_or_default())
 }
 
+/// Verifies `1A/05` Huawei ID binding reply: `0` = confirmed, `1` = Huawei ID mismatch, `-1` = malformed/unconfirmed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeCheckBinding<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jint {
+    let raw = read_jbytes(&env, body);
+    let Some(t) = Tlv::parse(&raw) else { return -1 };
+    if t.items.iter().filter(|(k, _)| *k == 2).count() != 1 {
+        return -1;
+    }
+    match t.get_u64(2) {
+        Some(0) => 0,
+        Some(1) => 1,
+        _ => -1,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildNotification<'local>(
     mut env: JNIEnv<'local>,
@@ -775,7 +794,7 @@ pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseTelemetry<'lo
         }
         (0x19, 0x03) => serde_json::json!({ "bpms": proto::parse_hr_19_03(&tlv) }),
         (0x19, 0x05) => serde_json::json!({ "rr": proto::parse_hr_beats_19_05(&tlv) }),
-        (0x08, 0x01) => serde_json::json!({ "alarms": proto::parse_alarms(&tlv) }),
+        (0x08, 0x03) => serde_json::json!({ "alarms": proto::parse_alarms(&tlv) }),
         (0x27, 0x02) => serde_json::json!({ "faces": proto::parse_faces(&tlv) }),
         (0x27, 0x08) => serde_json::json!({ "gallery": engine::parse_gallery_read(&tlv) }),
         (0x34, 0x01) => {

@@ -12,21 +12,29 @@ class Strings(private val ru: Boolean) {
     val exportCsv get() = if (ru) "Экспорт CSV" else "Export CSV"
     val resetSession get() = if (ru) "Сброс" else "Reset"
 
-    val pcBridgeTitle get() = if (ru) "Мост к ПК (Windows Nyades Pulse)" else "PC Bridge (Windows Nyades Pulse)"
+    val pcBridgeTitle get() = if (ru) "Мост к ПК (Windows)" else "PC Bridge (Windows)"
     val pcBridgeDesc get() = if (ru) {
-        "Позволяет ПК-версии Nyades Pulse подключиться к часам через этот телефон по Wi-Fi или USB (с шифрованием AES-256-GCM)."
+        "Позволяет ПК-версии Nyades Pulse подключиться к часам через этот телефон по Wi-Fi или USB (AES-256-GCM)."
     } else {
-        "Lets desktop Windows Nyades Pulse connect to your watch through this phone over Wi-Fi or USB (AES-256-GCM encrypted)."
+        "Lets desktop Windows Nyades Pulse connect to your watch through this phone over Wi-Fi or USB (AES-256-GCM)."
     }
     val pinLabel get() = if (ru) "6-значный PIN моста" else "6-Digit Bridge PIN"
     val newPin get() = if (ru) "Новый PIN" else "New PIN"
-    val watchSource get() = if (ru) "Источник часов" else "Watch Source"
+    val watchSource get() = if (ru) "Подключение часов" else "Watch Connection"
     val refresh get() = if (ru) "Обновить" else "Refresh"
-    val connect get() = if (ru) "Подключить" else "Connect"
-    val pairWatch get() = if (ru) "Сопрячь часы" else "Pair Watch"
+    val connect get() = if (ru) "Подключить часы" else "Connect Watch"
+    val pairAndConnect get() = if (ru) "Сопрячь и подключить" else "Pair & Connect"
+    val repairWatch get() = if (ru) "Перепривязать" else "Re-pair"
+    val cancel get() = if (ru) "Отмена" else "Cancel"
     val disconnect get() = if (ru) "Отключить" else "Disconnect"
+    val openBtSettings get() = if (ru) "Настройки Bluetooth" else "Bluetooth Settings"
     val scanBle get() = if (ru) "Поиск BLE 0x180D" else "Scan BLE 0x180D"
-    val huaweiIdLabel get() = if (ru) "Huawei ID (цифры, для привязки D3)" else "Huawei ID (digits, for Watch D3)"
+    val huaweiIdLabel get() = if (ru) "Huawei ID (цифры аккаунта)" else "Huawei ID (numeric account ID)"
+    val huaweiIdHint get() = if (ru) {
+        "Нужен для привязки Watch D3 (Huawei Health → Я → Профиль или скопируйте с ПК)."
+    } else {
+        "Required by Watch D3 (Huawei Health → Me → Profile, or copy from Windows Pulse)."
+    }
 
     val vrchatOsc get() = if (ru) "Отправка VRChat OSC" else "VRChat OSC Output"
     val vrchatHost get() = if (ru) "IP адрес ПК / Quest с VRChat" else "VRChat PC / Quest IP"
