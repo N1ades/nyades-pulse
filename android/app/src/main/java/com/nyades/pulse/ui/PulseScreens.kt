@@ -1,0 +1,798 @@
+package com.nyades.pulse.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Vibration
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.nyades.pulse.service.PulseController
+import com.nyades.pulse.service.PulseUiState
+
+private fun copyText(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    PulseController.postNotice("Copied $label")
+}
+
+@Composable
+fun StatusPill(text: String, color: Color) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(color.copy(alpha = 0.16f))
+            .border(1.dp, color.copy(alpha = 0.45f), RoundedCornerShape(50))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    ) {
+        Text(text, color = color, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+fun PulseTabScreen(state: PulseUiState, s: Strings, onExportCsv: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        // Hero Heart Rate Card
+        GlassCard(accentBorder = state.hrLive || state.heartSpikeActive) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(PulseColors.RoseSoft),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Rounded.Favorite,
+                            contentDescription = null,
+                            tint = if (state.hrLive) PulseColors.Rose else PulseColors.TextMuted,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = if (state.bpm > 0) "${state.bpm}" else "--",
+                            color = PulseColors.TextPrimary,
+                            fontSize = 46.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-1.5).sp,
+                        )
+                        Text("BPM · ${state.hrZone}", color = PulseColors.TextSecondary, fontSize = 13.sp)
+                    }
+                }
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StatusPill(
+                        text = when {
+                            state.bridgeClientIp != null -> "PC Bridge Active"
+                            state.watchConnected -> "Watch Live"
+                            state.bleConnected -> "BLE Live"
+                            else -> "Standby"
+                        },
+                        color = when {
+                            state.bridgeClientIp != null -> PulseColors.Emerald
+                            state.watchConnected || state.bleConnected -> PulseColors.Cyan
+                            else -> PulseColors.TextMuted
+                        },
+                    )
+                    if (state.heartSpikeActive) {
+                        StatusPill("HeartSpike ${(state.heartSpike * 100).toInt()}%", PulseColors.Rose)
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            HrSparkline(history = state.hrHistory, spike = state.heartSpikeActive)
+            Spacer(Modifier.height(12.dp))
+
+            // Min / Avg / Max / Baseline bar
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                MiniStat("Min", if (state.minBpm > 0) "${state.minBpm}" else "--")
+                MiniStat("Avg", if (state.avgBpm > 0) "${state.avgBpm}" else "--")
+                MiniStat("Max", if (state.maxBpm > 0) "${state.maxBpm}" else "--")
+                MiniStat("Base", if (state.baselineBpm > 0) "${state.baselineBpm}" else "--")
+            }
+        }
+
+        // 5-Tile Health Grid
+        GlassCard {
+            Text("Health Telemetry", color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MetricTile(
+                    Modifier.weight(1f),
+                    "HRV",
+                    state.hrvMs?.let { "${it.toInt()} ms" } ?: "--",
+                    PulseColors.Violet,
+                )
+                MetricTile(
+                    Modifier.weight(1f),
+                    "SpO2",
+                    state.spo2?.let { "$it%" } ?: "--",
+                    PulseColors.Cyan,
+                )
+                MetricTile(
+                    Modifier.weight(1f),
+                    "Battery",
+                    state.battery?.let { "$it%" } ?: "--",
+                    PulseColors.Emerald,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MetricTile(
+                    Modifier.weight(1f),
+                    "Steps",
+                    state.steps?.toString() ?: "--",
+                    PulseColors.Amber,
+                )
+                MetricTile(
+                    Modifier.weight(1f),
+                    "Calories",
+                    state.calories?.let { "$it kcal" } ?: "--",
+                    PulseColors.Rose,
+                )
+                MetricTile(
+                    Modifier.weight(1f),
+                    "Saved",
+                    "${state.totalSavedSamples}",
+                    PulseColors.TextSecondary,
+                )
+            }
+        }
+
+        // Live HR controls & CSV export
+        GlassCard {
+            ToggleRow(
+                label = s.liveHr,
+                checked = state.config.liveHrEnabled,
+                onCheckedChange = { PulseController.setLiveHr(it) },
+            )
+            ToggleRow(
+                label = s.activeRri,
+                checked = state.config.liveHrActiveRri,
+                onCheckedChange = { PulseController.setLiveHr(state.config.liveHrEnabled, it) },
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = onExportCsv,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Cyan, contentColor = Color(0xFF04131E)),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(s.exportCsv, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = { PulseController.resetHrSession() },
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text(s.resetSession, color = PulseColors.TextPrimary)
+                }
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+    }
+}
+
+@Composable
+private fun HrSparkline(history: List<Int>, spike: Boolean) {
+    val lineColor = if (spike) PulseColors.Rose else PulseColors.Cyan
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(92.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0x55060A12))
+            .border(1.dp, Color(0x18FFFFFF), RoundedCornerShape(14.dp))
+            .padding(8.dp),
+    ) {
+        if (history.size < 2) {
+            Text(
+                "Waiting for heart-rate stream…",
+                color = PulseColors.TextMuted,
+                fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        } else {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val minV = (history.minOrNull() ?: 50) - 6
+                val maxV = (history.maxOrNull() ?: 120) + 6
+                val span = (maxV - minV).coerceAtLeast(12).toFloat()
+                val stepX = size.width / (history.size - 1).coerceAtLeast(1)
+                val path = Path()
+                val fillPath = Path()
+                history.forEachIndexed { idx, bpm ->
+                    val x = idx * stepX
+                    val y = size.height - ((bpm - minV) / span) * size.height
+                    if (idx == 0) {
+                        path.moveTo(x, y)
+                        fillPath.moveTo(x, size.height)
+                        fillPath.lineTo(x, y)
+                    } else {
+                        path.lineTo(x, y)
+                        fillPath.lineTo(x, y)
+                    }
+                }
+                fillPath.lineTo(size.width, size.height)
+                fillPath.close()
+                drawPath(
+                    fillPath,
+                    brush = Brush.verticalGradient(listOf(lineColor.copy(alpha = 0.28f), Color.Transparent)),
+                )
+                drawPath(path, color = lineColor, style = Stroke(width = 3.2f, cap = StrokeCap.Round))
+                val lastY = size.height - ((history.last() - minV) / span) * size.height
+                drawCircle(color = lineColor, radius = 5.5f, center = Offset(size.width, lastY))
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniStat(label: String, value: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, color = PulseColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        Text(label, color = PulseColors.TextMuted, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun MetricTile(modifier: Modifier, label: String, value: String, accent: Color) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0x660B1120))
+            .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+            .padding(10.dp),
+    ) {
+        Text(label, color = PulseColors.TextMuted, fontSize = 11.sp)
+        Spacer(Modifier.height(2.dp))
+        Text(value, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+    }
+}
+
+@Composable
+fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = PulseColors.TextPrimary, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color(0xFF04131E),
+                checkedTrackColor = PulseColors.Cyan,
+            ),
+        )
+    }
+}
+
+// ============================================================================
+// Tab 2: PC Bridge (Flagship) + Watch / BLE Source
+// ============================================================================
+
+@Composable
+fun BridgeTabScreen(state: PulseUiState, s: Strings, onRequestBtPermissions: () -> Unit) {
+    val ctx = LocalContext.current
+    val cfg = state.config
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        // Flagship PC Bridge Card
+        GlassCard(accentBorder = state.bridgeRunning) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Router, null, tint = PulseColors.Cyan, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(s.pcBridgeTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+                Switch(
+                    checked = cfg.bridgeEnabled,
+                    onCheckedChange = {
+                        PulseController.ensureForegroundService()
+                        PulseController.updateConfig { c -> c.copy(bridgeEnabled = it) }
+                    },
+                    colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFF04131E), checkedTrackColor = PulseColors.Emerald),
+                )
+            }
+            Text(s.pcBridgeDesc, color = PulseColors.TextSecondary, fontSize = 12.sp)
+            Spacer(Modifier.height(10.dp))
+
+            StatusPill(
+                text = state.bridgeStatus,
+                color = when {
+                    state.bridgeClientIp != null -> PulseColors.Emerald
+                    state.bridgeRunning -> PulseColors.Cyan
+                    else -> PulseColors.TextMuted
+                },
+            )
+            Spacer(Modifier.height(12.dp))
+
+            // LAN endpoint & 6-digit PIN display
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0x88060B14))
+                    .border(1.dp, PulseColors.GlassRimAccent, RoundedCornerShape(14.dp))
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text("Wi-Fi Bridge Address", color = PulseColors.TextMuted, fontSize = 11.sp)
+                    Text(
+                        "${state.localIp}:${cfg.bridgePort}",
+                        color = PulseColors.Cyan,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                    )
+                }
+                IconButton(onClick = { copyText(ctx, "Bridge IP", state.localIp) }) {
+                    Icon(Icons.Rounded.ContentCopy, "Copy IP", tint = PulseColors.TextPrimary)
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0x88060B14))
+                    .border(1.dp, PulseColors.Emerald.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text(s.pinLabel, color = PulseColors.TextMuted, fontSize = 11.sp)
+                    Text(
+                        cfg.bridgePin.chunked(3).joinToString(" "),
+                        color = PulseColors.Emerald,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 26.sp,
+                        letterSpacing = 3.sp,
+                    )
+                }
+                Row {
+                    IconButton(onClick = { copyText(ctx, "Bridge PIN", cfg.bridgePin) }) {
+                        Icon(Icons.Rounded.ContentCopy, "Copy PIN", tint = PulseColors.TextPrimary)
+                    }
+                    OutlinedButton(
+                        onClick = { PulseController.regenerateBridgePin() },
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(s.newPin, fontSize = 12.sp, color = PulseColors.TextPrimary)
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "USB option: adb forward tcp:${cfg.bridgePort} tcp:${cfg.bridgePort}  →  PC host 127.0.0.1",
+                color = PulseColors.TextMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+            )
+        }
+
+        // Watch Source Selection (Huawei Classic RFCOMM vs BLE 0x180D)
+        GlassCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Bluetooth, null, tint = PulseColors.Cyan, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(s.watchSource, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = cfg.deviceMode == "huawei",
+                        onClick = { PulseController.updateConfig { it.copy(deviceMode = "huawei") } },
+                        label = { Text("Huawei Watch") },
+                    )
+                    FilterChip(
+                        selected = cfg.deviceMode == "ble",
+                        onClick = { PulseController.updateConfig { it.copy(deviceMode = "ble") } },
+                        label = { Text("BLE 0x180D") },
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+
+            if (cfg.deviceMode == "huawei") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(state.watchStatus, color = if (state.watchConnected) PulseColors.Emerald else PulseColors.TextSecondary, fontSize = 13.sp)
+                    IconButton(onClick = {
+                        onRequestBtPermissions()
+                        PulseController.refreshBondedWatches()
+                    }) {
+                        Icon(Icons.Rounded.Refresh, s.refresh, tint = PulseColors.Cyan)
+                    }
+                }
+
+                if (state.bondedWatches.isEmpty()) {
+                    Text(
+                        "Pair your Huawei Watch in Android Bluetooth Settings first, then tap Refresh.",
+                        color = PulseColors.TextMuted,
+                        fontSize = 12.sp,
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        state.bondedWatches.take(6).forEach { w ->
+                            val selected = w.address.equals(cfg.watchMac, ignoreCase = true)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) PulseColors.CyanSoft else Color(0x550A101E))
+                                    .border(
+                                        1.dp,
+                                        if (selected) PulseColors.Cyan else Color(0x1FFFFFFF),
+                                        RoundedCornerShape(12.dp),
+                                    )
+                                    .clickable { PulseController.selectWatch(w) }
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column {
+                                    Text(w.name, color = PulseColors.TextPrimary, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                    Text(w.address, color = PulseColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                                }
+                                if (selected) StatusPill("Selected", PulseColors.Cyan)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = cfg.huaweiId,
+                    onValueChange = { v -> PulseController.updateConfig { it.copy(huaweiId = v.filter { ch -> ch.isDigit() }) } },
+                    label = { Text(s.huaweiIdLabel) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            onRequestBtPermissions()
+                            PulseController.connectWatch(explicitPair = false)
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Cyan, contentColor = Color(0xFF04131E)),
+                        shape = RoundedCornerShape(14.dp),
+                    ) { Text(s.connect, fontWeight = FontWeight.SemiBold) }
+
+                    OutlinedButton(
+                        onClick = {
+                            onRequestBtPermissions()
+                            PulseController.connectWatch(explicitPair = true)
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                    ) { Text(s.pairWatch, color = PulseColors.TextPrimary) }
+
+                    if (state.watchConnected) {
+                        OutlinedButton(
+                            onClick = { PulseController.disconnectWatch() },
+                            shape = RoundedCornerShape(14.dp),
+                        ) { Text(s.disconnect, color = PulseColors.Rose) }
+                    }
+                }
+            } else {
+                Text(state.bleStatus, color = if (state.bleConnected) PulseColors.Emerald else PulseColors.TextSecondary, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            onRequestBtPermissions()
+                            PulseController.scanBle()
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Cyan, contentColor = Color(0xFF04131E)),
+                        shape = RoundedCornerShape(14.dp),
+                    ) { Text(s.scanBle, fontWeight = FontWeight.SemiBold) }
+                    if (state.bleConnected) {
+                        OutlinedButton(
+                            onClick = { PulseController.disconnectBle() },
+                            shape = RoundedCornerShape(14.dp),
+                        ) { Text(s.disconnect, color = PulseColors.Rose) }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                state.bleDevices.forEach { d ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x550A101E))
+                            .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(12.dp))
+                            .clickable { PulseController.connectBle(d) }
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column {
+                            Text(d.name, color = PulseColors.TextPrimary, fontWeight = FontWeight.Medium)
+                            Text("${d.address} · ${d.rssi} dBm", color = PulseColors.TextMuted, fontSize = 11.sp)
+                        }
+                        StatusPill("Connect", PulseColors.Cyan)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+    }
+}
+
+// ============================================================================
+// Tab 3: VRChat Pro OSC + Chatbox 2.0 + 8-Zone Touch Alerts
+// ============================================================================
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun VrchatTabScreen(state: PulseUiState, s: Strings) {
+    val cfg = state.config
+    val haptics = listOf("tap", "double", "soft", "strong", "heartbeat")
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        GlassCard(accentBorder = cfg.oscEnabled) {
+            ToggleRow(s.vrchatOsc, cfg.oscEnabled) { en ->
+                if (en) PulseController.ensureForegroundService()
+                PulseController.updateConfig { it.copy(oscEnabled = en) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = cfg.oscHost,
+                    onValueChange = { v -> PulseController.updateConfig { it.copy(oscHost = v.trim()) } },
+                    label = { Text(s.vrchatHost) },
+                    singleLine = true,
+                    modifier = Modifier.weight(2f),
+                )
+                OutlinedTextField(
+                    value = cfg.oscPort.toString(),
+                    onValueChange = { v ->
+                        val p = v.filter { it.isDigit() }.toIntOrNull() ?: return@OutlinedTextField
+                        PulseController.updateConfig { it.copy(oscPort = p.coerceIn(1, 65535)) }
+                    },
+                    label = { Text("Port") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(
+                    selected = cfg.oscVrcosc,
+                    onClick = { PulseController.updateConfig { it.copy(oscVrcosc = !it.oscVrcosc) } },
+                    label = { Text("VRCOSC") },
+                )
+                FilterChip(
+                    selected = cfg.oscNyades,
+                    onClick = { PulseController.updateConfig { it.copy(oscNyades = !it.oscNyades) } },
+                    label = { Text("Nyades + HeartSpike") },
+                )
+                FilterChip(
+                    selected = cfg.oscClassic,
+                    onClick = { PulseController.updateConfig { it.copy(oscClassic = !it.oscClassic) } },
+                    label = { Text("Classic HR") },
+                )
+                FilterChip(
+                    selected = cfg.oscDigits,
+                    onClick = { PulseController.updateConfig { it.copy(oscDigits = !it.oscDigits) } },
+                    label = { Text("Digits") },
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Sent packets: ${state.oscPacketsSent}" + (state.oscError?.let { " · $it" } ?: ""),
+                color = if (state.oscError != null) PulseColors.Rose else PulseColors.TextMuted,
+                fontSize = 12.sp,
+            )
+        }
+
+        // Reactive Chatbox 2.0
+        GlassCard {
+            ToggleRow(s.chatboxTitle, cfg.oscChatbox) { en ->
+                PulseController.updateConfig { it.copy(oscChatbox = en) }
+            }
+            ToggleRow("Smart zone & AFK status", cfg.oscChatboxSmart) { en ->
+                PulseController.updateConfig { it.copy(oscChatboxSmart = en) }
+            }
+            ToggleRow("Append ♪ Now Playing", cfg.oscChatboxMusic) { en ->
+                PulseController.updateConfig { it.copy(oscChatboxMusic = en) }
+            }
+            OutlinedTextField(
+                value = cfg.oscChatboxTpl,
+                onValueChange = { v -> PulseController.updateConfig { it.copy(oscChatboxTpl = v) } },
+                label = { Text("Template ({beat} {bpm} {zone} {hrv} {spo2} {steps} {delta} {track})") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(
+                    "{beat} {bpm} BPM · {zone}",
+                    "{beat} {bpm} BPM · HRV {hrv}ms · {spo2}",
+                    "{beat} {bpm} ({delta}) · {steps} steps",
+                ).forEach { tpl ->
+                    FilterChip(
+                        selected = cfg.oscChatboxTpl == tpl,
+                        onClick = { PulseController.updateConfig { it.copy(oscChatboxTpl = tpl) } },
+                        label = { Text(tpl, fontSize = 11.sp) },
+                        colors = FilterChipDefaults.filterChipColors(),
+                    )
+                }
+            }
+            if (state.oscChatboxPreview.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text("Preview: ${state.oscChatboxPreview}", color = PulseColors.Cyan, fontSize = 12.sp)
+            }
+        }
+
+        // 8-Zone VRChat Touch Alerts
+        GlassCard(accentBorder = cfg.touchEnabled) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Vibration, null, tint = PulseColors.Rose, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(s.touchAlerts, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            }
+            ToggleRow("Listen UDP :${cfg.touchPort} (LAN ${state.localIp})", cfg.touchEnabled) { en ->
+                if (en) PulseController.ensureForegroundService()
+                PulseController.updateConfig { it.copy(touchEnabled = en) }
+            }
+            if (state.lastTouchEvent.isNotBlank()) {
+                Text("Last trigger: ${state.lastTouchEvent}", color = PulseColors.Emerald, fontSize = 12.sp)
+                Spacer(Modifier.height(6.dp))
+            }
+            cfg.touchZones.forEach { zone ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0x550A101E))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(zone.label, color = PulseColors.TextPrimary, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                        Text(zone.address.removePrefix("/avatar/parameters/"), color = PulseColors.TextMuted, fontSize = 10.sp)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StatusPill(
+                            text = zone.haptic,
+                            color = PulseColors.Violet,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(PulseColors.CyanSoft)
+                                .clickable {
+                                    val next = haptics[(haptics.indexOf(zone.haptic) + 1) % haptics.size]
+                                    PulseController.updateConfig { c ->
+                                        c.copy(touchZones = c.touchZones.map { if (it.index == zone.index) it.copy(haptic = next) else it })
+                                    }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) { Text("Pattern", color = PulseColors.Cyan, fontSize = 11.sp) }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(PulseColors.RoseSoft)
+                                .clickable { PulseController.testTouchZone(zone) }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) { Text("Test", color = PulseColors.Rose, fontSize = 11.sp) }
+                        Switch(
+                            checked = zone.enabled,
+                            onCheckedChange = { en ->
+                                PulseController.updateConfig { c ->
+                                    c.copy(touchZones = c.touchZones.map { if (it.index == zone.index) it.copy(enabled = en) else it })
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+    }
+}

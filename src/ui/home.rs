@@ -651,12 +651,17 @@ impl UiState {
         );
 
         let badge_w = 176.;
-        let mode_x = x + inner_w - badge_w - 216.;
-        if liquid::selection(cv, p, Rect::new(mode_x, hy + 2., 102., 28.), "Huawei", false, inp) {
+        let mode_x = x + inner_w - badge_w - 224.;
+        if liquid::selection(cv, p, Rect::new(mode_x, hy + 2., 68., 28.), "Huawei", false, inp) {
             self.settings.watch.device_mode = crate::config::DeviceMode::HuaweiWatch;
             return UiAction::Ble(BleCmd::Disconnect);
         }
-        let _ = liquid::selection(cv, p, Rect::new(mode_x + 106., hy + 2., 102., 28.), "BLE 0x180D", true, inp);
+        if liquid::selection(cv, p, Rect::new(mode_x + 72., hy + 2., 68., 28.), tr(lang, "Phone"), false, inp) {
+            self.settings.watch.device_mode = crate::config::DeviceMode::PhoneBridge;
+            crate::phone_bridge::ensure_discovery_listener();
+            return UiAction::Ble(BleCmd::Disconnect);
+        }
+        let _ = liquid::selection(cv, p, Rect::new(mode_x + 144., hy + 2., 68., 28.), "BLE", true, inp);
 
         let badge_r = Rect::new(x + inner_w - badge_w, hy + 2., badge_w, 28.);
         let badge_txt = if ble.connected {
@@ -775,6 +780,213 @@ impl UiState {
         action
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn device_phone_bridge_panel(
+        &mut self,
+        cv: &mut Canvas,
+        p: Paint,
+        w: Rect,
+        x: f32,
+        inner_w: f32,
+        snap: &AppSnapshot,
+        inp: InputState,
+    ) -> UiAction {
+        use crate::i18n::tr;
+        let lang = self.settings.language;
+        crate::phone_bridge::ensure_discovery_listener();
+        let cw = snap.watch.link.connected();
+        let busy = self.connection.phase.busy();
+        let reason = if cfg!(feature = "study") {
+            "In-memory demo. No Phone Bridge network sockets are opened."
+        } else {
+            snap.watch.link.status_text()
+        };
+        let mut action = UiAction::None;
+
+        let hy = w.y + 18.;
+        let status_col = if cw.is_some() {
+            p.ok
+        } else if busy {
+            p.accent
+        } else {
+            p.muted
+        };
+        cv.dot(x + 7., hy + 15., 5.2, status_col);
+        cv.text_clip(
+            Font::Semibold,
+            23.,
+            Rect::new(x + 22., hy, inner_w - 434., 30.),
+            p.fg,
+            tr(lang, "Phone Bridge (Android APK)"),
+            false,
+        );
+        cv.text_clip(
+            Font::Regular,
+            13.5,
+            Rect::new(x + 22., hy + 30., inner_w - 22., 22.),
+            p.muted,
+            tr(lang, "Connect PC to your Huawei Watch through the Nyades Pulse Android app over Wi-Fi or USB."),
+            false,
+        );
+
+        let badge_w = 176.;
+        let mode_x = x + inner_w - badge_w - 224.;
+        if liquid::selection(cv, p, Rect::new(mode_x, hy + 2., 68., 28.), "Huawei", false, inp) {
+            self.settings.watch.device_mode = crate::config::DeviceMode::HuaweiWatch;
+            return UiAction::Watch(WatchCmd::Disconnect);
+        }
+        let _ = liquid::selection(cv, p, Rect::new(mode_x + 72., hy + 2., 68., 28.), tr(lang, "Phone"), true, inp);
+        if liquid::selection(cv, p, Rect::new(mode_x + 144., hy + 2., 68., 28.), "BLE", false, inp) {
+            self.settings.watch.device_mode = crate::config::DeviceMode::BleHeartRate;
+            return UiAction::Ble(crate::ble_hr::BleCmd::Scan);
+        }
+
+        let badge_r = Rect::new(x + inner_w - badge_w, hy + 2., badge_w, 28.);
+        let badge_txt = if let Some(dev) = cw {
+            dev.battery.map_or_else(
+                || tr(lang, "Connected").to_owned(),
+                |b| format!("{} · {b}%", tr(lang, "Connected")),
+            )
+        } else if busy {
+            tr(lang, "Connecting…").to_owned()
+        } else {
+            tr(lang, "Offline").to_owned()
+        };
+        cv.rounded(badge_r, 14., theme::blend(p.raised, status_col, 0.14), 255);
+        cv.ring(badge_r, 14., 1.1, status_col);
+        cv.text_clip(Font::Semibold, 12.5, badge_r, status_col, &badge_txt, true);
+
+        cv.fill(Rect::new(x, w.y + 76., inner_w, 2.4), if cw.is_some() { p.ok } else if busy { p.accent } else { p.line }, 255);
+
+        // Auto-discovered Android phones on LAN
+        let disc_y = w.y + 92.;
+        cv.text(Font::Semibold, 13.5, x, disc_y, p.fg, tr(lang, "Nearby phones running Nyades Pulse APK"));
+        let phones = crate::phone_bridge::discovered_phones();
+        let box_r = Rect::new(x, disc_y + 24., inner_w, 108.);
+        cv.rounded(box_r, 14., p.raised, 255);
+        cv.ring(box_r, 14., 1.0, p.line);
+        if phones.is_empty() {
+            cv.text_clip(
+                Font::Regular,
+                13.,
+                Rect::new(box_r.x + 16., box_r.y + 16., box_r.w - 32., 24.),
+                p.fg,
+                tr(lang, "Listening for phones on local Wi-Fi (UDP 39472)…"),
+                false,
+            );
+            cv.text_clip(
+                Font::Regular,
+                12.5,
+                Rect::new(box_r.x + 16., box_r.y + 44., box_r.w - 32., 46.),
+                p.muted,
+                tr(lang, "Open Nyades Pulse on your phone → Bridge tab → enable PC Bridge. Or connect over USB with `adb forward tcp:39471 tcp:39471` and host 127.0.0.1."),
+                false,
+            );
+        } else {
+            for (i, ph) in phones.iter().take(2).enumerate() {
+                let rr = Rect::new(box_r.x + 12., box_r.y + 10. + (i as f32) * 46., box_r.w - 24., 40.);
+                let selected = self.settings.watch.bridge_host == ph.host
+                    && self.settings.watch.bridge_port == ph.port;
+                cv.register(rr);
+                let hov = rr.contains(inp.mx, inp.my);
+                if selected || hov {
+                    cv.rounded(rr, 10., theme::blend(p.panel, p.accent, if selected { 0.16 } else { 0.08 }), 255);
+                }
+                if selected {
+                    cv.ring(rr, 10., 1.2, p.accent);
+                }
+                cv.dot(rr.x + 16., rr.y + 20., 4.0, p.ok);
+                let label = format!("{} · {} ({}:{})", ph.phone_name, ph.watch_name, ph.host, ph.port);
+                cv.text_clip(Font::Semibold, 13.5, Rect::new(rr.x + 30., rr.y, rr.w - 130., 40.), p.fg, &label, false);
+                cv.text_clip(Font::Semibold, 12., Rect::new(rr.x + rr.w - 92., rr.y, 82., 40.), p.accent, tr(lang, "Use phone"), true);
+                if hov && inp.clicked {
+                    self.settings.watch.bridge_host = ph.host.clone();
+                    self.settings.watch.bridge_port = ph.port;
+                    self.set_info(format!("Selected {} ({}:{}) — enter the 6-digit PIN and Connect.", ph.phone_name, ph.host, ph.port));
+                }
+            }
+        }
+
+        // Host, Port, PIN inputs
+        let form_y = w.y + 240.;
+        let host_w = inner_w - 310.;
+        let port_x = x + host_w + 14.;
+        let pin_x = port_x + 124.;
+        cv.text(Font::Semibold, 13., x, form_y, p.fg, tr(lang, "Phone IP or host"));
+        cv.text(Font::Semibold, 13., port_x, form_y, p.fg, tr(lang, "Port"));
+        cv.text(Font::Semibold, 13., pin_x, form_y, p.fg, tr(lang, "6-digit PIN"));
+
+        let cur_host = self.settings.watch.bridge_host.clone();
+        let cur_port = self.settings.watch.bridge_port.to_string();
+        let cur_pin = self.settings.watch.bridge_pin.clone();
+        self.input(cv, p, EditField::BridgeHost, Rect::new(x, form_y + 22., host_w, 36.), &cur_host, "192.168.1.42 or 127.0.0.1", inp);
+        self.input(cv, p, EditField::BridgePort, Rect::new(port_x, form_y + 22., 110., 36.), &cur_port, "39471", inp);
+        self.input(cv, p, EditField::BridgePin, Rect::new(pin_x, form_y + 22., 172., 36.), &cur_pin, "6-digit PIN", inp);
+
+        cv.text_clip(
+            Font::Regular,
+            12.5,
+            Rect::new(x, form_y + 68., inner_w, 22.),
+            p.muted,
+            tr(lang, "AES-256-GCM encrypted RFCOMM tunnel · Full Watch D3 telemetry, Touch Alerts, Screen Studio & Elbow Tracker work through your phone."),
+            false,
+        );
+
+        // Action row
+        let btn_y = w.y + 358.;
+        if let Some(device) = cw {
+            let gap = 12.;
+            let bw = (inner_w - gap * 4.) / 5.;
+            for (i, (label, act)) in [
+                ("Reconnect", UiAction::Watch(WatchCmd::Connect)),
+                ("Sync time", UiAction::Watch(WatchCmd::SyncTime)),
+                (
+                    if device.finding { "Stop ring" } else { "Find watch" },
+                    UiAction::Watch(WatchCmd::FindWatch(!device.finding)),
+                ),
+                ("Reset stats", UiAction::ResetStats),
+                ("Disconnect", UiAction::Watch(WatchCmd::Disconnect)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if draw_btn(cv, p, Rect::new(x + i as f32 * (bw + gap), btn_y, bw, 38.), tr(lang, label), false, i == 4, inp) {
+                    action = act;
+                }
+            }
+        } else if busy {
+            if draw_btn(cv, p, Rect::new(x, btn_y, 196., 38.), tr(lang, "Cancel"), true, false, inp) {
+                action = UiAction::Watch(WatchCmd::Disconnect);
+            }
+        } else {
+            if draw_btn(cv, p, Rect::new(x, btn_y, 210., 38.), tr(lang, "Connect via Phone"), true, false, inp) {
+                self.commit_edit();
+                if self.active_edit.is_none() {
+                    action = UiAction::Watch(WatchCmd::Connect);
+                }
+            }
+            if draw_btn(cv, p, Rect::new(x + 222., btn_y, 178., 38.), tr(lang, "Pair via Phone"), false, false, inp) {
+                self.commit_edit();
+                if self.active_edit.is_none() {
+                    action = UiAction::Watch(WatchCmd::PairWatch);
+                }
+            }
+            if draw_btn(cv, p, Rect::new(x + 412., btn_y, 126., 38.), tr(lang, "Save"), false, false, inp) {
+                self.commit_edit();
+                if self.active_edit.is_none() {
+                    action = UiAction::Save;
+                }
+            }
+        }
+
+        // Footer
+        cv.fill(Rect::new(x, w.y + 412., inner_w, 1.), p.line, 255);
+        cv.text(Font::Semibold, 13., x, w.y + 422., p.muted, tr(lang, "Connection details"));
+        cv.text_clip(Font::Regular, 13., Rect::new(x, w.y + 444., inner_w, 24.), p.muted, reason, false);
+
+        action
+    }
+
     pub(super) fn device(
         &mut self,
         cv: &mut Canvas,
@@ -791,6 +1003,9 @@ impl UiState {
         let inner_w = (w.w - 64.).max(320.);
         if self.settings.watch.device_mode == crate::config::DeviceMode::BleHeartRate {
             return self.device_ble_panel(cv, p, w, x, inner_w, inp);
+        }
+        if self.settings.watch.device_mode == crate::config::DeviceMode::PhoneBridge {
+            return self.device_phone_bridge_panel(cv, p, w, x, inner_w, snap, inp);
         }
         if !self.paired_watches_checked {
             self.paired_watches_checked = true;
@@ -852,7 +1067,7 @@ impl UiState {
             tr(lang, phase.screen_title())
         };
         let badge_w = 176.;
-        let mode_x = x + inner_w - badge_w - 216.;
+        let mode_x = x + inner_w - badge_w - 224.;
         cv.text_clip(
             Font::Semibold,
             23.,
@@ -861,8 +1076,13 @@ impl UiState {
             title,
             false,
         );
-        let _ = liquid::selection(cv, p, Rect::new(mode_x, hy + 2., 102., 28.), "Huawei", true, inp);
-        if liquid::selection(cv, p, Rect::new(mode_x + 106., hy + 2., 102., 28.), "BLE 0x180D", false, inp) {
+        let _ = liquid::selection(cv, p, Rect::new(mode_x, hy + 2., 68., 28.), "Huawei", true, inp);
+        if liquid::selection(cv, p, Rect::new(mode_x + 72., hy + 2., 68., 28.), tr(lang, "Phone"), false, inp) {
+            self.settings.watch.device_mode = crate::config::DeviceMode::PhoneBridge;
+            crate::phone_bridge::ensure_discovery_listener();
+            return UiAction::None;
+        }
+        if liquid::selection(cv, p, Rect::new(mode_x + 144., hy + 2., 68., 28.), "BLE", false, inp) {
             self.settings.watch.device_mode = crate::config::DeviceMode::BleHeartRate;
             return UiAction::Ble(crate::ble_hr::BleCmd::Scan);
         }

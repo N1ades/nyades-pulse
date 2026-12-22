@@ -20,6 +20,7 @@ mod history;
 mod i18n;
 mod mini_widget;
 mod osc;
+mod phone_bridge;
 mod proto;
 #[cfg_attr(feature="study",path="study_runtime.rs")]
 mod runtime;

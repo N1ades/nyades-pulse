@@ -82,6 +82,9 @@ pub enum EditField {
     CustomHex,
     ClockHex,
     StudioText,
+    BridgeHost,
+    BridgePort,
+    BridgePin,
 }
 
 impl EditField {
@@ -924,6 +927,23 @@ impl UiState {
             }
             EditField::StudioText => {
                 self.studio.text.text = val.trim().to_owned();
+            }
+            EditField::BridgeHost => {
+                val.trim().clone_into(&mut self.settings.watch.bridge_host);
+            }
+            EditField::BridgePort => {
+                if let Ok(port @ 1..) = val.trim().parse::<u16>() {
+                    self.settings.watch.bridge_port = port;
+                } else {
+                    self.set_err("Enter a Phone Bridge port from 1 to 65535.");
+                }
+            }
+            EditField::BridgePin => {
+                self.settings.watch.bridge_pin = val
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .take(8)
+                    .collect();
             }
             _ => {}
         }

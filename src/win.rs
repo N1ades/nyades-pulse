@@ -203,13 +203,24 @@ fn transfer_count(n: i32) -> Result<usize, i32> {
     if n < 0 { Err(unsafe { WSAGetLastError() }) } else { Ok(n as usize) }
 }
 
+enum RfcommTransport {
+    Local(usize),
+    Bridge(crate::phone_bridge::BridgeRfcomm),
+}
+
 pub struct RfcommStream {
-    sock: usize,
+    transport: RfcommTransport,
 }
 
 impl RfcommStream {
     #[cfg(test)]
-    pub(crate) fn isolated_wrist_fixture() -> Self { Self { sock: INVALID_SOCKET } }
+    pub(crate) fn isolated_wrist_fixture() -> Self {
+        Self { transport: RfcommTransport::Local(INVALID_SOCKET) }
+    }
+
+    pub fn from_bridge(b: crate::phone_bridge::BridgeRfcomm) -> Self {
+        Self { transport: RfcommTransport::Bridge(b) }
+    }
 
     pub fn connect(mac: u64, gate: ConnectGate<'_>) -> Result<Self, String> {
         Self::connect_with_timeout(mac, gate, Duration::from_secs(15))
@@ -271,7 +282,7 @@ impl RfcommStream {
             let init = WSAStartup(0x0202, &raw mut wsa);
             if init != 0 { return Err(transport_error(init)); }
             let s = socket(i32::from(AF_BTH), SOCK_STREAM, BTHPROTO_RFCOMM);
-            let stream = Self { sock: s };
+            let stream = Self { transport: RfcommTransport::Local(s) };
             if s == INVALID_SOCKET { return Err(transport_error(WSAGetLastError())); }
 
             const FIONBIO: i32 = 0x8004_667e_u32 as i32;
@@ -291,40 +302,73 @@ impl RfcommStream {
     }
 
     pub fn write_all(&self, mut data: &[u8]) -> Result<(), String> {
-        while !data.is_empty() {
-            let n = bounded_io(
-                true,
-                || transfer_count(unsafe { send(self.sock, data.as_ptr(), data.len().min(4096) as i32, 0) }),
-                |budget| socket_ready(self.sock, true, budget),
-            )?;
-            data = data.get(n..).unwrap_or(&[]);
+        match &self.transport {
+            RfcommTransport::Bridge(b) => b.write_all(data),
+            RfcommTransport::Local(sock) => {
+                let s = *sock;
+                while !data.is_empty() {
+                    let n = bounded_io(
+                        true,
+                        || transfer_count(unsafe { send(s, data.as_ptr(), data.len().min(4096) as i32, 0) }),
+                        |budget| socket_ready(s, true, budget),
+                    )?;
+                    data = data.get(n..).unwrap_or(&[]);
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     // The stream is nonblocking. Zero here is WSAEWOULDBLOCK, not a
     // successful zero-length write. The caller owns one absolute deadline.
-    pub(crate) fn try_call_write(&self,data:&[u8])->Result<usize,()> {
-        match transfer_count(unsafe {send(self.sock,data.as_ptr(),data.len().min(4096) as i32,0)}) {
-            Ok(0)=>Err(()), Ok(n)=>Ok(n), Err(10035)=>Ok(0), Err(_)=>Err(()),
+    pub(crate) fn try_call_write(&self, data: &[u8]) -> Result<usize, ()> {
+        match &self.transport {
+            RfcommTransport::Bridge(b) => b.try_call_write(data),
+            RfcommTransport::Local(sock) => {
+                match transfer_count(unsafe { send(*sock, data.as_ptr(), data.len().min(4096) as i32, 0) }) {
+                    Ok(0) => Err(()),
+                    Ok(n) => Ok(n),
+                    Err(10035) => Ok(0),
+                    Err(_) => Err(()),
+                }
+            }
         }
     }
-    pub(crate) fn call_writable(&self,budget:Duration)->Result<(),()> {
-        socket_ready(self.sock,true,budget).map(|_|()).map_err(|_|())
+    pub(crate) fn call_writable(&self, budget: Duration) -> Result<(), ()> {
+        match &self.transport {
+            RfcommTransport::Bridge(b) => b.call_writable(budget),
+            RfcommTransport::Local(sock) => socket_ready(*sock, true, budget).map(|_| ()).map_err(|_| ()),
+        }
     }
-    pub(crate) fn read_call(&self,buf:&mut[u8],budget:Duration)->Result<usize,()> {
-        if !socket_ready(self.sock,false,budget).map_err(|_|())? {return Ok(0);}
-        match transfer_count(unsafe {recv(self.sock,buf.as_mut_ptr(),buf.len() as i32,0)}) {
-            Ok(0)=>Err(()), Ok(n)=>Ok(n), Err(10035|WSAETIMEDOUT)=>Ok(0), Err(_)=>Err(()),
+    pub(crate) fn read_call(&self, buf: &mut [u8], budget: Duration) -> Result<usize, ()> {
+        match &self.transport {
+            RfcommTransport::Bridge(b) => b.read_call(buf, budget),
+            RfcommTransport::Local(sock) => {
+                if !socket_ready(*sock, false, budget).map_err(|_| ())? {
+                    return Ok(0);
+                }
+                match transfer_count(unsafe { recv(*sock, buf.as_mut_ptr(), buf.len() as i32, 0) }) {
+                    Ok(0) => Err(()),
+                    Ok(n) => Ok(n),
+                    Err(10035 | WSAETIMEDOUT) => Ok(0),
+                    Err(_) => Err(()),
+                }
+            }
         }
     }
 
     pub fn read_chunk(&self, buf: &mut [u8]) -> Result<usize, String> {
-        bounded_io(
-            false,
-            || transfer_count(unsafe { recv(self.sock, buf.as_mut_ptr(), buf.len() as i32, 0) }),
-            |budget| socket_ready(self.sock, false, budget),
-        )
+        match &self.transport {
+            RfcommTransport::Bridge(b) => b.read_chunk(buf),
+            RfcommTransport::Local(sock) => {
+                let s = *sock;
+                bounded_io(
+                    false,
+                    || transfer_count(unsafe { recv(s, buf.as_mut_ptr(), buf.len() as i32, 0) }),
+                    |budget| socket_ready(s, false, budget),
+                )
+            }
+        }
     }
 
     pub fn close_now(self) {
@@ -334,9 +378,11 @@ impl RfcommStream {
 
 impl Drop for RfcommStream {
     fn drop(&mut self) {
-        unsafe {
-            if self.sock != INVALID_SOCKET { let _ = closesocket(self.sock); }
-            let _ = WSACleanup();
+        if let RfcommTransport::Local(sock) = self.transport {
+            unsafe {
+                if sock != INVALID_SOCKET { let _ = closesocket(sock); }
+                let _ = WSACleanup();
+            }
         }
     }
 }

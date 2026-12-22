@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.NyadesPulse" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#070A12</item>
+        <item name="android:navigationBarColor">#070A12</item>
+        <item name="android:windowBackground">#070A12</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowSplashScreenBackground">#070A12</item>
+    </style>
+</resources>

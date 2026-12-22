@@ -835,6 +835,18 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         "Start using Pulse" => ["Начать работу", "Pulse を開始", "开始使用 Pulse", "Pulse 시작하기"],
         "VRChat OSC & Chatbox 2.0" => ["VRChat OSC и Chatbox 2.0", "VRChat OSC & チャットボックス 2.0", "VRChat OSC 与聊天框 2.0", "VRChat OSC & 챗박스 2.0"],
 
+        // Phone Bridge (Android APK)
+        "Phone" => ["Телефон", "スマホ", "手机", "휴대폰"],
+        "Phone Bridge (Android APK)" => ["Мост телефона (Android APK)", "スマホブリッジ (Android APK)", "手机桥接 (Android APK)", "폰 브릿지 (Android APK)"],
+        "Nearby phones running Nyades Pulse APK" => ["Телефоны рядом с Nyades Pulse APK", "近くの Nyades Pulse APK 端末", "附近运行 Nyades Pulse APK 的手机", "주변 Nyades Pulse APK 휴대폰"],
+        "Use phone" => ["Выбрать", "選択", "使用", "선택"],
+        "Phone IP or host" => ["IP или адрес телефона", "スマホの IP / ホスト", "手机 IP 或主机", "휴대폰 IP / 호스트"],
+        "Port" => ["Порт", "ポート", "端口", "포트"],
+        "6-digit PIN" => ["6-значный PIN", "6桁 PIN", "6 位配对 PIN", "6자리 PIN"],
+        "Connect via Phone" => ["Подкл. через телефон", "スマホ経由で接続", "通过手机连接", "휴대폰으로 연결"],
+        "Pair via Phone" => ["Сопрячь через тел.", "スマホ経由でペアリング", "通过手机配对", "휴대폰으로 페어링"],
+        "Connecting…" => ["Подключение…", "接続中…", "正在连接…", "연결 중…"],
+
         // Watch faces & History
         "Open Screen Studio →" => ["Открыть Студию →", "スタジオを開く →", "打开表盘工作室 →", "스튜디오 열기 →"],
         "Refresh Slots" => ["Обновить слоты", "スロット更新", "刷新槽位", "슬롯 새로고침"],

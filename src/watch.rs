@@ -2166,7 +2166,15 @@ enum ConnectMode {
     RepairBluetooth,
 }
 
-fn connect_watch(store: &mut SessionStore, mode: ConnectMode, ctx: &mut Ctx<'_>) -> Result<Session, String> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BridgeTarget {
+    enabled: bool,
+    host: String,
+    port: u16,
+    pin: String,
+}
+
+fn connect_watch(store: &mut SessionStore, mode: ConnectMode, bridge: &BridgeTarget, ctx: &mut Ctx<'_>) -> Result<Session, String> {
     let gate = win::ConnectGate {
         stop: ctx.stop,
         cancelled: ctx.cancel_connect,
@@ -2176,65 +2184,79 @@ fn connect_watch(store: &mut SessionStore, mode: ConnectMode, ctx: &mut Ctx<'_>)
     };
     gate.check()?;
     ctx.attempt = Some(gate);
-    let result = open_watch(store, mode, ctx, gate);
+    let result = open_watch(store, mode, bridge, ctx, gate);
     ctx.attempt = None;
     result
 }
 
 fn open_watch(
-    store: &mut SessionStore, mode: ConnectMode, ctx: &mut Ctx<'_>, gate: win::ConnectGate<'_>,
+    store: &mut SessionStore, mode: ConnectMode, bridge: &BridgeTarget, ctx: &mut Ctx<'_>, gate: win::ConnectGate<'_>,
 ) -> Result<Session, String> {
     let explicit_pair = mode != ConnectMode::Auto;
-    ctx.snap.link = LinkState::Connecting("Searching for Watch D3 in Windows Bluetooth…".into());
-    ctx.push();
-    record(Sub::Bluetooth, Op::Resolve, Out::Started);
-    let watch = resolve_watch(store, gate);
-    record(Sub::Bluetooth, Op::Resolve, diagnostics::result(&watch, Out::Ok));
-    let (mac, name) = watch?;
-    ctx.snap.link = LinkState::Connecting(if mode == ConnectMode::RepairBluetooth {
-        "Resetting old Windows Bluetooth pairing…".into()
+    let (mac, name, stream) = if bridge.enabled {
+        ctx.snap.link = LinkState::Connecting(format!("Connecting via Phone Bridge ({}:{})…", bridge.host, bridge.port));
+        ctx.push();
+        record(Sub::Bluetooth, Op::OpenChannel, Out::Started);
+        let res = crate::phone_bridge::connect_rfcomm(&bridge.host, bridge.port, &bridge.pin, gate);
+        record(Sub::Bluetooth, Op::OpenChannel, diagnostics::result(&res, Out::Ok));
+        let (mac, name, bstream) = res?;
+        if !explicit_pair && store.get_token(&format_mac(mac)).is_none() {
+            bstream.close_now();
+            return Err(PAIR_REQUIRED.into());
+        }
+        (mac, name, RfcommStream::from_bridge(bstream))
     } else {
-        "Checking Windows Bluetooth pairing…".into()
-    });
-    ctx.push();
-    record(Sub::Bluetooth, Op::CheckWindowsPairing, Out::Started);
-    let windows_bond = if mode == ConnectMode::RepairBluetooth {
-        win::repair_os_pairing(mac, gate, |stage, pairing_prompt| {
-            ctx.snap.link = if pairing_prompt {
-                LinkState::Pairing(AWAIT_WINDOWS.into())
-            } else {
-                LinkState::Connecting(stage.to_owned())
-            };
-            ctx.push();
-        })
-    } else {
-        win::ensure_os_paired(mac, explicit_pair, gate, || {
-            ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
-            ctx.push();
-        })
-    };
-    record(Sub::Bluetooth, Op::CheckWindowsPairing, diagnostics::result(&windows_bond, Out::Ok));
-    windows_bond?;
-    if !explicit_pair && store.get_token(&format_mac(mac)).is_none() {
-        return Err(PAIR_REQUIRED.into());
-    }
-    gate.check()?;
-    ctx.snap.link = LinkState::Connecting("Opening RFCOMM.".into());
-    ctx.push();
-    record(Sub::Bluetooth, Op::OpenChannel, Out::Started);
-    let stream = if explicit_pair {
-        RfcommStream::connect_after_repair(mac, gate, |attempt| {
-            if attempt > 1 {
-                ctx.snap.link =
-                    LinkState::Connecting(format!("Opening RFCOMM (attempt {attempt})…"));
+        ctx.snap.link = LinkState::Connecting("Searching for Watch D3 in Windows Bluetooth…".into());
+        ctx.push();
+        record(Sub::Bluetooth, Op::Resolve, Out::Started);
+        let watch = resolve_watch(store, gate);
+        record(Sub::Bluetooth, Op::Resolve, diagnostics::result(&watch, Out::Ok));
+        let (mac, name) = watch?;
+        ctx.snap.link = LinkState::Connecting(if mode == ConnectMode::RepairBluetooth {
+            "Resetting old Windows Bluetooth pairing…".into()
+        } else {
+            "Checking Windows Bluetooth pairing…".into()
+        });
+        ctx.push();
+        record(Sub::Bluetooth, Op::CheckWindowsPairing, Out::Started);
+        let windows_bond = if mode == ConnectMode::RepairBluetooth {
+            win::repair_os_pairing(mac, gate, |stage, pairing_prompt| {
+                ctx.snap.link = if pairing_prompt {
+                    LinkState::Pairing(AWAIT_WINDOWS.into())
+                } else {
+                    LinkState::Connecting(stage.to_owned())
+                };
                 ctx.push();
-            }
-        })
-    } else {
-        RfcommStream::connect(mac, gate)
+            })
+        } else {
+            win::ensure_os_paired(mac, explicit_pair, gate, || {
+                ctx.snap.link = LinkState::Pairing(AWAIT_WINDOWS.into());
+                ctx.push();
+            })
+        };
+        record(Sub::Bluetooth, Op::CheckWindowsPairing, diagnostics::result(&windows_bond, Out::Ok));
+        windows_bond?;
+        if !explicit_pair && store.get_token(&format_mac(mac)).is_none() {
+            return Err(PAIR_REQUIRED.into());
+        }
+        gate.check()?;
+        ctx.snap.link = LinkState::Connecting("Opening RFCOMM.".into());
+        ctx.push();
+        record(Sub::Bluetooth, Op::OpenChannel, Out::Started);
+        let stream = if explicit_pair {
+            RfcommStream::connect_after_repair(mac, gate, |attempt| {
+                if attempt > 1 {
+                    ctx.snap.link =
+                        LinkState::Connecting(format!("Opening RFCOMM (attempt {attempt})…"));
+                    ctx.push();
+                }
+            })
+        } else {
+            RfcommStream::connect(mac, gate)
+        };
+        record(Sub::Bluetooth, Op::OpenChannel, diagnostics::result(&stream, Out::Ok));
+        (mac, name, stream?)
     };
-    record(Sub::Bluetooth, Op::OpenChannel, diagnostics::result(&stream, Out::Ok));
-    let stream = stream?;
     let mut sess = Session::new(stream, &store.device_id, mac, name);
     ctx.snap.link = LinkState::Connecting("Checking the saved Pulse connection.".into());
     ctx.push();
@@ -2290,6 +2312,12 @@ fn worker_loop(
     ctx.push();
 
     let mut active: Option<Session> = None;
+    let mut bridge = BridgeTarget {
+        enabled: false,
+        host: String::new(),
+        port: crate::phone_bridge::DEFAULT_PORT,
+        pin: String::new(),
+    };
     // Process-only: no profile changes. No discovery, pairing or retry timer
     // can start the radio until an explicit Connect or Pair watch action.
     let mut auto = crate::Launch::current().is_ok_and(|mode|mode.auto);
@@ -2379,6 +2407,17 @@ fn worker_loop(
                     next_try = Instant::now();
                     ctx.notice(format!("Selected {name} — connecting…"));
                 }
+                WatchCmd::SetBridgeTarget { enabled, host, port, pin } => {
+                    let next = BridgeTarget { enabled, host, port, pin };
+                    if bridge != next {
+                        bridge = next;
+                        if let Some(s) = active.take() {
+                            s.close_link();
+                            ctx.snap.link = LinkState::Disconnected("Transport mode changed. Choose Connect to link.".into());
+                            ctx.push();
+                        }
+                    }
+                }
                 WatchCmd::ForgetSession => {
                     let mut candidate=store.clone();
                     let selected=candidate.last_addr.clone();
@@ -2417,7 +2456,7 @@ fn worker_loop(
                     auto = true;
                     if let Some(s) = active.take() { s.close_link(); }
                     record(Sub::Bluetooth, Op::Pair, Out::Started);
-                    match connect_watch(&mut store, mode, &mut ctx) {
+                    match connect_watch(&mut store, mode, &bridge, &mut ctx) {
                         Ok(mut s) => {
                             record(Sub::Bluetooth, Op::Pair, Out::Complete);
                             s.maintain_bg_hr(&mut ctx);
@@ -2520,7 +2559,7 @@ fn worker_loop(
         if active.is_none() {
             if reconnect_due(auto,Instant::now(),next_try) {
                 record(Sub::Bluetooth, connecting, Out::Started);
-                match connect_watch(&mut store, ConnectMode::Auto, &mut ctx) {
+                match connect_watch(&mut store, ConnectMode::Auto, &bridge, &mut ctx) {
                     Ok(mut s) => {
                         record(Sub::Bluetooth, connecting, Out::Complete);
                         s.maintain_bg_hr(&mut ctx);

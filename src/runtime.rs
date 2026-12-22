@@ -218,6 +218,14 @@ impl Runtime {
             let live_hr = Arc::new(watch::LiveHrGate::new(initial.watch.live_hr));
             let history = crate::history::Recorder::start();
             let watch_ctrl = watch::spawn(Arc::clone(&live_hr), initial_flags, initial_city, emit);
+            if initial.watch.device_mode == crate::config::DeviceMode::PhoneBridge {
+                watch_ctrl.send(WatchCmd::SetBridgeTarget {
+                    enabled: true,
+                    host: initial.watch.bridge_host.clone(),
+                    port: initial.watch.bridge_port,
+                    pin: initial.watch.bridge_pin.clone(),
+                });
+            }
             let weak_ble = weak.clone();
             let ble_hr = crate::ble_hr::BleHrControl::spawn(Arc::new(move |sample| {
                 if let Some(this) = weak_ble.upgrade() {
@@ -361,8 +369,21 @@ impl Runtime {
     pub fn update_settings(&self, next: Settings) {
         let wflags = next.watch.flags;
         let wcity = next.watch.weather_city.clone();
+        let next_bridge = (
+            next.watch.device_mode == crate::config::DeviceMode::PhoneBridge,
+            next.watch.bridge_host.clone(),
+            next.watch.bridge_port,
+            next.watch.bridge_pin.clone(),
+        );
         let Ok(mut g) = self.settings.write() else { return };
         let changed_watch = g.watch.flags != wflags || g.watch.weather_city != wcity;
+        let prev_bridge = (
+            g.watch.device_mode == crate::config::DeviceMode::PhoneBridge,
+            g.watch.bridge_host.clone(),
+            g.watch.bridge_port,
+            g.watch.bridge_pin.clone(),
+        );
+        let changed_bridge = prev_bridge != next_bridge;
         if g.watch.live_hr != next.watch.live_hr {
             self.watch_ctrl.cancel_call(None);
             self.live_hr.set(next.watch.live_hr);
@@ -386,6 +407,14 @@ impl Runtime {
         }
         if changed_watch {
             self.watch_ctrl.send(WatchCmd::SetWatchPrefs { flags: wflags, weather_city: wcity });
+        }
+        if changed_bridge {
+            self.watch_ctrl.send(WatchCmd::SetBridgeTarget {
+                enabled: next_bridge.0,
+                host: next_bridge.1,
+                port: next_bridge.2,
+                pin: next_bridge.3,
+            });
         }
     }
 

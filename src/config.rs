@@ -393,6 +393,7 @@ pub enum DeviceMode {
     #[default]
     HuaweiWatch,
     BleHeartRate,
+    PhoneBridge,
 }
 
 impl DeviceMode {
@@ -400,12 +401,16 @@ impl DeviceMode {
         match self {
             Self::HuaweiWatch => "huawei",
             Self::BleHeartRate => "ble_hr",
+            Self::PhoneBridge => "phone_bridge",
         }
     }
 
     pub fn parse(s: &str) -> Self {
-        if s.trim().eq_ignore_ascii_case("ble_hr") {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("ble_hr") {
             Self::BleHeartRate
+        } else if t.eq_ignore_ascii_case("phone_bridge") {
+            Self::PhoneBridge
         } else {
             Self::HuaweiWatch
         }
@@ -459,6 +464,9 @@ pub struct WatchSettings {
     pub audio_mic: Option<bool>,
     pub device_mode: DeviceMode,
     pub shape: WatchShape,
+    pub bridge_host: String,
+    pub bridge_port: u16,
+    pub bridge_pin: String,
     pub flags: WatchFlags,
     pub locale: String,
     pub weather_city: String,
@@ -477,6 +485,9 @@ impl Default for WatchSettings {
             audio_mic: None,
             device_mode: DeviceMode::HuaweiWatch,
             shape: WatchShape::Rect408x480,
+            bridge_host: String::new(),
+            bridge_port: crate::phone_bridge::DEFAULT_PORT,
+            bridge_pin: String::new(),
             flags: WatchFlags::DEFAULT,
             locale: "en-US".into(),
             weather_city: "Moscow".into(),
@@ -761,6 +772,9 @@ impl Settings {
         let _ = writeln!(s, "watch_live_hr={}", u8::from(w.live_hr));
         let _ = writeln!(s, "device_mode={}", w.device_mode.as_str());
         let _ = writeln!(s, "watch_shape={}", w.shape.as_str());
+        let _ = writeln!(s, "bridge_host={}", w.bridge_host.replace(['\r', '\n'], ""));
+        let _ = writeln!(s, "bridge_port={}", w.bridge_port);
+        let _ = writeln!(s, "bridge_pin={}", w.bridge_pin.replace(['\r', '\n'], ""));
         if let Some(enabled) = w.audio_speaker {
             let _ = writeln!(s, "watch_audio_speaker={}", u8::from(enabled));
         }
@@ -889,6 +903,9 @@ impl Settings {
             "onboarding_done" => self.onboarding_done = v != "0",
             "device_mode" => self.watch.device_mode = DeviceMode::parse(v),
             "watch_shape" => self.watch.shape = WatchShape::parse(v),
+            "bridge_host" => v.clone_into(&mut self.watch.bridge_host),
+            "bridge_port" => if let Ok(p) = v.parse::<u16>() && p > 0 { self.watch.bridge_port = p; },
+            "bridge_pin" => v.chars().filter(char::is_ascii_digit).take(8).collect::<String>().clone_into(&mut self.watch.bridge_pin),
             "contact_active" => self.contact.active = v == "1",
             "contact_port" => if let Ok(port) = v.parse::<u16>() && port > 0 { self.contact.port = port; },
             "contact_cooldown_ms" => if let Ok(ms) = v.parse::<u64>() { self.contact.cooldown_ms = ms; },
@@ -1049,11 +1066,17 @@ mod live_hr_settings_tests {
 
         let mut cfg = Settings::default();
         cfg.onboarding_done = false;
-        cfg.watch.device_mode = DeviceMode::BleHeartRate;
+        cfg.watch.device_mode = DeviceMode::PhoneBridge;
+        cfg.watch.bridge_host = "192.168.1.42".into();
+        cfg.watch.bridge_port = 39471;
+        cfg.watch.bridge_pin = "482913".into();
         cfg.watch.shape = WatchShape::Round466x466;
         let parsed = Settings::parse(&cfg.serialize());
         assert!(!parsed.onboarding_done);
-        assert_eq!(parsed.watch.device_mode, DeviceMode::BleHeartRate);
+        assert_eq!(parsed.watch.device_mode, DeviceMode::PhoneBridge);
+        assert_eq!(parsed.watch.bridge_host, "192.168.1.42");
+        assert_eq!(parsed.watch.bridge_port, 39471);
+        assert_eq!(parsed.watch.bridge_pin, "482913");
         assert_eq!(parsed.watch.shape, WatchShape::Round466x466);
     }
 }

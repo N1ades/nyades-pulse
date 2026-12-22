@@ -301,5 +301,11 @@ pub enum WatchCmd {
         mac: String,
         name: String,
     },
+    SetBridgeTarget {
+        enabled: bool,
+        host: String,
+        port: u16,
+        pin: String,
+    },
     ForgetSession,
 }

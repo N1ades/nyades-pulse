@@ -562,6 +562,7 @@ impl Study {
             }
             C::PairWatch | C::RepairBluetooth => self.set_phase(Stage::Pairing(now), now),
             C::SelectWatch { .. } => self.set_phase(Stage::Opening(now), now),
+            C::SetBridgeTarget { .. } => self.note("Phone Bridge target updated in memory"),
             C::ForgetSession => self.set_phase(Stage::Unpaired, now),
             C::SaveAccountId(id) => {
                 self.linked = !id.trim().is_empty();

@@ -2,10 +2,10 @@
 
 # Nyades Pulse
 
-**Native Windows Liquid Glass companion for Huawei Watches, BLE Heart Rate (`0x180D`), and VRChat.**
+**Native Windows & Android Liquid Glass companion for Huawei Watches, BLE Heart Rate (`0x180D`), Encrypted PC Bridge, and VRChat.**
 
 [![Latest Release](https://img.shields.io/github/v/release/N1ades/nyades-pulse?style=flat-square&label=Release&color=ff617e)](https://github.com/N1ades/nyades-pulse/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078d4?style=flat-square)](#download--install)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20Android%20ARM64-0078d4?style=flat-square)](#download--install)
 [![License](https://img.shields.io/github/license/N1ades/nyades-pulse?style=flat-square&color=34d399)](LICENSE)
 
 [**Download Latest Release**](https://github.com/N1ades/nyades-pulse/releases/latest) · [**All Releases**](https://github.com/N1ades/nyades-pulse/releases) · [**Portable Updates**](#portable-auto-updates) · [**Build from Source**](#build--test)
@@ -20,7 +20,8 @@ Nyades Pulse connects directly to **Huawei Watches** (`Watch D3`, `GT 4/5`, `Fit
 
 ## Highlights
 
-- **5-Stage Visual Connection, Multi-Huawei & BLE `0x180D`** — Live single-screen 5-stage connection pipeline (`Find Watch` → `Windows Bluetooth` → `RFCOMM link` → `Confirmation` → `Sync & ready`), multi-Huawei watch switching, **Repair Bluetooth** link-key recovery, built-in **Bluetooth Adapter Health Check** (with 1-click power-save optimizer), and full standalone **BLE Heart Rate (`0x180D` / `0x2A37`)** mode with millisecond RR-interval HRV and battery.
+- **Android Companion APK & Encrypted Phone-to-PC Bridge (`NPB1`)** — Full standalone Android APK powered by a shared pure-Rust native core (`libnyades_pulse_android.so`, 16 KB page-aligned for Pixel 7 Pro & Android 15/16) with Huawei Watch RFCOMM, BLE `0x180D`, VRChat OSC + Chatbox 2.0, 8-zone LAN Touch Alerts, Mobile Screen Studio, Phone Notifications, Live Weather, Alarms, CSV export, and an **AES-256-GCM encrypted PC Bridge** (Wi-Fi LAN auto-discovery on UDP `39472` or wired USB `adb forward tcp:39471 tcp:39471`) so Windows Nyades Pulse can control your watch through your phone with zero feature loss.
+- **5-Stage Visual Connection, Multi-Huawei & BLE `0x180D`** — Live single-screen 5-stage connection pipeline (`Find Watch` → `Windows Bluetooth` → `RFCOMM link` → `Confirmation` → `Sync & ready`), multi-Huawei watch switching, **Phone Bridge** mode, **Repair Bluetooth** link-key recovery, built-in **Bluetooth Adapter Health Check** (with 1-click power-save optimizer), and full standalone **BLE Heart Rate (`0x180D` / `0x2A37`)** mode with millisecond RR-interval HRV and battery.
 - **VRChat Pro OSC & Reactive Chatbox 2.0** — Zero-conflict OSCQuery discovery, independent `VRCOSC`, `Nyades`, `Classic`, `Digits`, and `Chatbox` packs, rolling-baseline **`HeartSpike`** (`/avatar/parameters/Nyades/HeartSpike`, `HeartSpikeActive`, `OffWrist`), rich Chatbox 2.0 placeholders (`{bpm}`, `{hrv}`, `{steps}`, `{spo2}`, `{zone}`, `{delta}`, `{track}` via Windows SMTC, `{status}`), and custom parameter routes.
 - **VRChat Touch Alerts + 1-Click VRCFury Exporter** — 8-zone body contact map (`Head`, `Chest`, `Back`, `Hips`, `LeftHand`, `RightHand`, `LeftFoot`, `RightFoot`) with per-zone **haptic patterns** (`Tap`, `Double tap`, `Soft wave`, `Strong pulse`, `Heartbeat`), configurable thresholds, hold times, cooldowns, and a 1-click **`NyadesPulse_VRCFury.unitypackage`** generator that bakes your exact OSC paths straight into Unity.
 - **SteamVR Elbow Tracker & Watch Wrist Gestures** — Built-in SteamVR driver with 6-DOF gyro fusion, T-pose & waist calibration, and standalone **Wrist Gestures** (`DoubleTwist` / `DoubleShake`) mapped to VRChat OSC pulse, VRChat mic mute, Windows media Play/Pause, Next Track, or T-pose recalibration (works even with SteamVR off).
@@ -53,8 +54,9 @@ Download from [**GitHub Releases**](https://github.com/N1ades/nyades-pulse/relea
 
 | File | Recommended for |
 | :--- | :--- |
-| **`Nyades-Pulse-Windows-x64.exe`** | Fastest setup — single portable executable with built-in auto-updates |
-| **`Nyades-Pulse-Windows-x64.zip`** | Full portable bundle including `Nyades Pulse.exe`, `README.txt`, `LICENSE`, third-party notices, and `SHA256SUMS.txt` |
+| **`Nyades-Pulse-Windows-x64.exe`** | Fastest Windows setup — single portable executable with built-in auto-updates |
+| **`Nyades-Pulse-Windows-x64.zip`** | Full portable Windows bundle including `Nyades Pulse.exe`, `README.txt`, `LICENSE`, third-party notices, and `SHA256SUMS.txt` |
+| **`Nyades-Pulse-Android.apk`** | Android Companion APK (`arm64-v8a` 16 KB aligned for Pixel 7 Pro / Android 15–16) with full standalone mode + Encrypted PC Bridge |
 | **`SHA256SUMS.txt`** | Verifying release checksums before running |
 
 1. Place `Nyades-Pulse-Windows-x64.exe` (or extract the ZIP as `Nyades Pulse.exe`) into a private local folder inside your Windows user profile, such as `%LOCALAPPDATA%\Programs\NyadesPulse\`.

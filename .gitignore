@@ -1,3 +1,9 @@
 /target/
 /dist/
 /vr-driver/nyades_pulse_forearm/bin/
+/android-core/target/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/app/src/main/jniLibs/

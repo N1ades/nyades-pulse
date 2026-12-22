@@ -1,0 +1,658 @@
+package com.nyades.pulse.service
+
+import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
+import android.media.RingtoneManager
+import android.net.Uri
+import android.os.Build
+import android.view.KeyEvent
+import androidx.core.content.FileProvider
+import com.nyades.pulse.NativeCore
+import com.nyades.pulse.ble.BleHrClient
+import com.nyades.pulse.ble.BleHrDevice
+import com.nyades.pulse.ble.BleHrListener
+import com.nyades.pulse.bridge.PcBridgeServer
+import com.nyades.pulse.data.PulseConfig
+import com.nyades.pulse.data.PulseDatabase
+import com.nyades.pulse.data.PulseStore
+import com.nyades.pulse.data.TouchZoneConfig
+import com.nyades.pulse.studio.StudioDesign
+import com.nyades.pulse.watch.BondedWatch
+import com.nyades.pulse.watch.HuaweiWatchClient
+import com.nyades.pulse.watch.InstalledFaceModel
+import com.nyades.pulse.watch.WatchAlarmModel
+import com.nyades.pulse.watch.WatchListener
+import com.nyades.pulse.weather.WeatherFetcher
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class PulseUiState(
+    val rustVersion: String = "",
+    val config: PulseConfig = PulseConfig(),
+    val bondedWatches: List<BondedWatch> = emptyList(),
+    val bleDevices: List<BleHrDevice> = emptyList(),
+    val watchConnected: Boolean = false,
+    val watchStatus: String = "Disconnected",
+    val watchModel: String = "",
+    val watchFirmware: String = "",
+    val bleConnected: Boolean = false,
+    val bleStatus: String = "Idle",
+    val bridgeRunning: Boolean = false,
+    val bridgeClientIp: String? = null,
+    val bridgeStatus: String = "Off",
+    val localIp: String = "127.0.0.1",
+    // Live Telemetry
+    val hrLive: Boolean = false,
+    val bpm: Int = 0,
+    val avgBpm: Int = 0,
+    val minBpm: Int = 0,
+    val maxBpm: Int = 0,
+    val baselineBpm: Int = 0,
+    val heartSpike: Float = 0f,
+    val heartSpikeActive: Boolean = false,
+    val hrvMs: Float? = null,
+    val hrZone: String = "Idle",
+    val hrHistory: List<Int> = emptyList(),
+    val offWrist: Boolean = false,
+    val battery: Int? = null,
+    val charging: Boolean = false,
+    val steps: Int? = null,
+    val calories: Int? = null,
+    val spo2: Int? = null,
+    val rhr: Int? = null,
+    val totalSavedSamples: Int = 0,
+    // VRChat OSC & Touch
+    val oscPacketsSent: Long = 0L,
+    val oscChatboxPreview: String = "",
+    val oscError: String? = null,
+    val lastTouchEvent: String = "",
+    // Watch Extras
+    val alarms: List<WatchAlarmModel> = emptyList(),
+    val faces: List<InstalledFaceModel> = emptyList(),
+    val studioDesign: StudioDesign = StudioDesign(),
+    val transferLabel: String = "",
+    val transferPct: Int = 0,
+    val lastWeather: String = "",
+    val nowPlaying: String = "",
+    val lastNotice: String = "",
+)
+
+object PulseController : WatchListener, BleHrListener {
+    private var appContext: Context? = null
+    private lateinit var store: PulseStore
+    private lateinit var db: PulseDatabase
+    private lateinit var watchClient: HuaweiWatchClient
+    private lateinit var bleClient: BleHrClient
+    private lateinit var bridgeServer: PcBridgeServer
+
+    private val ioPool = Executors.newCachedThreadPool()
+    private val initialized = AtomicBoolean(false)
+    private val tickerRunning = AtomicBoolean(false)
+    private var beatPhase = false
+    private var lastDbSaveMs = 0L
+    private var wasWatchConnectedBeforeBridge = false
+
+    private val _state = MutableStateFlow(PulseUiState())
+    val state: StateFlow<PulseUiState> = _state.asStateFlow()
+
+    @Synchronized
+    fun init(context: Context) {
+        if (initialized.getAndSet(true)) return
+        val ctx = context.applicationContext
+        appContext = ctx
+        store = PulseStore(ctx)
+        db = PulseDatabase(ctx)
+        watchClient = HuaweiWatchClient(ctx, store, this)
+        bleClient = BleHrClient(ctx, this)
+        bridgeServer = PcBridgeServer(
+            context = ctx,
+            getPin = { _state.value.config.bridgePin },
+            getPort = { _state.value.config.bridgePort },
+            getMode = { _state.value.config.deviceMode },
+            getWatchMac = { _state.value.config.watchMac },
+            getWatchName = {
+                val c = _state.value.config
+                if (c.deviceMode == "ble") c.bleName else c.watchName
+            },
+            onAcquireRfcomm = {
+                wasWatchConnectedBeforeBridge = watchClient.isConnected()
+                if (wasWatchConnectedBeforeBridge) {
+                    watchClient.releaseForBridge()
+                }
+            },
+            onReleaseRfcomm = {
+                watchClient.clearBridgePause()
+                if (wasWatchConnectedBeforeBridge) {
+                    wasWatchConnectedBeforeBridge = false
+                    ioPool.execute {
+                        Thread.sleep(500L)
+                        val cfg = _state.value.config
+                        if (cfg.watchMac.isNotBlank() && !bridgeServer.isRunning().not()) {
+                            watchClient.connect(cfg.watchMac, cfg.huaweiId, false, cfg.liveHrEnabled, cfg.liveHrActiveRri)
+                        }
+                    }
+                }
+            },
+            onBridgeState = { running, clientIp, status ->
+                _state.update {
+                    it.copy(
+                        bridgeRunning = running,
+                        bridgeClientIp = clientIp,
+                        bridgeStatus = status,
+                        localIp = bridgeServer.getLocalWifiIp(),
+                    )
+                }
+                notifyForegroundService()
+            },
+        )
+
+        val cfg = store.load()
+        val rustVer = runCatching { NativeCore.nativeVersion() }.getOrDefault("rust-core-unavailable")
+        _state.update {
+            it.copy(
+                rustVersion = rustVer,
+                config = cfg,
+                localIp = bridgeServer.getLocalWifiIp(),
+                totalSavedSamples = runCatching { db.totalCount() }.getOrDefault(0),
+            )
+        }
+        refreshBondedWatches()
+        if (cfg.bridgeEnabled) {
+            bridgeServer.start()
+        }
+        startTicker()
+    }
+
+    fun ensureForegroundService() {
+        val ctx = appContext ?: return
+        val intent = Intent(ctx, PulseForegroundService::class.java)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(intent)
+            } else {
+                ctx.startService(intent)
+            }
+        }
+    }
+
+    private fun notifyForegroundService() {
+        val ctx = appContext ?: return
+        PulseForegroundService.updateNotificationIfRunning(ctx, _state.value)
+    }
+
+    fun updateConfig(transform: (PulseConfig) -> PulseConfig) {
+        val next = transform(_state.value.config)
+        store.save(next)
+        _state.update { it.copy(config = next) }
+        if (next.bridgeEnabled && !bridgeServer.isRunning()) {
+            bridgeServer.start()
+        } else if (!next.bridgeEnabled && bridgeServer.isRunning()) {
+            bridgeServer.stop()
+        }
+        if (!next.touchEnabled) {
+            runCatching { NativeCore.nativeTouchStop() }
+        }
+    }
+
+    fun regenerateBridgePin() {
+        val newPin = store.generatePin()
+        updateConfig { it.copy(bridgePin = newPin) }
+        postNotice("Generated new Bridge PIN: $newPin")
+    }
+
+    fun refreshBondedWatches() {
+        ioPool.execute {
+            val list = watchClient.listBondedDevices()
+            _state.update { s ->
+                val cfg = s.config
+                val nextCfg = if (cfg.watchMac.isBlank() && list.isNotEmpty()) {
+                    val first = list.first()
+                    val updated = cfg.copy(watchMac = first.address, watchName = first.name)
+                    store.save(updated)
+                    updated
+                } else {
+                    cfg
+                }
+                s.copy(bondedWatches = list, config = nextCfg, localIp = bridgeServer.getLocalWifiIp())
+            }
+        }
+    }
+
+    fun selectWatch(watch: BondedWatch) {
+        updateConfig { it.copy(watchMac = watch.address, watchName = watch.name) }
+    }
+
+    fun connectWatch(explicitPair: Boolean) {
+        ensureForegroundService()
+        val cfg = _state.value.config
+        ioPool.execute {
+            watchClient.connect(cfg.watchMac, cfg.huaweiId, explicitPair, cfg.liveHrEnabled, cfg.liveHrActiveRri)
+        }
+    }
+
+    fun disconnectWatch() {
+        ioPool.execute {
+            watchClient.disconnect()
+            _state.update { it.copy(watchConnected = false, watchStatus = "Disconnected") }
+            notifyForegroundService()
+        }
+    }
+
+    fun setLiveHr(enabled: Boolean, activeRri: Boolean = _state.value.config.liveHrActiveRri) {
+        updateConfig { it.copy(liveHrEnabled = enabled, liveHrActiveRri = activeRri) }
+        ioPool.execute {
+            runCatching { watchClient.setLiveHr(enabled, activeRri) }
+        }
+    }
+
+    fun scanBle() {
+        ensureForegroundService()
+        bleClient.startScan()
+    }
+
+    fun connectBle(dev: BleHrDevice) {
+        ensureForegroundService()
+        updateConfig { it.copy(bleAddress = dev.address, bleName = dev.name) }
+        bleClient.connect(dev.address)
+    }
+
+    fun disconnectBle() {
+        bleClient.disconnect()
+        _state.update { it.copy(bleConnected = false, bleStatus = "Disconnected") }
+    }
+
+    fun syncTime() = ioPool.execute { runCatching { watchClient.syncTime() }.onFailure { postNotice(it.message ?: "Error") } }
+    fun syncHealth() = ioPool.execute { runCatching { watchClient.syncHealth() }.onFailure { postNotice(it.message ?: "Error") } }
+    fun findWatch(start: Boolean) = ioPool.execute { runCatching { watchClient.findWatch(start) }.onFailure { postNotice(it.message ?: "Error") } }
+
+    fun sendTestNotification() {
+        ioPool.execute {
+            runCatching {
+                watchClient.sendNotification(
+                    pkg = "com.nyades.pulse",
+                    appName = "Nyades Pulse",
+                    title = "Nyades Pulse Mobile",
+                    text = "Watch D3 notification channel is active!",
+                )
+                postNotice("Test notification sent to Watch D3")
+            }.onFailure { postNotice(it.message ?: "Not connected") }
+        }
+    }
+
+    fun onAndroidNotificationPosted(pkg: String, appName: String, title: String, text: String, isMessenger: Boolean) {
+        val cfg = _state.value.config
+        if (!cfg.notifMirrorEnabled || !watchClient.isConnected()) return
+        if (cfg.notifMessengersOnly && !isMessenger) return
+        ioPool.execute {
+            runCatching { watchClient.sendNotification(pkg, appName, title, text) }
+        }
+    }
+
+    fun onMediaTrackChanged(artist: String, title: String, playing: Boolean) {
+        val label = listOf(artist, title).filter { it.isNotBlank() }.joinToString(" - ")
+        _state.update { it.copy(nowPlaying = if (playing) label else "") }
+        if (_state.value.config.mediaRemoteEnabled && watchClient.isConnected()) {
+            ioPool.execute {
+                runCatching { watchClient.pushMusicInfo(artist, title, playing) }
+            }
+        }
+    }
+
+    fun fetchAndPushWeather() {
+        val city = _state.value.config.weatherCity.trim().ifBlank { "Tokyo" }
+        ioPool.execute {
+            runCatching {
+                val wx = WeatherFetcher.fetchOpenMeteo(city)
+                val summary = "${wx.city} · ${wx.tempC}°C (${wx.lowC}°/${wx.highC}° · ${wx.humidity}%)"
+                _state.update { it.copy(lastWeather = summary) }
+                if (watchClient.isConnected()) {
+                    watchClient.pushWeather(wx)
+                } else {
+                    postNotice("Fetched $summary (connect watch to push)")
+                }
+            }.onFailure { postNotice("Weather error: ${it.message}") }
+        }
+    }
+
+    fun refreshAlarms() = ioPool.execute { runCatching { watchClient.refreshAlarms() } }
+
+    fun addOrSaveAlarms(alarms: List<WatchAlarmModel>) {
+        ioPool.execute {
+            runCatching { watchClient.saveAlarms(alarms) }
+                .onFailure { postNotice("Alarms error: ${it.message}") }
+        }
+    }
+
+    fun refreshFaces() = ioPool.execute { runCatching { watchClient.refreshFaces() } }
+
+    fun activateFace(face: InstalledFaceModel) {
+        ioPool.execute {
+            runCatching { watchClient.activateOrDeleteFace(face, delete = false) }
+                .onFailure { postNotice(it.message ?: "Face error") }
+        }
+    }
+
+    fun deleteFace(face: InstalledFaceModel) {
+        ioPool.execute {
+            runCatching { watchClient.activateOrDeleteFace(face, delete = true) }
+                .onFailure { postNotice(it.message ?: "Face error") }
+        }
+    }
+
+    fun updateStudioDesign(transform: (StudioDesign) -> StudioDesign) {
+        _state.update { it.copy(studioDesign = transform(it.studioDesign)) }
+    }
+
+    fun pushStudioToWatch() {
+        val design = _state.value.studioDesign
+        ioPool.execute {
+            runCatching {
+                watchClient.pushStudioPhoto(design)
+            }.onFailure {
+                _state.update { s -> s.copy(transferLabel = "", transferPct = 0) }
+                postNotice("Studio push failed: ${it.message}")
+            }
+        }
+    }
+
+    fun testTouchZone(zone: TouchZoneConfig) {
+        ioPool.execute {
+            runCatching {
+                if (watchClient.isConnected()) {
+                    watchClient.fireTouchHaptic(zone.label, zone.haptic)
+                    _state.update { it.copy(lastTouchEvent = "Test · ${zone.label} (${zone.haptic})") }
+                } else {
+                    postNotice("Connect Watch D3 to test haptics")
+                }
+            }
+        }
+    }
+
+    fun exportCsvShareIntent(): Intent? {
+        val ctx = appContext ?: return null
+        return runCatching {
+            val csv = db.exportCsvFile()
+            val uri: Uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", csv)
+            Intent(Intent.ACTION_SEND).apply {
+                type = "text/csv"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Nyades Pulse Health Export")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }.getOrNull()
+    }
+
+    fun resetHrSession() {
+        runCatching { NativeCore.nativeHrReset() }
+        refreshHrFromNative()
+    }
+
+    fun postNotice(msg: String) {
+        _state.update { it.copy(lastNotice = msg) }
+    }
+
+    private fun ingestHeartSample(bpm: Int, rrMs: List<Int>, source: String) {
+        val snapStr = runCatching {
+            NativeCore.nativeHrIngest(bpm, NativeCore.rrListToBeBytes(rrMs), 20)
+        }.getOrNull() ?: return
+        applyHrSnapshotJson(snapStr)
+        val now = System.currentTimeMillis()
+        if (bpm > 0 && now - lastDbSaveMs >= 5000L) {
+            lastDbSaveMs = now
+            val s = _state.value
+            runCatching {
+                db.insertSample(bpm, s.hrvMs, s.spo2, s.steps, s.battery, source)
+                _state.update { it.copy(totalSavedSamples = db.totalCount()) }
+            }
+        }
+        notifyForegroundService()
+    }
+
+    private fun refreshHrFromNative() {
+        val snapStr = runCatching { NativeCore.nativeHrSnapshot() }.getOrNull() ?: return
+        applyHrSnapshotJson(snapStr)
+    }
+
+    private fun applyHrSnapshotJson(snapStr: String) {
+        if (snapStr.isEmpty()) return
+        val j = runCatching { JSONObject(snapStr) }.getOrNull() ?: return
+        val histArr = j.optJSONArray("history")
+        val hist = if (histArr != null) List(histArr.length()) { histArr.getInt(it) } else emptyList()
+        _state.update {
+            it.copy(
+                hrLive = j.optBoolean("live", false),
+                bpm = j.optInt("bpm", 0),
+                avgBpm = j.optInt("avg_bpm", 0),
+                minBpm = j.optInt("min_bpm", 0),
+                maxBpm = j.optInt("max_bpm", 0),
+                baselineBpm = j.optInt("baseline_bpm", 0),
+                heartSpike = j.optDouble("heart_spike", 0.0).toFloat(),
+                heartSpikeActive = j.optBoolean("heart_spike_active", false),
+                hrvMs = if (j.isNull("hrv_ms")) null else j.optDouble("hrv_ms").toFloat(),
+                hrZone = j.optString("zone", "Idle"),
+                hrHistory = hist,
+            )
+        }
+    }
+
+    private fun startTicker() {
+        if (tickerRunning.getAndSet(true)) return
+        Thread({
+            while (tickerRunning.get()) {
+                try {
+                    Thread.sleep(250L)
+                    tickOscAndTouch()
+                } catch (_: InterruptedException) {
+                    break
+                } catch (_: Exception) {
+                }
+            }
+        }, "pulse-osc-touch-tick").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun tickOscAndTouch() {
+        val s = _state.value
+        val cfg = s.config
+        if (cfg.oscEnabled) {
+            beatPhase = !beatPhase
+            val inp = JSONObject().apply {
+                put("host", cfg.oscHost)
+                put("port", cfg.oscPort)
+                put("pack_vrcosc", cfg.oscVrcosc)
+                put("pack_nyades", cfg.oscNyades)
+                put("pack_classic", cfg.oscClassic)
+                put("pack_digits", cfg.oscDigits)
+                put("chatbox", cfg.oscChatbox)
+                put("chatbox_smart", cfg.oscChatboxSmart)
+                put("chatbox_music", cfg.oscChatboxMusic)
+                put("chatbox_tpl", cfg.oscChatboxTpl)
+                put("chatbox_interval_ms", cfg.oscChatboxIntervalMs)
+                put("connected", s.watchConnected || s.bleConnected)
+                put("bpm", s.bpm)
+                put("smoothed_bpm", s.bpm.toDouble())
+                put("avg_bpm", s.avgBpm)
+                put("baseline_bpm", s.baselineBpm)
+                put("heart_spike", s.heartSpike.toDouble())
+                put("heart_spike_active", s.heartSpikeActive)
+                put("off_wrist", s.offWrist)
+                put("spo2", s.spo2 ?: JSONObject.NULL)
+                put("battery", s.battery ?: JSONObject.NULL)
+                put("hrv_ms", s.hrvMs?.toDouble() ?: JSONObject.NULL)
+                put("steps", s.steps ?: 0)
+                put("beat_pulse", beatPhase)
+                put("beat_toggle", beatPhase)
+                put("now_playing", s.nowPlaying)
+            }
+            val out = runCatching { JSONObject(NativeCore.nativeOscTick(inp.toString())) }.getOrNull()
+            if (out != null) {
+                val sent = out.optInt("sent_packets", 0)
+                val preview = out.optString("chatbox_preview", "")
+                val err = if (out.isNull("error")) null else out.optString("error")
+                _state.update {
+                    it.copy(
+                        oscPacketsSent = it.oscPacketsSent + sent,
+                        oscChatboxPreview = preview,
+                        oscError = err,
+                    )
+                }
+            }
+        }
+
+        if (cfg.touchEnabled) {
+            val zArr = JSONArray()
+            for (z in cfg.touchZones) {
+                zArr.put(
+                    JSONObject().apply {
+                        put("enabled", z.enabled)
+                        put("address", z.address)
+                        put("haptic", z.haptic)
+                    },
+                )
+            }
+            val tCfg = JSONObject().apply {
+                put("port", cfg.touchPort)
+                put("threshold_pct", cfg.touchThresholdPct)
+                put("cooldown_ms", cfg.touchCooldownMs)
+                put("zones", zArr)
+            }
+            val evStr = runCatching { NativeCore.nativeTouchPoll(tCfg.toString()) }.getOrDefault("")
+            if (evStr.isNotEmpty()) {
+                val ev = runCatching { JSONObject(evStr) }.getOrNull()
+                if (ev != null && ev.has("label")) {
+                    val label = ev.optString("label", "Touch")
+                    val haptic = ev.optString("haptic", "tap")
+                    _state.update { it.copy(lastTouchEvent = "$label · $haptic") }
+                    if (watchClient.isConnected()) {
+                        ioPool.execute { runCatching { watchClient.fireTouchHaptic(label, haptic) } }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── WatchListener callbacks ──
+
+    override fun onWatchStatus(connected: Boolean, status: String, model: String, firmware: String) {
+        _state.update {
+            it.copy(
+                watchConnected = connected,
+                watchStatus = status,
+                watchModel = if (model.isNotBlank()) model else it.watchModel,
+                watchFirmware = if (firmware.isNotBlank()) firmware else it.watchFirmware,
+            )
+        }
+        notifyForegroundService()
+    }
+
+    override fun onWatchTelemetry(
+        bpm: Int?,
+        rrMs: List<Int>,
+        battery: Int?,
+        steps: Int?,
+        calories: Int?,
+        spo2: Int?,
+        rhr: Int?,
+        charging: Boolean?,
+    ) {
+        if (bpm != null || rrMs.isNotEmpty()) {
+            ingestHeartSample(bpm ?: 0, rrMs, "watch_d3")
+        }
+        _state.update {
+            it.copy(
+                battery = battery ?: it.battery,
+                steps = steps ?: it.steps,
+                calories = calories ?: it.calories,
+                spo2 = spo2 ?: it.spo2,
+                rhr = rhr ?: it.rhr,
+                charging = charging ?: it.charging,
+                offWrist = false,
+            )
+        }
+        notifyForegroundService()
+    }
+
+    override fun onWatchAlarms(alarms: List<WatchAlarmModel>) {
+        _state.update { it.copy(alarms = alarms) }
+    }
+
+    override fun onWatchFaces(faces: List<InstalledFaceModel>) {
+        _state.update { it.copy(faces = faces) }
+    }
+
+    override fun onWatchMediaButton(btnCode: Int) {
+        val ctx = appContext ?: return
+        val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val key = when (btnCode) {
+            1 -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            2 -> KeyEvent.KEYCODE_MEDIA_NEXT
+            3 -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            4 -> {
+                audio.adjustVolume(AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                return
+            }
+            5 -> {
+                audio.adjustVolume(AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                return
+            }
+            else -> return
+        }
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
+        postNotice("Watch Media key ($btnCode)")
+    }
+
+    override fun onWatchFindPhone() {
+        val ctx = appContext ?: return
+        postNotice("Watch triggered Find My Phone!")
+        runCatching {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val r = RingtoneManager.getRingtone(ctx, uri)
+            r?.play()
+            ioPool.execute {
+                Thread.sleep(3000L)
+                runCatching { r?.stop() }
+            }
+        }
+    }
+
+    override fun onWatchTransferProgress(label: String, pct: Int) {
+        _state.update { it.copy(transferLabel = label, transferPct = pct) }
+    }
+
+    override fun onWatchNotice(msg: String) = postNotice(msg)
+
+    // ── BleHrListener callbacks ──
+
+    override fun onBleScanResults(devices: List<BleHrDevice>) {
+        _state.update { it.copy(bleDevices = devices) }
+    }
+
+    override fun onBleStatus(connected: Boolean, status: String, deviceName: String) {
+        _state.update { it.copy(bleConnected = connected, bleStatus = status) }
+        notifyForegroundService()
+    }
+
+    override fun onBleSample(bpm: Int, rrMs: List<Int>, contactLost: Boolean, battery: Int?) {
+        _state.update {
+            it.copy(
+                offWrist = contactLost,
+                battery = battery ?: it.battery,
+            )
+        }
+        if (bpm > 0 || rrMs.isNotEmpty()) {
+            ingestHeartSample(bpm, rrMs, "ble_0x180d")
+        }
+        bridgeServer.forwardBleSample(bpm, contactLost, battery, rrMs)
+    }
+}
