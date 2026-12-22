@@ -871,7 +871,13 @@ impl Session {
         Ok((tok, key))
     }
 
-    fn handshake(&mut self, store: &mut SessionStore, explicit: bool, ctx: &mut Ctx<'_>) -> Result<(), String> {
+    fn handshake(
+        &mut self,
+        store: &mut SessionStore,
+        explicit: bool,
+        token_override: Option<&[u8]>,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), String> {
         let lp = self.request(1,1,&Tlv::new().empty(1).empty(2).empty(3).empty(4),false,false,Duration::from_secs(8),ctx)?;
         d3::check_d3_code(&lp)?;
         let params=lp.tlv.as_ref().ok_or("LinkParams malformed")?;
@@ -886,7 +892,8 @@ impl Session {
         let route = d3::select_route(||self.request(1,0x33,&sn,false,false,Duration::from_secs(8),ctx))?;
         ctx.check_attempt()?;
         let mut account=None;
-        let (tok,session_key)=match d3::authorize(route,store.get_token(&self.mac_str),explicit)? {
+        let saved_tok = token_override.map(ToOwned::to_owned).or_else(|| store.get_token(&self.mac_str));
+        let (tok,session_key)=match d3::authorize(route,saved_tok,explicit)? {
             d3::Auth::Pair=>{
                 // The watch can replace its key as soon as the PIN flow succeeds.
                 // Don't start that operation when the local account is missing.
@@ -912,7 +919,9 @@ impl Session {
         )?;
         ctx.check_attempt()?;
         // Never replace a working entry until the complete authenticated exchange succeeded.
-        if store.get_token(&self.mac_str).as_deref()!=Some(tok.as_slice()) {
+        // When using the Android phone's shared session over Phone Bridge, keep PC's local
+        // direct-Bluetooth session untouched so both modes remain cleanly independent.
+        if token_override.is_none() && store.get_token(&self.mac_str).as_deref()!=Some(tok.as_slice()) {
             let mut candidate=store.clone();
             candidate.set_token(&self.mac_str,&self.name,&tok);
             ctx.check_attempt()?;
@@ -2149,9 +2158,14 @@ fn resolve_watch(store: &SessionStore, gate: win::ConnectGate<'_>) -> Result<(u6
 }
 
 fn retry_transport(error: &str) -> bool {
-    // Restore an out-of-range connection, but never loop on an auth/link
-    // failure, a declined prompt, or an interrupted pairing ceremony.
-    error.contains("WSA 10060") || error.contains("WSA 10054")
+    // Restore an out-of-range Bluetooth or transient Wi-Fi Bridge drop, but never
+    // loop on an auth/PIN failure, a declined prompt, or an interrupted pairing ceremony.
+    error.contains("WSA 10060")
+        || error.contains("WSA 10054")
+        || error.contains("Could not reach Phone Bridge")
+        || error.contains("Phone Bridge keepalive timed out")
+        || error.contains("Phone Bridge disconnected")
+        || error.contains("Phone Bridge read closed")
 }
 
 fn watch_prompt_after_send(write: Result<(), String>) -> Result<LinkState, String> {
@@ -2193,18 +2207,18 @@ fn open_watch(
     store: &mut SessionStore, mode: ConnectMode, bridge: &BridgeTarget, ctx: &mut Ctx<'_>, gate: win::ConnectGate<'_>,
 ) -> Result<Session, String> {
     let explicit_pair = mode != ConnectMode::Auto;
-    let (mac, name, stream) = if bridge.enabled {
+    let (mac, name, stream, shared_cred) = if bridge.enabled {
         ctx.snap.link = LinkState::Connecting(format!("Connecting via Phone Bridge ({}:{})…", bridge.host, bridge.port));
         ctx.push();
         record(Sub::Bluetooth, Op::OpenChannel, Out::Started);
         let res = crate::phone_bridge::connect_rfcomm(&bridge.host, bridge.port, &bridge.pin, gate);
         record(Sub::Bluetooth, Op::OpenChannel, diagnostics::result(&res, Out::Ok));
-        let (mac, name, bstream) = res?;
-        if !explicit_pair && store.get_token(&format_mac(mac)).is_none() {
+        let (mac, name, bstream, cred) = res?;
+        if !explicit_pair && cred.is_none() && store.get_token(&format_mac(mac)).is_none() {
             bstream.close_now();
             return Err(PAIR_REQUIRED.into());
         }
-        (mac, name, RfcommStream::from_bridge(bstream))
+        (mac, name, RfcommStream::from_bridge(bstream), cred)
     } else {
         ctx.snap.link = LinkState::Connecting("Searching for Watch D3 in Windows Bluetooth…".into());
         ctx.push();
@@ -2255,13 +2269,21 @@ fn open_watch(
             RfcommStream::connect(mac, gate)
         };
         record(Sub::Bluetooth, Op::OpenChannel, diagnostics::result(&stream, Out::Ok));
-        (mac, name, stream?)
+        (mac, name, stream?, None)
     };
-    let mut sess = Session::new(stream, &store.device_id, mac, name);
+    let active_dev_id = shared_cred
+        .as_ref()
+        .map_or(store.device_id.as_str(), |c| c.device_id.as_str());
+    let mut sess = Session::new(stream, active_dev_id, mac, name);
     ctx.snap.link = LinkState::Connecting("Checking the saved Pulse connection.".into());
     ctx.push();
     record(Sub::Bluetooth, Op::Authenticate, Out::Started);
-    let verified = sess.handshake(store, explicit_pair, ctx);
+    let verified = sess.handshake(
+        store,
+        explicit_pair,
+        shared_cred.as_ref().map(|c| c.token.as_slice()),
+        ctx,
+    );
     record(Sub::Bluetooth, Op::Authenticate, diagnostics::result(&verified, Out::Ok));
     verified?;
     gate.check()?;

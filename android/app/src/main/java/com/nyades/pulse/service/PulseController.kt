@@ -102,6 +102,7 @@ object PulseController : WatchListener, BleHrListener {
     private val ioPool = Executors.newCachedThreadPool()
     private val initialized = AtomicBoolean(false)
     private val tickerRunning = AtomicBoolean(false)
+    private val bridgeGen = java.util.concurrent.atomic.AtomicLong(0L)
     private var beatPhase = false
     private var lastDbSaveMs = 0L
     private var wasWatchConnectedBeforeBridge = false
@@ -128,21 +129,41 @@ object PulseController : WatchListener, BleHrListener {
                 val c = _state.value.config
                 if (c.deviceMode == "ble") c.bleName else c.watchName
             },
+            getSessionCred = {
+                val mac = _state.value.config.watchMac.trim().uppercase()
+                val tok = if (mac.isNotEmpty()) store.getHiChainToken(mac) else ByteArray(0)
+                if (tok.isNotEmpty()) {
+                    Pair(store.getOrCreateDeviceId(), NativeCore.bytesToHex(tok).lowercase())
+                } else {
+                    null
+                }
+            },
             onAcquireRfcomm = {
-                wasWatchConnectedBeforeBridge = watchClient.isConnected()
-                if (wasWatchConnectedBeforeBridge) {
+                bridgeGen.incrementAndGet()
+                val activeOrConnecting = watchClient.isConnected() || watchClient.isConnecting()
+                if (activeOrConnecting) {
+                    wasWatchConnectedBeforeBridge = true
                     watchClient.releaseForBridge()
+                    val deadline = System.currentTimeMillis() + 1800L
+                    while (watchClient.isConnecting() && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(50L)
+                    }
                 }
             },
             onReleaseRfcomm = {
+                val myGen = bridgeGen.get()
                 watchClient.clearBridgePause()
                 if (wasWatchConnectedBeforeBridge) {
-                    wasWatchConnectedBeforeBridge = false
                     ioPool.execute {
-                        Thread.sleep(500L)
-                        val cfg = _state.value.config
-                        if (cfg.watchMac.isNotBlank() && !bridgeServer.isRunning().not()) {
-                            watchClient.connect(cfg.watchMac, cfg.huaweiId, false, cfg.liveHrEnabled, cfg.liveHrActiveRri)
+                        // Wait 4.5s so Windows PC reconnects never collide with Android standalone auto-resume
+                        Thread.sleep(4500L)
+                        if (bridgeGen.get() == myGen && _state.value.bridgeClientIp == null) {
+                            wasWatchConnectedBeforeBridge = false
+                            val cfg = _state.value.config
+                            if (cfg.watchMac.isNotBlank() && !watchClient.isConnected() && !watchClient.isConnecting()) {
+                                watchClient.connect(cfg.watchMac, cfg.huaweiId, false, cfg.liveHrEnabled, cfg.liveHrActiveRri)
+                                _state.update { it.copy(watchConnecting = watchClient.isConnecting()) }
+                            }
                         }
                     }
                 }
@@ -569,7 +590,7 @@ object PulseController : WatchListener, BleHrListener {
         _state.update {
             it.copy(
                 watchConnected = connected,
-                watchConnecting = watchClient.isConnecting(),
+                watchConnecting = if (connected) false else watchClient.isConnecting(),
                 watchHasSavedToken = it.config.watchMac.isNotBlank() && store.hasHiChainToken(it.config.watchMac),
                 watchStatus = status,
                 watchModel = if (model.isNotBlank()) model else it.watchModel,

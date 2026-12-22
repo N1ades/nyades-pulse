@@ -32,6 +32,7 @@ class PcBridgeServer(
     private val getMode: () -> String, // "huawei" | "ble"
     private val getWatchMac: () -> String,
     private val getWatchName: () -> String,
+    private val getSessionCred: () -> Pair<String, String>?,
     private val onAcquireRfcomm: () -> Unit,
     private val onReleaseRfcomm: () -> Unit,
     private val onBridgeState: (running: Boolean, clientIp: String?, status: String) -> Unit,
@@ -45,6 +46,7 @@ class PcBridgeServer(
         const val MSG_ERROR = 0x05
         const val MSG_CLOSE = 0x06
         const val MSG_READY = 0x07
+        const val MSG_SESSION_CRED = 0x08
     }
 
     private val running = AtomicBoolean(false)
@@ -196,7 +198,7 @@ class PcBridgeServer(
                 throw IOException("PIN rejected from $peerIp")
             }
 
-            client.soTimeout = 0
+            client.soTimeout = 45_000
             activeBridgeHandle = bridgeHandle
             activeClientOut = out
             activeClientMode = reqMode
@@ -220,6 +222,18 @@ class PcBridgeServer(
                 val sock = dev.createRfcommSocketToServiceRecord(HuaweiWatchClient.HUAWEI_RFCOMM_UUID)
                 sock.connect()
                 rfcommSock = sock
+                Thread.sleep(150L)
+
+                // Share the phone's paired HiChain session (device_id + token) over our AES-256-GCM
+                // tunnel so Windows PC resumes silently via op=2 without kicking off the phone!
+                val cred = getSessionCred()
+                if (cred != null && cred.first.length == 32 && cred.second.isNotEmpty()) {
+                    val credJson = JSONObject().apply {
+                        put("device_id", cred.first)
+                        put("token", cred.second)
+                    }.toString().toByteArray(Charsets.UTF_8)
+                    sendEncryptedFrame(bridgeHandle, out, MSG_SESSION_CRED, credJson)
+                }
 
                 val readyPayload = NativeCore.nativeBridgeBuildReady(mac, 1, getWatchName().ifBlank { dev.name ?: mac })
                 sendEncryptedFrame(bridgeHandle, out, MSG_READY, readyPayload)
@@ -306,19 +320,26 @@ class PcBridgeServer(
     fun getLocalWifiIp(): String {
         return runCatching {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
+            var fallback: String? = null
             for (ni in ifaces) {
                 if (!ni.isUp || ni.isLoopback) continue
+                val n = ni.name.lowercase()
+                val isCellularOrTunnel = n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("tun") || n.startsWith("pdp")
+                val isLan = n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("ap") || n.startsWith("swlan")
                 val addrs = ni.inetAddresses
                 for (a in addrs) {
                     if (a is Inet4Address && !a.isLoopbackAddress) {
                         val ip = a.hostAddress ?: continue
-                        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
-                            return ip
+                        val privateLan = ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")
+                        if (!privateLan) continue
+                        if (isLan) return ip
+                        if (!isCellularOrTunnel && fallback == null) {
+                            fallback = ip
                         }
                     }
                 }
             }
-            "127.0.0.1"
+            fallback ?: "127.0.0.1"
         }.getOrDefault("127.0.0.1")
     }
 }

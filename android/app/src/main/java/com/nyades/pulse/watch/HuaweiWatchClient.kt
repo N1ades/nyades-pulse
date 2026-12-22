@@ -258,6 +258,7 @@ class HuaweiWatchClient(
     /** Yields the Bluetooth RFCOMM link cleanly so PcBridgeServer can tunnel raw bytes to Windows PC. */
     fun releaseForBridge() {
         pausedForBridge.set(true)
+        cancelRequested.set(true)
         disconnectInternal()
         listener.onWatchStage(0, "PC Bridge owns Watch RFCOMM")
         listener.onWatchStatus(false, "Paused — PC Bridge owns Watch RFCOMM")

@@ -54,6 +54,28 @@ const MSG_ERROR: u8 = 0x05;
 const MSG_CLOSE: u8 = 0x06;
 #[cfg(not(feature = "study"))]
 const MSG_READY: u8 = 0x07;
+#[cfg(not(feature = "study"))]
+const MSG_SESSION_CRED: u8 = 0x08;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeSessionCred {
+    pub device_id: String,
+    pub token: Vec<u8>,
+}
+
+pub(crate) fn parse_session_cred(raw: &[u8]) -> Option<BridgeSessionCred> {
+    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let device_id = v.get("device_id")?.as_str()?.trim().to_owned();
+    let tok_hex = v.get("token")?.as_str()?.trim();
+    if device_id.len() != 32 || !device_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let token = crate::crypto::hex_decode(tok_hex)?;
+    if token.is_empty() {
+        return None;
+    }
+    Some(BridgeSessionCred { device_id, token })
+}
 
 #[cfg(not(feature = "study"))]
 const DIR_C2S: u8 = 1;
@@ -260,24 +282,56 @@ pub(crate) fn decrypt_frame(
 }
 
 #[cfg(not(feature = "study"))]
+enum FrameRead {
+    Frame(u8, Vec<u8>),
+    TimedOut,
+    Err(String),
+}
+
+#[cfg(not(feature = "study"))]
+fn read_encrypted_frame_ex(
+    stream: &mut TcpStream,
+    key: &[u8; 32],
+    rx_counter: &mut u64,
+) -> FrameRead {
+    let mut len_buf = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < 4 {
+        match stream.read(&mut len_buf[filled..]) {
+            Ok(0) => return FrameRead::Err("Phone Bridge read closed (EOF).".into()),
+            Ok(n) => filled += n,
+            Err(e) if filled == 0 && matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                return FrameRead::TimedOut;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return FrameRead::Err(format!("Phone Bridge read closed ({e}).")),
+        }
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len < 17 || len > MAX_FRAME_LEN {
+        return FrameRead::Err(format!("Invalid Phone Bridge frame length ({len})."));
+    }
+    let mut ct = vec![0u8; len];
+    if let Err(e) = stream.read_exact(&mut ct) {
+        return FrameRead::Err(format!("Phone Bridge body read failed ({e})."));
+    }
+    match decrypt_frame(key, DIR_S2C, rx_counter, &ct) {
+        Ok((mtype, body)) => FrameRead::Frame(mtype, body),
+        Err(e) => FrameRead::Err(e),
+    }
+}
+
+#[cfg(not(feature = "study"))]
 fn read_encrypted_frame(
     stream: &mut TcpStream,
     key: &[u8; 32],
     rx_counter: &mut u64,
 ) -> Result<(u8, Vec<u8>), String> {
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .map_err(|e| format!("Phone Bridge read closed ({e})."))?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len < 17 || len > MAX_FRAME_LEN {
-        return Err(format!("Invalid Phone Bridge frame length ({len})."));
+    match read_encrypted_frame_ex(stream, key, rx_counter) {
+        FrameRead::Frame(mtype, body) => Ok((mtype, body)),
+        FrameRead::TimedOut => Err("Phone Bridge read timed out.".into()),
+        FrameRead::Err(e) => Err(e),
     }
-    let mut ct = vec![0u8; len];
-    stream
-        .read_exact(&mut ct)
-        .map_err(|e| format!("Phone Bridge body read failed ({e})."))?;
-    decrypt_frame(key, DIR_S2C, rx_counter, &ct)
 }
 
 /// Decodes a `MSG_BLE_SAMPLE` payload relayed from the Android Phone Bridge.
@@ -458,14 +512,14 @@ fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
 }
 
 /// Connects to the Nyades Pulse Android APK PC Bridge (`NPB1`), performs mutual PIN
-/// authentication, and returns `(watch_mac_u64, watch_name, BridgeRfcomm)`.
+/// authentication, and returns `(watch_mac_u64, watch_name, BridgeRfcomm, Option<BridgeSessionCred>)`.
 #[cfg(not(feature = "study"))]
 pub fn connect_rfcomm(
     host: &str,
     port: u16,
     pin: &str,
     gate: crate::win::ConnectGate<'_>,
-) -> Result<(u64, String, BridgeRfcomm), String> {
+) -> Result<(u64, String, BridgeRfcomm, Option<BridgeSessionCred>), String> {
     gate.check()?;
     let pin_clean = pin.trim();
     if pin_clean.len() < 4 {
@@ -516,21 +570,33 @@ pub fn connect_rfcomm(
         .write_all(&cauth)
         .map_err(|e| format!("Phone Bridge auth write failed ({e})."))?;
 
-    // 4. Wait for encrypted MSG_READY (phone may take a few seconds to open RFCOMM to the watch)
+    // 4. Wait for optional MSG_SESSION_CRED followed by encrypted MSG_READY
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let mut rx_counter = 0u64;
-    let (mtype, payload) = read_encrypted_frame(&mut stream, &key, &mut rx_counter)?;
-    if mtype == MSG_ERROR {
-        let msg = String::from_utf8_lossy(&payload).into_owned();
-        return Err(if msg.is_empty() {
-            "Phone Bridge could not connect to the watch.".into()
-        } else {
-            msg
-        });
-    }
-    if mtype != MSG_READY || payload.len() < 7 {
-        return Err("Unexpected Phone Bridge ready response.".into());
-    }
+    let mut shared_cred: Option<BridgeSessionCred> = None;
+    let payload = loop {
+        let (mtype, body) = read_encrypted_frame(&mut stream, &key, &mut rx_counter)?;
+        match mtype {
+            MSG_SESSION_CRED => {
+                shared_cred = parse_session_cred(&body);
+            }
+            MSG_ERROR => {
+                let msg = String::from_utf8_lossy(&body).into_owned();
+                return Err(if msg.is_empty() {
+                    "Phone Bridge could not connect to the watch.".into()
+                } else {
+                    msg
+                });
+            }
+            MSG_READY => {
+                if body.len() < 7 {
+                    return Err("Unexpected Phone Bridge ready response.".into());
+                }
+                break body;
+            }
+            _ => return Err("Unexpected Phone Bridge ready response.".into()),
+        }
+    };
     let mac_u64 = u64::from_be_bytes([
         0, 0, payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
     ]);
@@ -573,8 +639,8 @@ pub fn connect_rfcomm(
                 if closed_bg.load(Ordering::Acquire) {
                     break;
                 }
-                match read_encrypted_frame(&mut rstream, &key, &mut rctr) {
-                    Ok((MSG_RFCOMM_DATA, data)) => {
+                match read_encrypted_frame_ex(&mut rstream, &key, &mut rctr) {
+                    FrameRead::Frame(MSG_RFCOMM_DATA, data) => {
                         last_io = Instant::now();
                         let (lock, cv) = &*rx_bg;
                         if let Ok(mut g) = lock.lock() {
@@ -582,7 +648,7 @@ pub fn connect_rfcomm(
                             cv.notify_all();
                         }
                     }
-                    Ok((MSG_PING, _)) => {
+                    FrameRead::Frame(MSG_PING, _) => {
                         last_io = Instant::now();
                         if let Ok(mut w) = writer_bg.lock()
                             && let Ok(wire) = encrypt_frame(&key, DIR_C2S, &mut w.tx_counter, MSG_PONG, &[])
@@ -590,37 +656,35 @@ pub fn connect_rfcomm(
                             let _ = w.stream.write_all(&wire);
                         }
                     }
-                    Ok((MSG_PONG, _)) | Ok((MSG_BLE_SAMPLE, _)) => {
+                    FrameRead::Frame(MSG_PONG | MSG_BLE_SAMPLE, _) => {
                         last_io = Instant::now();
                     }
-                    Ok((MSG_ERROR, msg)) => {
+                    FrameRead::Frame(MSG_ERROR, msg) => {
                         let reason = String::from_utf8_lossy(&msg).into_owned();
                         finish_rx(&rx_bg, &closed_bg, if reason.is_empty() { "Phone Bridge error.".into() } else { reason });
                         break;
                     }
-                    Ok((MSG_CLOSE, _)) => {
+                    FrameRead::Frame(MSG_CLOSE, _) => {
                         finish_rx(&rx_bg, &closed_bg, "Phone Bridge closed by phone.".into());
                         break;
                     }
-                    Ok(_) => {
+                    FrameRead::Frame(_, _) => {
                         last_io = Instant::now();
                     }
-                    Err(e) => {
-                        if e.contains("timed out") || e.contains("10060") {
-                            if last_io.elapsed() >= Duration::from_secs(30) {
-                                finish_rx(&rx_bg, &closed_bg, "Phone Bridge keepalive timed out.".into());
-                                break;
-                            }
-                            if let Ok(mut w) = writer_bg.lock()
-                                && let Ok(wire) = encrypt_frame(&key, DIR_C2S, &mut w.tx_counter, MSG_PING, &[])
-                            {
-                                if w.stream.write_all(&wire).is_err() {
-                                    finish_rx(&rx_bg, &closed_bg, "Phone Bridge disconnected.".into());
-                                    break;
-                                }
-                            }
-                            continue;
+                    FrameRead::TimedOut => {
+                        if last_io.elapsed() >= Duration::from_secs(36) {
+                            finish_rx(&rx_bg, &closed_bg, "Phone Bridge keepalive timed out.".into());
+                            break;
                         }
+                        if let Ok(mut w) = writer_bg.lock()
+                            && let Ok(wire) = encrypt_frame(&key, DIR_C2S, &mut w.tx_counter, MSG_PING, &[])
+                            && w.stream.write_all(&wire).is_err()
+                        {
+                            finish_rx(&rx_bg, &closed_bg, "Phone Bridge disconnected.".into());
+                            break;
+                        }
+                    }
+                    FrameRead::Err(e) => {
                         finish_rx(&rx_bg, &closed_bg, e);
                         break;
                     }
@@ -637,6 +701,7 @@ pub fn connect_rfcomm(
             rx,
             closed,
         },
+        shared_cred,
     ))
 }
 
@@ -668,6 +733,13 @@ mod tests {
             assert_eq!(p.watch_name, "HUAWEI WATCH D3");
         }
         assert!(parse_beacon(br#"{"proto":"OTHER"}"#, "192.168.1.42").is_none());
+        let cred = parse_session_cred(br#"{"device_id":"0123456789abcdef0123456789abcdef","token":"aabbccdd"}"#);
+        assert!(cred.is_some());
+        if let Some(c) = cred {
+            assert_eq!(c.device_id, "0123456789abcdef0123456789abcdef");
+            assert_eq!(c.token, vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        }
+        assert!(parse_session_cred(br#"{"device_id":"short","token":"aa"}"#).is_none());
     }
 
     #[cfg(not(feature = "study"))]

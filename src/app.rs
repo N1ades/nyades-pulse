@@ -442,8 +442,9 @@ fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>, updater: &Arc<crate::updater::Serv
         let hr_flags = if cfg.watch.live_hr { 0x0008 } else { 0 };
         let _ = AppendMenuW(menu, hr_flags, IDM_LIVE_HR as usize, wide(crate::i18n::tr(lang, "Live HR from watch")).as_ptr());
         let connected = cw.is_some();
-        let spk_flags = (if cfg.watch.audio_speaker.unwrap_or(true) { 0x0008 } else { 0 }) | if connected { 0 } else { 0x0003 };
-        let mic_flags = (if cfg.watch.audio_mic.unwrap_or(true) { 0x0008 } else { 0 }) | if connected { 0 } else { 0x0003 };
+        let local_bt_audio = connected && cfg.watch.device_mode == crate::config::DeviceMode::HuaweiWatch;
+        let spk_flags = (if cfg.watch.audio_speaker.unwrap_or(true) { 0x0008 } else { 0 }) | if local_bt_audio { 0 } else { 0x0003 };
+        let mic_flags = (if cfg.watch.audio_mic.unwrap_or(true) { 0x0008 } else { 0 }) | if local_bt_audio { 0 } else { 0x0003 };
         let _ = AppendMenuW(menu, spk_flags, IDM_SPEAKER as usize, wide(crate::i18n::tr(lang, "Sound to watch")).as_ptr());
         let _ = AppendMenuW(menu, mic_flags, IDM_MIC as usize, wide(crate::i18n::tr(lang, "Watch microphone")).as_ptr());
         let _ = AppendMenuW(menu, if connected { 0 } else { 0x0003 }, IDM_FIND as usize, wide(crate::i18n::tr(lang, "Find watch")).as_ptr());
@@ -602,6 +603,13 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
     #[cfg(not(feature="study"))]
     let mut saved_gesture = ui.settings.gesture.clone();
     #[cfg(not(feature="study"))]
+    let mut saved_bridge = (
+        ui.settings.watch.device_mode,
+        ui.settings.watch.bridge_host.clone(),
+        ui.settings.watch.bridge_port,
+        ui.settings.watch.bridge_pin.clone(),
+    );
+    #[cfg(not(feature="study"))]
     let mut save_appearance = {
         let mut save = config::AppearanceSave::new(last_theme);
         move |ui: &mut UiState, held: bool| {
@@ -735,11 +743,23 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
             }
         }
         #[cfg(not(feature="study"))]
-        if !inp.down && (ui.settings.tracker != saved_tracker || ui.settings.gesture != saved_gesture) {
+        let cur_bridge = (
+            ui.settings.watch.device_mode,
+            ui.settings.watch.bridge_host.clone(),
+            ui.settings.watch.bridge_port,
+            ui.settings.watch.bridge_pin.clone(),
+        );
+        #[cfg(not(feature="study"))]
+        if !inp.down
+            && (ui.settings.tracker != saved_tracker
+                || ui.settings.gesture != saved_gesture
+                || cur_bridge != saved_bridge)
+        {
             saved_tracker = ui.settings.tracker;
             saved_gesture = ui.settings.gesture.clone();
+            saved_bridge = cur_bridge;
             if let Err(e) = ui.settings.save() {
-                ui.set_err(format!("Tracker settings not saved: {e}"));
+                ui.set_err(format!("Settings not saved: {e}"));
             }
         }
 

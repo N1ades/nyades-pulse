@@ -976,6 +976,7 @@ impl UiState {
             .watch
             .link
             .connected()
+            .filter(|_| self.settings.watch.device_mode == crate::config::DeviceMode::HuaweiWatch)
             .map(|v| (v.mac_str.as_str(), v.layout_session));
         self.audio.sync(connected_audio, audio_prefs);
         if was_audio_busy && !self.audio.busy() {

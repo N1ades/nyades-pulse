@@ -809,6 +809,14 @@ impl Runtime {
     }
 
     fn spawn_audio_restore(self: &Arc<Self>, mac: String, session: u64) {
+        if self
+            .settings
+            .read()
+            .ok()
+            .is_some_and(|c| c.watch.device_mode != crate::config::DeviceMode::HuaweiWatch)
+        {
+            return;
+        }
         let weak = Arc::downgrade(self);
         let start_gen = crate::audio::manual_toggle_gen();
         let _ = thread::Builder::new()
