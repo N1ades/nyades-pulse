@@ -345,15 +345,12 @@ class HuaweiWatchClient(
 
     private fun stopLiveHrBeforeClose() {
         if (!connected.get()) return
-        val mode = activeHrMode
-        if (mode == 0) return
+        if (activeHrMode == 0) return
         activeHrMode = 0
         runCatching {
-            if (mode == 2) {
-                sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x04), encrypt = true, sliced = false)
-            } else {
-                sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x02, 0x02, 0x01, 0x02), encrypt = true, sliced = false)
-            }
+            sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x04), encrypt = true, sliced = false)
+            Thread.sleep(90L)
+            sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x02, 0x02, 0x01, 0x02), encrypt = true, sliced = false)
             Thread.sleep(120L)
         }
     }
@@ -751,25 +748,36 @@ class HuaweiWatchClient(
 
     fun setLiveHr(enable: Boolean, activeRri: Boolean) {
         if (!connected.get()) return
-        if (!enable) {
-            // Stop BOTH SilentBpm (01=2, 02=2) and ActiveRri (01=4) cleanly so the green PPG LED always turns off!
-            activeHrMode = 0
-            sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x02, 0x02, 0x01, 0x02), encrypt = true, sliced = false)
-            runCatching {
-                Thread.sleep(80L)
+        synchronized(syncLock) {
+            if (!connected.get()) return
+            if (!enable) {
+                // Stop BOTH ActiveRri (01=4) and SilentBpm (01=2, 02=2) cleanly so every live PPG stream stops!
+                activeHrMode = 0
                 sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x04), encrypt = true, sliced = false)
+                runCatching {
+                    Thread.sleep(100L)
+                    sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x02, 0x02, 0x01, 0x02), encrypt = true, sliced = false)
+                }
+                listener.onWatchNotice("Live HR stream stopped on Watch D3")
+                return
             }
-            listener.onWatchNotice("Live HR stream stopped on Watch D3")
-            return
+            // Watch D3 treats SilentBpm (19/03) and ActiveRri (19/05) as two independent streams.
+            // Always stop the opposite mode BEFORE starting the newly selected mode so turning off
+            // Beat-by-Beat immediately terminates ActiveRri measurement on the watch.
+            if (activeRri) {
+                sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x02, 0x02, 0x01, 0x02), encrypt = true, sliced = false)
+                runCatching { Thread.sleep(120L) }
+                activeHrMode = 2
+                sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x03), encrypt = true, sliced = false)
+                listener.onWatchNotice("Beat-by-Beat HRV (RR) active on Watch D3")
+            } else {
+                sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x04), encrypt = true, sliced = false)
+                runCatching { Thread.sleep(120L) }
+                activeHrMode = 1
+                sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x01, 0x02, 0x01, 0x02), encrypt = true, sliced = false)
+                listener.onWatchNotice("Live HR (5s) active · Beat-by-Beat stopped")
+            }
         }
-        val body = if (activeRri) {
-            activeHrMode = 2
-            byteArrayOf(0x01, 0x01, 0x03)
-        } else {
-            activeHrMode = 1
-            byteArrayOf(0x01, 0x01, 0x01, 0x02, 0x01, 0x02)
-        }
-        sendPacket(0x19, 0x01, body, encrypt = true, sliced = false)
     }
 
     fun syncTime() {
