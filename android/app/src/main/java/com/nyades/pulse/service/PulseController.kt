@@ -7,11 +7,17 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color as AndroidColor
+import android.graphics.Paint
 import android.media.AudioManager
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.KeyEvent
 import androidx.core.content.FileProvider
@@ -20,9 +26,13 @@ import com.nyades.pulse.ble.BleHrClient
 import com.nyades.pulse.ble.BleHrDevice
 import com.nyades.pulse.ble.BleHrListener
 import com.nyades.pulse.bridge.PcBridgeServer
+import com.nyades.pulse.data.ApneaRow
 import com.nyades.pulse.data.ArchivePointRow
 import com.nyades.pulse.data.BloodPressureRow
 import com.nyades.pulse.data.DailyTotalRow
+import com.nyades.pulse.data.EcgRow
+import com.nyades.pulse.data.EmotionRow
+import com.nyades.pulse.data.HrvRow
 import com.nyades.pulse.data.PulseConfig
 import com.nyades.pulse.data.PulseDatabase
 import com.nyades.pulse.data.PulseStore
@@ -38,7 +48,14 @@ import com.nyades.pulse.watch.BondedWatch
 import com.nyades.pulse.watch.HuaweiWatchClient
 import com.nyades.pulse.watch.InstalledFaceModel
 import com.nyades.pulse.watch.WatchAlarmModel
+import com.nyades.pulse.watch.WatchAppModel
 import com.nyades.pulse.watch.WatchListener
+import com.nyades.pulse.watch.WatchSongModel
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.nyades.pulse.weather.WeatherFetcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -105,6 +122,10 @@ data class PulseUiState(
     val stressRecords: List<StressRow> = emptyList(),
     val skinTemps: List<SkinTempRow> = emptyList(),
     val workouts: List<WorkoutRow> = emptyList(),
+    val ecgRecords: List<EcgRow> = emptyList(),
+    val hrvRecords: List<HrvRow> = emptyList(),
+    val emotionRecords: List<EmotionRow> = emptyList(),
+    val apneaRecords: List<ApneaRow> = emptyList(),
     val dailyTotals: List<DailyTotalRow> = emptyList(),
     val watchSyncing: Boolean = false,
     // Google Fit / Android Health Connect
@@ -115,9 +136,14 @@ data class PulseUiState(
     val oscChatboxPreview: String = "",
     val oscError: String? = null,
     val lastTouchEvent: String = "",
-    // Watch Extras
+    // Watch Extras & Pro Suite (Music, Apps, Quick Replies, Camera Shutter)
     val alarms: List<WatchAlarmModel> = emptyList(),
     val faces: List<InstalledFaceModel> = emptyList(),
+    val watchMusicFreeMb: Int = 0,
+    val watchSongs: List<WatchSongModel> = emptyList(),
+    val watchAppOsInfo: String = "",
+    val watchApps: List<WatchAppModel> = emptyList(),
+    val cameraShutterActive: Boolean = false,
     val studioDesign: StudioDesign = StudioDesign(),
     val transferLabel: String = "",
     val transferPct: Int = 0,
@@ -318,6 +344,10 @@ object PulseController : WatchListener, BleHrListener {
                 val stress = db.recentStressRecords(hoursBack = 48)
                 val temps = db.recentSkinTemp(60)
                 val workouts = db.recentWorkouts(30)
+                val ecgs = db.recentEcgRecords(20)
+                val hrvs = db.recentHrvRecords(80)
+                val emos = db.recentEmotionRecords(40)
+                val apneas = db.recentApneaRecords(20)
                 val totals = db.recentDailyTotals(14)
                 val latestSpo2 = archive.lastOrNull { it.spo2 != null }?.spo2
                 val latestRhr = archive.lastOrNull { it.restHr != null }?.restHr
@@ -330,6 +360,10 @@ object PulseController : WatchListener, BleHrListener {
                         stressRecords = stress,
                         skinTemps = temps,
                         workouts = workouts,
+                        ecgRecords = ecgs,
+                        hrvRecords = hrvs,
+                        emotionRecords = emos,
+                        apneaRecords = apneas,
                         dailyTotals = totals,
                         spo2 = s.spo2 ?: latestSpo2,
                         rhr = s.rhr ?: latestRhr,
@@ -518,6 +552,247 @@ object PulseController : WatchListener, BleHrListener {
             runCatching { watchClient.applyWatchLanguage(locale, cfg.watchImperial) }
                 .onFailure { postNotice(it.message ?: "Connect Watch D3 first") }
         }
+    }
+
+    // ── Watch D3 Pro Controls: Raise-to-Wake, DND, Camera Shutter, Quick Replies ──
+
+    fun toggleWatchRaiseToWake(enabled: Boolean) {
+        updateConfig { it.copy(watchRaiseToWake = enabled) }
+        ioPool.execute {
+            runCatching { watchClient.setRaiseToWake(enabled) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun applyWatchDnd(
+        enabled: Boolean = _state.value.config.watchDndEnabled,
+        startHour: Int = _state.value.config.watchDndStartHour,
+        startMin: Int = _state.value.config.watchDndStartMin,
+        endHour: Int = _state.value.config.watchDndEndHour,
+        endMin: Int = _state.value.config.watchDndEndMin,
+    ) {
+        val sh = startHour.coerceIn(0, 23)
+        val sm = startMin.coerceIn(0, 59)
+        val eh = endHour.coerceIn(0, 23)
+        val em = endMin.coerceIn(0, 59)
+        updateConfig {
+            it.copy(
+                watchDndEnabled = enabled,
+                watchDndStartHour = sh,
+                watchDndStartMin = sm,
+                watchDndEndHour = eh,
+                watchDndEndMin = em,
+            )
+        }
+        ioPool.execute {
+            runCatching { watchClient.setDndSchedule(enabled, sh, sm, eh, em, 0x7F) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun toggleWatchCameraRemote(enabled: Boolean) {
+        updateConfig { it.copy(watchCameraRemote = enabled) }
+        _state.update { it.copy(cameraShutterActive = enabled) }
+        ioPool.execute {
+            runCatching { watchClient.setCameraRemote(if (enabled) 0 else 2) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun queryWatchQuickReplies() {
+        ioPool.execute {
+            runCatching { watchClient.queryQuickReplies() }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun saveWatchQuickReplies(replies: List<String>) {
+        val clean = replies.map { it.trim() }.filter { it.isNotEmpty() }.take(10)
+        if (clean.isEmpty()) return
+        updateConfig { it.copy(watchQuickReplies = clean) }
+        ioPool.execute {
+            runCatching { watchClient.updateQuickReplies(clean) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    // ── Watch D3 Music, Apps & Custom .hwt Watch Face Installer ──
+
+    private fun readUriBytesAndName(uri: Uri, fallbackName: String): Pair<String, ByteArray>? {
+        val ctx = appContext ?: return null
+        val name = runCatching {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: fallbackName
+        val bytes = runCatching {
+            ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }.getOrNull() ?: return null
+        return name to bytes
+    }
+
+    fun refreshWatchMusic() = ioPool.execute { runCatching { watchClient.refreshMusic() } }
+
+    fun uploadWatchMusicFromUri(uri: Uri) {
+        ioPool.execute {
+            runCatching {
+                val (fname, bytes) = readUriBytesAndName(uri, "track.mp3")
+                    ?: throw IllegalStateException("Could not read audio file")
+                val stem = fname.substringBeforeLast('.').ifBlank { "Track" }
+                watchClient.uploadMusicMp3(fname, stem, "Nyades Pulse", bytes)
+            }.onFailure {
+                _state.update { s -> s.copy(transferLabel = "", transferPct = 0) }
+                postNotice("Music upload failed: ${it.message}")
+            }
+        }
+    }
+
+    fun deleteWatchMusic(songId: Int) {
+        ioPool.execute {
+            runCatching { watchClient.deleteMusic(songId) }
+                .onFailure { postNotice("Delete track failed: ${it.message}") }
+        }
+    }
+
+    fun refreshWatchApps() = ioPool.execute { runCatching { watchClient.refreshApps() } }
+
+    fun installWatchHapFromUri(uri: Uri) {
+        ioPool.execute {
+            runCatching {
+                val (fname, bytes) = readUriBytesAndName(uri, "app.hap")
+                    ?: throw IllegalStateException("Could not read .hap package")
+                watchClient.installHapApp(fname, bytes)
+            }.onFailure {
+                _state.update { s -> s.copy(transferLabel = "", transferPct = 0) }
+                postNotice("App install failed: ${it.message}")
+            }
+        }
+    }
+
+    fun uninstallWatchApp(pkg: String) {
+        ioPool.execute {
+            runCatching { watchClient.uninstallApp(pkg) }
+                .onFailure { postNotice("Uninstall failed: ${it.message}") }
+        }
+    }
+
+    fun installHwtFaceFromUri(uri: Uri, replaceSlot: Boolean) {
+        ioPool.execute {
+            runCatching {
+                val (_, bytes) = readUriBytesAndName(uri, "watchface.hwt")
+                    ?: throw IllegalStateException("Could not read .hwt file")
+                watchClient.installHwtFace(bytes, _state.value.faces, replaceSlot)
+            }.onFailure {
+                _state.update { s -> s.copy(transferLabel = "", transferPct = 0) }
+                postNotice(".hwt install failed: ${it.message}")
+            }
+        }
+    }
+
+    fun exportWorkoutGpxShareIntent(workout: WorkoutRow): Intent? {
+        val ctx = appContext ?: return null
+        if (workout.gpsPoints.isEmpty()) return null
+        return runCatching {
+            val arr = JSONArray()
+            for (p in workout.gpsPoints) {
+                arr.put(
+                    JSONObject().apply {
+                        put("ts_secs", p.tsSecs)
+                        put("lat", p.lat)
+                        put("lon", p.lon)
+                        if (p.alt != null) put("alt", p.alt.toDouble()) else put("alt", JSONObject.NULL)
+                        put("pause", p.pause)
+                    },
+                )
+            }
+            val title = HealthConnectManager.huaweiSportName(workout.sportType)
+            val xml = NativeCore.nativeBuildGpxXml(title, arr.toString())
+            val file = db.exportGpxFile(workout, title, xml)
+            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+            Intent(Intent.ACTION_SEND).apply {
+                type = "application/gpx+xml"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Nyades Pulse GPX · $title")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }.getOrNull()
+    }
+
+    fun exportEcgPngShareIntent(ecg: EcgRow): Intent? {
+        val ctx = appContext ?: return null
+        return runCatching {
+            val w = 1600
+            val h = 720
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            c.drawColor(AndroidColor.rgb(12, 17, 29))
+
+            // Medical ECG 25mm/s grid
+            val minorGrid = Paint().apply { color = AndroidColor.argb(38, 251, 113, 133); strokeWidth = 1f }
+            val majorGrid = Paint().apply { color = AndroidColor.argb(85, 251, 113, 133); strokeWidth = 2f }
+            val top = 120f
+            val bottom = h - 70f
+            val left = 40f
+            val right = w - 40f
+            var x = left
+            var i = 0
+            while (x <= right) {
+                c.drawLine(x, top, x, bottom, if (i % 5 == 0) majorGrid else minorGrid)
+                x += 20f; i++
+            }
+            var y = top
+            var j = 0
+            while (y <= bottom) {
+                c.drawLine(left, y, right, y, if (j % 5 == 0) majorGrid else minorGrid)
+                y += 20f; j++
+            }
+
+            // Header text
+            val titleP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.WHITE; textSize = 36f; isFakeBoldText = true
+            }
+            val subP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.rgb(186, 200, 224); textSize = 24f
+            }
+            val df = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(ecg.startMs))
+            c.drawText("Nyades Pulse · Watch D3 ECG Report", left, 54f, titleP)
+            c.drawText("${ecg.arrhythmiaLabel}  ·  Avg ${ecg.avgHr} BPM  ·  ${ecg.durationSecs}s (${ecg.sampleRateHz} Hz)  ·  $df", left, 92f, subP)
+
+            // Waveform trace
+            if (ecg.samples.size >= 2) {
+                val traceP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = AndroidColor.rgb(52, 211, 153)
+                    strokeWidth = 3.2f
+                    style = Paint.Style.STROKE
+                }
+                val pts = ecg.samples.take(2500)
+                val minV = pts.minOrNull() ?: -1f
+                val maxV = pts.maxOrNull() ?: 1f
+                val span = (maxV - minV).coerceAtLeast(0.2f)
+                val stepX = (right - left) / (pts.size - 1).coerceAtLeast(1)
+                val path = android.graphics.Path()
+                pts.forEachIndexed { idx, v ->
+                    val px = left + idx * stepX
+                    val py = bottom - 20f - ((v - minV) / span) * (bottom - top - 40f)
+                    if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                c.drawPath(path, traceP)
+            }
+            c.drawText("Informational wellness recording — not a clinical diagnosis.", left, h - 22f, subP)
+
+            val dir = File(ctx.cacheDir, "exports").apply { mkdirs() }
+            val file = File(dir, "NyadesPulse_ECG_${ecg.startMs}.png")
+            FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
+            bmp.recycle()
+
+            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+            Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Watch D3 ECG · ${ecg.arrhythmiaLabel} (${ecg.avgHr} BPM)")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }.getOrNull()
     }
 
     fun ensureForegroundService() {
@@ -1134,6 +1409,34 @@ object PulseController : WatchListener, BleHrListener {
         }
     }
 
+    override fun onWatchEcgRecords(records: List<EcgRow>) {
+        runCatching {
+            db.upsertEcgRecords(records)
+            reloadHealthCacheFromDb()
+        }
+    }
+
+    override fun onWatchHrvRecords(records: List<HrvRow>) {
+        runCatching {
+            db.upsertHrvRecords(records)
+            reloadHealthCacheFromDb()
+        }
+    }
+
+    override fun onWatchEmotionRecords(records: List<EmotionRow>) {
+        runCatching {
+            db.upsertEmotionRecords(records)
+            reloadHealthCacheFromDb()
+        }
+    }
+
+    override fun onWatchApneaRecords(records: List<ApneaRow>) {
+        runCatching {
+            db.upsertApneaRecords(records)
+            reloadHealthCacheFromDb()
+        }
+    }
+
     override fun onWatchSyncFinished(summary: String) {
         postNotice(summary)
         reloadHealthCacheFromDb()
@@ -1148,6 +1451,47 @@ object PulseController : WatchListener, BleHrListener {
 
     override fun onWatchFaces(faces: List<InstalledFaceModel>) {
         _state.update { it.copy(faces = faces) }
+    }
+
+    override fun onWatchMusic(freeMb: Int, songs: List<WatchSongModel>) {
+        _state.update { it.copy(watchMusicFreeMb = freeMb, watchSongs = songs) }
+    }
+
+    override fun onWatchApps(osInfo: String, apps: List<WatchAppModel>) {
+        _state.update { it.copy(watchAppOsInfo = osInfo, watchApps = apps) }
+    }
+
+    override fun onWatchQuickReplies(replies: List<String>) {
+        updateConfig { it.copy(watchQuickReplies = replies.take(10)) }
+        postNotice("Loaded ${replies.size} Quick Replies from Watch D3")
+    }
+
+    override fun onWatchCameraEvent(event: Int) {
+        val ctx = appContext ?: return
+        when (event) {
+            1 -> {
+                postNotice("Watch opened Remote Camera")
+                runCatching {
+                    val cam = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    ctx.startActivity(cam)
+                }
+                ioPool.execute { runCatching { watchClient.setCameraRemote(1) } }
+            }
+            2 -> {
+                postNotice("Watch triggered Camera Shutter!")
+                val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                audio?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_CAMERA))
+                audio?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_CAMERA))
+                audio?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_UP))
+                audio?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_VOLUME_UP))
+            }
+            3 -> {
+                postNotice("Watch closed Remote Camera")
+                _state.update { it.copy(cameraShutterActive = false) }
+            }
+        }
     }
 
     override fun onWatchMediaButton(btnCode: Int) {

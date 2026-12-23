@@ -406,9 +406,13 @@ pub struct InstalledFace {
     pub name: String,
     pub version: String,
     pub face_type: u32,
+    #[serde(default)]
+    pub expand_type: u32,
     pub title: String,
     pub active: bool,
     pub is_photo: bool,
+    #[serde(default)]
+    pub replaceable: bool,
 }
 
 pub fn parse_faces(tlv: &Tlv) -> Vec<InstalledFace> {
@@ -423,13 +427,20 @@ pub fn parse_faces(tlv: &Tlv) -> Vec<InstalledFace> {
         .filter_map(|it| {
             let name = it.get_str(0x03);
             let ft = it.get_u64(0x05).unwrap_or(0) as u32;
+            let et = it.get_u64(0x10).unwrap_or(0) as u32;
+            let replaceable = (ft & !0xFF) == 0
+                && (ft & 0x04) != 0
+                && (ft & (0x02 | 0x10 | 0x20 | 0x40 | 0x80)) == 0
+                && et == 0;
             (!name.is_empty()).then(|| InstalledFace {
                 name,
                 version: it.get_str(0x04),
                 face_type: ft,
+                expand_type: et,
                 title: String::new(),
                 active: (ft & 1) == 1,
                 is_photo: (ft & 0x20) != 0,
+                replaceable,
             })
         })
         .collect()

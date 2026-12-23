@@ -70,6 +70,15 @@ data class PulseConfig(
     val watchAge: Int = 25,
     val watchMale: Boolean = true,
     val watchImperial: Boolean = false,
+    // Watch D3 Pro Controls (Raise-to-Wake, DND, Camera Shutter, Quick Replies)
+    val watchRaiseToWake: Boolean = true,
+    val watchDndEnabled: Boolean = false,
+    val watchDndStartHour: Int = 23,
+    val watchDndStartMin: Int = 0,
+    val watchDndEndHour: Int = 7,
+    val watchDndEndMin: Int = 0,
+    val watchCameraRemote: Boolean = false,
+    val watchQuickReplies: List<String> = listOf("OK", "On my way!", "I'll call back", "Busy right now"),
 )
 
 fun defaultTouchZones(): List<TouchZoneConfig> = listOf(
@@ -187,6 +196,19 @@ class PulseStore(context: Context) {
             watchAge = prefs.getInt("w_age", 25).coerceIn(10, 110),
             watchMale = prefs.getBoolean("w_male", true),
             watchImperial = prefs.getBoolean("w_imperial", false),
+            watchRaiseToWake = prefs.getBoolean("w_raise_wake", true),
+            watchDndEnabled = prefs.getBoolean("w_dnd_en", false),
+            watchDndStartHour = prefs.getInt("w_dnd_sh", 23).coerceIn(0, 23),
+            watchDndStartMin = prefs.getInt("w_dnd_sm", 0).coerceIn(0, 59),
+            watchDndEndHour = prefs.getInt("w_dnd_eh", 7).coerceIn(0, 23),
+            watchDndEndMin = prefs.getInt("w_dnd_em", 0).coerceIn(0, 59),
+            watchCameraRemote = prefs.getBoolean("w_cam_remote", false),
+            watchQuickReplies = (prefs.getString("w_quick_replies", null)
+                ?.split("\u001F")
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.takeIf { it.isNotEmpty() }
+                ?: listOf("OK", "On my way!", "I'll call back", "Busy right now")),
         )
     }
 
@@ -244,6 +266,14 @@ class PulseStore(context: Context) {
             .putInt("w_age", cfg.watchAge)
             .putBoolean("w_male", cfg.watchMale)
             .putBoolean("w_imperial", cfg.watchImperial)
+            .putBoolean("w_raise_wake", cfg.watchRaiseToWake)
+            .putBoolean("w_dnd_en", cfg.watchDndEnabled)
+            .putInt("w_dnd_sh", cfg.watchDndStartHour)
+            .putInt("w_dnd_sm", cfg.watchDndStartMin)
+            .putInt("w_dnd_eh", cfg.watchDndEndHour)
+            .putInt("w_dnd_em", cfg.watchDndEndMin)
+            .putBoolean("w_cam_remote", cfg.watchCameraRemote)
+            .putString("w_quick_replies", cfg.watchQuickReplies.joinToString("\u001F"))
         for (z in cfg.touchZones) {
             ed.putBoolean("tz_en_${z.index}", z.enabled)
                 .putString("tz_addr_${z.index}", z.address)

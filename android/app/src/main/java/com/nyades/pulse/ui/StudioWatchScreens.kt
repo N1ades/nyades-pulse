@@ -24,13 +24,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Alarm
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Quickreply
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Watch
@@ -75,9 +80,16 @@ import com.nyades.pulse.watch.WatchAlarmModel
 // ============================================================================
 
 @Composable
-fun StudioTabScreen(state: PulseUiState, s: Strings, onPickPhoto: () -> Unit) {
+fun StudioTabScreen(
+    state: PulseUiState,
+    s: Strings,
+    onPickPhoto: () -> Unit,
+    onPickHwt: (Boolean) -> Unit,
+) {
     val ctx = LocalContext.current
     val design = state.studioDesign
+    var hwtReplaceSlot by remember { mutableStateOf(true) }
+    val hasReplaceable = state.faces.any { it.replaceable }
     val previewBmp = remember(design) {
         StudioRenderer.renderWatchBitmap(ctx, design, 204, 240)
     }
@@ -215,6 +227,39 @@ fun StudioTabScreen(state: PulseUiState, s: Strings, onPickPhoto: () -> Unit) {
             }
         }
 
+        // Custom .hwt Watch Face Installer
+        GlassCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.FolderZip, null, tint = PulseColors.Violet, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.hwtTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(s.hwtHint, color = PulseColors.TextMuted, fontSize = 11.sp, lineHeight = 15.sp)
+            ToggleRow(
+                label = s.hwtReplaceSlot,
+                subtitle = if (hasReplaceable) {
+                    if (s.ru) "Найден заменяемый Store-слот на часах" else "Replaceable Store slot detected on watch"
+                } else {
+                    if (s.ru) "Store-слот не найден (скачайте 1 бесплатный циферблат)" else "No Store slot found yet (download 1 free face)"
+                },
+                checked = hwtReplaceSlot,
+                onCheckedChange = { hwtReplaceSlot = it },
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = { onPickHwt(hwtReplaceSlot) },
+                enabled = state.watchConnected && state.transferPct == 0,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Violet, contentColor = Color.White),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Icon(Icons.Rounded.FolderZip, null, Modifier.size(17.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.hwtPickBtn, fontWeight = FontWeight.Bold)
+            }
+        }
+
         // Installed Watch Faces
         GlassCard {
             Row(
@@ -269,10 +314,24 @@ fun StudioTabScreen(state: PulseUiState, s: Strings, onPickPhoto: () -> Unit) {
 // ============================================================================
 
 @Composable
-fun WatchTabScreen(state: PulseUiState, s: Strings) {
+fun WatchTabScreen(
+    state: PulseUiState,
+    s: Strings,
+    onPickMp3: () -> Unit,
+    onPickHap: () -> Unit,
+) {
     val ctx = LocalContext.current
     val cfg = state.config
     var showAddAlarm by remember { mutableStateOf(false) }
+    var dndStartTxt by remember(cfg.watchDndStartHour, cfg.watchDndStartMin) {
+        mutableStateOf("%02d:%02d".format(cfg.watchDndStartHour, cfg.watchDndStartMin))
+    }
+    var dndEndTxt by remember(cfg.watchDndEndHour, cfg.watchDndEndMin) {
+        mutableStateOf("%02d:%02d".format(cfg.watchDndEndHour, cfg.watchDndEndMin))
+    }
+    var repliesDraft by remember(cfg.watchQuickReplies) {
+        mutableStateOf(cfg.watchQuickReplies.joinToString("\n"))
+    }
 
     Column(
         modifier = Modifier
@@ -318,6 +377,232 @@ fun WatchTabScreen(state: PulseUiState, s: Strings) {
                     shape = RoundedCornerShape(14.dp),
                 ) { Text(s.syncHealth, color = PulseColors.TextPrimary, fontSize = 13.sp) }
             }
+        }
+
+        // Everyday Watch Controls: Raise Wrist to Wake, DND Schedule, Remote Camera Shutter
+        GlassCard(accentBorder = state.watchConnected) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.CameraAlt, null, tint = PulseColors.Cyan, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(s.everydayTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            }
+            Spacer(Modifier.height(6.dp))
+            ToggleRow(
+                label = s.raiseToWake,
+                checked = cfg.watchRaiseToWake,
+                enabled = state.watchConnected,
+                onCheckedChange = { PulseController.toggleWatchRaiseToWake(it) },
+            )
+            ToggleRow(
+                label = s.cameraRemote,
+                subtitle = s.cameraRemoteSub,
+                checked = cfg.watchCameraRemote,
+                enabled = state.watchConnected,
+                onCheckedChange = { PulseController.toggleWatchCameraRemote(it) },
+            )
+            ToggleRow(
+                label = s.dndTitle,
+                checked = cfg.watchDndEnabled,
+                enabled = state.watchConnected,
+                onCheckedChange = { en -> PulseController.applyWatchDnd(enabled = en) },
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = dndStartTxt,
+                    onValueChange = { dndStartTxt = it.take(5) },
+                    label = { Text(if (s.ru) "Начало" else "Start") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = dndEndTxt,
+                    onValueChange = { dndEndTxt = it.take(5) },
+                    label = { Text(if (s.ru) "Конец" else "End") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = {
+                        val sp = dndStartTxt.split(":")
+                        val ep = dndEndTxt.split(":")
+                        val sh = sp.getOrNull(0)?.toIntOrNull() ?: cfg.watchDndStartHour
+                        val sm = sp.getOrNull(1)?.toIntOrNull() ?: cfg.watchDndStartMin
+                        val eh = ep.getOrNull(0)?.toIntOrNull() ?: cfg.watchDndEndHour
+                        val em = ep.getOrNull(1)?.toIntOrNull() ?: cfg.watchDndEndMin
+                        PulseController.applyWatchDnd(true, sh, sm, eh, em)
+                    },
+                    enabled = state.watchConnected,
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text(s.dndApply, fontSize = 11.sp, color = PulseColors.Cyan) }
+            }
+        }
+
+        // Watch Onboard Music Manager (0x25 + 0x28 MP3 upload)
+        GlassCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.LibraryMusic, null, tint = PulseColors.Emerald, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Column {
+                        Text(s.watchMusicTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1)
+                        Text(
+                            "${state.watchSongs.size} ${if (s.ru) "трек." else "tracks"} · ${state.watchMusicFreeMb} MB free",
+                            color = PulseColors.TextMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                IconButton(onClick = { PulseController.refreshWatchMusic() }, enabled = state.watchConnected) {
+                    Icon(Icons.Rounded.Refresh, s.refresh, tint = PulseColors.Cyan)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(
+                onClick = onPickMp3,
+                enabled = state.watchConnected && state.transferPct == 0,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            ) { Text(s.uploadMp3, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = PulseColors.Emerald) }
+            if (state.transferPct > 0 && state.transferLabel.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text("${state.transferLabel} (${state.transferPct}%)", color = PulseColors.Cyan, fontSize = 11.sp)
+                LinearProgressIndicator(progress = { state.transferPct / 100f }, modifier = Modifier.fillMaxWidth(), color = PulseColors.Cyan)
+            }
+            Spacer(Modifier.height(6.dp))
+            if (state.watchSongs.isEmpty()) {
+                Text(
+                    if (s.ru) "Подключите часы и загрузите MP3-файлы прямо в память Watch D3." else "Connect Watch D3 and upload MP3 tracks directly to onboard watch storage.",
+                    color = PulseColors.TextMuted,
+                    fontSize = 12.sp,
+                )
+            } else {
+                state.watchSongs.forEach { song ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x550A101E))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(song.title, color = PulseColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            if (song.artist.isNotBlank()) {
+                                Text(song.artist, color = PulseColors.TextMuted, fontSize = 11.sp)
+                            }
+                        }
+                        IconButton(onClick = { PulseController.deleteWatchMusic(song.id) }) {
+                            Icon(Icons.Rounded.Delete, "Delete", tint = PulseColors.Rose, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Watch Apps Manager (0x2A + 0x28 .hap install)
+        GlassCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.Apps, null, tint = PulseColors.Violet, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Column {
+                        Text(s.watchAppsTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1)
+                        if (state.watchAppOsInfo.isNotBlank()) {
+                            Text(state.watchAppOsInfo, color = PulseColors.TextMuted, fontSize = 11.sp, maxLines = 1)
+                        }
+                    }
+                }
+                IconButton(onClick = { PulseController.refreshWatchApps() }, enabled = state.watchConnected) {
+                    Icon(Icons.Rounded.Refresh, s.refresh, tint = PulseColors.Cyan)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(
+                onClick = onPickHap,
+                enabled = state.watchConnected && state.transferPct == 0,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            ) { Text(s.installHap, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = PulseColors.Violet) }
+            Spacer(Modifier.height(6.dp))
+            if (state.watchApps.isEmpty()) {
+                Text(
+                    if (s.ru) "Нет сторонних приложений (нажмите Обновить или установите .hap)." else "No watch apps loaded yet (tap Refresh or install a .hap package).",
+                    color = PulseColors.TextMuted,
+                    fontSize = 12.sp,
+                )
+            } else {
+                state.watchApps.forEach { app ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x550A101E))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(app.name.ifBlank { app.packageName }, color = PulseColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text("${app.packageName} · v${app.version}", color = PulseColors.TextMuted, fontSize = 10.sp)
+                        }
+                        IconButton(onClick = { PulseController.uninstallWatchApp(app.packageName) }) {
+                            Icon(Icons.Rounded.Delete, "Uninstall", tint = PulseColors.Rose, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Watch Quick Replies (0x34/0x01 hw.unitedevice.smsquick)
+        GlassCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Quickreply, null, tint = PulseColors.Amber, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(s.quickRepliesTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                }
+                IconButton(onClick = { PulseController.queryWatchQuickReplies() }, enabled = state.watchConnected) {
+                    Icon(Icons.Rounded.Refresh, s.refresh, tint = PulseColors.Cyan)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = repliesDraft,
+                onValueChange = { repliesDraft = it },
+                label = { Text(s.quickRepliesHint) },
+                minLines = 3,
+                maxLines = 6,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = {
+                    val lines = repliesDraft.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    PulseController.saveWatchQuickReplies(lines)
+                },
+                enabled = state.watchConnected,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Cyan, contentColor = Color(0xFF04131E)),
+                shape = RoundedCornerShape(14.dp),
+            ) { Text(s.saveQuickReplies, fontWeight = FontWeight.Bold) }
         }
 
         // 1. Watch D3 Background Optical & Contact Sensors (each toggle sends ONLY its own command immediately!)

@@ -205,4 +205,45 @@ class Strings(val ru: Boolean) {
     val alarmsTitle get() = if (ru) "Будильники часов (до 5)" else "Watch Alarms (up to 5)"
     val addAlarm get() = if (ru) "+ Добавить" else "+ Add Alarm"
     val languageLabel get() = if (ru) "Язык приложения" else "App Language"
+
+    // Watch D3 Pro Suite (ECG, ABPM, Extended Vitals, GPS/GPX, Music, Apps, .hwt, Everyday Controls)
+    val ecgTitle get() = if (ru) "ЭКГ · Watch D3" else "ECG · Watch D3"
+    val ecgEmpty get() = if (ru) {
+        "Сделайте запись ЭКГ на часах Watch D3 и нажмите «Синхр. часы» — здесь появится осциллограмма, ритм и экспорт отчёта PNG."
+    } else {
+        "Record an ECG on Watch D3 and tap Sync Watch to view the waveform grid, rhythm summary, and export a PNG report."
+    }
+    val ecgSharePng get() = if (ru) "Экспорт PNG" else "Share PNG"
+    val abpmDay get() = if (ru) "День (07–22)" else "Day (07–22)"
+    val abpmNight get() = if (ru) "Ночь (22–07)" else "Night (22–07)"
+    val abpmDipping get() = if (ru) "Ночное снижение" else "Night Dipping"
+    val hrvDayLabel get() = if (ru) "HRV (день)" else "Day HRV"
+    val emotionLabel get() = if (ru) "Эмоции" else "Emotion"
+    val apneaLabel get() = if (ru) "Апноэ сна" else "Sleep Apnea"
+    val gpxExport get() = if (ru) "Экспорт GPX" else "Share GPX"
+    val hwtTitle get() = if (ru) "Установка циферблатов (.hwt)" else "Install Custom Face (.hwt)"
+    val hwtHint get() = if (ru) {
+        "Извлекает com.huawei.watchface из .hwt. На HarmonyOS 7 лучше заменить 1 скачанный слот из магазина Huawei."
+    } else {
+        "Extracts com.huawei.watchface from .hwt. On HarmonyOS 7, replacing a downloaded Store face slot works most reliably."
+    }
+    val hwtReplaceSlot get() = if (ru) "Заменить слот магазина (реком.)" else "Replace Store slot (recommended)"
+    val hwtPickBtn get() = if (ru) "Выбрать .hwt и установить" else "Pick .hwt & Install"
+    val everydayTitle get() = if (ru) "Режимы, Жесты и Камера" else "Everyday Watch Controls"
+    val raiseToWake get() = if (ru) "Поднятие запястья для активации" else "Raise Wrist to Wake"
+    val dndTitle get() = if (ru) "Не беспокоить (расписание)" else "Do Not Disturb (Schedule)"
+    val dndApply get() = if (ru) "Применить DND" else "Apply DND"
+    val cameraRemote get() = if (ru) "Пульт камеры с часов" else "Remote Camera Shutter"
+    val cameraRemoteSub get() = if (ru) {
+        "Кнопка затвора на Watch D3 запускает камеру и делает снимок на телефоне."
+    } else {
+        "Watch D3 shutter button opens phone camera and triggers photo capture."
+    }
+    val watchMusicTitle get() = if (ru) "Музыка в памяти часов" else "Watch Onboard Music"
+    val uploadMp3 get() = if (ru) "+ Загрузить MP3" else "+ Upload MP3"
+    val watchAppsTitle get() = if (ru) "Приложения Watch D3 (.hap)" else "Watch Apps (.hap)"
+    val installHap get() = if (ru) "+ Установить .hap" else "+ Install .hap"
+    val quickRepliesTitle get() = if (ru) "Быстрые ответы на часах" else "Watch Quick Replies"
+    val quickRepliesHint get() = if (ru) "По одному ответу на строку (до 10)" else "One short reply per line (up to 10)"
+    val saveQuickReplies get() = if (ru) "Отправить на часы" else "Push to Watch"
 }

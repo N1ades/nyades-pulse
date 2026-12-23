@@ -684,10 +684,15 @@ pub fn build_p2p_ack(seq: u16, src: &str, dst: &str, code: u32) -> Vec<u8> {
 
 fn decode_dict_number(bytes: &[u8]) -> Option<f64> {
     match bytes.len() {
-        8 => <[u8; 8]>::try_from(bytes)
-            .ok()
-            .map(f64::from_be_bytes)
-            .filter(|v| v.is_finite()),
+        8 => {
+            let arr = <[u8; 8]>::try_from(bytes).ok()?;
+            let as_f64 = f64::from_be_bytes(arr);
+            if as_f64.is_finite() && (as_f64 == 0.0 || (as_f64.abs() >= 1e-6 && as_f64.abs() <= 1e12)) {
+                Some(as_f64)
+            } else {
+                Some(u64::from_be_bytes(arr) as f64)
+            }
+        }
         4 => {
             let as_f32 = <[u8; 4]>::try_from(bytes)
                 .ok()
@@ -816,4 +821,490 @@ pub fn build_watch_language(locale: &str, imperial: bool) -> Vec<u8> {
         .str(1, locale.trim())
         .u8(2, u8::from(imperial))
         .serialize()
+}
+
+// ============================================================================
+// 8. ECG Binary Parser (0x2C ecg_analysis_data.bin, fileType=0x18)
+// ============================================================================
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EcgRecord {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_secs: u32,
+    pub avg_hr: u16,
+    pub arrhythmia_type: u32,
+    pub arrhythmia_label: String,
+    pub user_symptoms: u32,
+    pub app_version: String,
+    pub sample_rate_hz: u16,
+    pub samples: Vec<f32>,
+}
+
+pub fn ecg_rhythm_label(code: u32) -> &'static str {
+    match code {
+        0 => "Sinus Rhythm",
+        1 => "Sinus Tachycardia",
+        2 => "Sinus Bradycardia",
+        3 => "Atrial Fibrillation",
+        4 => "Premature Beats",
+        5 => "Inconclusive",
+        _ => "ECG Recorded",
+    }
+}
+
+pub fn parse_ecg_bin(buf: &[u8]) -> Vec<EcgRecord> {
+    if buf.len() < 32 {
+        return Vec::new();
+    }
+    let version = read_u16_be(buf, 6).unwrap_or(0xFFFF);
+    let pkg_len = usize::from(buf[8]);
+    let mut pos = 32usize.saturating_add(pkg_len);
+    if version != 0 || pos > buf.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    while pos + 56 <= buf.len() {
+        let Some(st_raw) = read_u32_be(buf, pos) else { break };
+        let Some(en_raw) = read_u32_be(buf, pos + 4) else { break };
+        let Some(data_len) = read_u32_be(buf, pos + 8) else { break };
+        let app_ver = String::from_utf8_lossy(&buf[pos + 12..pos + 44])
+            .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+            .to_owned();
+        let arrhythmia_type = read_u32_be(buf, pos + 44).unwrap_or(0);
+        let avg_hr = read_u16_be(buf, pos + 48).unwrap_or(0);
+        let user_symptoms = read_u32_be(buf, pos + 52).unwrap_or(0);
+        pos += 56;
+
+        let n_samples = (data_len as usize).min(2_400_000);
+        let byte_len = n_samples.saturating_mul(4);
+        if n_samples == 0 || pos.saturating_add(byte_len) > buf.len() {
+            break;
+        }
+        let sample_slice = &buf[pos..pos + byte_len];
+        pos += byte_len;
+
+        let Some(start_secs) = valid_epoch_secs(u64::from(st_raw)) else {
+            continue;
+        };
+        let end_secs = valid_epoch_secs(u64::from(en_raw))
+            .filter(|&e| e > start_secs)
+            .unwrap_or(start_secs + 30);
+        let duration_secs = (end_secs - start_secs).clamp(1, 600) as u32;
+        let sample_rate_hz = ((n_samples as u32) / duration_secs).clamp(50, 1000) as u16;
+
+        // Downsample gently only when extremely dense (> 3600 pts) so mobile Canvas stays 60fps
+        let stride = (n_samples / 3600).max(1);
+        let mut samples = Vec::with_capacity(n_samples.div_ceil(stride));
+        let mut idx = 0usize;
+        while idx < n_samples {
+            let off = idx * 4;
+            let v = f32::from_be_bytes([
+                sample_slice[off],
+                sample_slice[off + 1],
+                sample_slice[off + 2],
+                sample_slice[off + 3],
+            ]);
+            if v.is_finite() {
+                samples.push(v);
+            }
+            idx += stride;
+        }
+
+        out.push(EcgRecord {
+            start_ms: start_secs * 1000,
+            end_ms: end_secs * 1000,
+            duration_secs,
+            avg_hr,
+            arrhythmia_type,
+            arrhythmia_label: ecg_rhythm_label(arrhythmia_type).to_owned(),
+            user_symptoms,
+            app_version: app_ver,
+            sample_rate_hz: (sample_rate_hz / stride as u16).max(25),
+            samples,
+        });
+    }
+    out
+}
+
+// ============================================================================
+// 9. Workout GPS Binary Parser ({id}_gps.bin, fileType=0x11) & GPX 1.1 Builder
+// ============================================================================
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WorkoutIndexEntry {
+    pub index: u16,
+    pub has_gps: bool,
+}
+
+pub fn parse_workout_indices_ex(tlv: &Tlv) -> Vec<WorkoutIndexEntry> {
+    let Some(outer) = tlv.get(0x81).and_then(Tlv::parse) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (tag, val) in outer.items {
+        if tag == 0x85
+            && let Some(item) = Tlv::parse(&val)
+            && let Some(num) = item.get_u64(6).and_then(|v| u16::try_from(v).ok())
+        {
+            let has_gps = item.get_u64(0x0E).unwrap_or(0) != 0;
+            out.push(WorkoutIndexEntry { index: num, has_gps });
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GpsPoint {
+    pub ts_secs: u64,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt: Option<f32>,
+    pub pause: bool,
+}
+
+fn read_i16_le(b: &[u8], off: usize) -> Option<i16> {
+    Some(i16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
+}
+
+fn read_f32_le(b: &[u8], off: usize) -> Option<f32> {
+    Some(f32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn read_f64_le(b: &[u8], off: usize) -> Option<f64> {
+    Some(f64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
+}
+
+pub fn parse_gps_bin(buf: &[u8]) -> Vec<GpsPoint> {
+    if buf.len() < 75 {
+        return Vec::new();
+    }
+    let ftype = buf[0x20];
+    let alt_support = (ftype & 0x03) == 0x03;
+    let Some(ts_raw) = read_u32_le(buf, 0x21) else { return Vec::new() };
+    let Some(lon_deg) = read_f64_le(buf, 0x25) else { return Vec::new() };
+    let Some(lat_deg) = read_f64_le(buf, 0x2D) else { return Vec::new() };
+    if !lat_deg.is_finite() || !lon_deg.is_finite() || lat_deg.abs() > 90.0 || lon_deg.abs() > 180.0 {
+        return Vec::new();
+    }
+    let mut pos = if alt_support { 70usize } else { 62usize };
+    let rec_size = if alt_support { 19usize } else { 15usize };
+    let deg_to_rad = std::f64::consts::PI / 180.0;
+    let lat_start_rad = lat_deg * deg_to_rad;
+    let lon_start_rad = lon_deg * deg_to_rad;
+    let cos_lat = lat_start_rad.cos().abs().max(0.01);
+
+    let mut cur_ts = i64::from(ts_raw);
+    let mut lat_m = 0.0f64;
+    let mut lon_m = 0.0f64;
+    let mut out = Vec::with_capacity((buf.len().saturating_sub(pos)) / rec_size);
+    while pos + rec_size <= buf.len() {
+        let Some(dt) = read_i16_le(buf, pos) else { break };
+        let Some(lon_d) = read_f32_le(buf, pos + 4) else { break };
+        let Some(lat_d) = read_f32_le(buf, pos + 8) else { break };
+        let pause = buf[pos + 14] == 1;
+        let alt = if alt_support {
+            read_i16_le(buf, pos + 15).map(f32::from)
+        } else {
+            None
+        };
+        pos += rec_size;
+
+        cur_ts = cur_ts.saturating_add(i64::from(dt));
+        if lon_d.is_finite() && lat_d.is_finite() {
+            lat_m += f64::from(lat_d);
+            lon_m += f64::from(lon_d);
+        }
+        let lat = (lat_m / 6_378_245.0 + lat_start_rad) / deg_to_rad;
+        let lon = (lon_m / 6_378_245.0 / cos_lat + lon_start_rad) / deg_to_rad;
+        if lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0 {
+            out.push(GpsPoint {
+                ts_secs: cur_ts.max(0) as u64,
+                lat,
+                lon,
+                alt,
+                pause,
+            });
+        }
+    }
+    out
+}
+
+pub fn build_gpx_xml(title: &str, points: &[GpsPoint]) -> String {
+    let safe_title = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let mut xml = String::with_capacity(256 + points.len() * 96);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<gpx version=\"1.1\" creator=\"Nyades Pulse\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n");
+    xml.push_str("  <trk>\n");
+    xml.push_str(&format!("    <name>{safe_title}</name>\n"));
+    xml.push_str("    <trkseg>\n");
+    for p in points {
+        xml.push_str(&format!("      <trkpt lat=\"{:.6}\" lon=\"{:.6}\">", p.lat, p.lon));
+        if let Some(a) = p.alt {
+            xml.push_str(&format!("<ele>{a:.1}</ele>"));
+        }
+        let iso = epoch_to_iso8601(p.ts_secs);
+        xml.push_str(&format!("<time>{iso}</time></trkpt>\n"));
+    }
+    xml.push_str("    </trkseg>\n  </trk>\n</gpx>\n");
+    xml
+}
+
+fn epoch_to_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+// ============================================================================
+// 10. Watch Music Manager (0x25/0x04, 0x25/0x05, 0x25/0x08, 0x25/0x09)
+// ============================================================================
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WatchMusicInfo {
+    pub frame_count: u16,
+    pub free_mb: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchSong {
+    pub id: u16,
+    pub title: String,
+    pub artist: String,
+}
+
+pub fn build_music_info_req() -> Vec<u8> {
+    Tlv::new().empty(1).empty(2).empty(3).empty(4).empty(5).serialize()
+}
+
+pub fn parse_music_info_reply(tlv: &Tlv) -> WatchMusicInfo {
+    let frame_count = (tlv.get_u64(1).unwrap_or(1) as u16).clamp(1, 250);
+    let raw = tlv.get_u64(2).unwrap_or(0) as u32;
+    let free_mb = if raw > 16_384 { raw / 1024 } else { raw };
+    WatchMusicInfo { frame_count, free_mb }
+}
+
+pub fn build_music_list_req(frame: u16, end_frame: u16) -> Vec<u8> {
+    Tlv::new().u16(1, frame).u16(4, end_frame).serialize()
+}
+
+pub fn parse_music_page(tlv: &Tlv) -> Vec<WatchSong> {
+    let Some(outer) = tlv.get(0x82).and_then(Tlv::parse) else {
+        return Vec::new();
+    };
+    outer
+        .items
+        .into_iter()
+        .filter(|(t, _)| *t == 0x83)
+        .filter_map(|(_, v)| Tlv::parse(&v))
+        .filter_map(|it| {
+            let title = it.get_str(0x05);
+            let fname = it.get_str(0x07);
+            let display = if title.is_empty() { fname } else { title };
+            (!display.is_empty()).then(|| WatchSong {
+                id: it.get_u64(0x04).unwrap_or(0) as u16,
+                title: display,
+                artist: it.get_str(0x06),
+            })
+        })
+        .collect()
+}
+
+pub fn build_music_delete_req(song_id: u16) -> Vec<u8> {
+    Tlv::new().u8(1, 4).u8(2, 0).u16(4, song_id).serialize()
+}
+
+pub fn build_music_meta_reply(idx: u16, title: &str, artist: &str) -> Vec<u8> {
+    let t: String = title.chars().take(72).collect();
+    let a: String = artist.chars().take(54).collect();
+    Tlv::new().u16(1, idx).str(3, &t).str(4, &a).serialize()
+}
+
+// ============================================================================
+// 11. Watch Apps Manager (0x2A/0x06, 0x2A/0x03, 0x2A/0x01) & .hwt Version Bump
+// ============================================================================
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WatchAppParams {
+    pub label: String,
+    pub width: u16,
+    pub height: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchApp {
+    pub package: String,
+    pub name: String,
+    pub version: String,
+}
+
+pub fn parse_app_params(tlv: &Tlv) -> WatchAppParams {
+    if let Some(outer) = tlv.get(0x81).and_then(Tlv::parse) {
+        for (t, v) in outer.items {
+            if t == 0x82
+                && let Some(p) = Tlv::parse(&v)
+            {
+                let api = p.get_u64(0x04).unwrap_or(0);
+                let os = p.get_str(0x05);
+                let w = p.get_u64(0x07).unwrap_or(408) as u16;
+                let h = p.get_u64(0x08).unwrap_or(480) as u16;
+                return WatchAppParams {
+                    label: format!("OS {os} · API {api} · {w}×{h}"),
+                    width: w,
+                    height: h,
+                };
+            }
+        }
+    }
+    WatchAppParams {
+        label: String::new(),
+        width: 408,
+        height: 480,
+    }
+}
+
+pub fn parse_apps(tlv: &Tlv) -> Vec<WatchApp> {
+    let Some(outer) = tlv.get(0x81).and_then(Tlv::parse) else {
+        return Vec::new();
+    };
+    outer
+        .items
+        .into_iter()
+        .filter(|(t, _)| *t == 0x82)
+        .filter_map(|(_, v)| Tlv::parse(&v))
+        .filter_map(|it| {
+            let pkg = it.get_str(0x03);
+            (!pkg.is_empty()).then(|| WatchApp {
+                package: pkg,
+                version: it.get_str(0x04),
+                name: it.get_str(0x06),
+            })
+        })
+        .collect()
+}
+
+pub fn build_app_uninstall_req(pkg: &str) -> Vec<u8> {
+    Tlv::new().u8(1, 1).str(2, pkg.trim()).serialize()
+}
+
+pub fn bump_version(ver: &str) -> Option<String> {
+    let mut parts: Vec<u32> = ver.split('.').map(|s| s.parse().ok()).collect::<Option<_>>()?;
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    *parts.last_mut()? += 1;
+    Some(parts.into_iter().map(|n| n.to_string()).collect::<Vec<_>>().join("."))
+}
+
+// ============================================================================
+// 12. Everyday Watch Controls (Raise-to-Wake, DND, Camera Shutter, Quick Replies)
+// ============================================================================
+
+/// 0x01/0x09 Raise Wrist to Wake
+pub fn build_raise_to_wake(enabled: bool) -> Vec<u8> {
+    Tlv::new().u8(1, u8::from(enabled)).serialize()
+}
+
+/// 0x01/0x0C Do Not Disturb schedule (cycleMask: 0x7F = Daily)
+pub fn build_dnd_set(
+    enabled: bool,
+    start_hour: u8,
+    start_min: u8,
+    end_hour: u8,
+    end_min: u8,
+    cycle_mask: u8,
+) -> Vec<u8> {
+    let inner = Tlv::new()
+        .u8(2, 1)
+        .u8(3, u8::from(enabled))
+        .u8(4, 0)
+        .add(5, vec![start_hour.min(23), start_min.min(59)])
+        .add(6, vec![end_hour.min(23), end_min.min(59)])
+        .u8(7, cycle_mask);
+    Tlv::new().sub(0x81, &inner).serialize()
+}
+
+/// 0x01/0x0B Delete DND schedule
+pub fn build_dnd_delete() -> Vec<u8> {
+    Tlv::new().sub(0x81, &Tlv::new().u8(2, 1)).serialize()
+}
+
+/// 0x01/0x2A Camera Remote setup: 0=READY, 1=CAMERA_STARTED, 2=CAMERA_STOPPED
+pub fn build_camera_setup(state: u8) -> Vec<u8> {
+    Tlv::new().u8(1, state.min(2)).serialize()
+}
+
+/// 0x01/0x29 Camera Remote event from Watch: 1=OPEN_CAMERA, 2=TAKE_PICTURE, 3=CLOSE_CAMERA
+pub fn parse_camera_event(tlv: &Tlv) -> u8 {
+    tlv.get_u64(1).unwrap_or(0) as u8
+}
+
+const QUICK_REPLY_MODULE: &str = "hw.unitedevice.smsquick";
+const QUICK_REPLY_DST_PKG: &str = "com.huawei.watch.home";
+const QUICK_REPLY_DST_FP: &str = "603AC6A57E2023E00C9C93BB539CA653DF3003EBA4E92EA1904BA4AAA5D938F0";
+
+/// 0x34/0x01 P2P Quick Replies query (CMD 7001)
+pub fn build_quick_replies_query(seq: u16) -> Vec<u8> {
+    let payload = Tlv::new().u32(1, 7001).serialize();
+    Tlv::new()
+        .u8(1, 2)
+        .u16(2, seq)
+        .str(3, QUICK_REPLY_MODULE)
+        .str(4, QUICK_REPLY_DST_PKG)
+        .str(5, "UniteDeviceManagement")
+        .str(6, QUICK_REPLY_DST_FP)
+        .add(7, payload)
+        .serialize()
+}
+
+/// 0x34/0x01 P2P Quick Replies update (CMD 7002, up to 10 replies)
+pub fn build_quick_replies_update(seq: u16, replies: &[String]) -> Vec<u8> {
+    let mut inner = Tlv::new();
+    for r in replies.iter().filter(|s| !s.trim().is_empty()).take(10) {
+        let trimmed: String = r.trim().chars().take(60).collect();
+        inner = inner.sub(0x83, &Tlv::new().str(4, &trimmed));
+    }
+    let payload = Tlv::new().u32(1, 7002).sub(0x82, &inner).serialize();
+    Tlv::new()
+        .u8(1, 2)
+        .u16(2, seq)
+        .str(3, QUICK_REPLY_MODULE)
+        .str(4, QUICK_REPLY_DST_PKG)
+        .str(5, "UniteDeviceManagement")
+        .str(6, QUICK_REPLY_DST_FP)
+        .add(7, payload)
+        .serialize()
+}
+
+pub fn parse_quick_replies_payload(data: &[u8]) -> Vec<String> {
+    let Some(root) = Tlv::parse(data) else {
+        return Vec::new();
+    };
+    let Some(box_tlv) = root.get(0x82).and_then(Tlv::parse) else {
+        return Vec::new();
+    };
+    box_tlv
+        .items
+        .into_iter()
+        .filter(|(t, _)| *t == 0x83)
+        .filter_map(|(_, v)| Tlv::parse(&v))
+        .map(|it| it.get_str(0x04))
+        .filter(|s| !s.is_empty())
+        .collect()
 }

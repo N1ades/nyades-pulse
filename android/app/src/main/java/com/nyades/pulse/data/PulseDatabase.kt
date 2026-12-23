@@ -92,6 +92,14 @@ data class SkinTempRow(
     val source: String = "watch_d3",
 )
 
+data class GpsPointRow(
+    val tsSecs: Long,
+    val lat: Double,
+    val lon: Double,
+    val alt: Float? = null,
+    val pause: Boolean = false,
+)
+
 data class WorkoutRow(
     val startSecs: Long,
     val endSecs: Long,
@@ -102,6 +110,37 @@ data class WorkoutRow(
     val steps: Int,
     val avgHr: Int?,
     val maxHr: Int?,
+    val gpsPoints: List<GpsPointRow> = emptyList(),
+)
+
+data class EcgRow(
+    val startMs: Long,
+    val endMs: Long,
+    val durationSecs: Int,
+    val avgHr: Int,
+    val arrhythmiaType: Int,
+    val arrhythmiaLabel: String,
+    val userSymptoms: Int,
+    val appVersion: String,
+    val sampleRateHz: Int,
+    val samples: List<Float>,
+)
+
+data class HrvRow(
+    val tsMs: Long,
+    val rmssdMs: Float,
+)
+
+data class EmotionRow(
+    val tsMs: Long,
+    val status: Int,
+    val valence: Int?,
+    val arousal: Int?,
+)
+
+data class ApneaRow(
+    val tsMs: Long,
+    val level: Int,
 )
 
 data class DailyTotalRow(
@@ -113,16 +152,20 @@ data class DailyTotalRow(
 )
 
 class PulseDatabase(private val appContext: Context) :
-    SQLiteOpenHelper(appContext, "nyades_pulse.db", null, 2) {
+    SQLiteOpenHelper(appContext, "nyades_pulse.db", null, 3) {
 
     override fun onCreate(db: SQLiteDatabase) {
         createV1Tables(db)
         createV2Tables(db)
+        createV3Tables(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
+        }
+        if (oldVersion < 3) {
+            createV3Tables(db)
         }
     }
 
@@ -251,6 +294,54 @@ class PulseDatabase(private val appContext: Context) :
         )
     }
 
+    private fun createV3Tables(db: SQLiteDatabase) {
+        runCatching {
+            db.execSQL("ALTER TABLE workouts ADD COLUMN gps_json TEXT NOT NULL DEFAULT '[]'")
+        }
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS ecg_records (
+                start_ms INTEGER PRIMARY KEY,
+                end_ms INTEGER NOT NULL,
+                duration_secs INTEGER NOT NULL,
+                avg_hr INTEGER NOT NULL,
+                arrhythmia_type INTEGER NOT NULL,
+                arrhythmia_label TEXT NOT NULL,
+                user_symptoms INTEGER NOT NULL DEFAULT 0,
+                app_version TEXT NOT NULL DEFAULT '',
+                sample_rate_hz INTEGER NOT NULL DEFAULT 250,
+                samples_json TEXT NOT NULL DEFAULT '[]'
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS hrv_records (
+                ts_ms INTEGER PRIMARY KEY,
+                rmssd_ms REAL NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS emotion_records (
+                ts_ms INTEGER PRIMARY KEY,
+                status INTEGER NOT NULL,
+                valence INTEGER,
+                arousal INTEGER
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS apnea_records (
+                ts_ms INTEGER PRIMARY KEY,
+                level INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+    }
+
     // ── Live samples ──
 
     fun insertSample(
@@ -302,9 +393,11 @@ class PulseDatabase(private val appContext: Context) :
 
     fun totalCount(): Int {
         var total = 0
-        for (tbl in listOf("samples", "hr_archive", "sleep_sessions", "blood_pressure", "stress_records", "workouts")) {
-            readableDatabase.rawQuery("SELECT COUNT(*) FROM $tbl", null).use { c ->
-                if (c.moveToFirst()) total += c.getInt(0)
+        for (tbl in listOf("samples", "hr_archive", "sleep_sessions", "blood_pressure", "stress_records", "skin_temp_records", "workouts", "ecg_records", "hrv_records")) {
+            runCatching {
+                readableDatabase.rawQuery("SELECT COUNT(*) FROM $tbl", null).use { c ->
+                    if (c.moveToFirst()) total += c.getInt(0)
+                }
             }
         }
         return total
@@ -584,7 +677,7 @@ class PulseDatabase(private val appContext: Context) :
         return out
     }
 
-    // ── Workouts ──
+    // ── Workouts (with optional GPS tracks) ──
 
     fun upsertWorkouts(rows: List<WorkoutRow>) {
         if (rows.isEmpty()) return
@@ -592,6 +685,18 @@ class PulseDatabase(private val appContext: Context) :
         db.beginTransaction()
         try {
             for (w in rows) {
+                val gpsArr = JSONArray()
+                for (pt in w.gpsPoints) {
+                    gpsArr.put(
+                        JSONObject().apply {
+                            put("t", pt.tsSecs)
+                            put("la", pt.lat)
+                            put("lo", pt.lon)
+                            pt.alt?.let { put("al", it.toDouble()) }
+                            if (pt.pause) put("p", 1)
+                        },
+                    )
+                }
                 val cv = ContentValues().apply {
                     put("start_secs", w.startSecs)
                     put("end_secs", w.endSecs)
@@ -602,6 +707,7 @@ class PulseDatabase(private val appContext: Context) :
                     put("steps", w.steps)
                     w.avgHr?.let { put("avg_hr", it) } ?: putNull("avg_hr")
                     w.maxHr?.let { put("max_hr", it) } ?: putNull("max_hr")
+                    put("gps_json", gpsArr.toString())
                 }
                 db.insertWithOnConflict("workouts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
@@ -614,10 +720,26 @@ class PulseDatabase(private val appContext: Context) :
     fun recentWorkouts(limit: Int = 30): List<WorkoutRow> {
         val out = mutableListOf<WorkoutRow>()
         readableDatabase.rawQuery(
-            "SELECT start_secs, end_secs, sport_type, duration_secs, calories, distance_m, steps, avg_hr, max_hr FROM workouts ORDER BY start_secs DESC LIMIT ?",
+            "SELECT start_secs, end_secs, sport_type, duration_secs, calories, distance_m, steps, avg_hr, max_hr, gps_json FROM workouts ORDER BY start_secs DESC LIMIT ?",
             arrayOf(limit.toString()),
         ).use { c ->
             while (c.moveToNext()) {
+                val pts = mutableListOf<GpsPointRow>()
+                runCatching {
+                    val arr = JSONArray(c.getString(9) ?: "[]")
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        pts.add(
+                            GpsPointRow(
+                                tsSecs = o.getLong("t"),
+                                lat = o.getDouble("la"),
+                                lon = o.getDouble("lo"),
+                                alt = if (o.has("al")) o.getDouble("al").toFloat() else null,
+                                pause = o.optInt("p", 0) != 0,
+                            ),
+                        )
+                    }
+                }
                 out.add(
                     WorkoutRow(
                         startSecs = c.getLong(0),
@@ -629,9 +751,172 @@ class PulseDatabase(private val appContext: Context) :
                         steps = c.getInt(6),
                         avgHr = if (c.isNull(7)) null else c.getInt(7),
                         maxHr = if (c.isNull(8)) null else c.getInt(8),
+                        gpsPoints = pts,
                     ),
                 )
             }
+        }
+        return out
+    }
+
+    // ── ECG Records ──
+
+    fun upsertEcgRecords(rows: List<EcgRow>) {
+        if (rows.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (r in rows) {
+                val arr = JSONArray()
+                for (v in r.samples) arr.put(v.toDouble())
+                val cv = ContentValues().apply {
+                    put("start_ms", r.startMs)
+                    put("end_ms", r.endMs)
+                    put("duration_secs", r.durationSecs)
+                    put("avg_hr", r.avgHr)
+                    put("arrhythmia_type", r.arrhythmiaType)
+                    put("arrhythmia_label", r.arrhythmiaLabel)
+                    put("user_symptoms", r.userSymptoms)
+                    put("app_version", r.appVersion)
+                    put("sample_rate_hz", r.sampleRateHz)
+                    put("samples_json", arr.toString())
+                }
+                db.insertWithOnConflict("ecg_records", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun recentEcgRecords(limit: Int = 20): List<EcgRow> {
+        val out = mutableListOf<EcgRow>()
+        readableDatabase.rawQuery(
+            "SELECT start_ms, end_ms, duration_secs, avg_hr, arrhythmia_type, arrhythmia_label, user_symptoms, app_version, sample_rate_hz, samples_json FROM ecg_records ORDER BY start_ms DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val samples = mutableListOf<Float>()
+                runCatching {
+                    val arr = JSONArray(c.getString(9) ?: "[]")
+                    for (i in 0 until arr.length()) samples.add(arr.getDouble(i).toFloat())
+                }
+                out.add(
+                    EcgRow(
+                        startMs = c.getLong(0),
+                        endMs = c.getLong(1),
+                        durationSecs = c.getInt(2),
+                        avgHr = c.getInt(3),
+                        arrhythmiaType = c.getInt(4),
+                        arrhythmiaLabel = c.getString(5) ?: "ECG",
+                        userSymptoms = c.getInt(6),
+                        appVersion = c.getString(7) ?: "",
+                        sampleRateHz = c.getInt(8),
+                        samples = samples,
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    // ── Daytime HRV (500044), Emotion (500031), Sleep Apnea (500002) ──
+
+    fun upsertHrvRecords(rows: List<HrvRow>) {
+        if (rows.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (r in rows) {
+                if (r.rmssdMs < 1f || r.rmssdMs > 300f) continue
+                val cv = ContentValues().apply {
+                    put("ts_ms", r.tsMs)
+                    put("rmssd_ms", r.rmssdMs)
+                }
+                db.insertWithOnConflict("hrv_records", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun recentHrvRecords(limit: Int = 80): List<HrvRow> {
+        val out = mutableListOf<HrvRow>()
+        readableDatabase.rawQuery(
+            "SELECT ts_ms, rmssd_ms FROM hrv_records ORDER BY ts_ms DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) out.add(HrvRow(c.getLong(0), c.getFloat(1)))
+        }
+        return out
+    }
+
+    fun upsertEmotionRecords(rows: List<EmotionRow>) {
+        if (rows.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (r in rows) {
+                val cv = ContentValues().apply {
+                    put("ts_ms", r.tsMs)
+                    put("status", r.status)
+                    r.valence?.let { put("valence", it) } ?: putNull("valence")
+                    r.arousal?.let { put("arousal", it) } ?: putNull("arousal")
+                }
+                db.insertWithOnConflict("emotion_records", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun recentEmotionRecords(limit: Int = 40): List<EmotionRow> {
+        val out = mutableListOf<EmotionRow>()
+        readableDatabase.rawQuery(
+            "SELECT ts_ms, status, valence, arousal FROM emotion_records ORDER BY ts_ms DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    EmotionRow(
+                        tsMs = c.getLong(0),
+                        status = c.getInt(1),
+                        valence = if (c.isNull(2)) null else c.getInt(2),
+                        arousal = if (c.isNull(3)) null else c.getInt(3),
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    fun upsertApneaRecords(rows: List<ApneaRow>) {
+        if (rows.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (r in rows) {
+                val cv = ContentValues().apply {
+                    put("ts_ms", r.tsMs)
+                    put("level", r.level)
+                }
+                db.insertWithOnConflict("apnea_records", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun recentApneaRecords(limit: Int = 20): List<ApneaRow> {
+        val out = mutableListOf<ApneaRow>()
+        readableDatabase.rawQuery(
+            "SELECT ts_ms, level FROM apnea_records ORDER BY ts_ms DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) out.add(ApneaRow(c.getLong(0), c.getInt(1)))
         }
         return out
     }
@@ -688,10 +973,27 @@ class PulseDatabase(private val appContext: Context) :
             for (st in recentStressRecords(hoursBack = 168, limit = 2000)) {
                 w.appendLine("stress,${iso.format(Date(st.startSecs * 1000L))},${st.score},level=${st.level},,,watch_d3")
             }
+            for (t in recentSkinTemp(200).reversed()) {
+                w.appendLine("skin_temp,${iso.format(Date(t.tsMs))},${"%.2f".format(Locale.US, t.tempC)},,,,${t.source}")
+            }
+            for (h in recentHrvRecords(200).reversed()) {
+                w.appendLine("hrv,${iso.format(Date(h.tsMs))},${"%.1f".format(Locale.US, h.rmssdMs)},,,,watch_d3")
+            }
+            for (e in recentEcgRecords(50).reversed()) {
+                w.appendLine("ecg,${iso.format(Date(e.startMs))},${e.avgHr}bpm,${e.arrhythmiaLabel},${e.durationSecs}s,${e.samples.size}pts,watch_d3")
+            }
             for (d in recentDailyTotals(30).reversed()) {
                 w.appendLine("daily_total,${d.dayYmd},${d.steps}steps,${d.calories}kcal,${d.distanceM}m,,watch_d3")
             }
         }
+        return file
+    }
+
+    fun exportGpxFile(workout: WorkoutRow, title: String, gpxXml: String): File {
+        val dir = File(appContext.cacheDir, "exports").apply { mkdirs() }
+        val safe = title.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
+        val file = File(dir, "NyadesPulse_${safe}_${workout.startSecs}.gpx")
+        file.writeText(gpxXml, Charsets.UTF_8)
         return file
     }
 }

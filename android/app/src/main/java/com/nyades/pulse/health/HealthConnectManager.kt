@@ -404,6 +404,25 @@ object HealthConnectManager {
             }
         }
 
+        // 2b. Daytime Watch D3 HRV (DictSync 500044)
+        if (canWriteHrv) {
+            for (h in db.recentHrvRecords(60)) {
+                val inst = Instant.ofEpochMilli(h.tsMs)
+                records.add(
+                    HeartRateVariabilityRmssdRecord(
+                        time = inst,
+                        zoneOffset = zoneOffsetAt(inst),
+                        heartRateVariabilityMillis = h.rmssdMs.toDouble().coerceIn(1.0, 2000.0),
+                        metadata = Metadata.autoRecorded(
+                            device = device,
+                            clientRecordId = "nyades_d3_hrv_${h.tsMs}",
+                            clientRecordVersion = ver,
+                        ),
+                    ),
+                )
+            }
+        }
+
         // 3. Blood Pressure (Push Watch D3 & Manual readings -> Health Connect -> Google Fit!)
         val canWriteBp = granted.contains(HealthPermission.getWritePermission(BloodPressureRecord::class))
         if (canWriteBp) {

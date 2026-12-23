@@ -823,6 +823,15 @@ pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseTelemetry<'lo
                     "dst": dst,
                     "records": health_proto::parse_dict_sync_payload(data),
                 })
+            } else if (src.contains("smsquick") || dst.contains("smsquick")) && cmd == Some(2) {
+                serde_json::json!({
+                    "p2p": "quick_replies",
+                    "cmd": cmd,
+                    "seq": seq,
+                    "src": src,
+                    "dst": dst,
+                    "replies": health_proto::parse_quick_replies_payload(data),
+                })
             } else {
                 serde_json::json!({ "p2p": src, "cmd": cmd, "seq": seq, "code": tlv.get_u64(0x08) })
             }
@@ -1710,5 +1719,318 @@ mod tests {
         assert!(!health_proto::build_step_goal(10_000).is_empty());
         assert!(!health_proto::build_user_profile(175, 70, 26, true).is_empty());
         assert!(!health_proto::build_watch_language("ru-RU", false).is_empty());
+
+        // 6. ECG binary parser (version=0, 1 record, 4 samples)
+        let mut ebuf = vec![0u8; 32];
+        ebuf[6..8].copy_from_slice(&0u16.to_be_bytes());
+        ebuf[8] = 3;
+        ebuf.extend_from_slice(b"ecg");
+        let mut ehdr = vec![0u8; 56];
+        ehdr[0..4].copy_from_slice(&st_ts.to_be_bytes());
+        ehdr[4..8].copy_from_slice(&(st_ts + 30).to_be_bytes());
+        ehdr[8..12].copy_from_slice(&4u32.to_be_bytes());
+        ehdr[12..17].copy_from_slice(b"1.2.3");
+        ehdr[44..48].copy_from_slice(&0u32.to_be_bytes());
+        ehdr[48..50].copy_from_slice(&72u16.to_be_bytes());
+        ebuf.extend_from_slice(&ehdr);
+        for v in [0.1f32, 0.85f32, -0.2f32, 0.05f32] {
+            ebuf.extend_from_slice(&v.to_be_bytes());
+        }
+        let ecgs = health_proto::parse_ecg_bin(&ebuf);
+        assert_eq!(ecgs.len(), 1);
+        assert_eq!(ecgs[0].avg_hr, 72);
+        assert_eq!(ecgs[0].arrhythmia_label, "Sinus Rhythm");
+        assert_eq!(ecgs[0].samples.len(), 4);
+
+        // 7. GPS binary parser + GPX 1.1 export
+        let mut gbuf = vec![0u8; 70];
+        gbuf[0x20] = 0x03;
+        gbuf[0x21..0x25].copy_from_slice(&st_ts.to_le_bytes());
+        gbuf[0x25..0x2D].copy_from_slice(&139.7671f64.to_le_bytes());
+        gbuf[0x2D..0x35].copy_from_slice(&35.6812f64.to_le_bytes());
+        let mut grec = vec![0u8; 19];
+        grec[0..2].copy_from_slice(&5i16.to_le_bytes());
+        grec[4..8].copy_from_slice(&10.0f32.to_le_bytes());
+        grec[8..12].copy_from_slice(&20.0f32.to_le_bytes());
+        grec[15..17].copy_from_slice(&45i16.to_le_bytes());
+        gbuf.extend_from_slice(&grec);
+        let gpts = health_proto::parse_gps_bin(&gbuf);
+        assert_eq!(gpts.len(), 1);
+        assert!((gpts[0].lat - 35.6812).abs() < 0.01);
+        assert_eq!(gpts[0].alt, Some(45.0));
+        let gpx = health_proto::build_gpx_xml("Morning Run", &gpts);
+        assert!(gpx.contains("<gpx ") && gpx.contains("Morning Run") && gpx.contains("<ele>45.0</ele>"));
+
+        // 8. Watch Music, Apps, .hwt bump, DND, RaiseToWake, Camera, Quick Replies
+        let m_tlv = Tlv::new().sub(0x82, &Tlv::new().sub(0x83, &Tlv::new().u16(4, 7).str(5, "Track").str(6, "Artist")));
+        let songs = health_proto::parse_music_page(&m_tlv);
+        assert_eq!(songs.len(), 1);
+        assert_eq!((songs[0].id, songs[0].title.as_str()), (7, "Track"));
+
+        let a_tlv = Tlv::new().sub(0x81, &Tlv::new().sub(0x82, &Tlv::new().str(3, "com.test.app").str(4, "1.0").str(6, "Test")));
+        let apps = health_proto::parse_apps(&a_tlv);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].package, "com.test.app");
+
+        assert_eq!(health_proto::bump_version("1.0.3").as_deref(), Some("1.0.4"));
+        assert!(!health_proto::build_raise_to_wake(true).is_empty());
+        assert!(!health_proto::build_dnd_set(true, 23, 0, 7, 0, 0x7F).is_empty());
+        assert!(!health_proto::build_camera_setup(1).is_empty());
+        assert_eq!(health_proto::parse_camera_event(&Tlv::new().u8(1, 2)), 2);
+
+        let qr_body = health_proto::build_quick_replies_update(4, &["On my way!".into(), "OK".into()]);
+        let qr_outer = Tlv::parse(&qr_body).unwrap();
+        let qr_parsed = health_proto::parse_quick_replies_payload(qr_outer.get(7).unwrap());
+        assert_eq!(qr_parsed, vec!["On my way!", "OK"]);
     }
+}
+
+// ============================================================================
+// Watch D3 Pro Suite JNI (ECG, GPS/GPX, Music, Apps, .hwt, DND, Camera, Quick Replies)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseEcgBin<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    file_bytes: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, file_bytes);
+    let recs = health_proto::parse_ecg_bin(&raw);
+    jstr(&mut env, &serde_json::to_string(&recs).unwrap_or_else(|_| "[]".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseWorkoutIndicesEx<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, body);
+    let list = Tlv::parse(&raw)
+        .map(|t| health_proto::parse_workout_indices_ex(&t))
+        .unwrap_or_default();
+    jstr(&mut env, &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseGpsBin<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    file_bytes: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, file_bytes);
+    let pts = health_proto::parse_gps_bin(&raw);
+    jstr(&mut env, &serde_json::to_string(&pts).unwrap_or_else(|_| "[]".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildGpxXml<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    title: JString<'local>,
+    points_json: JString<'local>,
+) -> jstring {
+    let t = read_jstr(&mut env, title);
+    let raw = read_jstr(&mut env, points_json);
+    let pts: Vec<health_proto::GpsPoint> = serde_json::from_str(&raw).unwrap_or_default();
+    jstr(&mut env, &health_proto::build_gpx_xml(&t, &pts))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildMusicInfoReq<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_music_info_req())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseMusicInfoReply<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, body);
+    let info = Tlv::parse(&raw)
+        .map(|t| health_proto::parse_music_info_reply(&t))
+        .unwrap_or_default();
+    jstr(&mut env, &serde_json::to_string(&info).unwrap_or_else(|_| "{}".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildMusicListReq<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    frame: jint,
+    end_frame: jint,
+) -> jbyteArray {
+    jbytes(
+        &env,
+        &health_proto::build_music_list_req(frame.max(0) as u16, end_frame.clamp(0, 65_535) as u16),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseMusicPage<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, body);
+    let songs = Tlv::parse(&raw)
+        .map(|t| health_proto::parse_music_page(&t))
+        .unwrap_or_default();
+    jstr(&mut env, &serde_json::to_string(&songs).unwrap_or_else(|_| "[]".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildMusicDeleteReq<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    song_id: jint,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_music_delete_req(song_id.max(0) as u16))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildMusicMetaReply<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    idx: jint,
+    title: JString<'local>,
+    artist: JString<'local>,
+) -> jbyteArray {
+    let t = read_jstr(&mut env, title);
+    let a = read_jstr(&mut env, artist);
+    jbytes(&env, &health_proto::build_music_meta_reply(idx.max(0) as u16, &t, &a))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseAppParams<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, body);
+    let info = Tlv::parse(&raw)
+        .map(|t| health_proto::parse_app_params(&t))
+        .unwrap_or_default();
+    jstr(&mut env, &serde_json::to_string(&info).unwrap_or_else(|_| "{}".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseApps<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jstring {
+    let raw = read_jbytes(&env, body);
+    let apps = Tlv::parse(&raw)
+        .map(|t| health_proto::parse_apps(&t))
+        .unwrap_or_default();
+    jstr(&mut env, &serde_json::to_string(&apps).unwrap_or_else(|_| "[]".into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildAppUninstallReq<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    pkg: JString<'local>,
+) -> jbyteArray {
+    let p = read_jstr(&mut env, pkg);
+    jbytes(&env, &health_proto::build_app_uninstall_req(&p))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBumpFaceVersion<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    ver: JString<'local>,
+) -> jstring {
+    let v = read_jstr(&mut env, ver);
+    jstr(&mut env, &health_proto::bump_version(&v).unwrap_or_default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildRaiseToWake<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    enabled: jboolean,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_raise_to_wake(enabled != 0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildDndSet<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    enabled: jboolean,
+    start_hour: jint,
+    start_min: jint,
+    end_hour: jint,
+    end_min: jint,
+    cycle_mask: jint,
+) -> jbyteArray {
+    jbytes(
+        &env,
+        &health_proto::build_dnd_set(
+            enabled != 0,
+            start_hour.clamp(0, 23) as u8,
+            start_min.clamp(0, 59) as u8,
+            end_hour.clamp(0, 23) as u8,
+            end_min.clamp(0, 59) as u8,
+            cycle_mask.clamp(0, 0x7F) as u8,
+        ),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildDndDelete<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_dnd_delete())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildCameraSetup<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    state: jint,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_camera_setup(state.clamp(0, 2) as u8))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeParseCameraEvent<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    body: JByteArray<'local>,
+) -> jint {
+    let raw = read_jbytes(&env, body);
+    Tlv::parse(&raw)
+        .map(|t| i32::from(health_proto::parse_camera_event(&t)))
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildQuickRepliesQuery<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    seq: jint,
+) -> jbyteArray {
+    jbytes(&env, &health_proto::build_quick_replies_query(seq.max(0) as u16))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nyades_pulse_NativeCore_nativeBuildQuickRepliesUpdate<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    seq: jint,
+    replies_json: JString<'local>,
+) -> jbyteArray {
+    let raw = read_jstr(&mut env, replies_json);
+    let list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    jbytes(&env, &health_proto::build_quick_replies_update(seq.max(0) as u16, &list))
 }

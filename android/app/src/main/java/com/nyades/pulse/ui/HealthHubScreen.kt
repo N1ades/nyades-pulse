@@ -1,5 +1,6 @@
 package com.nyades.pulse.ui
 
+import android.content.Intent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -37,6 +38,8 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Route
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.material.icons.rounded.WaterDrop
 import androidx.compose.material3.AlertDialog
@@ -77,12 +80,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nyades.pulse.data.ArchivePointRow
 import com.nyades.pulse.data.BloodPressureRow
+import com.nyades.pulse.data.EcgRow
+import com.nyades.pulse.data.GpsPointRow
 import com.nyades.pulse.data.SleepSessionRow
 import com.nyades.pulse.data.StressRow
+import com.nyades.pulse.data.WorkoutRow
 import com.nyades.pulse.health.HealthConnectManager
 import com.nyades.pulse.service.PulseController
 import com.nyades.pulse.service.PulseUiState
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -98,10 +105,12 @@ fun HealthHubScreen(
     s: Strings,
     onRequestHealthPermissions: () -> Unit,
     onExportCsv: () -> Unit,
+    onShareIntent: (Intent, String) -> Unit,
 ) {
-    // 0=Overview, 1=Heart, 2=Sleep, 3=BP, 4=Stress/Vitals, 5=Google Fit
+    // 0=Overview, 1=Heart/ECG, 2=Sleep, 3=BP/ABPM, 4=Stress/Vitals, 5=Google Fit
     var section by rememberSaveable { mutableIntStateOf(0) }
     var showBpDialog by remember { mutableStateOf(false) }
+    var selectedWorkout by remember { mutableStateOf<WorkoutRow?>(null) }
 
     val sections = listOf(
         s.secOverview,
@@ -147,6 +156,7 @@ fun HealthHubScreen(
 
         if (section == 0 || section == 1) {
             HeartRateCard(state, s, onExportCsv)
+            EcgWaveformCard(state, s, onShareIntent)
         }
 
         if (section == 0 || section == 2) {
@@ -160,7 +170,7 @@ fun HealthHubScreen(
         if (section == 0 || section == 4) {
             StressCard(state, s)
             Spo2AndSkinTempCard(state, s)
-            ActivityAndWorkoutsCard(state, s)
+            ActivityAndWorkoutsCard(state, s, onSelectWorkout = { selectedWorkout = it })
         }
 
         if (section == 0 || section == 5) {
@@ -178,6 +188,19 @@ fun HealthHubScreen(
             onSave = { sys, dia, pulse, posture, loc, irr, note ->
                 PulseController.logBloodPressure(sys, dia, pulse, posture, loc, irr, note)
                 showBpDialog = false
+            },
+        )
+    }
+
+    selectedWorkout?.let { w ->
+        WorkoutDetailDialog(
+            workout = w,
+            s = s,
+            onDismiss = { selectedWorkout = null },
+            onShareGpx = {
+                PulseController.exportWorkoutGpxShareIntent(w)?.let { intent ->
+                    onShareIntent(intent, "Share GPX Route")
+                }
             },
         )
     }
@@ -848,6 +871,8 @@ private fun BloodPressureCard(
             if (list.size >= 2) {
                 Spacer(Modifier.height(10.dp))
                 BloodPressureTrendChart(list.take(20).reversed())
+                Spacer(Modifier.height(8.dp))
+                AbpmSummaryStrip(list, s)
             }
 
             Spacer(Modifier.height(10.dp))
@@ -1114,6 +1139,9 @@ private fun Spo2AndSkinTempCard(state: PulseUiState, s: Strings) {
     val spo2Pts = remember(state.archivePoints) { state.archivePoints.mapNotNull { it.spo2 } }
     val latestSpo2 = state.spo2 ?: spo2Pts.lastOrNull()
     val latestTemp = state.skinTemps.firstOrNull()
+    val latestHrv = state.hrvRecords.firstOrNull()
+    val latestEmo = state.emotionRecords.firstOrNull()
+    val latestApnea = state.apneaRecords.firstOrNull()
 
     GlassCard {
         Text(s.spo2TempTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
@@ -1167,11 +1195,244 @@ private fun Spo2AndSkinTempCard(state: PulseUiState, s: Strings) {
                 )
             }
         }
+        Spacer(Modifier.height(8.dp))
+        // Extended Watch D3 DictSync Vitals: Daytime HRV (500044), Emotion (500031), Sleep Apnea (500002)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val emoTxt = latestEmo?.let {
+                when (it.status) {
+                    1 -> if (s.ru) "Приятное" else "Pleasant"
+                    2 -> if (s.ru) "Спокойное" else "Neutral"
+                    3 -> if (s.ru) "Напряжён." else "Unpleasant"
+                    else -> "#${it.status}"
+                }
+            } ?: "--"
+            val apneaTxt = latestApnea?.let {
+                when (it.level) {
+                    0 -> if (s.ru) "Норма" else "Low Risk"
+                    1 -> if (s.ru) "Умерен." else "Moderate"
+                    else -> if (s.ru) "Высокий" else "High Risk"
+                }
+            } ?: "--"
+            StageChip(
+                modifier = Modifier.weight(1f),
+                label = s.hrvDayLabel,
+                dur = latestHrv?.let { "${it.rmssdMs.toInt()} ms" } ?: "--",
+                pct = if (state.hrvRecords.isNotEmpty()) "${state.hrvRecords.size} pts" else "500044",
+                color = PulseColors.Violet,
+            )
+            StageChip(
+                modifier = Modifier.weight(1f),
+                label = s.emotionLabel,
+                dur = emoTxt,
+                pct = latestEmo?.let { formatTimeShort(it.tsMs) } ?: "500031",
+                color = PulseColors.Emerald,
+            )
+            StageChip(
+                modifier = Modifier.weight(1f),
+                label = s.apneaLabel,
+                dur = apneaTxt,
+                pct = latestApnea?.let { formatDateShort(it.tsMs) } ?: "500002",
+                color = PulseColors.Cyan,
+            )
+        }
     }
 }
 
 @Composable
-private fun ActivityAndWorkoutsCard(state: PulseUiState, s: Strings) {
+private fun EcgWaveformCard(
+    state: PulseUiState,
+    s: Strings,
+    onShareIntent: (Intent, String) -> Unit,
+) {
+    val ecgs = state.ecgRecords
+    var idx by rememberSaveable { mutableIntStateOf(0) }
+    val safeIdx = idx.coerceIn(0, (ecgs.size - 1).coerceAtLeast(0))
+    val rec = ecgs.getOrNull(safeIdx)
+
+    GlassCard(accentBorder = rec != null) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(PulseColors.RoseSoft),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.MonitorHeart, null, tint = PulseColors.Rose, modifier = Modifier.size(19.dp))
+                }
+                Spacer(Modifier.width(8.dp))
+                Column {
+                    Text(s.ecgTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    if (rec != null) {
+                        Text(
+                            "${formatDateTimeShort(rec.startMs)} · ${rec.durationSecs}s",
+                            color = PulseColors.TextMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            }
+            if (ecgs.size > 1) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { if (safeIdx + 1 < ecgs.size) idx = safeIdx + 1 }, enabled = safeIdx + 1 < ecgs.size, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Rounded.ChevronLeft, null, tint = if (safeIdx + 1 < ecgs.size) PulseColors.Cyan else PulseColors.TextMuted)
+                    }
+                    Text("${safeIdx + 1}/${ecgs.size}", color = PulseColors.TextSecondary, fontSize = 11.sp)
+                    IconButton(onClick = { if (safeIdx > 0) idx = safeIdx - 1 }, enabled = safeIdx > 0, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Rounded.ChevronRight, null, tint = if (safeIdx > 0) PulseColors.Cyan else PulseColors.TextMuted)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        if (rec == null) {
+            Text(s.ecgEmpty, color = PulseColors.TextMuted, fontSize = 12.sp, lineHeight = 17.sp)
+        } else {
+            val rhythmColor = when (rec.arrhythmiaType) {
+                0 -> PulseColors.Emerald
+                3, 4 -> PulseColors.Rose
+                else -> PulseColors.Amber
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusPill(rec.arrhythmiaLabel, rhythmColor)
+                Text("♥ ${rec.avgHr} BPM · ${rec.sampleRateHz} Hz", color = PulseColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(124.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF0A0F1A))
+                    .border(1.dp, PulseColors.Rose.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+                    .padding(6.dp),
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    // 25mm/s subtle medical ECG grid
+                    val step = 18f
+                    var gx = 0f
+                    var cIdx = 0
+                    while (gx <= size.width) {
+                        drawLine(
+                            color = PulseColors.Rose.copy(alpha = if (cIdx % 5 == 0) 0.22f else 0.08f),
+                            start = Offset(gx, 0f),
+                            end = Offset(gx, size.height),
+                            strokeWidth = if (cIdx % 5 == 0) 1.2f else 0.7f,
+                        )
+                        gx += step; cIdx++
+                    }
+                    var gy = 0f
+                    var rIdx = 0
+                    while (gy <= size.height) {
+                        drawLine(
+                            color = PulseColors.Rose.copy(alpha = if (rIdx % 5 == 0) 0.22f else 0.08f),
+                            start = Offset(0f, gy),
+                            end = Offset(size.width, gy),
+                            strokeWidth = if (rIdx % 5 == 0) 1.2f else 0.7f,
+                        )
+                        gy += step; rIdx++
+                    }
+                    val pts = rec.samples.take(1200)
+                    if (pts.size >= 2) {
+                        val minV = pts.minOrNull() ?: -1f
+                        val maxV = pts.maxOrNull() ?: 1f
+                        val span = (maxV - minV).coerceAtLeast(0.2f)
+                        val sx = size.width / (pts.size - 1).coerceAtLeast(1)
+                        val path = Path()
+                        pts.forEachIndexed { k, v ->
+                            val px = k * sx
+                            val py = size.height - 8f - ((v - minV) / span) * (size.height - 16f)
+                            if (k == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                        }
+                        drawPath(path, PulseColors.Emerald, style = Stroke(2.2f, cap = StrokeCap.Round))
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = {
+                    PulseController.exportEcgPngShareIntent(rec)?.let { intent ->
+                        onShareIntent(intent, "Share Watch D3 ECG Report")
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Icon(Icons.Rounded.Share, null, Modifier.size(16.dp), tint = PulseColors.Cyan)
+                Spacer(Modifier.width(6.dp))
+                Text(s.ecgSharePng, color = PulseColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AbpmSummaryStrip(rows: List<BloodPressureRow>, s: Strings) {
+    val dayRows = remember(rows) {
+        rows.filter { r ->
+            val cal = Calendar.getInstance().apply { timeInMillis = r.tsMs }
+            cal.get(Calendar.HOUR_OF_DAY) in 7..21
+        }
+    }
+    val nightRows = remember(rows) {
+        rows.filter { r ->
+            val cal = Calendar.getInstance().apply { timeInMillis = r.tsMs }
+            val h = cal.get(Calendar.HOUR_OF_DAY)
+            h >= 22 || h < 7
+        }
+    }
+    val daySys = dayRows.takeIf { it.isNotEmpty() }?.map { it.systolic }?.average()?.toInt()
+    val dayDia = dayRows.takeIf { it.isNotEmpty() }?.map { it.diastolic }?.average()?.toInt()
+    val nightSys = nightRows.takeIf { it.isNotEmpty() }?.map { it.systolic }?.average()?.toInt()
+    val nightDia = nightRows.takeIf { it.isNotEmpty() }?.map { it.diastolic }?.average()?.toInt()
+    val dippingPct = if (daySys != null && nightSys != null && daySys > 0) {
+        (((daySys - nightSys).toFloat() / daySys) * 100f).toInt()
+    } else null
+
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        StageChip(
+            modifier = Modifier.weight(1f),
+            label = s.abpmDay,
+            dur = if (daySys != null && dayDia != null) "$daySys/$dayDia" else "--",
+            pct = "${dayRows.size}×",
+            color = PulseColors.Cyan,
+        )
+        StageChip(
+            modifier = Modifier.weight(1f),
+            label = s.abpmNight,
+            dur = if (nightSys != null && nightDia != null) "$nightSys/$nightDia" else "--",
+            pct = "${nightRows.size}×",
+            color = PulseColors.Violet,
+        )
+        StageChip(
+            modifier = Modifier.weight(1f),
+            label = s.abpmDipping,
+            dur = dippingPct?.let { "${it}%" } ?: "--",
+            pct = when {
+                dippingPct == null -> "ABPM"
+                dippingPct in 10..20 -> if (s.ru) "Норма" else "Dipper"
+                else -> if (s.ru) "Вним." else "Flat"
+            },
+            color = if (dippingPct in 10..20) PulseColors.Emerald else PulseColors.Amber,
+        )
+    }
+}
+
+@Composable
+private fun ActivityAndWorkoutsCard(
+    state: PulseUiState,
+    s: Strings,
+    onSelectWorkout: (WorkoutRow) -> Unit,
+) {
     val steps = state.steps ?: 0
     val goal = state.config.watchStepGoal.coerceAtLeast(1000)
     val pct = (steps.toFloat() / goal).coerceIn(0f, 1f)
@@ -1212,19 +1473,25 @@ private fun ActivityAndWorkoutsCard(state: PulseUiState, s: Strings) {
 
         if (state.workouts.isNotEmpty()) {
             Spacer(Modifier.height(12.dp))
-            state.workouts.take(5).forEach { w ->
+            state.workouts.take(6).forEach { w ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(vertical = 3.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(Color(0x550A101E))
+                        .clickable { onSelectWorkout(w) }
                         .padding(10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
-                        Text(HealthConnectManager.huaweiSportName(w.sportType), color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(HealthConnectManager.huaweiSportName(w.sportType), color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            if (w.gpsPoints.isNotEmpty()) {
+                                StatusPill("GPS · ${w.gpsPoints.size}", PulseColors.Cyan)
+                            }
+                        }
                         Text(
                             "${formatDateTimeShort(w.startSecs * 1000L)} · ${formatMinutes(w.durationSecs / 60)}",
                             color = PulseColors.TextMuted,
@@ -1248,6 +1515,112 @@ private fun ActivityAndWorkoutsCard(state: PulseUiState, s: Strings) {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WorkoutDetailDialog(
+    workout: WorkoutRow,
+    s: Strings,
+    onDismiss: () -> Unit,
+    onShareGpx: () -> Unit,
+) {
+    val km = workout.distanceM / 1000f
+    val paceMinPerKm = if (km > 0.05f) (workout.durationSecs / 60f) / km else null
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PulseColors.GlassElevated,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Rounded.Route, null, tint = PulseColors.Cyan)
+                Text(HealthConnectManager.huaweiSportName(workout.sportType), color = PulseColors.TextPrimary, fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(formatDateTimeShort(workout.startSecs * 1000L), color = PulseColors.TextMuted, fontSize = 12.sp)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    CompactStat(if (s.ru) "Время" else "Time", formatMinutes(workout.durationSecs / 60))
+                    CompactStat(if (s.ru) "Дист." else "Dist", "%.2f km".format(Locale.US, km))
+                    CompactStat("kcal", "${workout.calories}")
+                    CompactStat("HR", workout.avgHr?.let { "$it/${workout.maxHr ?: it}" } ?: "--")
+                }
+                if (paceMinPerKm != null) {
+                    val pm = paceMinPerKm.toInt()
+                    val ps = ((paceMinPerKm - pm) * 60).toInt()
+                    Text(
+                        "${if (s.ru) "Средний темп" else "Avg Pace"}: %d:%02d /km · ${workout.steps} steps".format(pm, ps),
+                        color = PulseColors.TextSecondary,
+                        fontSize = 12.sp,
+                    )
+                }
+                if (workout.gpsPoints.size >= 2) {
+                    GpsRouteCanvas(workout.gpsPoints)
+                } else {
+                    Text(
+                        if (s.ru) "Для этой тренировки нет GPS-трека." else "No GPS trajectory recorded for this workout.",
+                        color = PulseColors.TextMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (workout.gpsPoints.isNotEmpty()) {
+                Button(
+                    onClick = onShareGpx,
+                    colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Cyan, contentColor = Color(0xFF04131E)),
+                ) {
+                    Icon(Icons.Rounded.Share, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(s.gpxExport, fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(if (s.ru) "Закрыть" else "Close", color = PulseColors.TextSecondary) }
+        },
+    )
+}
+
+@Composable
+private fun GpsRouteCanvas(points: List<GpsPointRow>) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(150.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF080E1A))
+            .border(1.dp, PulseColors.Cyan.copy(alpha = 0.3f), RoundedCornerShape(14.dp))
+            .padding(12.dp),
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val minLat = points.minOf { it.lat }
+            val maxLat = points.maxOf { it.lat }
+            val minLon = points.minOf { it.lon }
+            val maxLon = points.maxOf { it.lon }
+            val latSpan = (maxLat - minLat).coerceAtLeast(1e-5)
+            val lonSpan = (maxLon - minLon).coerceAtLeast(1e-5)
+            val path = Path()
+            points.forEachIndexed { idx, p ->
+                val x = (((p.lon - minLon) / lonSpan) * size.width).toFloat()
+                val y = (size.height - ((p.lat - minLat) / latSpan) * size.height).toFloat()
+                if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            drawPath(path, PulseColors.Cyan, style = Stroke(3.2f, cap = StrokeCap.Round))
+            val s0 = points.first()
+            val s1 = points.last()
+            drawCircle(
+                PulseColors.Emerald,
+                5f,
+                Offset((((s0.lon - minLon) / lonSpan) * size.width).toFloat(), (size.height - ((s0.lat - minLat) / latSpan) * size.height).toFloat()),
+            )
+            drawCircle(
+                PulseColors.Rose,
+                5f,
+                Offset((((s1.lon - minLon) / lonSpan) * size.width).toFloat(), (size.height - ((s1.lat - minLat) / latSpan) * size.height).toFloat()),
+            )
         }
     }
 }

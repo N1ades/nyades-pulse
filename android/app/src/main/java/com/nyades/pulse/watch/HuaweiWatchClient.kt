@@ -7,8 +7,13 @@ import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.util.Log
 import com.nyades.pulse.NativeCore
+import com.nyades.pulse.data.ApneaRow
 import com.nyades.pulse.data.ArchivePointRow
 import com.nyades.pulse.data.BloodPressureRow
+import com.nyades.pulse.data.EcgRow
+import com.nyades.pulse.data.EmotionRow
+import com.nyades.pulse.data.GpsPointRow
+import com.nyades.pulse.data.HrvRow
 import com.nyades.pulse.data.PulseConfig
 import com.nyades.pulse.data.PulseStore
 import com.nyades.pulse.data.SkinTempRow
@@ -21,6 +26,7 @@ import com.nyades.pulse.studio.StudioRenderer
 import com.nyades.pulse.weather.WeatherData
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -30,6 +36,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipInputStream
 
 data class BondedWatch(
     val name: String,
@@ -52,6 +59,19 @@ data class InstalledFaceModel(
     val title: String,
     val active: Boolean,
     val isPhoto: Boolean,
+    val replaceable: Boolean = false,
+)
+
+data class WatchSongModel(
+    val id: Int,
+    val title: String,
+    val artist: String,
+)
+
+data class WatchAppModel(
+    val packageName: String,
+    val name: String,
+    val version: String,
 )
 
 data class DecodedPacket(
@@ -89,9 +109,17 @@ interface WatchListener {
     fun onWatchBloodPressure(readings: List<BloodPressureRow>)
     fun onWatchSkinTemp(readings: List<SkinTempRow>)
     fun onWatchWorkouts(workouts: List<WorkoutRow>)
+    fun onWatchEcgRecords(records: List<EcgRow>)
+    fun onWatchHrvRecords(records: List<HrvRow>)
+    fun onWatchEmotionRecords(records: List<EmotionRow>)
+    fun onWatchApneaRecords(records: List<ApneaRow>)
     fun onWatchSyncFinished(summary: String)
     fun onWatchAlarms(alarms: List<WatchAlarmModel>)
     fun onWatchFaces(faces: List<InstalledFaceModel>)
+    fun onWatchMusic(freeMb: Int, songs: List<WatchSongModel>)
+    fun onWatchApps(osInfo: String, apps: List<WatchAppModel>)
+    fun onWatchQuickReplies(replies: List<String>)
+    fun onWatchCameraEvent(event: Int)
     fun onWatchMediaButton(btnCode: Int)
     fun onWatchFindPhone()
     fun onWatchTransferProgress(label: String, pct: Int)
@@ -403,7 +431,7 @@ class HuaweiWatchClient(
             inbox.offer(pkt)
             return
         }
-        if (pkt.sid == 0x28) {
+        if (pkt.sid == 0x28 || (pkt.sid == 0x25 && pkt.cid == 0x09)) {
             uploadInbox.offer(pkt)
             return
         }
@@ -469,8 +497,28 @@ class HuaweiWatchClient(
                             handleDictSyncRecords(recs)
                         }
                     }
+                    "quick_replies" -> {
+                        val seq = j.optInt("seq", 0)
+                        val src = j.optString("src", "com.huawei.watch.home")
+                        val dst = j.optString("dst", "hw.unitedevice.smsquick")
+                        runCatching {
+                            val ack = NativeCore.nativeBuildP2pAck(seq, dst, src, 0xCF)
+                            sendPacket(0x34, 0x01, ack, encrypt = true, sliced = false)
+                        }
+                        val arr = j.optJSONArray("replies")
+                        if (arr != null && arr.length() > 0) {
+                            val list = List(arr.length()) { arr.getString(it) }.filter { it.isNotBlank() }
+                            if (list.isNotEmpty()) listener.onWatchQuickReplies(list)
+                        }
+                    }
                     else -> inbox.offer(pkt)
                 }
+            }
+            0x0129 -> {
+                // 01/29 Remote Camera Shutter event from Watch D3 -> ACK immediately!
+                runCatching { sendPacket(0x01, 0x29, okTlv(), encrypt = true, sliced = false) }
+                val ev = NativeCore.nativeParseCameraEvent(pkt.body)
+                if (ev in 1..3) listener.onWatchCameraEvent(ev)
             }
             0x0110 -> {
                 // 01/10 PhoneInfo query from Watch D3 -> reply cleanly like desktop src/watch.rs
@@ -668,6 +716,8 @@ class HuaweiWatchClient(
         }
         runCatching { refreshAlarms() }
         runCatching { refreshFaces() }
+        runCatching { refreshMusic() }
+        runCatching { refreshApps() }
         return false
     }
 
@@ -734,6 +784,9 @@ class HuaweiWatchClient(
     private fun handleDictSyncRecords(recs: JSONArray) {
         val bpList = mutableListOf<BloodPressureRow>()
         val tempList = mutableListOf<SkinTempRow>()
+        val hrvList = mutableListOf<HrvRow>()
+        val emoList = mutableListOf<EmotionRow>()
+        val apneaList = mutableListOf<ApneaRow>()
         for (i in 0 until recs.length()) {
             val r = recs.optJSONObject(i) ?: continue
             val dictClass = r.optInt("dict_class", 0)
@@ -768,17 +821,39 @@ class HuaweiWatchClient(
                     }
                 }
                 400012 -> {
-                    // Skin Temperature (Celsius)
-                    val temp = (map[4000121] ?: map[2104] ?: map.values.firstOrNull())?.toFloat() ?: continue
+                    // Skin Temperature (Watch D3 verified tag 400012430 = IEEE f64 °C)
+                    val temp = (map[400012430] ?: map[4000121] ?: map[2104] ?: map.values.firstOrNull())?.toFloat() ?: continue
                     val norm = if (temp > 100f) temp / 10f else temp
-                    if (norm in 28f..43f) {
+                    if (norm in 20f..44f) {
                         tempList.add(SkinTempRow(tsMs = tsMs, tempC = norm, source = "watch_d3"))
                     }
+                }
+                500044 -> {
+                    // Daytime HRV RMSSD (Watch D3 tag 500044831)
+                    val rmssd = (map[500044831] ?: map.values.firstOrNull())?.toFloat() ?: continue
+                    if (rmssd in 1f..250f) {
+                        hrvList.add(HrvRow(tsMs = tsMs, rmssdMs = rmssd))
+                    }
+                }
+                500031 -> {
+                    // Emotion (500031195=status, 500031347=valence, 500031842=arousal)
+                    val status = (map[500031195] ?: map[500031160] ?: map.values.firstOrNull())?.toInt() ?: continue
+                    val valence = map[500031347]?.toInt()
+                    val arousal = map[500031842]?.toInt()
+                    emoList.add(EmotionRow(tsMs = tsMs, status = status, valence = valence, arousal = arousal))
+                }
+                500002 -> {
+                    // Sleep Apnea risk level (500002847)
+                    val level = (map[500002847] ?: map.values.firstOrNull())?.toInt() ?: continue
+                    apneaList.add(ApneaRow(tsMs = tsMs, level = level))
                 }
             }
         }
         if (bpList.isNotEmpty()) listener.onWatchBloodPressure(bpList)
         if (tempList.isNotEmpty()) listener.onWatchSkinTemp(tempList)
+        if (hrvList.isNotEmpty()) listener.onWatchHrvRecords(hrvList)
+        if (emoList.isNotEmpty()) listener.onWatchEmotionRecords(emoList)
+        if (apneaList.isNotEmpty()) listener.onWatchApneaRecords(apneaList)
     }
 
     fun syncHealth() {
@@ -928,20 +1003,44 @@ class HuaweiWatchClient(
                 }
             }
 
-            // 6. Workouts (17/07 + 17/08, last 30 days)
+            // 6. Workouts + Optional GPS Trajectories (17/07 + 17/08 + 2C {id}_gps.bin, last 30 days)
+            var gotEcg = 0
             runCatching {
                 val wReq = NativeCore.nativeBuildWorkoutCountReq(nowSecs - 30L * 86_400L, nowSecs)
                 val wPkt = request(0x17, 0x07, wReq, true, false, 4000L)
-                val idxArr = JSONArray(NativeCore.nativeParseWorkoutIndices(wPkt.body))
+                val idxArr = JSONArray(NativeCore.nativeParseWorkoutIndicesEx(wPkt.body))
                 val workouts = mutableListOf<WorkoutRow>()
                 val startI = (idxArr.length() - 12).coerceAtLeast(0)
                 for (i in startI until idxArr.length()) {
-                    val wn = idxArr.getInt(i)
+                    val entry = idxArr.getJSONObject(i)
+                    val wn = entry.getInt("index")
+                    val hasGps = entry.optBoolean("has_gps", false)
                     val dReq = NativeCore.nativeBuildWorkoutDetailReq(wn)
                     val dp = runCatching { request(0x17, 0x08, dReq, true, false, 3500L) }.getOrNull() ?: continue
                     val jsonStr = NativeCore.nativeParseWorkoutDetail(wn, dp.body)
                     if (jsonStr.isNotEmpty()) {
                         val o = JSONObject(jsonStr)
+                        val gpsPts = mutableListOf<GpsPointRow>()
+                        if (hasGps) {
+                            runCatching {
+                                val gBytes = download2cFile("${wn}_gps.bin", 0x11, 0L, 0L, 0)
+                                if (gBytes != null && gBytes.size >= 75) {
+                                    val gArr = JSONArray(NativeCore.nativeParseGpsBin(gBytes))
+                                    for (k in 0 until gArr.length()) {
+                                        val gp = gArr.getJSONObject(k)
+                                        gpsPts.add(
+                                            GpsPointRow(
+                                                tsSecs = gp.getLong("ts_secs"),
+                                                lat = gp.getDouble("lat"),
+                                                lon = gp.getDouble("lon"),
+                                                alt = if (gp.isNull("alt")) null else gp.optDouble("alt").toFloat(),
+                                                pause = gp.optBoolean("pause", false),
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         workouts.add(
                             WorkoutRow(
                                 startSecs = o.getLong("start_secs"),
@@ -953,6 +1052,7 @@ class HuaweiWatchClient(
                                 steps = o.optInt("steps", 0),
                                 avgHr = if (o.isNull("avg_hr")) null else o.optInt("avg_hr"),
                                 maxHr = if (o.isNull("max_hr")) null else o.optInt("max_hr"),
+                                gpsPoints = gpsPts,
                             ),
                         )
                     }
@@ -961,25 +1061,62 @@ class HuaweiWatchClient(
                 if (workouts.isNotEmpty()) listener.onWatchWorkouts(workouts)
             }
 
-            // 7. P2P DataDictionarySync (34/01) ping + Blood Pressure (10002) & Skin Temp (400012)
+            // 7. ECG Analysis Waveforms (0x2C ecg_analysis_data.bin, fileType=0x18, last 90 days)
+            runCatching {
+                val ecgBytes = download2cFile(
+                    filename = "ecg_analysis_data.bin",
+                    fileType = 0x18,
+                    startSecs = nowSecs - 90L * 86_400L,
+                    endSecs = nowSecs,
+                    dictId = 0,
+                )
+                if (ecgBytes != null && ecgBytes.size >= 88) {
+                    val arr = JSONArray(NativeCore.nativeParseEcgBin(ecgBytes))
+                    val ecgs = mutableListOf<EcgRow>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val sArr = o.optJSONArray("samples") ?: JSONArray()
+                        val samples = List(sArr.length()) { sArr.getDouble(it).toFloat() }
+                        ecgs.add(
+                            EcgRow(
+                                startMs = o.getLong("start_ms"),
+                                endMs = o.getLong("end_ms"),
+                                durationSecs = o.optInt("duration_secs", 30),
+                                avgHr = o.optInt("avg_hr", 0),
+                                arrhythmiaType = o.optInt("arrhythmia_type", 0),
+                                arrhythmiaLabel = o.optString("arrhythmia_label", "Sinus Rhythm"),
+                                userSymptoms = o.optInt("user_symptoms", 0),
+                                appVersion = o.optString("app_version", ""),
+                                sampleRateHz = o.optInt("sample_rate_hz", 250),
+                                samples = samples,
+                            ),
+                        )
+                    }
+                    gotEcg = ecgs.size
+                    if (ecgs.isNotEmpty()) listener.onWatchEcgRecords(ecgs)
+                }
+            }
+
+            // 8. P2P DataDictionarySync (34/01) ping + BP(10002), SkinTemp(400012), HRV(500044), Emotion(500031), Apnea(500002)
             runCatching {
                 val nowMs = System.currentTimeMillis()
                 val pingBody = NativeCore.nativeBuildP2pPing(p2pSeq.getAndIncrement())
                 sendPacket(0x34, 0x01, pingBody, encrypt = true, sliced = true)
                 Thread.sleep(250L)
-                for (dcls in listOf(10002, 400012)) {
+                for (dcls in listOf(10002, 400012, 500044, 500031, 500002)) {
                     val qBody = NativeCore.nativeBuildDictSyncQuery(
                         p2pSeq.getAndIncrement(),
                         dcls,
-                        nowMs - 14L * 86_400_000L,
+                        nowMs - 30L * 86_400_000L,
                         nowMs,
                     )
                     sendPacket(0x34, 0x01, qBody, encrypt = true, sliced = true)
-                    Thread.sleep(300L)
+                    Thread.sleep(260L)
                 }
             }
 
-            val summary = "Synced: $gotSleep sleep · $gotArchive HR pts · $gotStress stress · $gotWorkouts workouts"
+            val ecgPart = if (gotEcg > 0) " · $gotEcg ECG" else ""
+            val summary = "Synced: $gotSleep sleep · $gotArchive HR pts · $gotStress stress · $gotWorkouts workouts$ecgPart"
             Log.i(TAG, summary)
             listener.onWatchSyncFinished(summary)
         }
@@ -1264,6 +1401,7 @@ class HuaweiWatchClient(
                     title = f.optString("title").ifBlank { f.optString("name") },
                     active = f.optBoolean("active"),
                     isPhoto = f.optBoolean("is_photo"),
+                    replaceable = f.optBoolean("replaceable", false),
                 ),
             )
         }
@@ -1341,29 +1479,272 @@ class HuaweiWatchClient(
         refreshFaces()
     }
 
-    private fun uploadFile(data: ByteArray, fname: String, ftype: Int, label: String) {
-        val hash = NativeCore.nativeSha256(data)
-        val fnameBytes = fname.toByteArray()
-        val info = ByteArray(2 + fnameBytes.size + 6 + 3)
-        var p = 0
-        info[p++] = 0x01; info[p++] = fnameBytes.size.toByte()
-        System.arraycopy(fnameBytes, 0, info, p, fnameBytes.size); p += fnameBytes.size
-        info[p++] = 0x02; info[p++] = 0x04
-        info[p++] = ((data.size ushr 24) and 0xFF).toByte()
-        info[p++] = ((data.size ushr 16) and 0xFF).toByte()
-        info[p++] = ((data.size ushr 8) and 0xFF).toByte()
-        info[p++] = (data.size and 0xFF).toByte()
-        info[p++] = 0x03; info[p++] = 0x01; info[p] = ftype.toByte()
+    // ── Watch D3 Pro Suite: Music, Apps, .hwt Faces, Raise-to-Wake, DND, Camera, Quick Replies ──
 
+    fun setRaiseToWake(enabled: Boolean) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x01, 0x09, NativeCore.nativeBuildRaiseToWake(enabled), true, false, 4000L)
+            listener.onWatchNotice("Raise Wrist to Wake: ${if (enabled) "ON" else "OFF"}")
+        }
+    }
+
+    fun setDndSchedule(enabled: Boolean, startHour: Int, startMin: Int, endHour: Int, endMin: Int, cycleMask: Int = 0x7F) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            if (enabled) {
+                val body = NativeCore.nativeBuildDndSet(true, startHour, startMin, endHour, endMin, cycleMask)
+                request(0x01, 0x0C, body, true, false, 4000L)
+                listener.onWatchNotice("Watch DND scheduled %02d:%02d–%02d:%02d".format(startHour, startMin, endHour, endMin))
+            } else {
+                request(0x01, 0x0B, NativeCore.nativeBuildDndDelete(), true, false, 4000L)
+                listener.onWatchNotice("Watch DND schedule cleared")
+            }
+        }
+    }
+
+    fun setCameraRemote(state: Int) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x01, 0x2A, NativeCore.nativeBuildCameraSetup(state), true, false, 4000L)
+            val lbl = when (state) {
+                0 -> "Camera Shutter Ready"
+                1 -> "Camera Active on Watch"
+                else -> "Camera Shutter Stopped"
+            }
+            listener.onWatchNotice(lbl)
+        }
+    }
+
+    fun queryQuickReplies() {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            val body = NativeCore.nativeBuildQuickRepliesQuery(p2pSeq.getAndIncrement())
+            sendPacket(0x34, 0x01, body, encrypt = true, sliced = true)
+            listener.onWatchNotice("Requested Quick Replies from Watch D3")
+        }
+    }
+
+    fun updateQuickReplies(replies: List<String>) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            val arr = JSONArray()
+            for (r in replies.filter { it.isNotBlank() }.take(10)) arr.put(r.trim())
+            val body = NativeCore.nativeBuildQuickRepliesUpdate(p2pSeq.getAndIncrement(), arr.toString())
+            sendPacket(0x34, 0x01, body, encrypt = true, sliced = true)
+            listener.onWatchNotice("Saved ${arr.length()} Quick Replies to Watch D3")
+        }
+    }
+
+    fun refreshMusic() {
+        if (!connected.get()) return
+        synchronized(syncLock) {
+            var frameCount = 1
+            var freeMb = 0
+            runCatching {
+                val infoPkt = request(0x25, 0x04, NativeCore.nativeBuildMusicInfoReq(), true, false, 4500L)
+                val info = JSONObject(NativeCore.nativeParseMusicInfoReply(infoPkt.body))
+                frameCount = info.optInt("frame_count", 1).coerceIn(1, 200)
+                freeMb = info.optInt("free_mb", 0)
+            }
+            val songs = mutableListOf<WatchSongModel>()
+            var endFrame = 65535
+            for (frame in 0 until frameCount) {
+                if (!connected.get()) break
+                val req = NativeCore.nativeBuildMusicListReq(frame, endFrame)
+                val p = runCatching { request(0x25, 0x05, req, true, false, 4500L) }.getOrNull() ?: break
+                val arr = JSONArray(NativeCore.nativeParseMusicPage(p.body))
+                if (arr.length() == 0) break
+                val page = mutableListOf<WatchSongModel>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    page.add(WatchSongModel(o.optInt("id"), o.optString("title"), o.optString("artist")))
+                }
+                if (page.size == 2) endFrame = page[1].id
+                for (s in page) {
+                    if (songs.none { it.id == s.id }) songs.add(s)
+                }
+            }
+            listener.onWatchMusic(freeMb, songs)
+        }
+    }
+
+    fun uploadMusicMp3(fileName: String, title: String, artist: String, bytes: ByteArray) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        if (bytes.isEmpty()) throw IOException("Empty audio file")
+        val safeName = fileName.replace(Regex("[^A-Za-z0-9._ -]"), "_").let {
+            if (it.lowercase().endsWith(".mp3")) it else "$it.mp3"
+        }
+        synchronized(syncLock) {
+            uploadInbox.clear()
+            uploadFile(
+                data = bytes,
+                fname = safeName,
+                ftype = 2,
+                label = "Uploading $title",
+                musicTitle = title.ifBlank { safeName.removeSuffix(".mp3") },
+                musicArtist = artist.ifBlank { "Nyades Pulse" },
+            )
+            listener.onWatchTransferProgress("", 0)
+            listener.onWatchNotice("Uploaded '$title' to Watch D3!")
+        }
+        refreshMusic()
+    }
+
+    fun deleteMusic(songId: Int) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x25, 0x08, NativeCore.nativeBuildMusicDeleteReq(songId), true, false, 6000L)
+            listener.onWatchNotice("Deleted track #$songId from Watch D3")
+        }
+        refreshMusic()
+    }
+
+    fun refreshApps() {
+        if (!connected.get()) return
+        synchronized(syncLock) {
+            var osInfo = ""
+            runCatching {
+                val p = request(0x2A, 0x06, byteArrayOf(0x01, 0x00), true, false, 4500L)
+                osInfo = JSONObject(NativeCore.nativeParseAppParams(p.body)).optString("label", "")
+            }
+            val apps = mutableListOf<WatchAppModel>()
+            runCatching {
+                val p = request(0x2A, 0x03, byteArrayOf(0x01, 0x00), true, false, 5000L)
+                val arr = JSONArray(NativeCore.nativeParseApps(p.body))
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    apps.add(WatchAppModel(o.optString("package"), o.optString("name"), o.optString("version")))
+                }
+            }
+            listener.onWatchApps(osInfo, apps)
+        }
+    }
+
+    fun installHapApp(fileName: String, hapBytes: ByteArray) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        if (hapBytes.isEmpty()) throw IOException("Empty .hap package")
+        synchronized(syncLock) {
+            uploadInbox.clear()
+            uploadFile(hapBytes, fileName.ifBlank { "app.hap" }, 6, "Installing $fileName")
+            listener.onWatchTransferProgress("", 0)
+            listener.onWatchNotice("Installed '$fileName' on Watch D3")
+        }
+        refreshApps()
+    }
+
+    fun uninstallApp(pkg: String) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x2A, 0x01, NativeCore.nativeBuildAppUninstallReq(pkg), true, false, 8000L)
+            listener.onWatchNotice("Uninstalled $pkg")
+        }
+        refreshApps()
+    }
+
+    fun installHwtFace(hwtBytes: ByteArray, currentFaces: List<InstalledFaceModel>, replaceSlot: Boolean) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        // Extract com.huawei.watchface binary from .hwt ZIP (or accept raw binary directly)
+        val watchfaceBin = extractWatchfaceFromHwt(hwtBytes)
+        if (watchfaceBin.isEmpty()) throw IOException("Invalid .hwt archive (missing com.huawei.watchface)")
+        synchronized(syncLock) {
+            uploadInbox.clear()
+            if (replaceSlot) {
+                val target = currentFaces.firstOrNull { it.replaceable }
+                    ?: throw IOException("No replaceable Store face slot found — download 1 free watch face first or try Direct upload")
+                val nextVer = NativeCore.nativeBumpFaceVersion(target.version)
+                    .ifBlank { throw IOException("Cannot bump version '${target.version}'") }
+                val nb = target.name.toByteArray()
+                val vb = nextVer.toByteArray()
+                val prep = byteArrayOf(0x01, nb.size.toByte()) + nb + byteArrayOf(0x02, vb.size.toByte()) + vb + byteArrayOf(0x03, 0x01, 0x01)
+                request(0x27, 0x03, prep, encrypt = true, sliced = false, timeoutMs = 8000L)
+                val upName = "${target.name}_$nextVer"
+                uploadFile(watchfaceBin, upName, 1, "Replacing ${target.title}")
+                listener.onWatchTransferProgress("", 0)
+                listener.onWatchNotice("Replaced '${target.title}' (${watchfaceBin.size / 1024} KB)")
+            } else {
+                val randId = 200_000_000 + ((System.currentTimeMillis() and 0x03FF_FFFFL).toInt() % 90_000_000)
+                val upName = "${randId}_1.0.0"
+                uploadFile(watchfaceBin, upName, 1, "Uploading .hwt face")
+                listener.onWatchTransferProgress("", 0)
+                listener.onWatchNotice("Uploaded .hwt ($upName) — check Watch faces")
+            }
+        }
+        Thread.sleep(1500L)
+        refreshFaces()
+    }
+
+    private fun extractWatchfaceFromHwt(bytes: ByteArray): ByteArray {
+        if (bytes.size >= 4 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte()) {
+            ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val n = entry.name.lowercase()
+                    if (!entry.isDirectory && (n == "com.huawei.watchface" || n.endsWith("/com.huawei.watchface") || n.endsWith(".watchface"))) {
+                        return zis.readBytes()
+                    }
+                    entry = zis.nextEntry
+                }
+            }
+            return ByteArray(0)
+        }
+        return bytes
+    }
+
+    private fun buildUploadInfo2802(fname: String, size: Int, ftype: Int): ByteArray {
+        fun tlvStr(tag: Int, s: String): ByteArray {
+            val b = s.toByteArray(Charsets.UTF_8)
+            val lenBytes = if (b.size < 128) byteArrayOf(b.size.toByte())
+            else byteArrayOf(((b.size ushr 7) or 0x80).toByte(), (b.size and 0x7F).toByte())
+            return byteArrayOf(tag.toByte()) + lenBytes + b
+        }
+        val sizeField = byteArrayOf(
+            0x02, 0x04,
+            ((size ushr 24) and 0xFF).toByte(),
+            ((size ushr 16) and 0xFF).toByte(),
+            ((size ushr 8) and 0xFF).toByte(),
+            (size and 0xFF).toByte(),
+        )
+        var out = tlvStr(1, fname) + sizeField + byteArrayOf(0x03, 0x01, ftype.toByte())
+        if (ftype == 1) {
+            val idx = fname.indexOf('_')
+            val wn = if (idx > 0) fname.substring(0, idx) else fname
+            val wv = if (idx > 0 && idx + 1 < fname.length) fname.substring(idx + 1) else "1.0.0"
+            out += tlvStr(5, wn) + tlvStr(6, wv)
+        }
+        return out
+    }
+
+    private fun uploadFile(
+        data: ByteArray,
+        fname: String,
+        ftype: Int,
+        label: String,
+        musicTitle: String? = null,
+        musicArtist: String? = null,
+    ) {
+        val hash = NativeCore.nativeSha256(data)
+        val info = buildUploadInfo2802(fname, data.size, ftype)
         sendPacket(0x28, 0x02, info, encrypt = true, sliced = true)
         var fid = 0
         var unit = 200
         var encChunks = true
-        val deadline = System.currentTimeMillis() + 120_000L
+        val deadline = System.currentTimeMillis() + 180_000L
 
         while (running.get() && System.currentTimeMillis() < deadline) {
-            val pkt = uploadInbox.poll(15, TimeUnit.SECONDS)
+            val pkt = uploadInbox.poll(20, TimeUnit.SECONDS)
                 ?: throw IOException("Watch upload stalled")
+            if (pkt.sid == 0x25 && pkt.cid == 0x09) {
+                val tlv = parseSimpleTlv(pkt.body)
+                val idx = readBeInt(tlv[1])
+                val ans = NativeCore.nativeBuildMusicMetaReply(
+                    idx,
+                    musicTitle ?: fname,
+                    musicArtist ?: "Nyades Pulse",
+                )
+                sendPacket(0x25, 0x09, ans, encrypt = true, sliced = false)
+                continue
+            }
             val tlv = parseSimpleTlv(pkt.body)
             when (pkt.cid) {
                 0x02 -> Unit
@@ -1411,6 +1792,25 @@ class HuaweiWatchClient(
                 }
                 0x07 -> {
                     sendPacket(0x28, 0x07, okTlv() + byteArrayOf(0x01, 0x01, fid.toByte()), encrypt = true, sliced = false)
+                    // Watch D3 sends 25/09 song metadata query right after 28/07 completes!
+                    if (ftype == 2 && musicTitle != null) {
+                        val waitEnd = System.currentTimeMillis() + 3500L
+                        while (running.get() && System.currentTimeMillis() < waitEnd) {
+                            val mp = uploadInbox.poll(400L, TimeUnit.MILLISECONDS) ?: continue
+                            if (mp.sid == 0x25 && mp.cid == 0x09) {
+                                val mt = parseSimpleTlv(mp.body)
+                                val idx = readBeInt(mt[1])
+                                val ans = NativeCore.nativeBuildMusicMetaReply(
+                                    idx,
+                                    musicTitle,
+                                    musicArtist ?: "Nyades Pulse",
+                                )
+                                sendPacket(0x25, 0x09, ans, encrypt = true, sliced = false)
+                                Thread.sleep(350L)
+                                break
+                            }
+                        }
+                    }
                     return
                 }
                 0x08 -> throw IOException("Watch rejected upload")

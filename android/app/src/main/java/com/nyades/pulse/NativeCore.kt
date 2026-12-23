@@ -206,6 +206,36 @@ object NativeCore {
     external fun nativeBuildUserProfile(heightCm: Int, weightKg: Int, age: Int, male: Boolean): ByteArray
     external fun nativeBuildWatchLanguage(locale: String, imperial: Boolean): ByteArray
 
+    // Watch D3 Pro Suite (ECG, GPS/GPX, Music, Apps, .hwt, DND, Raise-to-Wake, Camera, Quick Replies)
+    external fun nativeParseEcgBin(fileBytes: ByteArray): String
+    external fun nativeParseWorkoutIndicesEx(body: ByteArray): String
+    external fun nativeParseGpsBin(fileBytes: ByteArray): String
+    external fun nativeBuildGpxXml(title: String, pointsJson: String): String
+    external fun nativeBuildMusicInfoReq(): ByteArray
+    external fun nativeParseMusicInfoReply(body: ByteArray): String
+    external fun nativeBuildMusicListReq(frame: Int, endFrame: Int): ByteArray
+    external fun nativeParseMusicPage(body: ByteArray): String
+    external fun nativeBuildMusicDeleteReq(songId: Int): ByteArray
+    external fun nativeBuildMusicMetaReply(idx: Int, title: String, artist: String): ByteArray
+    external fun nativeParseAppParams(body: ByteArray): String
+    external fun nativeParseApps(body: ByteArray): String
+    external fun nativeBuildAppUninstallReq(pkg: String): ByteArray
+    external fun nativeBumpFaceVersion(ver: String): String
+    external fun nativeBuildRaiseToWake(enabled: Boolean): ByteArray
+    external fun nativeBuildDndSet(
+        enabled: Boolean,
+        startHour: Int,
+        startMin: Int,
+        endHour: Int,
+        endMin: Int,
+        cycleMask: Int,
+    ): ByteArray
+    external fun nativeBuildDndDelete(): ByteArray
+    external fun nativeBuildCameraSetup(state: Int): ByteArray
+    external fun nativeParseCameraEvent(body: ByteArray): Int
+    external fun nativeBuildQuickRepliesQuery(seq: Int): ByteArray
+    external fun nativeBuildQuickRepliesUpdate(seq: Int, repliesJson: String): ByteArray
+
     fun hexToBytes(hex: String): ByteArray = ByteCodec.hexToBytes(hex)
     fun bytesToHex(bytes: ByteArray): String = ByteCodec.bytesToHex(bytes)
     fun rrListToBeBytes(rr: List<Int>): ByteArray = ByteCodec.rrListToBeBytes(rr)

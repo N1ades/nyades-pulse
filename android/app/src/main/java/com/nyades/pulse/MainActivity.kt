@@ -82,6 +82,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var hwtReplaceSlotPending = true
+
     private val photoPickerLauncher = registerForActivityResult(
         ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
@@ -90,6 +92,30 @@ class MainActivity : ComponentActivity() {
                 contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             PulseController.updateStudioDesign { it.copy(photoUri = uri.toString()) }
+        }
+    }
+
+    private val hwtPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            PulseController.installHwtFaceFromUri(uri, replaceSlot = hwtReplaceSlotPending)
+        }
+    }
+
+    private val mp3PickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            PulseController.uploadWatchMusicFromUri(uri)
+        }
+    }
+
+    private val hapPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            PulseController.installWatchHapFromUri(uri)
         }
     }
 
@@ -118,10 +144,23 @@ class MainActivity : ComponentActivity() {
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                         )
                     },
+                    onPickHwt = { replaceSlot ->
+                        hwtReplaceSlotPending = replaceSlot
+                        hwtPickerLauncher.launch(arrayOf("*/*"))
+                    },
+                    onPickMp3 = {
+                        mp3PickerLauncher.launch(arrayOf("audio/mpeg", "audio/*"))
+                    },
+                    onPickHap = {
+                        hapPickerLauncher.launch(arrayOf("*/*"))
+                    },
                     onExportCsv = {
                         PulseController.exportCsvShareIntent()?.let { share ->
                             startActivity(Intent.createChooser(share, "Export Nyades Pulse Health CSV"))
                         }
+                    },
+                    onShareIntent = { intent, title ->
+                        startActivity(Intent.createChooser(intent, title))
                     },
                 )
             }
@@ -159,7 +198,11 @@ private fun NyadesPulseRoot(
     onRequestBtPermissions: () -> Unit,
     onRequestHealthPermissions: () -> Unit,
     onPickPhoto: () -> Unit,
+    onPickHwt: (Boolean) -> Unit,
+    onPickMp3: () -> Unit,
+    onPickHap: () -> Unit,
     onExportCsv: () -> Unit,
+    onShareIntent: (Intent, String) -> Unit,
 ) {
     val state by PulseController.state.collectAsState()
     val s = Strings(state.config.language == "ru")
@@ -264,11 +307,11 @@ private fun NyadesPulseRoot(
                     .padding(innerPadding),
             ) {
                 when (selectedTab) {
-                    0 -> HealthHubScreen(state, s, onRequestHealthPermissions, onExportCsv)
+                    0 -> HealthHubScreen(state, s, onRequestHealthPermissions, onExportCsv, onShareIntent)
                     1 -> BridgeTabScreen(state, s, onRequestBtPermissions)
                     2 -> VrchatTabScreen(state, s)
-                    3 -> StudioTabScreen(state, s, onPickPhoto)
-                    else -> WatchTabScreen(state, s)
+                    3 -> StudioTabScreen(state, s, onPickPhoto, onPickHwt)
+                    else -> WatchTabScreen(state, s, onPickMp3, onPickHap)
                 }
             }
         }

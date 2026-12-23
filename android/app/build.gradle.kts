@@ -11,8 +11,8 @@ android {
         applicationId = "com.nyades.pulse"
         minSdk = 26
         targetSdk = 36
-        versionCode = 71
-        versionName = "0.7.1"
+        versionCode = 80
+        versionName = "0.8.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
