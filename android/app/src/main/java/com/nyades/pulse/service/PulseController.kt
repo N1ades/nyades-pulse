@@ -426,11 +426,79 @@ object PulseController : WatchListener, BleHrListener {
         HealthConnectManager.openHealthConnectSettings(ctx)
     }
 
-    fun applyWatchSensors() {
-        val cfg = _state.value.config
+    fun toggleWatchAutoHr(enabled: Boolean) {
+        updateConfig { it.copy(watchAutoHr = enabled) }
         ioPool.execute {
-            runCatching { watchClient.applyWatchSensors(cfg) }
-                .onFailure { postNotice(it.message ?: "Connect Watch D3 first") }
+            runCatching { watchClient.setWatchAutoHr(enabled) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun toggleWatchTruSleep(enabled: Boolean) {
+        updateConfig { it.copy(watchTruSleep = enabled) }
+        ioPool.execute {
+            runCatching { watchClient.setWatchTruSleep(enabled) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun toggleWatchAutoSpo2(enabled: Boolean) {
+        updateConfig { it.copy(watchAutoSpo2 = enabled) }
+        ioPool.execute {
+            runCatching { watchClient.setWatchAutoSpo2(enabled) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun toggleWatchAutoSkinTemp(enabled: Boolean) {
+        updateConfig { it.copy(watchAutoSkinTemp = enabled) }
+        ioPool.execute {
+            runCatching { watchClient.setWatchAutoSkinTemp(enabled) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun toggleWatchAutoStress(enabled: Boolean) {
+        updateConfig { it.copy(watchAutoStress = enabled) }
+        ioPool.execute {
+            runCatching { watchClient.setWatchAutoStress(enabled) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun setWatchHighHrAlert(enabled: Boolean, bpm: Int = _state.value.config.watchHighHrBpm) {
+        val clamped = bpm.coerceIn(100, 180)
+        updateConfig { it.copy(watchHighHrAlert = enabled, watchHighHrBpm = clamped) }
+        ioPool.execute {
+            runCatching { watchClient.setWatchHighHrAlert(enabled, clamped) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun setWatchLowHrAlert(enabled: Boolean, bpm: Int = _state.value.config.watchLowHrBpm) {
+        val clamped = bpm.coerceIn(40, 70)
+        updateConfig { it.copy(watchLowHrAlert = enabled, watchLowHrBpm = clamped) }
+        ioPool.execute {
+            runCatching { watchClient.setWatchLowHrAlert(enabled, clamped) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun setWatchLowSpo2Alert(enabled: Boolean, pct: Int = _state.value.config.watchLowSpo2Pct) {
+        val clamped = pct.coerceIn(75, 95)
+        updateConfig { it.copy(watchLowSpo2Alert = enabled, watchLowSpo2Pct = clamped) }
+        ioPool.execute {
+            runCatching { watchClient.setWatchLowSpo2Alert(enabled, clamped) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
+        }
+    }
+
+    fun saveWatchStepGoal(goal: Int = _state.value.config.watchStepGoal) {
+        val clamped = goal.coerceIn(1000, 50000)
+        updateConfig { it.copy(watchStepGoal = clamped) }
+        ioPool.execute {
+            runCatching { watchClient.setWatchStepGoal(clamped) }
+                .onFailure { postNotice(it.message ?: "Connect Watch D3 on Phone first") }
         }
     }
 
@@ -579,9 +647,14 @@ object PulseController : WatchListener, BleHrListener {
     }
 
     fun setLiveHr(enabled: Boolean, activeRri: Boolean = _state.value.config.liveHrActiveRri) {
-        updateConfig { it.copy(liveHrEnabled = enabled, liveHrActiveRri = activeRri) }
+        updateConfig { it.copy(liveHrEnabled = enabled, liveHrActiveRri = if (enabled) activeRri else false) }
         ioPool.execute {
-            runCatching { watchClient.setLiveHr(enabled, activeRri) }
+            if (watchClient.isConnected()) {
+                runCatching { watchClient.setLiveHr(enabled, activeRri) }
+                    .onFailure { postNotice(it.message ?: "Live HR command failed") }
+            } else {
+                postNotice(if (enabled) "Saved — connect Watch on Phone to start Live HR" else "Saved — connect Watch on Phone to stop Live HR")
+            }
         }
     }
 

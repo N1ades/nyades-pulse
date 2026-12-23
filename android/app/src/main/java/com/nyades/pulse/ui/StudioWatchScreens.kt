@@ -320,76 +320,138 @@ fun WatchTabScreen(state: PulseUiState, s: Strings) {
             }
         }
 
-        // Watch D3 Sensors, Alerts & Step Goal (Full Parity with Desktop)
+        // 1. Watch D3 Background Optical & Contact Sensors (each toggle sends ONLY its own command immediately!)
         GlassCard(accentBorder = state.watchConnected) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.HealthAndSafety, null, tint = PulseColors.Emerald, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(s.sensorsTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
             }
+            Spacer(Modifier.height(4.dp))
+            Text(s.sensorsHint, color = PulseColors.TextMuted, fontSize = 11.sp, lineHeight = 15.sp)
             Spacer(Modifier.height(6.dp))
-            ToggleRow(s.sensorAutoHr, cfg.watchAutoHr) { en ->
-                PulseController.updateConfig { it.copy(watchAutoHr = en) }
-            }
-            ToggleRow(s.sensorTruSleep, cfg.watchTruSleep) { en ->
-                PulseController.updateConfig { it.copy(watchTruSleep = en) }
-            }
-            ToggleRow(s.sensorAutoSpo2, cfg.watchAutoSpo2) { en ->
-                PulseController.updateConfig { it.copy(watchAutoSpo2 = en) }
-            }
-            ToggleRow(s.sensorSkinTemp, cfg.watchAutoSkinTemp) { en ->
-                PulseController.updateConfig { it.copy(watchAutoSkinTemp = en) }
-            }
-            ToggleRow(s.sensorAutoStress, cfg.watchAutoStress) { en ->
-                PulseController.updateConfig { it.copy(watchAutoStress = en) }
-            }
-            ToggleRow("${s.sensorHighHr} (${cfg.watchHighHrBpm} BPM)", cfg.watchHighHrAlert) { en ->
-                PulseController.updateConfig { it.copy(watchHighHrAlert = en) }
-            }
+            ToggleRow(
+                label = s.sensorAutoHr,
+                subtitle = s.sensorAutoHrSub,
+                checked = cfg.watchAutoHr,
+                enabled = state.watchConnected,
+                onCheckedChange = { PulseController.toggleWatchAutoHr(it) },
+            )
+            ToggleRow(
+                label = s.sensorTruSleep,
+                subtitle = s.sensorTruSleepSub,
+                checked = cfg.watchTruSleep,
+                enabled = state.watchConnected,
+                onCheckedChange = { PulseController.toggleWatchTruSleep(it) },
+            )
+            ToggleRow(
+                label = s.sensorAutoSpo2,
+                subtitle = s.sensorAutoSpo2Sub,
+                checked = cfg.watchAutoSpo2,
+                enabled = state.watchConnected,
+                onCheckedChange = { PulseController.toggleWatchAutoSpo2(it) },
+            )
+            ToggleRow(
+                label = s.sensorAutoStress,
+                subtitle = s.sensorAutoStressSub,
+                checked = cfg.watchAutoStress,
+                enabled = state.watchConnected,
+                onCheckedChange = { PulseController.toggleWatchAutoStress(it) },
+            )
+            ToggleRow(
+                label = s.sensorSkinTemp,
+                subtitle = s.sensorSkinTempSub,
+                checked = cfg.watchAutoSkinTemp,
+                enabled = state.watchConnected,
+                onCheckedChange = { PulseController.toggleWatchAutoSkinTemp(it) },
+            )
+        }
+
+        // 2. Separate Card: Health Alerts & Daily Step Goal (each control sends ONLY its own command!)
+        GlassCard {
+            Text(s.alertsCardTitle, color = PulseColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(4.dp))
+            ToggleRow(
+                label = "${s.sensorHighHr} (${cfg.watchHighHrBpm} BPM)",
+                checked = cfg.watchHighHrAlert,
+                enabled = state.watchConnected,
+                onCheckedChange = { PulseController.setWatchHighHrAlert(it) },
+            )
             if (cfg.watchHighHrAlert) {
-                Slider(
-                    value = cfg.watchHighHrBpm.toFloat(),
-                    onValueChange = { v -> PulseController.updateConfig { it.copy(watchHighHrBpm = v.toInt()) } },
-                    valueRange = 100f..180f,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Slider(
+                        value = cfg.watchHighHrBpm.toFloat(),
+                        onValueChange = { v -> PulseController.updateConfig { it.copy(watchHighHrBpm = v.toInt()) } },
+                        valueRange = 100f..180f,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = { PulseController.setWatchHighHrAlert(true, cfg.watchHighHrBpm) },
+                        enabled = state.watchConnected,
+                        shape = RoundedCornerShape(10.dp),
+                    ) { Text(s.saveThreshold, fontSize = 11.sp, color = PulseColors.Cyan) }
+                }
             }
-            ToggleRow("${s.sensorLowHr} (${cfg.watchLowHrBpm} BPM)", cfg.watchLowHrAlert) { en ->
-                PulseController.updateConfig { it.copy(watchLowHrAlert = en) }
-            }
+            ToggleRow(
+                label = "${s.sensorLowHr} (${cfg.watchLowHrBpm} BPM)",
+                checked = cfg.watchLowHrAlert,
+                enabled = state.watchConnected,
+                onCheckedChange = { PulseController.setWatchLowHrAlert(it) },
+            )
             if (cfg.watchLowHrAlert) {
-                Slider(
-                    value = cfg.watchLowHrBpm.toFloat(),
-                    onValueChange = { v -> PulseController.updateConfig { it.copy(watchLowHrBpm = v.toInt()) } },
-                    valueRange = 40f..70f,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Slider(
+                        value = cfg.watchLowHrBpm.toFloat(),
+                        onValueChange = { v -> PulseController.updateConfig { it.copy(watchLowHrBpm = v.toInt()) } },
+                        valueRange = 40f..70f,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = { PulseController.setWatchLowHrAlert(true, cfg.watchLowHrBpm) },
+                        enabled = state.watchConnected,
+                        shape = RoundedCornerShape(10.dp),
+                    ) { Text(s.saveThreshold, fontSize = 11.sp, color = PulseColors.Cyan) }
+                }
             }
-            ToggleRow("${s.sensorLowSpo2} (${cfg.watchLowSpo2Pct}%)", cfg.watchLowSpo2Alert) { en ->
-                PulseController.updateConfig { it.copy(watchLowSpo2Alert = en) }
-            }
+            ToggleRow(
+                label = "${s.sensorLowSpo2} (${cfg.watchLowSpo2Pct}%)",
+                checked = cfg.watchLowSpo2Alert,
+                enabled = state.watchConnected,
+                onCheckedChange = { PulseController.setWatchLowSpo2Alert(it) },
+            )
             if (cfg.watchLowSpo2Alert) {
-                Slider(
-                    value = cfg.watchLowSpo2Pct.toFloat(),
-                    onValueChange = { v -> PulseController.updateConfig { it.copy(watchLowSpo2Pct = v.toInt()) } },
-                    valueRange = 75f..95f,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Slider(
+                        value = cfg.watchLowSpo2Pct.toFloat(),
+                        onValueChange = { v -> PulseController.updateConfig { it.copy(watchLowSpo2Pct = v.toInt()) } },
+                        valueRange = 75f..95f,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = { PulseController.setWatchLowSpo2Alert(true, cfg.watchLowSpo2Pct) },
+                        enabled = state.watchConnected,
+                        shape = RoundedCornerShape(10.dp),
+                    ) { Text(s.saveThreshold, fontSize = 11.sp, color = PulseColors.Cyan) }
+                }
             }
             Spacer(Modifier.height(6.dp))
             Text("${s.stepGoalLabel}: ${cfg.watchStepGoal}", color = PulseColors.TextSecondary, fontSize = 12.sp)
-            Slider(
-                value = cfg.watchStepGoal.toFloat(),
-                onValueChange = { v ->
-                    val rounded = ((v.toInt() + 250) / 500) * 500
-                    PulseController.updateConfig { it.copy(watchStepGoal = rounded.coerceIn(2000, 30000)) }
-                },
-                valueRange = 2000f..30000f,
-            )
-            Button(
-                onClick = { PulseController.applyWatchSensors() },
-                enabled = state.watchConnected,
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = PulseColors.Emerald, contentColor = Color(0xFF04131E)),
-                shape = RoundedCornerShape(14.dp),
-            ) { Text(s.applySensors, fontWeight = FontWeight.Bold) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Slider(
+                    value = cfg.watchStepGoal.toFloat(),
+                    onValueChange = { v ->
+                        val rounded = ((v.toInt() + 250) / 500) * 500
+                        PulseController.updateConfig { it.copy(watchStepGoal = rounded.coerceIn(2000, 30000)) }
+                    },
+                    valueRange = 2000f..30000f,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = { PulseController.saveWatchStepGoal(cfg.watchStepGoal) },
+                    enabled = state.watchConnected,
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text(s.saveThreshold, fontSize = 11.sp, color = PulseColors.Emerald) }
+            }
         }
 
         // Body Profile & Watch Units

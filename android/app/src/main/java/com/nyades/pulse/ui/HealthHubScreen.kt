@@ -536,8 +536,19 @@ private fun HeartRateCard(
         }
 
         Spacer(Modifier.height(10.dp))
-        ToggleRow(s.liveHr, state.config.liveHrEnabled) { PulseController.setLiveHr(it) }
-        ToggleRow(s.activeRri, state.config.liveHrActiveRri) { PulseController.setLiveHr(state.config.liveHrEnabled, it) }
+        ToggleRow(
+            label = s.liveHr,
+            subtitle = s.liveHrSub,
+            checked = state.config.liveHrEnabled,
+            onCheckedChange = { PulseController.setLiveHr(it) },
+        )
+        ToggleRow(
+            label = s.activeRri,
+            subtitle = s.activeRriSub,
+            checked = state.config.liveHrActiveRri && state.config.liveHrEnabled,
+            enabled = state.config.liveHrEnabled,
+            onCheckedChange = { PulseController.setLiveHr(true, it) },
+        )
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(

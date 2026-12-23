@@ -1049,37 +1049,75 @@ class HuaweiWatchClient(
         listener.onWatchNotice(if (start) "Ringing Watch D3…" else "Stopped Watch ring")
     }
 
-    fun applyWatchSensors(cfg: PulseConfig) {
+    fun setWatchAutoHr(enabled: Boolean) {
         if (!connected.get()) throw IOException("Connect Watch D3 first")
         synchronized(syncLock) {
-            runCatching { request(0x07, 0x17, NativeCore.nativeBuildSensorToggle(cfg.watchAutoHr), true, false, 4000L) }
-            runCatching { request(0x07, 0x16, NativeCore.nativeBuildSensorToggle(cfg.watchTruSleep), true, false, 4000L) }
-            runCatching { request(0x07, 0x24, NativeCore.nativeBuildSensorToggle(cfg.watchAutoSpo2), true, false, 4000L) }
-            runCatching {
-                request(
-                    0x07, 0x25,
-                    NativeCore.nativeBuildThresholdAlert(cfg.watchLowSpo2Alert, cfg.watchLowSpo2Pct),
-                    true, false, 4000L,
-                )
-            }
-            runCatching { request(0x07, 0x2A, NativeCore.nativeBuildSensorToggle(cfg.watchAutoSkinTemp), true, false, 4000L) }
-            runCatching { request(0x20, 0x09, NativeCore.nativeBuildSensorToggle(cfg.watchAutoStress), true, false, 4000L) }
-            runCatching {
-                request(
-                    0x07, 0x1D,
-                    NativeCore.nativeBuildThresholdAlert(cfg.watchHighHrAlert, cfg.watchHighHrBpm),
-                    true, false, 4000L,
-                )
-            }
-            runCatching {
-                request(
-                    0x07, 0x22,
-                    NativeCore.nativeBuildThresholdAlert(cfg.watchLowHrAlert, cfg.watchLowHrBpm),
-                    true, false, 4000L,
-                )
-            }
-            runCatching { request(0x07, 0x01, NativeCore.nativeBuildStepGoal(cfg.watchStepGoal), true, false, 4000L) }
-            listener.onWatchNotice("Applied Watch D3 sensors & ${cfg.watchStepGoal} step goal")
+            request(0x07, 0x17, NativeCore.nativeBuildSensorToggle(enabled), true, false, 4000L)
+            listener.onWatchNotice("Watch 24/7 HR: ${if (enabled) "ON" else "OFF"}")
+        }
+    }
+
+    fun setWatchTruSleep(enabled: Boolean) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x07, 0x16, NativeCore.nativeBuildSensorToggle(enabled), true, false, 4000L)
+            listener.onWatchNotice("Watch TruSleep™: ${if (enabled) "ON" else "OFF"}")
+        }
+    }
+
+    fun setWatchAutoSpo2(enabled: Boolean) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x07, 0x24, NativeCore.nativeBuildSensorToggle(enabled), true, false, 4000L)
+            listener.onWatchNotice("Watch Auto SpO2: ${if (enabled) "ON" else "OFF"}")
+        }
+    }
+
+    fun setWatchAutoSkinTemp(enabled: Boolean) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x07, 0x2A, NativeCore.nativeBuildSensorToggle(enabled), true, false, 4000L)
+            listener.onWatchNotice("Watch Skin Temp: ${if (enabled) "ON" else "OFF"}")
+        }
+    }
+
+    fun setWatchAutoStress(enabled: Boolean) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x20, 0x09, NativeCore.nativeBuildSensorToggle(enabled), true, false, 4000L)
+            listener.onWatchNotice("Watch Auto Stress: ${if (enabled) "ON" else "OFF"}")
+        }
+    }
+
+    fun setWatchHighHrAlert(enabled: Boolean, bpm: Int) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x07, 0x1D, NativeCore.nativeBuildThresholdAlert(enabled, bpm), true, false, 4000L)
+            listener.onWatchNotice("High HR Alert: ${if (enabled) "$bpm BPM" else "OFF"}")
+        }
+    }
+
+    fun setWatchLowHrAlert(enabled: Boolean, bpm: Int) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x07, 0x22, NativeCore.nativeBuildThresholdAlert(enabled, bpm), true, false, 4000L)
+            listener.onWatchNotice("Low HR Alert: ${if (enabled) "$bpm BPM" else "OFF"}")
+        }
+    }
+
+    fun setWatchLowSpo2Alert(enabled: Boolean, pct: Int) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x07, 0x25, NativeCore.nativeBuildThresholdAlert(enabled, pct), true, false, 4000L)
+            listener.onWatchNotice("Low SpO2 Alert: ${if (enabled) "$pct%" else "OFF"}")
+        }
+    }
+
+    fun setWatchStepGoal(goal: Int) {
+        if (!connected.get()) throw IOException("Connect Watch D3 first")
+        synchronized(syncLock) {
+            request(0x07, 0x01, NativeCore.nativeBuildStepGoal(goal), true, false, 4000L)
+            listener.onWatchNotice("Daily step goal set to $goal")
         }
     }
 

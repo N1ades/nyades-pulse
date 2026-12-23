@@ -18,8 +18,18 @@ class Strings(val ru: Boolean) {
     val readinessTitle get() = if (ru) "Готовность организма" else "Daily Readiness"
     val syncWatchNow get() = if (ru) "Синхр. часы" else "Sync Watch"
     val syncing get() = if (ru) "Синхронизация…" else "Syncing…"
-    val liveHr get() = if (ru) "Пульс в реальном времени" else "Live HR from watch"
-    val activeRri get() = if (ru) "Точный HRV (RR-интервалы)" else "Active HRV (RR intervals)"
+    val liveHr get() = if (ru) "Live-стрим пульса (каждые 5с)" else "Live HR Stream (every 5s)"
+    val liveHrSub get() = if (ru) {
+        "Постоянный поток BPM в приложение/VRChat. Держит зелёный LED постоянно включённым."
+    } else {
+        "Real-time BPM stream to phone/VRChat. Keeps the green optical LED constantly active."
+    }
+    val activeRri get() = if (ru) "Точный HRV (RR-интервалы)" else "Beat-by-Beat HRV (RR)"
+    val activeRriSub get() = if (ru) {
+        "Поударный оптический режим (работает только при включённом Live-стриме, выше расход)."
+    } else {
+        "High-rate beat interval stream (requires Live HR Stream; higher LED & battery use)."
+    }
     val exportCsv get() = if (ru) "Экспорт CSV" else "Export CSV"
     val resetSession get() = if (ru) "Сброс" else "Reset"
 
@@ -140,17 +150,48 @@ class Strings(val ru: Boolean) {
     val stopRing get() = if (ru) "Стоп" else "Stop Ring"
     val syncTime get() = if (ru) "Синхр. время" else "Sync Time"
     val syncHealth get() = if (ru) "Полная синхр." else "Full Sync"
-    val sensorsTitle get() = if (ru) "Датчики и мониторинг Watch D3" else "Watch D3 Sensors & Alerts"
-    val sensorAutoHr get() = if (ru) "Непрерывный пульс 24/7" else "24/7 Continuous HR"
+    val sensorsTitle get() = if (ru) "Фоновые датчики Watch D3 (LED)" else "Watch D3 Background Sensors"
+    val sensorsHint get() = if (ru) {
+        "Каждый переключатель меняет только свой датчик на часах сразу, не трогая остальные."
+    } else {
+        "Each switch updates only its own Watch D3 sensor immediately — nothing else is overwritten."
+    }
+    val sensorAutoHr get() = if (ru) "Фоновый пульс 24/7" else "24/7 Continuous HR"
+    val sensorAutoHrSub get() = if (ru) {
+        "Автозамер пульса на часах в фоне (периодически мигает зелёный LED)."
+    } else {
+        "Watch-side background HR sampling (blinks green LED periodically on wrist)."
+    }
     val sensorTruSleep get() = if (ru) "Мониторинг сна TruSleep™" else "Huawei TruSleep™"
+    val sensorTruSleepSub get() = if (ru) {
+        "Фазы сна Deep/Light/REM ночью (ИК-датчик во время сна)."
+    } else {
+        "Nighttime Deep/Light/REM stages using infrared sleep sensing."
+    }
     val sensorAutoSpo2 get() = if (ru) "Авто-измерение SpO2" else "Auto SpO2 Monitoring"
-    val sensorSkinTemp get() = if (ru) "Непрерывная темп. кожи" else "Continuous Skin Temp"
-    val sensorAutoStress get() = if (ru) "Авто-тест стресса" else "Auto Stress Tracking"
+    val sensorAutoSpo2Sub get() = if (ru) {
+        "Фоновый замер кислорода крови в покое (красный/ИК LED)."
+    } else {
+        "Background blood oxygen checks while resting (red/IR LED)."
+    }
+    val sensorAutoStress get() = if (ru) "Фоновый мониторинг стресса" else "Auto Stress Tracking"
+    val sensorAutoStressSub get() = if (ru) {
+        "Периодический расчёт стресса часами по оптическому пульсометру."
+    } else {
+        "Periodic background stress calculation via optical PPG sensor."
+    }
+    val sensorSkinTemp get() = if (ru) "Температура кожи" else "Continuous Skin Temp"
+    val sensorSkinTempSub get() = if (ru) {
+        "Контактный термодатчик кожи (без оптического LED)."
+    } else {
+        "Contact skin thermistor (no optical LED)."
+    }
+    val alertsCardTitle get() = if (ru) "Тревоги и цель шагов" else "Health Alerts & Step Goal"
     val sensorHighHr get() = if (ru) "Тревога высокого пульса" else "High HR Alert"
     val sensorLowHr get() = if (ru) "Тревога низкого пульса" else "Low HR Alert"
     val sensorLowSpo2 get() = if (ru) "Тревога низкого SpO2" else "Low SpO2 Alert"
     val stepGoalLabel get() = if (ru) "Цель шагов в день" else "Daily Step Goal"
-    val applySensors get() = if (ru) "Применить на Watch D3" else "Apply to Watch D3"
+    val saveThreshold get() = if (ru) "Сохранить" else "Save"
     val profileTitle get() = if (ru) "Профиль тела и единицы" else "Body Profile & Units"
     val applyProfile get() = if (ru) "Синхр. профиль" else "Sync Profile"
     val applyWatchLang get() = if (ru) "Язык и единицы на часы" else "Sync Watch Locale"
