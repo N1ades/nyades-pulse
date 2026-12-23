@@ -121,6 +121,8 @@ class HuaweiWatchClient(
     private var encryptMethod: Int = 0
     private var connectedMac: String = ""
     private var connectedName: String = ""
+    @Volatile
+    private var activeHrMode: Int = 0 // 0=off, 1=silentBpm, 2=activeRri
 
     private val running = AtomicBoolean(false)
     private val connected = AtomicBoolean(false)
@@ -291,6 +293,7 @@ class HuaweiWatchClient(
 
     /** Yields the Bluetooth RFCOMM link cleanly so PcBridgeServer can tunnel raw bytes to Windows PC. */
     fun releaseForBridge() {
+        stopLiveHrBeforeClose()
         pausedForBridge.set(true)
         cancelRequested.set(true)
         disconnectInternal()
@@ -305,10 +308,26 @@ class HuaweiWatchClient(
     }
 
     fun disconnect() {
+        stopLiveHrBeforeClose()
         cancelRequested.set(true)
         disconnectInternal()
         listener.onWatchStage(0, "Disconnected")
         listener.onWatchStatus(false, "Disconnected")
+    }
+
+    private fun stopLiveHrBeforeClose() {
+        if (!connected.get()) return
+        val mode = activeHrMode
+        if (mode == 0) return
+        activeHrMode = 0
+        runCatching {
+            if (mode == 2) {
+                sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x04), encrypt = true, sliced = false)
+            } else {
+                sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x02, 0x02, 0x01, 0x02), encrypt = true, sliced = false)
+            }
+            Thread.sleep(120L)
+        }
     }
 
     private fun disconnectInternal() {
@@ -327,6 +346,7 @@ class HuaweiWatchClient(
             }
         }
         sessionKey = ByteArray(0)
+        activeHrMode = 0
         inbox.clear()
         uploadInbox.clear()
         downloadInbox.clear()
@@ -642,6 +662,9 @@ class HuaweiWatchClient(
         runCatching { syncHealth() }
         if (liveHr) {
             runCatching { setLiveHr(true, activeRri) }
+        } else {
+            // Ensure any leftover Live HR stream from a prior session is cleanly extinguished on Watch D3
+            runCatching { setLiveHr(false, false) }
         }
         runCatching { refreshAlarms() }
         runCatching { refreshFaces() }
@@ -678,10 +701,23 @@ class HuaweiWatchClient(
 
     fun setLiveHr(enable: Boolean, activeRri: Boolean) {
         if (!connected.get()) return
-        val body = when {
-            !enable -> byteArrayOf(0x01, 0x01, 0x02)
-            activeRri -> byteArrayOf(0x01, 0x01, 0x03)
-            else -> byteArrayOf(0x01, 0x01, 0x01, 0x02, 0x01, 0x02)
+        if (!enable) {
+            // Stop BOTH SilentBpm (01=2, 02=2) and ActiveRri (01=4) cleanly so the green PPG LED always turns off!
+            activeHrMode = 0
+            sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x02, 0x02, 0x01, 0x02), encrypt = true, sliced = false)
+            runCatching {
+                Thread.sleep(80L)
+                sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x04), encrypt = true, sliced = false)
+            }
+            listener.onWatchNotice("Live HR stream stopped on Watch D3")
+            return
+        }
+        val body = if (activeRri) {
+            activeHrMode = 2
+            byteArrayOf(0x01, 0x01, 0x03)
+        } else {
+            activeHrMode = 1
+            byteArrayOf(0x01, 0x01, 0x01, 0x02, 0x01, 0x02)
         }
         sendPacket(0x19, 0x01, body, encrypt = true, sliced = false)
     }
