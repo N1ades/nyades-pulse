@@ -169,6 +169,7 @@ object PulseController : WatchListener, BleHrListener {
     private var beatPhase = false
     private var lastDbSaveMs = 0L
     private var lastAutoReconnectMs = 0L
+    private var lastKeepaliveMs = 0L
     private var autoReconnectAttempts = 0
     private var wasWatchConnectedBeforeBridge = false
 
@@ -266,6 +267,10 @@ object PulseController : WatchListener, BleHrListener {
         registerBluetoothReceiver(ctx)
         if (cfg.bridgeEnabled) {
             bridgeServer.start()
+            ensureForegroundService()
+        }
+        // If Phone was the active Watch owner before an update/restart, ensure foreground service & auto-reconnect!
+        if (cfg.watchAutoConnect && cfg.deviceMode == "huawei" && cfg.watchMac.isNotBlank() && store.hasHiChainToken(cfg.watchMac)) {
             ensureForegroundService()
         }
         startTicker()
@@ -859,6 +864,8 @@ object PulseController : WatchListener, BleHrListener {
         ensureForegroundService()
         userDisconnected.set(false)
         autoReconnectAttempts = 0
+        lastKeepaliveMs = System.currentTimeMillis()
+        updateConfig { it.copy(watchAutoConnect = true) }
         val cfg = _state.value.config
         val needYieldBridge = bridgeServer.hasActiveClient() || _state.value.bridgeClientIp != null
         _state.update { it.copy(watchConnecting = true, watchStageFailed = false) }
@@ -871,6 +878,10 @@ object PulseController : WatchListener, BleHrListener {
                 Thread.sleep(650L)
             }
             watchClient.connect(cfg.watchMac, cfg.huaweiId, forceRepair, cfg.liveHrEnabled, cfg.liveHrActiveRri)
+            if (watchClient.isConnected()) {
+                lastKeepaliveMs = System.currentTimeMillis()
+                autoReconnectAttempts = 0
+            }
             _state.update {
                 it.copy(
                     watchConnecting = watchClient.isConnecting(),
@@ -883,6 +894,7 @@ object PulseController : WatchListener, BleHrListener {
 
     fun resumePcBridge() {
         userDisconnected.set(true)
+        updateConfig { it.copy(watchAutoConnect = false) }
         ioPool.execute {
             if (watchClient.isConnected() || watchClient.isConnecting()) {
                 watchClient.disconnect()
@@ -897,6 +909,7 @@ object PulseController : WatchListener, BleHrListener {
 
     fun cancelWatchConnect() {
         userDisconnected.set(true)
+        updateConfig { it.copy(watchAutoConnect = false) }
         ioPool.execute {
             watchClient.cancelConnect()
             _state.update { it.copy(watchConnecting = false, watchWaitingConfirm = false, watchConfirmSeconds = 0) }
@@ -905,6 +918,7 @@ object PulseController : WatchListener, BleHrListener {
 
     fun disconnectWatch() {
         userDisconnected.set(true)
+        updateConfig { it.copy(watchAutoConnect = false) }
         ioPool.execute {
             watchClient.disconnect()
             if (bridgeServer.isYieldedToPhone()) {
@@ -1253,23 +1267,45 @@ object PulseController : WatchListener, BleHrListener {
     }
 
     private fun tickAutoReconnect() {
-        if (userDisconnected.get()) return
+        val now = System.currentTimeMillis()
         val s = _state.value
         val cfg = s.config
         if (cfg.deviceMode != "huawei") return
-        if (s.watchConnected || s.watchConnecting || s.watchSyncing) return
+
+        // 1. While connected on Phone, send a lightweight 45s keepalive (01/08 battery + 07/03 totals)
+        //    so Watch D3 never closes an idle LinkLayer RFCOMM socket when Live HR is OFF.
+        if (s.watchConnected && !s.watchSyncing) {
+            if (lastKeepaliveMs == 0L) lastKeepaliveMs = now
+            if (now - lastKeepaliveMs >= 45_000L) {
+                lastKeepaliveMs = now
+                ioPool.execute {
+                    if (watchClient.isConnected() && !_state.value.watchSyncing) {
+                        val alive = watchClient.keepalivePing()
+                        if (!alive) {
+                            autoReconnectAttempts = 0
+                            lastAutoReconnectMs = 0L
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // 2. Auto-reconnect whenever the user wants Phone Watch link active (watchAutoConnect == true),
+        //    even after RFCOMM drops (which reset watchStage=0) or app restarts/updates!
+        if (userDisconnected.get()) return
+        if (!cfg.watchAutoConnect && !s.bridgePausedByPhone) return
+        if (s.watchConnecting || s.watchSyncing) return
         if (s.bridgeClientIp != null || bridgeServer.hasActiveClient()) return
         if (watchClient.isPausedForBridge()) return
         if (!s.watchHasSavedToken || cfg.watchMac.isBlank() || cfg.huaweiId.length !in 6..32) return
-        // Only auto-reconnect if we are explicitly in phone-owned mode OR user already connected once this session
-        if (!s.bridgePausedByPhone && s.watchStage == 0) return
 
-        val now = System.currentTimeMillis()
         val backoffMs = when (autoReconnectAttempts) {
-            0 -> 5_000L
-            1 -> 10_000L
-            2 -> 20_000L
-            else -> 45_000L
+            0 -> 3_000L
+            1 -> 6_000L
+            2 -> 12_000L
+            3 -> 20_000L
+            else -> 35_000L
         }
         if (now - lastAutoReconnectMs < backoffMs) return
         val btOn = runCatching {
@@ -1286,6 +1322,7 @@ object PulseController : WatchListener, BleHrListener {
                 watchClient.connect(cfg.watchMac, cfg.huaweiId, false, cfg.liveHrEnabled, cfg.liveHrActiveRri)
                 if (watchClient.isConnected()) {
                     autoReconnectAttempts = 0
+                    lastKeepaliveMs = System.currentTimeMillis()
                 }
                 _state.update { it.copy(watchConnecting = watchClient.isConnecting()) }
             }

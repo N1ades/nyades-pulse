@@ -162,6 +162,7 @@ class HuaweiWatchClient(
     private val writeLock = Any()
     private val parserLock = Any()
     private val syncLock = Any()
+    private val keepaliveBusy = AtomicBoolean(false)
 
     private val inbox = LinkedBlockingQueue<DecodedPacket>()
     private val uploadInbox = LinkedBlockingQueue<DecodedPacket>()
@@ -518,9 +519,28 @@ class HuaweiWatchClient(
                 if (ev in 1..3) listener.onWatchCameraEvent(ev)
             }
             0x0110 -> {
-                // 01/10 PhoneInfo query from Watch D3 -> reply cleanly like desktop src/watch.rs
+                // 01/10 PhoneInfo query from Watch D3 -> mirror every requested tag cleanly like desktop src/watch.rs
                 if (pkt.body.size > 6) {
-                    sendPacket(0x01, 0x10, byteArrayOf(0x08, 0x02, '1'.code.toByte(), '4'.code.toByte()), encrypt = true, sliced = false)
+                    val reqTags = parseSimpleTlv(pkt.body)
+                    val out = java.io.ByteArrayOutputStream()
+                    for (tag in reqTags.keys) {
+                        when (tag) {
+                            0x00, 0x0F, 0x7F -> Unit
+                            0x02, 0x04, 0x15 -> { out.write(tag); out.write(0) }
+                            0x08 -> { out.write(0x08); out.write(2); out.write('1'.code); out.write('4'.code) }
+                            0x11 -> {
+                                out.write(0x11); out.write(4)
+                                val v = 1_600_103_320
+                                out.write((v ushr 24) and 0xFF); out.write((v ushr 16) and 0xFF)
+                                out.write((v ushr 8) and 0xFF); out.write(v and 0xFF)
+                            }
+                            else -> { out.write(tag); out.write(1); out.write(0) }
+                        }
+                    }
+                    val ans = out.toByteArray()
+                    if (ans.isNotEmpty()) {
+                        runCatching { sendPacket(0x01, 0x10, ans, encrypt = true, sliced = false) }
+                    }
                 }
             }
             0x1A06 -> listener.onWatchNotice("Safety: ignored account-reset prompt (1A/06)")
@@ -777,6 +797,46 @@ class HuaweiWatchClient(
                 sendPacket(0x19, 0x01, byteArrayOf(0x01, 0x01, 0x01, 0x02, 0x01, 0x02), encrypt = true, sliced = false)
                 listener.onWatchNotice("Live HR (5s) active · Beat-by-Beat stopped")
             }
+        }
+    }
+
+    /**
+     * Lightweight LinkLayer v2 heartbeat (01/08 battery + 07/03 totals) every ~45s so Watch D3
+     * never drops an idle RFCOMM socket when Live HR is OFF, and dead sockets are detected immediately.
+     */
+    fun keepalivePing(): Boolean {
+        if (!connected.get()) return false
+        if (!keepaliveBusy.compareAndSet(false, true)) return true
+        return try {
+            synchronized(syncLock) {
+                if (!connected.get()) return false
+                val bp = request(0x01, 0x08, byteArrayOf(0x01, 0x00), true, false, 4000L)
+                val bj = JSONObject(NativeCore.nativeParseTelemetry(0x01, 0x08, bp.body))
+                val bat = if (bj.isNull("battery")) null else bj.optInt("battery", -1).takeIf { it in 0..100 }
+                val fp = runCatching { request(0x07, 0x03, byteArrayOf(0x01, 0x00), true, false, 3500L) }.getOrNull()
+                var steps: Int? = null
+                var cal: Int? = null
+                var dist: Int? = null
+                if (fp != null) {
+                    val fj = JSONObject(NativeCore.nativeParseTelemetry(0x07, 0x03, fp.body))
+                    steps = if (fj.isNull("steps")) null else fj.optInt("steps")
+                    cal = if (fj.isNull("calories")) null else fj.optInt("calories")
+                    dist = if (fj.isNull("distance")) null else fj.optInt("distance")
+                }
+                if (bat != null || steps != null || cal != null || dist != null) {
+                    listener.onWatchTelemetry(battery = bat, steps = steps, calories = cal, distanceM = dist)
+                }
+                true
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Keepalive ping failed (${e.message}) — closing dead RFCOMM socket for auto-reconnect")
+            disconnectInternal()
+            if (!pausedForBridge.get() && !connecting.get()) {
+                listener.onWatchStatus(false, "Reconnecting to Watch D3…")
+            }
+            false
+        } finally {
+            keepaliveBusy.set(false)
         }
     }
 

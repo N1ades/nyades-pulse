@@ -22,6 +22,7 @@ data class PulseConfig(
     val bleName: String = "",
     val huaweiId: String = "",
     val deviceId: String = "",
+    val watchAutoConnect: Boolean = false,
     val liveHrEnabled: Boolean = false,
     val liveHrActiveRri: Boolean = false,
     val bridgeEnabled: Boolean = true,
@@ -149,6 +150,7 @@ class PulseStore(context: Context) {
             bleName = prefs.getString("ble_name", "") ?: "",
             huaweiId = prefs.getString("huawei_id", "") ?: "",
             deviceId = getOrCreateDeviceId(),
+            watchAutoConnect = prefs.getBoolean("watch_auto_connect", false),
             liveHrEnabled = prefs.getBoolean("live_hr", false),
             liveHrActiveRri = prefs.getBoolean("live_hr_rri", false),
             bridgeEnabled = prefs.getBoolean("bridge_enabled", true),
@@ -221,6 +223,7 @@ class PulseStore(context: Context) {
             .putString("ble_addr", cfg.bleAddress)
             .putString("ble_name", cfg.bleName)
             .putString("huawei_id", cfg.huaweiId)
+            .putBoolean("watch_auto_connect", cfg.watchAutoConnect)
             .putBoolean("live_hr", cfg.liveHrEnabled)
             .putBoolean("live_hr_rri", cfg.liveHrActiveRri)
             .putBoolean("bridge_enabled", cfg.bridgeEnabled)
