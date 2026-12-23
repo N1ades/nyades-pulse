@@ -219,7 +219,22 @@ class HuaweiWatchClient(
                 runCatching { adapter.cancelDiscovery() }
                 Log.i(TAG, "Opening RFCOMM attempt #$attempt to $connectedName")
                 val sock = device.createRfcommSocketToServiceRecord(HUAWEI_RFCOMM_UUID)
-                sock.connect()
+                try {
+                    sock.connect()
+                } catch (ce: IOException) {
+                    runCatching { sock.close() }
+                    if (attempt == 1 && !cancelRequested.get()) {
+                        Log.w(TAG, "RFCOMM connect attempt #1 failed (${ce.message}), retrying after 750ms…")
+                        listener.onWatchStage(3, "RFCOMM busy — retrying channel…")
+                        Thread.sleep(750L)
+                        continue
+                    }
+                    val raw = ce.message ?: "RFCOMM connect failed"
+                    if (raw.contains("read failed", ignoreCase = true) || raw.contains("socket might closed", ignoreCase = true)) {
+                        throw IOException("Watch Bluetooth channel busy (PC Bridge or Huawei Health may hold it) — retry in a moment")
+                    }
+                    throw ce
+                }
                 socket = sock
                 input = sock.inputStream
                 output = sock.outputStream
@@ -259,7 +274,7 @@ class HuaweiWatchClient(
                 val stage = when {
                     msg.contains("Huawei ID", ignoreCase = true) -> 2
                     msg.contains("confirm", ignoreCase = true) || msg.contains("HiChain", ignoreCase = true) || msg.contains("PIN", ignoreCase = true) -> 4
-                    msg.contains("RFCOMM", ignoreCase = true) || msg.contains("01/01", ignoreCase = true) || msg.contains("socket", ignoreCase = true) -> 3
+                    msg.contains("RFCOMM", ignoreCase = true) || msg.contains("Bluetooth channel", ignoreCase = true) || msg.contains("read failed", ignoreCase = true) || msg.contains("01/01", ignoreCase = true) || msg.contains("socket", ignoreCase = true) -> 3
                     else -> 5
                 }
                 failStage(stage, msg)
@@ -698,10 +713,10 @@ class HuaweiWatchClient(
             Log.d(TAG, "DictSync class=$dictClass ts=$tsMs fields=$map")
             when (dictClass) {
                 10002 -> {
-                    // Blood Pressure: 2006=systolic, 2007=diastolic, 2002/2018/2008=pulse
+                    // Blood Pressure: 2006=systolic, 2007=diastolic, 10002537=cuff pulse (Watch D3 verified!)
                     val sys = (map[2006] ?: map[100021] ?: map[1])?.toInt() ?: continue
                     val dia = (map[2007] ?: map[100022] ?: map[2])?.toInt() ?: continue
-                    val pulse = (map[2002] ?: map[2018] ?: map[2008] ?: map[100023])?.toInt()?.takeIf { it in 30..230 }
+                    val pulse = (map[10002537] ?: map[2002] ?: map[2018] ?: map[2008] ?: map[100023])?.toInt()?.takeIf { it in 30..230 }
                     if (sys in 60..250 && dia in 35..170 && sys > dia) {
                         bpList.add(
                             BloodPressureRow(

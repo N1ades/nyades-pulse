@@ -1,11 +1,18 @@
 package com.nyades.pulse.service
 
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioManager
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.KeyEvent
 import androidx.core.content.FileProvider
 import com.nyades.pulse.NativeCore
@@ -66,8 +73,10 @@ data class PulseUiState(
     val bleStatus: String = "Idle",
     val bridgeRunning: Boolean = false,
     val bridgeClientIp: String? = null,
+    val bridgePausedByPhone: Boolean = false,
     val bridgeStatus: String = "Off",
     val localIp: String = "127.0.0.1",
+    val batteryOptimized: Boolean = false,
     // Live Telemetry
     val hrLive: Boolean = false,
     val bpm: Int = 0,
@@ -129,9 +138,12 @@ object PulseController : WatchListener, BleHrListener {
     private val hcScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val initialized = AtomicBoolean(false)
     private val tickerRunning = AtomicBoolean(false)
+    private val userDisconnected = AtomicBoolean(false)
     private val bridgeGen = java.util.concurrent.atomic.AtomicLong(0L)
     private var beatPhase = false
     private var lastDbSaveMs = 0L
+    private var lastAutoReconnectMs = 0L
+    private var autoReconnectAttempts = 0
     private var wasWatchConnectedBeforeBridge = false
 
     private val _state = MutableStateFlow(PulseUiState())
@@ -166,6 +178,7 @@ object PulseController : WatchListener, BleHrListener {
                 }
             },
             onAcquireRfcomm = {
+                ensureForegroundService()
                 bridgeGen.incrementAndGet()
                 val activeOrConnecting = watchClient.isConnected() || watchClient.isConnecting()
                 if (activeOrConnecting) {
@@ -200,6 +213,7 @@ object PulseController : WatchListener, BleHrListener {
                     it.copy(
                         bridgeRunning = running,
                         bridgeClientIp = clientIp,
+                        bridgePausedByPhone = bridgeServer.isYieldedToPhone(),
                         bridgeStatus = status,
                         localIp = bridgeServer.getLocalWifiIp(),
                     )
@@ -222,10 +236,77 @@ object PulseController : WatchListener, BleHrListener {
         refreshBondedWatches()
         reloadHealthCacheFromDb()
         refreshHealthConnectStatus()
+        refreshBatteryOptimizationState()
+        registerBluetoothReceiver(ctx)
         if (cfg.bridgeEnabled) {
             bridgeServer.start()
+            ensureForegroundService()
         }
         startTicker()
+    }
+
+    fun refreshBatteryOptimizationState() {
+        val ctx = appContext ?: return
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val ignoring = pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: true
+        _state.update { it.copy(batteryOptimized = !ignoring) }
+    }
+
+    fun requestIgnoreBatteryOptimizations() {
+        val ctx = appContext ?: return
+        runCatching {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:${ctx.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            ctx.startActivity(intent)
+        }.onFailure {
+            runCatching {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }
+        }
+    }
+
+    private fun registerBluetoothReceiver(ctx: Context) {
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+        }
+        val rx = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, intent: Intent?) {
+                val act = intent?.action ?: return
+                if (act == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                    val st = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    if (st == BluetoothAdapter.STATE_ON) {
+                        autoReconnectAttempts = 0
+                        lastAutoReconnectMs = 0L
+                    }
+                } else if (act == BluetoothDevice.ACTION_ACL_CONNECTED) {
+                    val dev = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    }
+                    val mac = _state.value.config.watchMac.trim()
+                    if (dev != null && mac.isNotBlank() && dev.address.equals(mac, ignoreCase = true)) {
+                        // Watch just came back into BT range -> speed up auto-reconnect if phone owns watch
+                        autoReconnectAttempts = 0
+                        lastAutoReconnectMs = 0L
+                    }
+                }
+            }
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ctx.registerReceiver(rx, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                ctx.registerReceiver(rx, filter)
+            }
+        }
     }
 
     fun reloadHealthCacheFromDb() {
@@ -433,20 +514,46 @@ object PulseController : WatchListener, BleHrListener {
 
     fun connectWatch(forceRepair: Boolean = false) {
         ensureForegroundService()
+        userDisconnected.set(false)
+        autoReconnectAttempts = 0
         val cfg = _state.value.config
+        val needYieldBridge = bridgeServer.hasActiveClient() || _state.value.bridgeClientIp != null
         _state.update { it.copy(watchConnecting = true, watchStageFailed = false) }
         ioPool.execute {
+            if (needYieldBridge) {
+                // Cleanly yield Windows PC Bridge RFCOMM first so Watch D3 never returns "read failed"!
+                bridgeServer.pauseForPhone(temporaryMs = 0L)
+                _state.update { it.copy(bridgePausedByPhone = true) }
+                postNotice("Paused PC Bridge — connecting Watch on Phone…")
+                Thread.sleep(650L)
+            }
             watchClient.connect(cfg.watchMac, cfg.huaweiId, forceRepair, cfg.liveHrEnabled, cfg.liveHrActiveRri)
             _state.update {
                 it.copy(
                     watchConnecting = watchClient.isConnecting(),
                     watchHasSavedToken = cfg.watchMac.isNotBlank() && store.hasHiChainToken(cfg.watchMac),
+                    bridgePausedByPhone = bridgeServer.isYieldedToPhone(),
                 )
             }
         }
     }
 
+    fun resumePcBridge() {
+        userDisconnected.set(true)
+        ioPool.execute {
+            if (watchClient.isConnected() || watchClient.isConnecting()) {
+                watchClient.disconnect()
+                Thread.sleep(350L)
+            }
+            bridgeServer.resumeFromPhone()
+            _state.update { it.copy(bridgePausedByPhone = false, watchConnected = false) }
+            postNotice("PC Bridge resumed — Windows PC can reconnect now")
+            notifyForegroundService()
+        }
+    }
+
     fun cancelWatchConnect() {
+        userDisconnected.set(true)
         ioPool.execute {
             watchClient.cancelConnect()
             _state.update { it.copy(watchConnecting = false, watchWaitingConfirm = false, watchConfirmSeconds = 0) }
@@ -454,9 +561,19 @@ object PulseController : WatchListener, BleHrListener {
     }
 
     fun disconnectWatch() {
+        userDisconnected.set(true)
         ioPool.execute {
             watchClient.disconnect()
-            _state.update { it.copy(watchConnected = false, watchStatus = "Disconnected") }
+            if (bridgeServer.isYieldedToPhone()) {
+                bridgeServer.resumeFromPhone()
+            }
+            _state.update {
+                it.copy(
+                    watchConnected = false,
+                    watchStatus = "Disconnected",
+                    bridgePausedByPhone = false,
+                )
+            }
             notifyForegroundService()
         }
     }
@@ -489,12 +606,30 @@ object PulseController : WatchListener, BleHrListener {
         if (_state.value.watchSyncing) return
         _state.update { it.copy(watchSyncing = true) }
         ioPool.execute {
+            val borrowedFromPc = !watchClient.isConnected() && (bridgeServer.hasActiveClient() || _state.value.bridgeClientIp != null)
             try {
-                watchClient.syncHealth()
+                if (borrowedFromPc) {
+                    val cfg = _state.value.config
+                    if (cfg.watchMac.isBlank() || cfg.huaweiId.isBlank()) {
+                        postNotice("Configure Watch & Huawei ID first")
+                        return@execute
+                    }
+                    postNotice("Pausing PC Bridge briefly to sync Watch D3 health…")
+                    bridgeServer.pauseForPhone(temporaryMs = 25_000L)
+                    Thread.sleep(700L)
+                    // connect() automatically runs syncHealth() at end of post-auth!
+                    watchClient.connect(cfg.watchMac, cfg.huaweiId, false, false, false)
+                    Thread.sleep(500L)
+                    watchClient.disconnect()
+                    bridgeServer.resumeFromPhone()
+                } else {
+                    watchClient.syncHealth()
+                }
             } catch (e: Exception) {
+                if (borrowedFromPc) bridgeServer.resumeFromPhone()
                 postNotice(e.message ?: "Watch sync error")
             } finally {
-                _state.update { it.copy(watchSyncing = false) }
+                _state.update { it.copy(watchSyncing = false, bridgePausedByPhone = bridgeServer.isYieldedToPhone()) }
             }
         }
     }
@@ -677,6 +812,7 @@ object PulseController : WatchListener, BleHrListener {
                 try {
                     Thread.sleep(250L)
                     tickOscAndTouch()
+                    tickAutoReconnect()
                 } catch (_: InterruptedException) {
                     break
                 } catch (_: Exception) {
@@ -764,6 +900,46 @@ object PulseController : WatchListener, BleHrListener {
                         ioPool.execute { runCatching { watchClient.fireTouchHaptic(label, haptic) } }
                     }
                 }
+            }
+        }
+    }
+
+    private fun tickAutoReconnect() {
+        if (userDisconnected.get()) return
+        val s = _state.value
+        val cfg = s.config
+        if (cfg.deviceMode != "huawei") return
+        if (s.watchConnected || s.watchConnecting || s.watchSyncing) return
+        if (s.bridgeClientIp != null || bridgeServer.hasActiveClient()) return
+        if (watchClient.isPausedForBridge()) return
+        if (!s.watchHasSavedToken || cfg.watchMac.isBlank() || cfg.huaweiId.length !in 6..32) return
+        // Only auto-reconnect if we are explicitly in phone-owned mode OR user already connected once this session
+        if (!s.bridgePausedByPhone && s.watchStage == 0) return
+
+        val now = System.currentTimeMillis()
+        val backoffMs = when (autoReconnectAttempts) {
+            0 -> 5_000L
+            1 -> 10_000L
+            2 -> 20_000L
+            else -> 45_000L
+        }
+        if (now - lastAutoReconnectMs < backoffMs) return
+        val btOn = runCatching {
+            val mgr = appContext?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            mgr?.adapter?.isEnabled == true
+        }.getOrDefault(false)
+        if (!btOn) return
+
+        lastAutoReconnectMs = now
+        autoReconnectAttempts = (autoReconnectAttempts + 1).coerceAtMost(10)
+        ioPool.execute {
+            if (!userDisconnected.get() && !watchClient.isConnected() && !watchClient.isConnecting() && !bridgeServer.hasActiveClient()) {
+                _state.update { it.copy(watchConnecting = true, watchStageFailed = false) }
+                watchClient.connect(cfg.watchMac, cfg.huaweiId, false, cfg.liveHrEnabled, cfg.liveHrActiveRri)
+                if (watchClient.isConnected()) {
+                    autoReconnectAttempts = 0
+                }
+                _state.update { it.copy(watchConnecting = watchClient.isConnecting()) }
             }
         }
     }

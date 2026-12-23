@@ -502,8 +502,8 @@ fun BridgeTabScreen(state: PulseUiState, s: Strings, onRequestBtPermissions: () 
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                // Live 5-Stage Visual Connection Stepper (ALWAYS visible right above Connect!)
-                if (state.watchStage > 0 || state.watchConnected || state.watchStageFailed) {
+                // Live 5-Stage Visual Connection Stepper (hidden while PC Bridge actively owns Watch RFCOMM)
+                if ((state.watchStage > 0 || state.watchConnected || state.watchStageFailed) && state.bridgeClientIp == null) {
                     Spacer(Modifier.height(8.dp))
                     WatchConnectionStepper(state)
                 }
@@ -539,6 +539,33 @@ fun BridgeTabScreen(state: PulseUiState, s: Strings, onRequestBtPermissions: () 
                                 fontSize = 12.sp,
                             )
                         }
+                    }
+                }
+
+                // Clear PC Bridge active notice so user never wonders why Watch RFCOMM is busy
+                if (state.bridgeClientIp != null && !state.watchConnected) {
+                    Spacer(Modifier.height(10.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(PulseColors.EmeraldSoft)
+                            .border(1.dp, PulseColors.Emerald.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            "PC Bridge Active (${state.bridgeClientIp})",
+                            color = PulseColors.Emerald,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                        )
+                        Text(
+                            s.pcOwnsWatchBanner,
+                            color = PulseColors.TextPrimary,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                        )
                     }
                 }
 
@@ -578,11 +605,15 @@ fun BridgeTabScreen(state: PulseUiState, s: Strings, onRequestBtPermissions: () 
                                 shape = RoundedCornerShape(14.dp),
                             ) {
                                 Text(
-                                    if (state.watchHasSavedToken) s.connect else s.pairAndConnect,
+                                    when {
+                                        state.bridgeClientIp != null -> s.useOnPhone
+                                        state.watchHasSavedToken -> s.connect
+                                        else -> s.pairAndConnect
+                                    },
                                     fontWeight = FontWeight.Bold,
                                 )
                             }
-                            if (state.watchHasSavedToken) {
+                            if (state.watchHasSavedToken && state.bridgeClientIp == null) {
                                 OutlinedButton(
                                     onClick = {
                                         onRequestBtPermissions()
@@ -668,10 +699,44 @@ fun BridgeTabScreen(state: PulseUiState, s: Strings, onRequestBtPermissions: () 
                 text = state.bridgeStatus,
                 color = when {
                     state.bridgeClientIp != null -> PulseColors.Emerald
+                    state.bridgePausedByPhone -> PulseColors.Amber
                     state.bridgeRunning -> PulseColors.Cyan
                     else -> PulseColors.TextMuted
                 },
             )
+            if (state.bridgePausedByPhone) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { PulseController.resumePcBridge() },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text(s.resumePcBridge, color = PulseColors.Emerald, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1) }
+            }
+            if (state.batteryOptimized) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(PulseColors.Amber.copy(alpha = 0.14f))
+                        .border(1.dp, PulseColors.Amber.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        s.batteryKeepAliveTitle,
+                        color = PulseColors.Amber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = { PulseController.requestIgnoreBatteryOptimizations() },
+                        shape = RoundedCornerShape(10.dp),
+                    ) { Text(s.batteryKeepAliveBtn, color = PulseColors.TextPrimary, fontSize = 11.sp) }
+                }
+            }
             Spacer(Modifier.height(12.dp))
 
             Row(

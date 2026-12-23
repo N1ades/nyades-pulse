@@ -131,6 +131,10 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         PulseController.refreshHealthConnectStatus()
+        PulseController.refreshBatteryOptimizationState()
+        if (PulseController.state.value.config.bridgeEnabled) {
+            PulseController.ensureForegroundService()
+        }
     }
 
     private fun requestRuntimePermissions() {

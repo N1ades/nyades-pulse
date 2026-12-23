@@ -62,10 +62,43 @@ class PcBridgeServer(
     private var activeClientOut: OutputStream? = null
     @Volatile
     private var activeClientMode: Int = 0
+    @Volatile
+    private var rfcommYieldedToPhone: Boolean = false
+    @Volatile
+    private var temporaryPauseUntilMs: Long = 0L
     private val txLock = Any()
     private val clientLock = Any()
 
     fun isRunning(): Boolean = running.get()
+    fun hasActiveClient(): Boolean = activeClientSocket?.let { !it.isClosed } ?: false
+    fun isYieldedToPhone(): Boolean = rfcommYieldedToPhone
+
+    /** Cleanly disconnects the active PC client and pauses PC RFCOMM takeovers so the phone can own Watch D3. */
+    fun pauseForPhone(temporaryMs: Long = 0L) {
+        if (temporaryMs > 0L) {
+            temporaryPauseUntilMs = System.currentTimeMillis() + temporaryMs
+        } else {
+            rfcommYieldedToPhone = true
+            temporaryPauseUntilMs = 0L
+        }
+        runCatching { activeClientSocket?.close() }
+        if (running.get()) {
+            onBridgeState(
+                true,
+                null,
+                if (temporaryMs > 0L) "Paused briefly for phone sync…" else "Paused (Watch active on Phone)",
+            )
+        }
+    }
+
+    /** Allows Windows PC to resume Watch D3 RFCOMM tunnel immediately. */
+    fun resumeFromPhone() {
+        rfcommYieldedToPhone = false
+        temporaryPauseUntilMs = 0L
+        if (running.get()) {
+            onBridgeState(true, null, "Listening on :${getPort()}")
+        }
+    }
 
     fun start() {
         if (running.getAndSet(true)) return
@@ -214,6 +247,16 @@ class PcBridgeServer(
             activeClientMode = reqMode
 
             if (reqMode == 1) {
+                // Respect explicit Phone ownership or active quick phone sync so PC & Phone never fight over RFCOMM!
+                if (rfcommYieldedToPhone || System.currentTimeMillis() < temporaryPauseUntilMs) {
+                    val msg = if (rfcommYieldedToPhone) {
+                        "Watch is active on Phone — tap Resume PC Bridge on phone"
+                    } else {
+                        "Phone is syncing Watch health — retrying in a moment"
+                    }
+                    sendEncryptedFrame(bridgeHandle, out, MSG_ERROR, msg.toByteArray())
+                    throw IOException(msg)
+                }
                 // RFCOMM tunnel mode: pause standalone watch client so Watch RFCOMM has 1 exclusive owner
                 val mac = getWatchMac().trim().uppercase()
                 if (mac.isEmpty()) {
@@ -322,7 +365,12 @@ class PcBridgeServer(
                 onReleaseRfcomm()
             }
             if (running.get()) {
-                onBridgeState(true, null, "Listening on :${getPort()}")
+                val status = when {
+                    rfcommYieldedToPhone -> "Paused (Watch active on Phone)"
+                    System.currentTimeMillis() < temporaryPauseUntilMs -> "Paused briefly for phone sync…"
+                    else -> "Listening on :${getPort()}"
+                }
+                onBridgeState(true, null, status)
             }
         }
     }

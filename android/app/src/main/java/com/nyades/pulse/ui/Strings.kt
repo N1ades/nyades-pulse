@@ -103,6 +103,15 @@ class Strings(val ru: Boolean) {
     val repairWatch get() = if (ru) "Перепривязать" else "Re-pair"
     val cancel get() = if (ru) "Отмена" else "Cancel"
     val disconnect get() = if (ru) "Отключить" else "Disconnect"
+    val useOnPhone get() = if (ru) "Переключить на телефон" else "Use Watch on Phone"
+    val resumePcBridge get() = if (ru) "Вернуть мост ПК" else "Resume PC Bridge"
+    val pcOwnsWatchBanner get() = if (ru) {
+        "Часы подключены к ПК через этот телефон (PC ON). Нажмите кнопку ниже, если хотите управлять ими прямо с телефона."
+    } else {
+        "Watch D3 is actively connected to your Windows PC via Phone Bridge (PC ON). Tap below to switch control to this phone."
+    }
+    val batteryKeepAliveTitle get() = if (ru) "Работа в фоне 24/7 (без сна)" else "Keep Alive 24/7 (Battery)"
+    val batteryKeepAliveBtn get() = if (ru) "Разрешить" else "Allow"
     val openBtSettings get() = if (ru) "Настройки Bluetooth" else "Bluetooth Settings"
     val scanBle get() = if (ru) "Поиск BLE 0x180D" else "Scan BLE 0x180D"
     val huaweiIdLabel get() = if (ru) "Huawei ID (цифры аккаунта)" else "Huawei ID (numeric account ID)"

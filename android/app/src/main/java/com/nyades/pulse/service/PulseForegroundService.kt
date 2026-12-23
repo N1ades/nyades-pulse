@@ -78,7 +78,7 @@ class PulseForegroundService : Service() {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NyadesPulse::BridgeLock")?.apply {
             setReferenceCounted(false)
-            runCatching { acquire(12 * 60 * 60 * 1000L) }
+            runCatching { acquire() }
         }
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -102,6 +102,10 @@ class PulseForegroundService : Service() {
             return START_NOT_STICKY
         }
         isRunning = true
+        runCatching {
+            if (wakeLock?.isHeld == false) wakeLock?.acquire()
+            if (wifiLock?.isHeld == false) wifiLock?.acquire()
+        }
         val notif = buildNotification(this, PulseController.state.value)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(

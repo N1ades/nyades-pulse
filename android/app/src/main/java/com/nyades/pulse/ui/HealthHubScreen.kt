@@ -226,7 +226,7 @@ private fun SyncAndFitBannerCard(
             }
             Button(
                 onClick = { PulseController.syncHealth() },
-                enabled = state.watchConnected && !state.watchSyncing,
+                enabled = (state.watchConnected || state.bridgeClientIp != null) && !state.watchSyncing,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = PulseColors.Cyan,
                     contentColor = Color(0xFF04131E),
