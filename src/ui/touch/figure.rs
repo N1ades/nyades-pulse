@@ -1,7 +1,6 @@
 //! The contour, glass bevel and soft studio light are generated at the current
 //! display scale. Selection, input and focus are drawn separately every frame.
 use super::{Canvas, Paint, Rect, theme};
-use tiny_skia::{FillRule, PathBuilder, Pixmap, Transform};
 
 pub(super) const CENTER: f32 = 34. + super::MAP_WIDTH * 0.5;
 const FRAME: Rect = Rect::new(CENTER - 214., 106., 428., 506.);
@@ -123,24 +122,14 @@ impl Figure {
         let w = (FRAME.w * scale).round() as u32;
         let h = (FRAME.h * scale).round() as u32;
         let dark = theme::is_dark(p.bg);
-        #[cfg(feature = "rust-glass-ui")]
-        let clear = cv.split && cv.glass[4] < 0.36;
-        #[cfg(not(feature = "rust-glass-ui"))]
-        let clear = false;
+        let clear = !p.solid && cv.opacity() < 0.24;
         let key = (w, h, p.accent, p.bg, p.fg, p.solid, back, clear);
         if self.stamp != Some(key) {
             self.bgra = shade(&outline(back), w, h, scale, p, dark, clear);
             self.stamp = Some(key);
         }
-        #[cfg(feature = "rust-glass-ui")]
-        if cv.split && !clear {
-            // Glass controls sample the figure behind them.
-            std::mem::swap(&mut cv.content, &mut cv.pixels);
-            cv.blit_plane(FRAME, w, h, &self.bgra);
-            std::mem::swap(&mut cv.content, &mut cv.pixels);
-            return;
-        }
-        // At zero opacity only ink survives. Use a faint filled mask.
+        // Media/figure silhouette stays crisp in the foreground ink layer across all glass opacities;
+        // ZoneButtons cut ink cleanly beneath their own Liquid Glass pills.
         cv.blit_plane(FRAME, w, h, &self.bgra);
     }
 }
@@ -248,6 +237,81 @@ fn ribbons(x: f32, y: f32) -> (f32, f32) {
     )
 }
 
+/// Pure-Rust 4×4 supersampled non-zero winding polygon rasterizer producing a BGRA alpha mask.
+fn rasterize_polygon_mask(path: &[(f32, f32)], w: u32, h: u32, scale: f32) -> Vec<u8> {
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut out = vec![0u8; wu.saturating_mul(hu).saturating_mul(4)];
+    if path.len() < 3 || wu == 0 || hu == 0 {
+        return out;
+    }
+    let scaled: Vec<(f32, f32)> = path
+        .iter()
+        .map(|&(x, y)| ((x - FRAME.x) * scale, (y - FRAME.y) * scale))
+        .collect();
+    let n = scaled.len();
+    let mut edges: Vec<(f32, f32, f32, f32, i32)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let (x0, y0) = scaled[i];
+        let (x1, y1) = scaled[(i + 1) % n];
+        if (y1 - y0).abs() > 1e-5 {
+            let dir = if y1 > y0 { 1 } else { -1 };
+            let (ymin, ymax, x_at_min, inv_slope) = if y1 > y0 {
+                (y0, y1, x0, (x1 - x0) / (y1 - y0))
+            } else {
+                (y1, y0, x1, (x0 - x1) / (y0 - y1))
+            };
+            edges.push((ymin, ymax, x_at_min, inv_slope, dir));
+        }
+    }
+    let mut xs: Vec<(f32, i32)> = Vec::with_capacity(32);
+    let mut row_cov = vec![0u8; wu];
+    for py in 0..hu {
+        row_cov.fill(0);
+        for sy in 0..4u8 {
+            let scan_y = py as f32 + (f32::from(sy) + 0.5) * 0.25;
+            xs.clear();
+            for &(ymin, ymax, x_at_min, inv_slope, dir) in &edges {
+                if scan_y >= ymin && scan_y < ymax {
+                    xs.push((x_at_min + (scan_y - ymin) * inv_slope, dir));
+                }
+            }
+            if xs.len() < 2 {
+                continue;
+            }
+            xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding = 0i32;
+            let mut span_start = 0.0f32;
+            for &(x, dir) in &xs {
+                let prev = winding;
+                winding += dir;
+                if prev == 0 && winding != 0 {
+                    span_start = x;
+                } else if prev != 0 && winding == 0 {
+                    let x0 = (span_start.floor() as isize).clamp(0, wu as isize) as usize;
+                    let x1 = (x.ceil() as isize).clamp(0, wu as isize) as usize;
+                    for px in x0..x1 {
+                        let base_x = px as f32;
+                        for sx in 0..4u8 {
+                            let sample_x = base_x + (f32::from(sx) + 0.5) * 0.25;
+                            if sample_x >= span_start && sample_x < x {
+                                row_cov[px] = row_cov[px].saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let row_off = py * wu * 4;
+        for (px, &cov) in row_cov.iter().enumerate() {
+            if cov > 0 {
+                out[row_off + px * 4 + 3] = (u16::from(cov) * 255 / 16) as u8;
+            }
+        }
+    }
+    out
+}
+
 fn shade(
     path: &[(f32, f32)],
     w: u32,
@@ -257,40 +321,20 @@ fn shade(
     dark: bool,
     clear: bool,
 ) -> Vec<u8> {
-    let Some(mut map) = Pixmap::new(w, h) else {
-        return Vec::new();
-    };
-    let mut pen = PathBuilder::new();
-    for (i, &(x, y)) in path.iter().enumerate() {
-        if i == 0 {
-            pen.move_to(x - FRAME.x, y - FRAME.y)
-        } else {
-            pen.line_to(x - FRAME.x, y - FRAME.y)
-        }
+    let mut out = rasterize_polygon_mask(path, w, h, scale);
+    if out.is_empty() {
+        return out;
     }
-    pen.close();
-    let Some(shape) = pen.finish() else {
-        return Vec::new();
-    };
-    map.fill_path(
-        &shape,
-        &tiny_skia::Paint::default(),
-        FillRule::Winding,
-        Transform::from_scale(scale, scale),
-        None,
-    );
     if clear {
-        let mut mask = map.take();
-        for px in mask.chunks_exact_mut(4) {
+        for px in out.chunks_exact_mut(4) {
             px[..3].copy_from_slice(&p.bg.to_le_bytes()[..3]);
             px[3] = (f32::from(px[3]) * 0.17) as u8;
         }
-        return mask;
+        return out;
     }
     let stride = w as usize;
-    let depths = bevel(map.data(), stride, h as usize);
+    let depths = bevel(&out, stride, h as usize);
     let normals = smooth_depths(&depths, stride, scale);
-    let mut out = map.take();
     let mix = theme::blend;
     let ice = mix(0x5aeaff, p.accent, if dark { 0.32 } else { 0.16 });
     let iris = mix(0x9d87ff, p.accent, 0.10);

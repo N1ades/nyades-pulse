@@ -26,7 +26,7 @@ use crate::contact::{BODY_ZONES, ContactStatus};
 use crate::proto::{GalleryWidget, NotifStyle, WatchAlarm, WatchFaceLayout};
 use crate::runtime::AppSnapshot;
 use crate::studio::{self, BgKind, COLOR_SWATCHES, FrameKind, ScreenDesign, ScreenMode};
-use crate::theme::{self, NAMES};
+use crate::theme;
 use crate::watch::{LinkState, TransferState, WatchCmd};
 use crate::win::{CropSpec, HwtPreview};
 use std::time::{Duration, Instant};
@@ -187,21 +187,47 @@ pub struct InputState {
 }
 
 #[derive(Clone, Copy)]
-struct Paint {
-    bg: u32,
-    panel: u32,
-    raised: u32,
-    fg: u32,
-    muted: u32,
-    accent: u32,
-    on_accent: u32,
-    line: u32,
-    edge: u32,
-    ok: u32,
-    warn: u32,
-    err: u32,
-    solid:bool,
-    still:bool,
+pub(super) struct Paint {
+    pub(super) bg: u32,
+    pub(super) panel: u32,
+    pub(super) raised: u32,
+    pub(super) fg: u32,
+    pub(super) muted: u32,
+    pub(super) accent: u32,
+    pub(super) on_accent: u32,
+    pub(super) line: u32,
+    pub(super) edge: u32,
+    pub(super) ok: u32,
+    pub(super) warn: u32,
+    pub(super) err: u32,
+    pub(super) solid: bool,
+    pub(super) still: bool,
+    pub(super) lg: crate::theme::LgPaint,
+}
+
+impl Paint {
+    pub(super) fn from_theme_and_acc(
+        t: theme::Theme,
+        acc: crate::canvas::Accessibility,
+        rg_fallback: bool,
+    ) -> Self {
+        let base = Self::from(t);
+        let lg = crate::theme::LgPaint::from_theme(t, acc, !rg_fallback);
+        let wc = if acc.high_contrast {
+            theme::ink(base.bg)
+        } else {
+            base.fg
+        };
+        Self {
+            solid: rg_fallback || base.solid || acc.solid || acc.high_contrast,
+            still: rg_fallback || base.still || acc.still || acc.high_contrast,
+            fg: wc,
+            muted: if acc.high_contrast { wc } else { base.muted },
+            edge: if acc.high_contrast { wc } else { base.edge },
+            lg,
+            ..base
+        }
+    }
 }
 
 impl From<theme::Theme> for Paint {
@@ -212,6 +238,7 @@ impl From<theme::Theme> for Paint {
         let layers=[panel,bg,raised];
         let read=|c|theme::legible(c,&layers);
         let accent=read(accent);
+        let lg = crate::theme::LgPaint::from_theme(t, crate::canvas::Accessibility::default(), true);
         Self {
             bg,panel,raised,fg:read(fg),
             // Secondary labels still carry settings, alarms and units. Allow a
@@ -226,6 +253,7 @@ impl From<theme::Theme> for Paint {
             warn:read(if dark {0xffcc75}else{0x834500}),
             err:read(if dark {0xff949d}else{0xb01937}),
             solid:t.reduce_transparency,still:t.reduce_motion,
+            lg,
         }
     }
 }
@@ -245,6 +273,10 @@ pub struct UiState {
     pub startup: bool,
     pub overlay: Overlay,
     pub updater: crate::updater::Snapshot,
+    pub(crate) appearance: liquid_glass_win::ui::AppearanceState,
+    pub(crate) ui_kit: liquid_glass_win::ui::UiKit,
+    pub(crate) ime_preedit: String,
+    pub(crate) raw_press: (f32, f32),
     appearance_undo: Option<theme::Theme>,
     color_slot: usize,
     audio: crate::audio::Panel,
@@ -543,6 +575,10 @@ impl UiState {
             startup,
             overlay: if onboarding_done { Overlay::None } else { Overlay::Onboarding(0) },
             updater: crate::updater::Snapshot::default(),
+            appearance: liquid_glass_win::ui::AppearanceState::default(),
+            ui_kit: liquid_glass_win::ui::UiKit::new(),
+            ime_preedit: String::new(),
+            raw_press: (-999.0, -999.0),
             appearance_undo: None,
             color_slot: 3,
             audio: crate::audio::Panel::default(),
@@ -654,9 +690,49 @@ impl UiState {
     }
 
     pub fn on_char(&mut self, ch: char) {
+        if self.overlay == Overlay::ThemeMenu && self.appearance.hex_edit.is_some() {
+            self.on_appearance_char(ch, Instant::now());
+            return;
+        }
         if self.active_edit.is_some() && !ch.is_control() {
             self.insert_edit(ch.encode_utf8(&mut [0; 4]));
         }
+    }
+
+    pub(crate) fn on_appearance_char(&mut self, ch: char, now: Instant) {
+        if let Some(ed) = self.appearance.hex_edit.as_mut()
+            && ed.insert_char(ch, now)
+        {
+            self.appearance.sync_live_hex(&mut self.settings.theme);
+        }
+    }
+
+    pub(crate) fn on_appearance_key(&mut self, key: liquid_glass_win::window::Key, now: Instant) {
+        use liquid_glass_win::ui::EditKeyOutcome;
+        use liquid_glass_win::window::Key as LgKey;
+        if let Some(ed) = self.appearance.hex_edit.as_mut() {
+            match ed.on_key(key, now) {
+                EditKeyOutcome::Commit => {
+                    let _ = self.appearance.commit_hex(&mut self.settings.theme);
+                }
+                EditKeyOutcome::Cancel => {
+                    self.appearance.hex_edit = None;
+                }
+                EditKeyOutcome::Modified => {
+                    let _ = self.appearance.sync_live_hex(&mut self.settings.theme);
+                }
+                EditKeyOutcome::Ignored => {}
+            }
+            return;
+        }
+        if key == LgKey::Escape {
+            if self.appearance.handle_escape() {
+                self.ui_kit.focus.clear();
+                self.overlay = Overlay::None;
+            }
+            return;
+        }
+        let _ = self.ui_kit.focus.on_key(key, false);
     }
 
     pub(crate) fn audio_busy(&self) -> bool {
@@ -664,6 +740,38 @@ impl UiState {
     }
 
     pub fn on_key(&mut self, key: Key, clip: Option<&str>) -> UiAction {
+        if self.overlay == Overlay::ThemeMenu {
+            use liquid_glass_win::window::Key as LgKey;
+            let now = Instant::now();
+            if key == Key::Paste
+                && let Some(txt) = clip
+                && let Some(ed) = self.appearance.hex_edit.as_mut()
+            {
+                if ed.insert_str(txt, now) {
+                    let _ = self.appearance.sync_live_hex(&mut self.settings.theme);
+                }
+                return UiAction::None;
+            }
+            let lg_key = match key {
+                Key::Backspace => Some(LgKey::Backspace),
+                Key::Enter => Some(LgKey::Enter),
+                Key::Escape => Some(LgKey::Escape),
+                Key::Tab => Some(LgKey::Tab),
+                Key::BackTab => Some(LgKey::BackTab),
+                Key::Paste => Some(LgKey::Paste),
+                Key::SelectAll => Some(LgKey::SelectAll),
+                Key::Space => Some(LgKey::Space),
+                Key::Left => Some(LgKey::Left),
+                Key::Right => Some(LgKey::Right),
+                Key::Home => Some(LgKey::Home),
+                Key::End => Some(LgKey::End),
+                _ => None,
+            };
+            if let Some(k) = lg_key {
+                self.on_appearance_key(k, now);
+            }
+            return UiAction::None;
+        }
         if self.page==Page::Media && self.overlay==Overlay::None && self.active_edit.is_none() {
             match key {
                 Key::AudioSpeaker=>self.audio_toggle(crate::audio::Direction::Speaker),
@@ -772,7 +880,9 @@ impl UiState {
         let target=self.nav_target();
         let ripple=self.page==Page::Contacts && self.overlay==Overlay::None && self.touch_map.ripple.is_some();
         let nav=!self.focus.by_keyboard && self.lens_pos>=0. && (self.lens_pos-target).abs()>0.002;
-        !self.settings.theme.reduce_motion && (ripple || nav)
+        let kit = self.overlay == Overlay::ThemeMenu
+            && self.ui_kit.wants_animation(self.appearance.hex_edit.as_ref());
+        !self.settings.theme.reduce_motion && (ripple || nav || kit)
     }
     pub(crate) fn connection_busy(&self) -> bool {
         self.connection.phase.busy()
@@ -795,6 +905,8 @@ impl UiState {
         self.interval.press=None;
         if self.overlay==Overlay::CallTest { self.close_call_sheet(); }
         self.focus.blur();
+        self.ui_kit.release_drags();
+        self.ui_kit.focus.blur();
         self.test_capture=None;
         self.drag_slider=None;
         self.drag_crop=None;
@@ -1025,8 +1137,15 @@ impl UiState {
         self.audio_tip = None;
         let owner=(self.page,self.overlay);
         if self.page!=Page::Studio||self.studio_tab==StudioTab::Wear { self.studio_player.clear(); }
-        if self.overlay != Overlay::ThemeMenu { self.appearance_undo = None; }
+        if self.overlay != Overlay::ThemeMenu {
+            self.appearance_undo = None;
+            self.appearance.reset_transient();
+        }
         cv.controls.clear();
+        if inp.pressed {
+            let ox = if cv.origin > 0.0 { RAIL } else { 0.0 };
+            self.raw_press = (inp.mx + ox, inp.my);
+        }
         let mut inp=self.focus.start(inp);
         if inp.clicked && self.active_edit.is_some() && self.focus.edit_rect.is_none_or(|r|!r.contains(inp.mx,inp.my)) {
             self.commit_edit();
@@ -1035,21 +1154,22 @@ impl UiState {
                 || (self.overlay==Overlay::CallTest && call_test::cancel_hit(inp));
             if self.active_edit.is_some()&&!stop{inp.clicked=false;}
         }
-        let p = Paint::from(self.settings.theme);
-        #[cfg(feature="rust-glass-ui")]
-        let p={
-            let a=cv.accessibility;
-            let wc=if a.high_contrast {theme::ink(p.bg)}else{p.fg};
-            Paint{
-                solid:cv.rg_fallback||p.solid||a.solid||a.high_contrast,
-                still:cv.rg_fallback||p.still||a.still||a.high_contrast,
-                fg:wc,
-                muted:if a.high_contrast {wc}else{p.muted},
-                edge:if a.high_contrast {wc}else{p.edge},
-                ..p
-            }
-        };
+        let p = Paint::from_theme_and_acc(self.settings.theme, cv.accessibility, cv.rg_fallback);
         let (w, h) = cv.logical_size();
+        let (w_px, h_px) = cv.size();
+        let ox = if cv.origin > 0.0 { RAIL } else { 0.0 };
+        cv.set_uniforms(crate::canvas::FrameUniforms::from_theme_paint(
+            w_px as u32,
+            h_px as u32,
+            cv.scale(),
+            self.settings.theme,
+            p.lg,
+            cv.window_active,
+            (inp.mx + ox, inp.my),
+            ox,
+            8.0,
+            crate::canvas::GlassCorner::Squircle,
+        ));
         if !inp.down {
             self.drag_slider = None;
             self.drag_crop = None;
@@ -1133,8 +1253,7 @@ impl UiState {
             let tw = (cv.measure(Font::Semibold, 12.0, &tip) + 22.0).clamp(110.0, 260.0);
             let tx = (anchor_x - tw * 0.5).clamp(16.0, (w - tw - 16.0).max(16.0));
             let tr = Rect::new(tx, 58.0, tw, 26.0);
-            #[cfg(feature = "rust-glass-ui")]
-            cv.cut_ink(tr);
+            cv.cut_ink(tr, 10.0);
             cv.rounded(tr, 10.0, p.panel, 245);
             cv.ring(tr, 10.0, 0.9, p.line);
             cv.text_clip(Font::Semibold, 12.0, tr, p.fg, &tip, true);
@@ -1150,7 +1269,9 @@ impl UiState {
             else {self.draw_overlay(cv, p, theme_anchor,modal);}
         }
         self.hover_button=cv.controls.iter().any(|r|r.contains(inp.mx,inp.my));
-        self.focus.end(cv,p,owner!=(self.page,self.overlay));
+        if self.overlay != Overlay::ThemeMenu {
+            self.focus.end(cv, p, owner != (self.page, self.overlay));
+        }
         if self.page!=Page::Studio||self.studio_tab==StudioTab::Wear{
             self.studio_player.clear();
             self.cancel_layout();
@@ -2135,7 +2256,7 @@ impl UiState {
                 let sr=Rect::new(r.x+210.+i as f32*(sw+6.),r.y+379.,sw,30.);
                 cv.register(sr);
                 cv.rounded(sr,8.,color,255);
-                if cv.glass[4]<0.36 { cv.line(sr.x+6.,sr.y+15.,sr.x+sw-6.,sr.y+15.,2.8,color); }
+                if !p.solid && cv.opacity() < 0.36 { cv.line(sr.x+6.,sr.y+15.,sr.x+sw-6.,sr.y+15.,2.8,color); }
                 cv.ring(sr,8.,if b.tint==color{2.}else{1.},if b.tint==color{p.accent}else{p.edge});
                 if sr.contains(inp.mx,inp.my)&&inp.clicked{b.tint=color;}
             }
@@ -2867,56 +2988,102 @@ impl UiState {
     // -----------------------------------------------------------------------
 
     fn draw_overlay(&mut self, cv: &mut Canvas, p: Paint, anchor: Rect, inp: InputState) {
-        let menu_r = match self.overlay {
-            Overlay::ThemeMenu => Rect::new((anchor.x + anchor.w - 644.0).max(16.0), 72.0, 644.0, 486.0),
-            Overlay::ColorPicker(_) => Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0),
-            Overlay::CallTest|Overlay::Tools|Overlay::Updates|Overlay::Onboarding(_)|Overlay::None => return,
+        if self.overlay == Overlay::ThemeMenu {
+            let (w, h) = cv.logical_size();
+            let ox = if self.expanded { RAIL } else { 0.0 };
+            let full_w = w + ox;
+            let raw_inp = liquid_glass_win::window::InputState {
+                mx: inp.mx + ox,
+                my: inp.my,
+                down: inp.down,
+                pressed: inp.pressed,
+                clicked: inp.clicked,
+                right_clicked: false,
+                press_x: if inp.pressed { inp.mx + ox } else { self.raw_press.0 },
+                press_y: if inp.pressed { inp.my } else { self.raw_press.1 },
+                wheel: inp.wheel,
+                ctrl: false,
+                shift: false,
+                now: inp.now,
+            };
+            let lg_inp = self.ui_kit.begin_frame(raw_inp, p.still);
+            let lg_lang = map_lg_lang(self.settings.language);
+            let mut dummy_scale = 100u16;
+            let cfg = liquid_glass_win::ui::AppearanceConfig {
+                show_ui_scale: false,
+                default_theme: theme::pulse_default(),
+                default_ui_scale: 100,
+            };
+            let preedit = (!self.ime_preedit.is_empty()).then_some(self.ime_preedit.as_str());
+            let outcome = cv.with_window_origin(|lg_cv| {
+                lg_cv.controls.clear();
+                let out = liquid_glass_win::ui::draw_appearance_studio(
+                    &mut self.appearance,
+                    &mut self.ui_kit,
+                    lg_cv,
+                    p.lg,
+                    &mut self.settings.theme,
+                    &mut dummy_scale,
+                    cfg,
+                    &lg_lang,
+                    full_w,
+                    h,
+                    preedit,
+                    lg_inp,
+                );
+                let _ = self.ui_kit.end_frame(lg_cv, p.lg, full_w, h, false);
+                out
+            });
+            // Mirror controls back to workspace-local coordinates for cursor feedback.
+            cv.controls = cv
+                .inner
+                .controls
+                .iter()
+                .map(|r| Rect::new(r.x - ox, r.y, r.w, r.h))
+                .collect();
+            if outcome.closed {
+                self.overlay = Overlay::None;
+            }
+            return;
+        }
+        let Overlay::ColorPicker(slot) = self.overlay else {
+            return;
         };
+        let menu_r = Rect::new(anchor.x + anchor.w - 250.0, anchor.y + anchor.h + 6.0, 250.0, 236.0);
         if inp.clicked && !menu_r.contains(inp.mx, inp.my) {
             self.commit_edit();
             self.overlay = Overlay::None;
             return;
         }
-        let (w,h)=cv.logical_size();
-        let _=(w,h);
-        #[cfg(feature="rust-glass-ui")]
-        {cv.in_popup=true;cv.cut_ink(menu_r);}
-        cv.rounded(menu_r,18.,p.panel,255);
-        cv.ring(menu_r,18.,0.9,p.line);
-
-        match self.overlay {
-            Overlay::ThemeMenu => self.appearance(cv,p,menu_r,inp),
-            Overlay::ColorPicker(slot) => {
-                let lbl = ["Background", "Panel", "Text", "Accent"].get(slot).copied().unwrap_or("Color");
-                cv.text(Font::Semibold, 13.0, menu_r.x + 12.0, menu_r.y + 12.0, p.fg, lbl);
-                if draw_btn(cv, p, Rect::new(menu_r.x + menu_r.w - 64.0, menu_r.y + 8.0, 54.0, 24.0), "Back", false, false, inp) {
-                    self.commit_edit();
-                    self.overlay = Overlay::ThemeMenu;
-                    return;
-                }
-                let mut cur = self.settings.theme.custom.get(slot).copied().unwrap_or(0);
-                let mut r = f32::from(((cur >> 16) & 0xFF) as u8);
-                let mut g = f32::from(((cur >> 8) & 0xFF) as u8);
-                let mut b = f32::from((cur & 0xFF) as u8);
-                let mut ch = false;
-                ch |= self.slider(cv, p, "cr", Rect::new(menu_r.x + 12.0, menu_r.y + 42.0, menu_r.w - 24.0, 28.0), "R", &format!("{}", r as u8), &mut r, 0.0, 255.0, inp);
-                ch |= self.slider(cv, p, "cg", Rect::new(menu_r.x + 12.0, menu_r.y + 78.0, menu_r.w - 24.0, 28.0), "G", &format!("{}", g as u8), &mut g, 0.0, 255.0, inp);
-                ch |= self.slider(cv, p, "cb", Rect::new(menu_r.x + 12.0, menu_r.y + 114.0, menu_r.w - 24.0, 28.0), "B", &format!("{}", b as u8), &mut b, 0.0, 255.0, inp);
-                if ch {
-                    cur = ((r.round() as u32) << 16) | ((g.round() as u32) << 8) | (b.round() as u32);
-                    if let Some(dst) = self.settings.theme.custom.get_mut(slot) { *dst = cur; }
-                    self.settings.theme.index = 6;
-                }
-                let hex = format!("#{cur:06X}");
-                self.input(cv, p, EditField::CustomHex, Rect::new(menu_r.x + 12.0, menu_r.y + 152.0, menu_r.w - 24.0, 32.0), &hex, "#RRGGBB", inp);
-                let sample=Rect::new(menu_r.x+12.,menu_r.y+194.,menu_r.w-24.,28.);
-                cv.surface(sample,cur,p.line);
-                if cfg!(feature="rust-glass-ui") && cv.glass[4]<0.36 {
-                    cv.line(sample.x+12.,sample.y+14.,sample.x+sample.w-12.,sample.y+14.,2.5,cur);
-                }
+        cv.with_modal_glass(menu_r, 18.0, p.panel, p.line, p.solid, p.lg.dark, |cv| {
+            let lbl = ["Background", "Panel", "Text", "Accent"].get(slot).copied().unwrap_or("Color");
+            cv.text(Font::Semibold, 13.0, menu_r.x + 12.0, menu_r.y + 12.0, p.fg, lbl);
+            if draw_btn(cv, p, Rect::new(menu_r.x + menu_r.w - 64.0, menu_r.y + 8.0, 54.0, 24.0), "Back", false, false, inp) {
+                self.commit_edit();
+                self.overlay = Overlay::ThemeMenu;
+                return;
             }
-            Overlay::CallTest|Overlay::Tools|Overlay::Updates|Overlay::Onboarding(_)|Overlay::None => {}
-        }
+            let mut cur = self.settings.theme.custom.get(slot).copied().unwrap_or(0);
+            let mut r = f32::from(((cur >> 16) & 0xFF) as u8);
+            let mut g = f32::from(((cur >> 8) & 0xFF) as u8);
+            let mut b = f32::from((cur & 0xFF) as u8);
+            let mut ch = false;
+            ch |= self.slider(cv, p, "cr", Rect::new(menu_r.x + 12.0, menu_r.y + 42.0, menu_r.w - 24.0, 28.0), "R", &format!("{}", r as u8), &mut r, 0.0, 255.0, inp);
+            ch |= self.slider(cv, p, "cg", Rect::new(menu_r.x + 12.0, menu_r.y + 78.0, menu_r.w - 24.0, 28.0), "G", &format!("{}", g as u8), &mut g, 0.0, 255.0, inp);
+            ch |= self.slider(cv, p, "cb", Rect::new(menu_r.x + 12.0, menu_r.y + 114.0, menu_r.w - 24.0, 28.0), "B", &format!("{}", b as u8), &mut b, 0.0, 255.0, inp);
+            if ch {
+                cur = ((r.round() as u32) << 16) | ((g.round() as u32) << 8) | (b.round() as u32);
+                if let Some(dst) = self.settings.theme.custom.get_mut(slot) { *dst = cur; }
+                self.settings.theme.index = 6;
+            }
+            let hex = format!("#{cur:06X}");
+            self.input(cv, p, EditField::CustomHex, Rect::new(menu_r.x + 12.0, menu_r.y + 152.0, menu_r.w - 24.0, 32.0), &hex, "#RRGGBB", inp);
+            let sample=Rect::new(menu_r.x+12.,menu_r.y+194.,menu_r.w-24.,28.);
+            cv.surface(sample,cur,p.line);
+            if !p.solid && cv.opacity() < 0.36 {
+                cv.line(sample.x+12.,sample.y+14.,sample.x+sample.w-12.,sample.y+14.,2.5,cur);
+            }
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -2935,10 +3102,26 @@ impl UiState {
         let active=self.active_edit==Some(field);
         if active{self.focus.edit_rect=Some(r);}
         let invalid=active && self.edit_error(field,&self.edit_buf).is_some();
-        // Quiet editor wells. A contour is an input cue, not ornament.
         let paper=if theme::is_dark(p.bg){theme::blend(p.panel,p.fg,0.085)}
                   else{theme::blend(p.panel,p.fg,0.069)};
-        cv.rounded(r,9.,paper,255);
+        if p.solid {
+            cv.rounded_ink(r,9.,paper,255);
+        } else {
+            cv.rounded(r,9.,paper,255);
+            cv.push_glass(
+                r,
+                9.0,
+                crate::canvas::GlassCorner::Squircle,
+                crate::canvas::GlassKind::Input,
+                2,
+                paper,
+                if p.lg.dark { 0.42 } else { 0.54 },
+                if hov { 0.7 } else { 0.0 },
+                0.0,
+                if active { 1.0 } else { 0.0 },
+                0.85,
+            );
+        }
         if active || invalid || hov || cv.accessibility.high_contrast {
             cv.ring(r,9.,if active{1.8}else{1.},if invalid{p.err}else if active{p.accent}else{p.edge});
         }
@@ -2959,8 +3142,7 @@ impl UiState {
         let mut fg=if active || !val.is_empty(){p.fg}else{p.muted};
         if active && self.focus.selected{
             cv.rounded(r.inflate(-4.),6.,p.accent,50);
-            #[cfg(feature="rust-glass-ui")]
-            if cv.split && cv.glass[4]<0.36 {
+            if !p.solid && cv.opacity() < 0.36 {
                 let w=cv.measure(Font::Regular,14.,&text).min(r.w-20.);
                 cv.line(r.x+10.,r.y+r.h-5.,r.x+10.+w,r.y+r.h-5.,1.4,p.accent);
             }
@@ -2999,25 +3181,51 @@ impl UiState {
             }
         }
         let frac = ((*val - min) / (max - min).max(1e-4)).clamp(0.0, 1.0);
-        // Both appearance tracks share the same thumb, inset, keyboard step
-        // and hit region. Percent is continuously readable while dragging.
-        if !appearance {cv.rounded(r,10.,p.raised,255);}
-        let rail=Rect::new(r.x+10.,r.y+r.h-if appearance {6.}else{4.},r.w-20.,2.5);
-        cv.rounded(rail,1.25,if appearance {p.edge}else{p.line},255);
-        cv.rounded(Rect::new(rail.x,rail.y,rail.w*frac,rail.h),1.25,p.accent,255);
+        if !appearance {
+            if p.solid {
+                cv.rounded_ink(r, 10., p.raised, 255);
+            } else {
+                cv.rounded(r, 10., p.raised, 255);
+                cv.push_glass(
+                    r,
+                    10.0,
+                    crate::canvas::GlassCorner::Squircle,
+                    crate::canvas::GlassKind::Input,
+                    2,
+                    p.raised,
+                    0.32,
+                    if r.contains(inp.mx, inp.my) { 0.6 } else { 0.0 },
+                    0.0,
+                    0.0,
+                    0.85,
+                );
+            }
+        }
+        let rail=Rect::new(r.x+10.,r.y+r.h-if appearance {6.}else{5.},r.w-20.,3.0);
+        cv.rounded_ink(rail,1.5,if appearance {p.edge}else{p.line},255);
+        cv.rounded_ink(Rect::new(rail.x,rail.y,(rail.w*frac).max(3.0),rail.h),1.5,p.accent,255);
         let x=rail.x+rail.w*frac;
-        if appearance {
-            let hot = r.contains(inp.mx,inp.my) || self.drag_slider==Some(id);
-            cv.dot(x,rail.y+1.25,if hot&&!p.still {7.5}else{6.5},p.accent);
-            cv.dot(x,rail.y+1.25,4.2,p.panel);
-            cv.dot(x,rail.y+1.25,2.1,p.fg);
-        } else {cv.dot(x,rail.y+1.25,3.,p.accent);}
+        let cy=rail.y+1.5;
+        let hot = r.contains(inp.mx,inp.my) || self.drag_slider==Some(id);
+        let kr = if appearance { if hot && !p.still { 7.0 } else { 6.0 } } else if hot && !p.still { 5.2 } else { 4.4 };
+        cv.dot(x, cy, kr, 0xff_ffff);
+        cv.ring(Rect::new(x - kr, cy - kr, kr * 2.0, kr * 2.0), kr, 1.3, p.accent);
         cv.text_clip(Font::Regular, 13.0, Rect::new(r.x + 10.0, r.y, r.w * 0.70, if appearance {r.h-13.}else{r.h}), p.fg, label, false);
         let instant;
         let val_lbl=if appearance{instant=format!("{:.0}%",*val);instant.as_str()}else{val_lbl};
         let vw = cv.measure(Font::Semibold, 13.0, val_lbl);
         cv.text(Font::Semibold, 13.0, r.x + r.w - 10.0 - vw, r.y + (r.h - 13.0) * 0.5 - if appearance {7.5}else{1.0}, p.fg, val_lbl);
         changed
+    }
+}
+
+fn map_lg_lang(lang: crate::i18n::Lang) -> liquid_glass_win::i18n::Lang {
+    match lang {
+        crate::i18n::Lang::En => liquid_glass_win::i18n::Lang::En,
+        crate::i18n::Lang::Ru => liquid_glass_win::i18n::Lang::Ru,
+        crate::i18n::Lang::Ja => liquid_glass_win::i18n::Lang::Ja,
+        crate::i18n::Lang::Zh => liquid_glass_win::i18n::Lang::Zh,
+        crate::i18n::Lang::Ko => liquid_glass_win::i18n::Lang::Ko,
     }
 }
 
@@ -3035,7 +3243,7 @@ fn draw_color_swatches(cv: &mut Canvas, p: Paint, r: Rect, current: u32, inp: In
         let sel = (current & 0xFF_FFFF) == (c & 0xFF_FFFF);
         let hov = sr.contains(inp.mx, inp.my);
         cv.surface(sr, c, if sel { p.accent } else if hov { p.fg } else { p.line });
-        if cfg!(feature="rust-glass-ui") && cv.glass[4]<0.36 {
+        if !p.solid && cv.opacity() < 0.36 {
             // Semantic color samples, not paper. Preserve the actual hue even
             // against a busy desktop, and keep the selection independent of it.
             let y=sr.y+sr.h*0.5;
@@ -3055,64 +3263,99 @@ fn draw_color_swatches(cv: &mut Canvas, p: Paint, r: Rect, current: u32, inp: In
 fn draw_btn(cv: &mut Canvas, p: Paint, r: Rect, label: &str, primary: bool, danger: bool, inp: InputState) -> bool {
     cv.register(r);
     let hov = r.contains(inp.mx, inp.my);
-    let pressed=hov && inp.down;
-    let (fill,stroke,fg) = if danger {
-        let c=if hov {theme::blend(p.panel,p.err,0.12)}else{p.raised};
-        (c,theme::blend(c,p.err,0.55),theme::legible(theme::blend(p.err,p.fg,0.30),&[c]))
-    } else if primary {
-        let c=if pressed {theme::blend(p.accent,p.on_accent,0.14)}else if hov{theme::blend(p.accent,p.fg,0.09)}else{p.accent};
-        // Preserve the text contrast of flat primary actions after
-        // compositing. Check against the harder endpoint, not just the
-        // uncomposited swatch. This does not change the stored accent.
-        let alpha=if cfg!(feature="rust-glass-ui") {cv.glass[4]}else{1.};
-        let foreground=theme::ink(c);
-        let mut tone=c;
-        if alpha>=0.62 && alpha<1. {
-            for n in 0..=24 {
-                tone=theme::blend(c,0xffffff-foreground,n as f32/24.);
-                let worst=theme::blend(foreground,tone,alpha);
-                if theme::ratio(worst,foreground)>=4.75 {break;}
-            }
-        }
-        (tone,tone,foreground)
+    let pressed = hov && inp.down;
+    let rect = if pressed && !p.still { r.inflate(-0.75) } else { r };
+    let radius = if !primary && cv.origin > 0.0 && r.h <= 41.0 {
+        (r.h * 0.32).min(12.0)
     } else {
-        let f=if hov {theme::blend(p.panel,p.fg,if pressed{0.20}else{0.14})}else{p.raised};
-        (f,if hov{p.edge}else{theme::blend(p.raised,p.fg,0.08)},p.fg)
+        r.h * 0.5
     };
-    let rect=if pressed&&!p.still {r.inflate(-0.75)}else{r};
-    let radius=if !primary && cv.origin>0.&&r.h<=41.{(r.h*0.32).min(12.)}else{r.h*0.5};
-    #[cfg(feature="rust-glass-ui")]
-    let mirrored=primary && !danger && cv.mirror(crate::rust_layer::Control::Button{r,primary});
-    #[cfg(not(feature="rust-glass-ui"))]let mirrored=false;
-    if !mirrored {
-        cv.rounded(rect,radius,fill,255);
-        if primary && !p.solid && cv.origin==0.&&r.h>=40. {cv.shoulder(rect,false);}
-        if fill!=stroke && (hov || (danger && pressed)) {cv.ring(rect,radius,1.,stroke);}
-    }
-    // A single commit button owns the accent. At low fill a cool, dark
-    // tint anchors light labels instead of placing black type on dim glass.
-    let low=cfg!(feature="rust-glass-ui") && !p.solid && cv.glass[4]<0.62;
-    if primary && !danger {
-        if low {
-            let foundation=theme::blend(p.panel,p.accent,if hov {0.40}else{0.29});
-            cv.rounded(rect,radius,foundation,if mirrored{211}else{226});
-        }else if mirrored && p.on_accent==0xffffff {
-            cv.rounded(r,r.h*0.5,0,123);
-        }else if mirrored {
-            let lit=theme::blend(p.accent,0xffffff,0.28);
-            cv.rounded(rect.inflate(-1.6),radius-1.6,lit,if pressed {78}else{108});
+    let corner = if radius >= r.h * 0.48 {
+        crate::canvas::GlassCorner::Capsule
+    } else {
+        crate::canvas::GlassCorner::Squircle
+    };
+
+    let (fill, stroke, text) = if danger {
+        let raw = if hov {
+            theme::blend(p.panel, p.err, if pressed { 0.24 } else { 0.16 })
+        } else {
+            p.raised
+        };
+        let fg = theme::legible(theme::blend(p.err, p.fg, 0.30), &[raw, p.panel]);
+        (raw, theme::blend(raw, p.err, 0.55), fg)
+    } else if primary {
+        let base = if pressed {
+            theme::blend(p.accent, p.on_accent, 0.14)
+        } else if hov {
+            theme::blend(p.accent, p.fg, 0.09)
+        } else {
+            p.accent
+        };
+        let (safe_fill, ink_col) = p.lg.primary_button_colors(base, p.panel);
+        (safe_fill, safe_fill, ink_col)
+    } else {
+        let f = if hov {
+            theme::blend(p.panel, p.fg, if pressed { 0.20 } else { 0.14 })
+        } else {
+            p.raised
+        };
+        let surf = p.lg.glass_surface(p.panel, f, 0.38);
+        (
+            f,
+            if hov { p.edge } else { theme::blend(p.raised, p.fg, 0.08) },
+            theme::legible(p.fg, &[surf, f]),
+        )
+    };
+
+    if p.solid {
+        cv.rounded_ink(rect, radius, fill, 255);
+        if fill != stroke || hov || cv.accessibility.high_contrast {
+            cv.ring(rect, radius, 1.0, if cv.accessibility.high_contrast { p.fg } else { stroke });
         }
-        if p.still && hov {cv.ring(r,r.h*0.5,if pressed{1.8}else{1.},p.fg);}
+    } else {
+        cv.rounded(rect, radius, fill, 255);
+        let kind = if primary && !danger {
+            crate::canvas::GlassKind::PrimaryBtn
+        } else {
+            crate::canvas::GlassKind::Button
+        };
+        let tint_strength = if primary && !danger {
+            0.94
+        } else if danger {
+            0.46
+        } else {
+            0.38
+        };
+        cv.push_glass(
+            rect,
+            radius,
+            corner,
+            kind,
+            2,
+            fill,
+            tint_strength,
+            if hov { 1.0 } else { 0.0 },
+            if pressed { 1.0 } else { 0.0 },
+            if primary { 1.0 } else { 0.0 },
+            if primary { 1.08 } else { 0.92 },
+        );
+        if cv.accessibility.high_contrast {
+            cv.ring(rect, radius, 1.2, p.fg);
+        } else if danger && (hov || pressed) {
+            cv.ring_alpha(rect, radius, 1.1, p.err, 210);
+        } else if p.still && primary && hov {
+            cv.ring(r, r.h * 0.5, if pressed { 1.8 } else { 1.0 }, p.fg);
+        }
     }
-    if cv.accessibility.high_contrast{cv.ring(r,radius,1.,p.fg);}
-    let clear=cfg!(feature="rust-glass-ui")&&cv.glass[4]<0.36;
-    if clear && (hov||primary) {
-        cv.ring(rect,radius,if pressed{2.2}else if hov{1.8}else{1.15},
-                if danger {p.err} else if hov {p.fg} else {p.accent});
-    }
-    let text=if (clear||low&&primary)&&!danger {p.fg} else if mirrored&&primary {p.on_accent} else {theme::legible(fg,&[fill])};
-    cv.text_clip(if primary || danger || hov {Font::Semibold}else{Font::Regular},
-        if r.h>=34.{14.}else{13.},if mirrored{r}else{rect},text,label,true);
+    cv.text_clip(
+        if primary || danger || hov { Font::Semibold } else { Font::Regular },
+        if r.h >= 34.0 { 14.0 } else { 13.0 },
+        rect,
+        text,
+        label,
+        true,
+    );
     inp.clicked && hov
 }
 
@@ -3189,23 +3432,44 @@ mod optical_tests {
         assert_eq!(Settings::parse(&ui.settings.serialize()),ui.settings);
         ui.page=Page::Contacts;
         let snap=AppSnapshot::default();
-        let mut render=|u:&mut UiState| {
-            cv.begin(980,700,1.,u.settings.theme.palette()[0]);
-            let _=u.render_and_update(&mut cv,&snap,InputState{mx:-1.,my:-1.,down:false,pressed:false,clicked:false,wheel:0.,now:Instant::now()});
-            cv.pixels().to_vec()
+        let mut render = |u: &mut UiState| {
+            cv.begin(980, 700, 1., u.settings.theme.palette()[0]);
+            let _ = u.render_and_update(
+                &mut cv,
+                &snap,
+                InputState {
+                    mx: -1.,
+                    my: -1.,
+                    down: false,
+                    pressed: false,
+                    clicked: false,
+                    wheel: 0.,
+                    now: Instant::now(),
+                },
+            );
+            (
+                cv.pixels().to_vec(),
+                cv.opacity(),
+                cv.is_solid(),
+                cv.inner.glass_elements.len(),
+            )
         };
-        let open=render(&mut ui);
-        assert_eq!(render(&mut ui),open); // static frame must be deterministic
-        assert!(open[315*980+7]>>24<160);
-        assert!(open[34*980+214]>>24>=182);
-        assert_eq!(open[460*980+571]>>24,255);
-        assert_eq!(open[350*980+481]>>24,255);
-        assert!(open[39*980+369]>>24>=180);
-        assert_ne!(open[34*980+326],open[34*980+216]);
-        ui.settings.theme.reduce_transparency=true;
-        let solid=render(&mut ui);
-        assert!(solid.iter().all(|px|px>>24==255));
-        assert_eq!(solid[460*980+571],open[460*980+571]);
+        let (open, open_op, open_solid, open_glass) = render(&mut ui);
+        assert_eq!(render(&mut ui).0, open); // static frame must be deterministic
+        assert!((open_op - 0.44).abs() < 0.001 && !open_solid);
+        assert!(open_glass > 0);
+        assert_eq!(open[460 * 980 + 571] >> 24, 255);
+        assert_eq!(open[350 * 980 + 481] >> 24, 255);
+        ui.settings.theme.reduce_transparency = true;
+        let (solid, solid_op, is_solid, solid_glass) = render(&mut ui);
+        assert!(solid.iter().all(|px| px >> 24 == 255));
+        assert!(is_solid && solid_op == 1.0);
+        assert_eq!(solid_glass, 0);
+        // Both foreground sample points stay 100% opaque in glass and solid modes,
+        // while solid mode paints opaque control surfaces directly instead of emitting GPU glass.
+        assert_eq!(solid[460 * 980 + 571] >> 24, 255);
+        assert_eq!(solid[350 * 980 + 481] >> 24, 255);
+        assert_ne!(solid, open);
         Ok(())
     }
 
@@ -3326,12 +3590,13 @@ mod contact_entrypoint_tests {
         };
         let _=click(&mut ui,810.,40.);
         assert_eq!(ui.overlay,Overlay::ThemeMenu);
-        let _=click(&mut ui,790.,183.);
+        // Compact 980×700 window: Appearance Studio (760×566) centered at (110, 67), rx = 504..848.
+        let _=click(&mut ui,762.,158.);
         assert!(ui.settings.theme.hue_shift>0);
-        let _=click(&mut ui,809.,146.);
+        let _=click(&mut ui,804.,137.);
         assert_eq!(ui.settings.theme.hue_shift,0);
-        let _=click(&mut ui,825.,413.);
-        let _=click(&mut ui,825.,457.);
+        let _=click(&mut ui,820.,507.);
+        let _=click(&mut ui,820.,537.);
         assert!(ui.settings.theme.reduce_motion && ui.settings.theme.reduce_transparency);
         Ok(())
     }
@@ -3510,9 +3775,10 @@ fn minimal_home_and_primary_routes()->Result<(),String>{
     }
 }
 
-#[cfg(all(test,feature="rust-glass-ui",not(feature="study")))] pub(crate) mod production_tests;
+#[cfg(all(test, not(feature = "study")))]
+pub(crate) mod production_tests;
 
-#[cfg(feature="rust-glass-study")]
+#[cfg(feature = "study")]
 impl UiState {
     /// View state only. Called exclusively by the opt-in hidden fixture runner.
     pub(crate) fn audit_view_state(&mut self,state:&str,now:Instant) {

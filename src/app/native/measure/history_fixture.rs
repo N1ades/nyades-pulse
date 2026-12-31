@@ -1,3 +1,4 @@
+use crate::config::Settings;
 use super::*;
 use crate::{studio, watch::LinkState};
 #[test]
@@ -6,8 +7,9 @@ fn history_native_proof() -> Result<(), String> {
     let out = std::path::Path::new("target/history-fixtures/proof");
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     config::AUDIT.store(true, Ordering::Relaxed);
-    let _ = unsafe { SetProcessDpiAwarenessContext(-4) };
-    let mut win = Surface::new(1220, 700, &WorkArea::default(), true)?;
+    let mut win = Surface::new(true)?;
+    let (w, h) = win.size();
+    let scale = win.scale();
     assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
     let mut cv = Canvas::new()?;
     let mut snap = AppSnapshot {
@@ -63,7 +65,7 @@ fn history_native_proof() -> Result<(), String> {
         }
         for _ in 0..2 {
             ui.sync(&snap);
-            cv.begin(1220, 700, 1., ui.settings.theme.palette()[0]);
+            cv.begin(w as u32, h as u32, scale, ui.settings.theme.palette()[0]);
             cv.start_workspace(true);
             let input = InputState {
                 mx: -600.,
@@ -72,19 +74,14 @@ fn history_native_proof() -> Result<(), String> {
                 down: false,
                 clicked: false,
                 wheel: 0.,
-                now: Instant::now(),
+                now: std::time::Instant::now(),
             };
             assert!(matches!(
                 ui.render_and_update(&mut cv, &snap, input),
                 UiAction::None
             ));
         }
-        let frame = win
-            .scene
-            .as_mut()
-            .ok_or("GPU unavailable")?
-            .frame(&cv.content, &cv, &cv.glass, true)
-            .map_err(|e| e.to_string())?;
+        let frame = win.probe(&cv, true)?;
         let mut pixels = Vec::with_capacity(frame.len() * 4);
         for px in frame {
             let [b, g, r, a] = px.to_le_bytes();
@@ -98,7 +95,7 @@ fn history_native_proof() -> Result<(), String> {
         }
         std::fs::write(
             out.join(format!("history-{key}.png")),
-            studio::encode_png_bgra(1220, 700, &pixels),
+            studio::encode_png_bgra(w as u32, h as u32, &pixels),
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);

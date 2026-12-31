@@ -419,13 +419,34 @@ impl UiState {
             );
         }
         let (x, y) = scale.at(selected);
-        cv.fill(Rect::new(x - 0.5, AREA.y, 1., AREA.h), p.fg, 85);
-        cv.ring(
-            Rect::new(x - 7., y - 7., 14., 14.),
-            7.,
-            1.7,
-            color(p, selected.kind),
-        );
+        cv.fill(Rect::new(x - 0.5, AREA.y, 1.0, AREA.h), p.fg, 85);
+        if self.timeline.selected.is_some() || self.timeline.pinned.is_some() {
+            let loupe_title = format!("{} BPM", selected.bpm);
+            let when_short = local_axis(selected.ms, false);
+            let src_line = crate::i18n::tr(lang, selected.source);
+            let lines = [
+                (when_short.as_str(), p.muted),
+                (src_line, color(p, selected.kind)),
+            ];
+            cv.inner.origin_x = cv.origin;
+            liquid_glass_win::ui::draw_loupe(
+                &mut cv.inner,
+                p.lg,
+                x,
+                y,
+                if self.timeline.pinned.is_some() { 24.0 } else { 20.0 },
+                &loupe_title,
+                &lines,
+                AREA,
+            );
+        } else {
+            cv.ring(
+                Rect::new(x - 7.0, y - 7.0, 14.0, 14.0),
+                7.0,
+                1.7,
+                color(p, selected.kind),
+            );
+        }
         let from = local_axis(scale.from, true);
         cv.text(R, 12.5, AREA.x, 452., p.muted, &from);
         if scale.to != scale.from {

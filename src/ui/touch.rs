@@ -64,9 +64,8 @@ impl ZoneButton {
     ) -> bool {
         let Self { zone, rect } = self;
         let name = BODY_ZONES[zone].0;
-        #[cfg(feature = "rust-glass-ui")]
-        if cv.split && cv.glass[4] < 0.36 {
-            cv.cut_ink(rect);
+        if !p.solid {
+            cv.cut_ink(rect, rect.h * 0.5);
         }
         let clicked = draw_btn(cv, p, rect, name, selected, false, inp);
         if enabled {
@@ -76,10 +75,8 @@ impl ZoneButton {
             let y = rect.y + rect.h * 0.5;
             let ink = if !selected {
                 p.accent
-            } else if cv.origin > 0. && cv.glass[4] < 0.36 {
-                p.fg
             } else {
-                p.on_accent
+                p.lg.primary_button_colors(p.accent, p.panel).1
             };
             cv.polyline(
                 &[(x - 4.5, y), (x - 1.4, y + 3.2), (x + 4.8, y - 3.4)],

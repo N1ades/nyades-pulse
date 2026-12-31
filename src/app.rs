@@ -5,11 +5,12 @@ mod draft;
 mod frame;
 use crate::canvas::Canvas;
 use crate::config::{self, Settings};
-use crate::runtime::Runtime;
-use crate::theme;
-use crate::ui::{InputState, Key, LOGICAL_H, OUTER_W as LOGICAL_W, UiAction, UiState};
+use crate::runtime::{AppSnapshot, Runtime};
+use crate::ui::{InputState, LOGICAL_H, OUTER_W as LOGICAL_W, UiAction, UiState};
 use crate::watch::WatchCmd;
 use crate::win;
+use liquid_glass_win::popup::{PopupIcon, PopupItem, PopupSpec, RowTone, run_popup};
+use liquid_glass_win::tray::resolve_tray_popup_placement;
 use std::cell::{Cell, RefCell};
 use std::mem::zeroed;
 use std::process::Command;
@@ -25,7 +26,7 @@ type H = isize;
 #[cfg(not(feature="study"))]
 const CLASS:&str="NyadesPulse.Tray";
 #[cfg(feature="study")]
-const CLASS:&str=if cfg!(feature="rust-glass-study"){"NyadesPulse.GlassTray.06"}else{"NyadesPulse.StudyTray.04"};
+const CLASS:&str="NyadesPulse.StudyTray.04";
 
 /// Isolated sample settings. Production still uses Settings::load(), unmodified.
 #[cfg(feature="study")]
@@ -57,10 +58,6 @@ const IDM_SPEAKER: u32 = 1007;
 const IDM_MIC: u32 = 1008;
 const IDM_FIND: u32 = 1009;
 const IDM_RECONNECT: u32 = 1010;
-const IDM_STATUS: u32 = 1011;
-
-const WM_NCLBUTTONDOWN: u32 = 0x00A1;
-const HTCAPTION: usize = 2;
 
 static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -162,8 +159,6 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
-    fn GetDpiForSystem() -> u32;
-    fn SystemParametersInfoW(action:u32, param:u32, value:*mut WorkArea,flags:u32)->i32;
     fn RegisterClassW(c: *const WndClassW) -> u16;
     fn FindWindowW(cls: *const u16, title: *const u16) -> H;
     fn CreateWindowExW(ex: u32, cls: *const u16, title: *const u16, st: u32, x: i32, y: i32, w: i32, h: i32, par: H, menu: H, inst: H, param: usize) -> H;
@@ -178,30 +173,15 @@ unsafe extern "system" {
     fn SetTimer(hwnd: H, id: usize, interval: u32, callback: usize) -> usize;
     fn KillTimer(hwnd: H, id: usize) -> i32;
     fn SetForegroundWindow(hwnd: H) -> i32;
-    fn ShowWindow(hwnd: H, cmd: i32) -> i32;
     fn ShowWindowAsync(hwnd: H, cmd: i32) -> i32;
     fn DestroyWindow(hwnd: H) -> i32;
-    fn ReleaseCapture() -> i32;
-    fn GetWindowLongW(hwnd: H, idx: i32) -> i32;
-    fn SetWindowLongW(hwnd: H, idx: i32, val: i32) -> i32;
-    fn SetWindowPos(hwnd: H, after: H, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn LoadImageW(inst: H, name: *const u16, ty: u32, cx: i32, cy: i32, flags: u32) -> H;
-    fn GetCursorPos(pt: *mut Point) -> i32;
-    fn CreatePopupMenu() -> H;
-    fn AppendMenuW(menu: H, flags: u32, id: usize, text: *const u16) -> i32;
-    fn TrackPopupMenuEx(menu: H, flags: u32, x: i32, y: i32, hwnd: H, params: usize) -> u32;
-    fn DestroyMenu(menu: H) -> i32;
 }
 
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn Shell_NotifyIconW(action: u32, data: *const NotifyIconDataW) -> i32;
     fn ShellExecuteW(parent:H,verb:*const u16,file:*const u16,args:*const u16,dir:*const u16,show:i32)->H;
-}
-
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmSetWindowAttribute(hwnd: H, attr: u32, val: *const std::ffi::c_void, sz: u32) -> i32;
 }
 
 #[cfg(not(feature="study"))]
@@ -271,28 +251,12 @@ fn refresh_tray_icon(hwnd: H, icon: H, recreate: bool, tip: &str) -> bool {
     registered
 }
 
-fn style_frameless_dwm(hwnd: H, th: theme::Theme) {
-    let [bg, panel, fg, _] = th.palette();
-    let border_rgb = theme::blend(panel, fg, 0.18);
-    let dark: u32 = u32::from(theme::is_dark(bg));
-    let to_cr = |rgb: u32| -> u32 { ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF) };
-    let cap_cr = to_cr(bg);
-    let brd_cr = to_cr(border_rgb);
-    let rounded: u32 = 2; // DWMWCP_ROUND where supported by DWM
-    unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, 20, (&raw const dark).cast(), 4);
-        let _ = DwmSetWindowAttribute(hwnd, 33, (&raw const rounded).cast(), 4);
-        let _ = DwmSetWindowAttribute(hwnd, 34, (&raw const brd_cr).cast(), 4);
-        let _ = DwmSetWindowAttribute(hwnd, 35, (&raw const cap_cr).cast(), 4);
-    }
-}
-
 use crate::diagnostics::{Operation as DiagOp, Outcome as DiagResult, Subsystem as DiagSub, record as diag};
 pub fn run(background: bool, health_stage: Option<std::path::PathBuf>) -> Result<(), String> {
     unsafe { let _ = SetProcessDpiAwarenessContext(-4); } // PerMonitorV2 BEFORE any window!
 
     let cls = wide(CLASS);
-    let mtx = unsafe { CreateMutexW(0, 0, wide(if cfg!(feature="rust-glass-study"){"Local\\Nyades.Pulse.RustGlass06"}else if cfg!(feature="study"){"Local\\Nyades.Pulse.FullStudy04"}else{"Local\\Nyades.Pulse"}).as_ptr()) };
+    let mtx = unsafe { CreateMutexW(0, 0, wide(if cfg!(feature="study"){"Local\\Nyades.Pulse.FullStudy04"}else{"Local\\Nyades.Pulse"}).as_ptr()) };
     if mtx == 0 {
         return Err("Failed to create single-instance mutex".into());
     }
@@ -411,121 +375,241 @@ pub fn run(background: bool, health_stage: Option<std::path::PathBuf>) -> Result
     loop_result
 }
 
-fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) {
-    unsafe {
-        let cfg = rt.settings();
-        let snap = rt.snapshot();
-        let lang = cfg.language;
-        let menu = CreatePopupMenu();
-        if menu == 0 { return; }
+pub(super) fn build_tray_popup_spec(
+    cfg: &Settings,
+    snap: &AppSnapshot,
+    startup: bool,
+) -> PopupSpec {
+    let lang = cfg.language;
+    let cw = snap.watch.link.connected();
+    let connected = cw.is_some();
+    let local_bt_audio =
+        connected && cfg.watch.device_mode == crate::config::DeviceMode::HuaweiWatch;
 
-        // Status header line (disabled info row)
-        let cw = snap.watch.link.connected();
-        let status_line = if snap.hr.live && snap.hr.bpm > 0 {
-            let bat = cw.and_then(|w| w.battery).map_or_else(String::new, |b| format!(" · {b}%"));
-            format!("♥ {} BPM{bat}", snap.hr.bpm)
-        } else if let Some(w) = cw {
-            w.battery.map_or_else(|| "Watch D3 · Connected".into(), |b| format!("Watch D3 · {b}%"))
+    let badge = if snap.hr.live && snap.hr.bpm > 0 {
+        let bat = cw
+            .and_then(|w| w.battery)
+            .map_or_else(String::new, |b| format!(" · {b}%"));
+        format!("{} BPM{bat}", snap.hr.bpm)
+    } else if let Some(w) = cw {
+        w.battery
+            .map_or_else(|| crate::i18n::tr(lang, "Connected").to_owned(), |b| format!("{b}%"))
+    } else {
+        crate::i18n::tr(lang, "Offline").to_owned()
+    };
+
+    let open_lbl = crate::i18n::tr(
+        lang,
+        if cfg!(feature = "study") {
+            "Open Pulse simulation"
         } else {
-            format!("Watch D3 · {}", crate::i18n::tr(lang, "Offline"))
-        };
-        let _ = AppendMenuW(menu, 0x0003, IDM_STATUS as usize, wide(&status_line).as_ptr()); // MF_GRAYED | MF_DISABLED
-        let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
+            "Open Nyades Pulse"
+        },
+    );
+    let st_lbl = crate::i18n::tr(
+        lang,
+        if cfg!(feature = "study") {
+            "Simulate startup"
+        } else {
+            "Start with Windows"
+        },
+    );
 
-        let open_lbl = crate::i18n::tr(lang, if cfg!(feature="study"){"Open Pulse simulation"}else{"Open Nyades Pulse"});
-        let _ = AppendMenuW(menu, 0, IDM_OPEN as usize, wide(open_lbl).as_ptr());
-        let mini_flags = if crate::mini_widget::is_open() { 0x0008 } else { 0 };
-        let _ = AppendMenuW(menu, mini_flags, IDM_MINI as usize, wide(crate::i18n::tr(lang, "Mini-Widget")).as_ptr());
-        let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
+    let mut items = vec![
+        PopupItem::ActionRow {
+            id: IDM_OPEN as i32,
+            label: open_lbl.to_owned(),
+            right_label: None,
+            icon: PopupIcon::Window,
+            tone: RowTone::Highlight,
+        },
+        PopupItem::ToggleRow {
+            id: IDM_MINI as i32,
+            label: crate::i18n::tr(lang, "Mini-Widget").to_owned(),
+            icon: PopupIcon::Monitor,
+            checked: crate::mini_widget::is_open(),
+            keep_open: true,
+        },
+        PopupItem::Separator,
+        PopupItem::ToggleRow {
+            id: IDM_LIVE_HR as i32,
+            label: crate::i18n::tr(lang, "Live HR from watch").to_owned(),
+            icon: PopupIcon::Bolt,
+            checked: cfg.watch.live_hr,
+            keep_open: true,
+        },
+    ];
+    if local_bt_audio {
+        items.push(PopupItem::ToggleRow {
+            id: IDM_SPEAKER as i32,
+            label: crate::i18n::tr(lang, "Sound to watch").to_owned(),
+            icon: PopupIcon::None,
+            checked: cfg.watch.audio_speaker.unwrap_or(true),
+            keep_open: true,
+        });
+        items.push(PopupItem::ToggleRow {
+            id: IDM_MIC as i32,
+            label: crate::i18n::tr(lang, "Watch microphone").to_owned(),
+            icon: PopupIcon::None,
+            checked: cfg.watch.audio_mic.unwrap_or(true),
+            keep_open: true,
+        });
+    }
+    if connected {
+        items.push(PopupItem::ActionRow {
+            id: IDM_FIND as i32,
+            label: crate::i18n::tr(lang, "Find watch").to_owned(),
+            right_label: None,
+            icon: PopupIcon::Radar,
+            tone: RowTone::Normal,
+        });
+    }
+    items.push(PopupItem::ActionRow {
+        id: IDM_RECONNECT as i32,
+        label: crate::i18n::tr(lang, "Reconnect").to_owned(),
+        right_label: None,
+        icon: PopupIcon::Refresh,
+        tone: RowTone::Normal,
+    });
+    items.push(PopupItem::Separator);
+    items.push(PopupItem::ToggleRow {
+        id: IDM_STARTUP as i32,
+        label: st_lbl.to_owned(),
+        icon: PopupIcon::Power,
+        checked: startup,
+        keep_open: true,
+    });
+    items.push(PopupItem::ActionRow {
+        id: IDM_GITHUB as i32,
+        label: crate::i18n::tr(lang, "GitHub").to_owned(),
+        right_label: Some("↗".into()),
+        icon: PopupIcon::Update,
+        tone: RowTone::Normal,
+    });
+    items.push(PopupItem::Separator);
+    items.push(PopupItem::ActionRow {
+        id: IDM_QUIT as i32,
+        label: crate::i18n::tr(lang, "Quit").to_owned(),
+        right_label: None,
+        icon: PopupIcon::Quit,
+        tone: RowTone::Danger,
+    });
 
-        // Quick watch & audio toggles right from tray
-        let hr_flags = if cfg.watch.live_hr { 0x0008 } else { 0 };
-        let _ = AppendMenuW(menu, hr_flags, IDM_LIVE_HR as usize, wide(crate::i18n::tr(lang, "Live HR from watch")).as_ptr());
-        let connected = cw.is_some();
-        let local_bt_audio = connected && cfg.watch.device_mode == crate::config::DeviceMode::HuaweiWatch;
-        let spk_flags = (if cfg.watch.audio_speaker.unwrap_or(true) { 0x0008 } else { 0 }) | if local_bt_audio { 0 } else { 0x0003 };
-        let mic_flags = (if cfg.watch.audio_mic.unwrap_or(true) { 0x0008 } else { 0 }) | if local_bt_audio { 0 } else { 0x0003 };
-        let _ = AppendMenuW(menu, spk_flags, IDM_SPEAKER as usize, wide(crate::i18n::tr(lang, "Sound to watch")).as_ptr());
-        let _ = AppendMenuW(menu, mic_flags, IDM_MIC as usize, wide(crate::i18n::tr(lang, "Watch microphone")).as_ptr());
-        let _ = AppendMenuW(menu, if connected { 0 } else { 0x0003 }, IDM_FIND as usize, wide(crate::i18n::tr(lang, "Find watch")).as_ptr());
-        let _ = AppendMenuW(menu, 0, IDM_RECONNECT as usize, wide(crate::i18n::tr(lang, "Reconnect")).as_ptr());
-        let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
+    PopupSpec {
+        class_name: "NyadesPulse.TrayPopup.LGW".into(),
+        title: "Nyades Pulse".into(),
+        heading: "Nyades Pulse".into(),
+        badge,
+        width_dip: 268,
+        theme: cfg.theme,
+        items,
+    }
+}
 
-        let st_flags = if win::startup_enabled() { 0x0008 } else { 0 };
-        let st_lbl = crate::i18n::tr(lang, if cfg!(feature="study"){"Simulate startup"}else{"Start with Windows"});
-        let _ = AppendMenuW(menu, st_flags, IDM_STARTUP as usize, wide(st_lbl).as_ptr());
-        let _ = AppendMenuW(menu, 0, IDM_GITHUB as usize, wide(crate::i18n::tr(lang, "GitHub")).as_ptr());
-        let _ = AppendMenuW(menu, 0x0800, 0, std::ptr::null());
-        let _ = AppendMenuW(menu, 0, IDM_QUIT as usize, wide(crate::i18n::tr(lang, "Quit")).as_ptr());
-        let mut pt = Point::default();
-        let _ = GetCursorPos(&raw mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(menu, 0x0100 | 0x0002, pt.x, pt.y, hwnd, 0);
-        // The shell expects a benign posted message after a notification-icon menu.
-        let _ = PostMessageW(hwnd, 0, 0, 0);
-        let _ = DestroyMenu(menu);
-        match cmd {
-            IDM_OPEN => open_or_focus_window(rt, updater),
-            IDM_MINI => {
-                crate::mini_widget::toggle(rt, Arc::new(|| {
-                    let h = TRAY_HWND.load(Ordering::Relaxed);
-                    if h != 0 { let _ = PostMessageW(h, WM_REOPEN, 0, 0); }
-                }));
-            }
-            IDM_LIVE_HR => {
-                let mut next = rt.settings();
-                next.watch.live_hr = !next.watch.live_hr;
-                rt.update_settings(next.clone());
-                #[cfg(not(feature = "study"))]
-                let _ = config::save_live_hr(next.watch.live_hr);
-            }
-            IDM_SPEAKER | IDM_MIC => {
-                if let Some(w) = snap.watch.link.connected() {
-                    let mac = w.mac_str.clone();
-                    let dir = if cmd == IDM_SPEAKER {
-                        crate::audio::Direction::Speaker
-                    } else {
-                        crate::audio::Direction::Mic
-                    };
-                    let mut next = rt.settings();
-                    let target = if cmd == IDM_SPEAKER {
-                        !next.watch.audio_speaker.unwrap_or(true)
-                    } else {
-                        !next.watch.audio_mic.unwrap_or(true)
-                    };
-                    let rt_bg = Arc::clone(rt);
-                    let _ = thread::Builder::new().name("tray-audio-toggle".into()).spawn(move || {
-                        if let Ok(confirmed) = crate::audio::toggle_direct(&mac, dir, target) {
-                            match dir {
-                                crate::audio::Direction::Speaker => next.watch.audio_speaker = Some(confirmed),
-                                crate::audio::Direction::Mic => next.watch.audio_mic = Some(confirmed),
+fn show_tray_menu(hwnd: H, rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) {
+    let cfg = rt.settings();
+    let snap = rt.snapshot();
+    let spec = build_tray_popup_spec(&cfg, &snap, win::startup_enabled());
+    let place = resolve_tray_popup_placement(hwnd, 1, spec.width_dip, spec.logical_height(), 8.0);
+
+    let rt_tog = Arc::clone(rt);
+    let snap_tog = snap.clone();
+    let chosen = run_popup(
+        spec,
+        [place.x, place.y],
+        place.scale,
+        || false,
+        move |id, next_checked| {
+            match id as u32 {
+                IDM_MINI => {
+                    crate::mini_widget::toggle(
+                        &rt_tog,
+                        Arc::new(|| {
+                            let h = TRAY_HWND.load(Ordering::Relaxed);
+                            if h != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(h, WM_REOPEN, 0, 0);
+                                }
                             }
-                            rt_bg.update_settings(next.clone());
-                            #[cfg(not(feature = "study"))]
-                            let _ = config::save_audio_prefs(next.watch.audio_speaker, next.watch.audio_mic);
-                        }
-                    });
-                }
-            }
-            IDM_FIND => rt.watch_cmd(WatchCmd::FindWatch(true)),
-            IDM_RECONNECT => rt.watch_cmd(WatchCmd::Connect),
-            IDM_STARTUP => { let _ = win::set_startup(!win::startup_enabled()); }
-            IDM_GITHUB => {
-                #[cfg(not(feature = "study"))]
-                {
-                    let none = std::ptr::null();
-                    let _ = ShellExecuteW(
-                        hwnd,
-                        wide("open").as_ptr(),
-                        wide(crate::updater::REPO_WEB).as_ptr(),
-                        none,
-                        none,
-                        1,
+                        }),
                     );
+                    next_checked
                 }
+                IDM_LIVE_HR => {
+                    let mut next = rt_tog.settings();
+                    next.watch.live_hr = next_checked;
+                    rt_tog.update_settings(next.clone());
+                    #[cfg(not(feature = "study"))]
+                    let _ = config::save_live_hr(next.watch.live_hr);
+                    next_checked
+                }
+                IDM_SPEAKER | IDM_MIC => {
+                    if let Some(w) = snap_tog.watch.link.connected() {
+                        let mac = w.mac_str.clone();
+                        let dir = if id as u32 == IDM_SPEAKER {
+                            crate::audio::Direction::Speaker
+                        } else {
+                            crate::audio::Direction::Mic
+                        };
+                        let mut next = rt_tog.settings();
+                        let rt_bg = Arc::clone(&rt_tog);
+                        let _ = thread::Builder::new()
+                            .name("tray-audio-toggle".into())
+                            .spawn(move || {
+                                if let Ok(confirmed) =
+                                    crate::audio::toggle_direct(&mac, dir, next_checked)
+                                {
+                                    match dir {
+                                        crate::audio::Direction::Speaker => {
+                                            next.watch.audio_speaker = Some(confirmed);
+                                        }
+                                        crate::audio::Direction::Mic => {
+                                            next.watch.audio_mic = Some(confirmed);
+                                        }
+                                    }
+                                    rt_bg.update_settings(next.clone());
+                                    #[cfg(not(feature = "study"))]
+                                    let _ = config::save_audio_prefs(
+                                        next.watch.audio_speaker,
+                                        next.watch.audio_mic,
+                                    );
+                                }
+                            });
+                    }
+                    next_checked
+                }
+                IDM_STARTUP => {
+                    let _ = win::set_startup(next_checked);
+                    win::startup_enabled()
+                }
+                _ => next_checked,
             }
-            IDM_QUIT => PostQuitMessage(0),
-            _ => { let _ = set_tray_icon(hwnd, 0, NIM_SETFOCUS, ""); }
+        },
+    );
+
+    match chosen.ok().flatten().map(|v| v as u32) {
+        Some(IDM_OPEN) => open_or_focus_window(rt, updater),
+        Some(IDM_FIND) => rt.watch_cmd(WatchCmd::FindWatch(true)),
+        Some(IDM_RECONNECT) => rt.watch_cmd(WatchCmd::Connect),
+        Some(IDM_GITHUB) => {
+            #[cfg(not(feature = "study"))]
+            unsafe {
+                let none = std::ptr::null();
+                let _ = ShellExecuteW(
+                    hwnd,
+                    wide("open").as_ptr(),
+                    wide(crate::updater::REPO_WEB).as_ptr(),
+                    none,
+                    none,
+                    1,
+                );
+            }
+        }
+        Some(IDM_QUIT) => unsafe {
+            PostQuitMessage(0);
+        },
+        _ => {
+            let _ = set_tray_icon(hwnd, 0, NIM_SETFOCUS, "");
         }
     }
 }
@@ -560,10 +644,6 @@ fn open_or_focus_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service
     }
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct WorkArea { left:i32, top:i32, right:i32, bottom:i32 }
-
 fn fit_scale(dpi:f32, w:i32,h:i32)->f32{
     let max_w=(w-20).max(1) as f32/LOGICAL_W;
     let max_h=(h-20).max(1) as f32/LOGICAL_H;
@@ -583,19 +663,9 @@ fn footer_fits_the_desktop_at_high_dpi(){
 fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Result<(), String> {
     let mut cv = Canvas::new()?;
     let mut ui = UiState::new(rt.settings(), win::startup_enabled());
-
-    // Size physical window cleanly by real Windows DPI (Stillmirror standard!)
-    let sys_dpi = unsafe { GetDpiForSystem() }.max(96) as f32;
-    let mut area=WorkArea::default();
-    let init_scale=if unsafe{SystemParametersInfoW(0x0030,0,&raw mut area,0)}!=0 {
-        fit_scale(sys_dpi,area.right-area.left,area.bottom-area.top)
-    }else{ (sys_dpi / 96.0).clamp(1.0, 2.5) };
-    let init_w = (LOGICAL_W * init_scale).round() as usize;
-    let init_h = (LOGICAL_H * init_scale).round() as usize;
-
-    let mut surface=native::Surface::new(init_w,init_h,&area,false)?;
-    let hwnd=surface.hwnd;
-    WIN_HWND.store(hwnd,Ordering::Relaxed);
+    let mut surface = native::Surface::new(false)?;
+    let hwnd = surface.hwnd;
+    WIN_HWND.store(hwnd, Ordering::Relaxed);
     diag(DiagSub::Window, DiagOp::Open, DiagResult::Ok);
     let mut last_theme = ui.settings.theme;
     #[cfg(not(feature="study"))]
@@ -619,16 +689,7 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
             save.remaining(Instant::now())
         }
     };
-    style_frameless_dwm(hwnd, last_theme);
-
-    // Set taskbar/Alt-Tab app icon (WM_SETICON)
-    let inst = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let big_ico = unsafe { LoadImageW(inst, std::ptr::dangling::<u16>().with_addr(1), 1, 32, 32, 0x8000) };
-    let sm_ico = unsafe { LoadImageW(inst, std::ptr::dangling::<u16>().with_addr(1), 1, 16, 16, 0x8000) };
-    unsafe {
-        if big_ico != 0 { let _ = SendMessageW(hwnd, 0x0080, 1, big_ico); }
-        if sm_ico != 0 { let _ = SendMessageW(hwnd, 0x0080, 0, sm_ico); }
-    }
+    surface.apply_chrome(&last_theme);
 
     #[cfg(not(feature="study"))]
     struct CancelOnClose<'a>(&'a Runtime);
@@ -644,10 +705,10 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
         let start=Instant::now();
         let before=ui.settings.clone();
         let (pw,ph)=surface.size();
-        let scale=(pw as f32/LOGICAL_W).min(ph as f32/LOGICAL_H).max(0.5);
+        let scale = surface.scale();
         #[cfg(not(feature="study"))]
         let was_call=ui.overlay==crate::ui::Overlay::CallTest;
-        let poll=surface.poll(&mut ui,scale);
+        let poll=surface.poll(&mut ui);
         #[cfg(not(feature="study"))]
         {
             if poll.is_none() || surface.minimized() || surface.size() != (pw,ph)
@@ -682,8 +743,33 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
         }
         ui.updater = updater.snapshot();
         let snap=rt.snapshot();
-        if !frames.should_paint(&ui,&snap,inp,(pw,ph),std::mem::take(&mut surface.dirty)) {
-            let wait = frame::Frames::wait_for(&ui);
+        let want_live = ui.settings.theme.live_desktop_refraction
+            && !ui.settings.theme.reduce_transparency
+            && !surface.constraints.solid
+            && !surface.constraints.high_contrast;
+        let ptr_win = (inp.mx + crate::ui::RAIL, inp.my);
+        let hover_sig = cv.hover_signature(inp.mx, inp.my);
+        let mut need_paint = frames.should_paint(&ui, &snap, inp, (pw, ph), std::mem::take(&mut surface.dirty))
+            || hover_sig != surface.last_hover_sig;
+        if !need_paint && ui.ui_kit.tick(inp.now, ui.appearance.hex_edit.as_ref(), ui.settings.theme.reduce_motion) {
+            need_paint = true;
+        }
+        if !need_paint {
+            let mut gpu_repainted = false;
+            if surface.poll_desktop_dirty(want_live) {
+                gpu_repainted = surface.present_backdrop_only();
+            } else if !ui.settings.theme.reduce_motion
+                && (ptr_win.0 - surface.last_ptr.0).hypot(ptr_win.1 - surface.last_ptr.1) > 1.5
+                && cv.inner.point_in_glass(ptr_win.0, ptr_win.1)
+            {
+                surface.last_ptr = ptr_win;
+                gpu_repainted = surface.present_pointer_only(ptr_win.0, ptr_win.1);
+            }
+            let wait = if gpu_repainted {
+                Duration::from_millis(8)
+            } else {
+                frame::Frames::wait_for(&ui)
+            };
             #[cfg(not(feature="study"))]
             let wait = wait.min(save_appearance(&mut ui,inp.down));
             surface.wait(wait);
@@ -693,9 +779,11 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
         cv.begin(pw as u32,ph as u32,scale,ui.settings.theme.palette()[0]);
         cv.start_workspace(surface.focused());
         cv.accessibility=surface.constraints;
-        #[cfg(feature="rust-glass-ui")] { cv.rg_fallback = !surface.material_ready(); }
+        cv.rg_fallback = !surface.material_ready();
         let settle_key=ui.settle_key();
         let ui_act = ui.render_and_update(&mut cv, &snap, inp);
+        surface.last_hover_sig = cv.hover_signature(inp.mx, inp.my);
+        surface.last_ptr = ptr_win;
         #[cfg(not(feature="study"))]
         if was_call && ui.overlay!=crate::ui::Overlay::CallTest {rt.cancel_call();}
         // Escape is read before the worker snapshot. Don't turn a stale
@@ -706,7 +794,9 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
         }else{key_act};
         let act = if matches!(ui_act, UiAction::None) { key_act } else { ui_act };
 
-        if inp.mx>=-crate::ui::RAIL&&inp.my>=0.&&inp.mx<LOGICAL_W&&inp.my<LOGICAL_H {surface.cursor(ui.hover_input,ui.hover_button);}
+        if inp.mx>=-crate::ui::RAIL&&inp.my>=0.&&inp.mx<LOGICAL_W&&inp.my<LOGICAL_H {
+            surface.cursor(ui.hover_input || ui.ui_kit.hover_input, ui.hover_button);
+        }
 
         if ui.settings != before {
             rt.update_settings(ui.settings.clone());
@@ -739,7 +829,7 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
             }
             if ui.settings.theme != last_theme {
                 last_theme = ui.settings.theme;
-                style_frameless_dwm(hwnd, last_theme);
+                surface.apply_chrome(&last_theme);
             }
         }
         #[cfg(not(feature="study"))]
@@ -770,22 +860,20 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
             surface.dirty=true;
             continue;
         }
-        if handle_ui_action(act, hwnd, &mut ui, rt, updater) {
+        if handle_ui_action(act, &mut surface, &mut ui, rt, updater) {
             return Ok(());
         }
 
-        surface.present(&cv)?;
+        let want_live = ui.settings.theme.live_desktop_refraction
+            && !ui.settings.theme.reduce_transparency
+            && !surface.constraints.solid
+            && !surface.constraints.high_contrast;
+        surface.present(&cv, ui.settings.theme.palette()[0], want_live)?;
         #[cfg(not(feature="study"))]
         save_appearance(&mut ui,inp.down);
         // Some immediate-mode controls mutate state after their own paint.
         // Settle them before waiting, rather than delaying that state a full tick.
         if follow {surface.dirty=true;continue;}
-        #[cfg(feature="rust-glass-ui")]
-        if surface.material_motion() {
-            surface.dirty=true;
-            surface.wait(Duration::from_millis(8).saturating_sub(start.elapsed()));
-            continue;
-        }
         let wait=frame::Frames::wait_for(&ui);
         surface.wait(if ui.page==crate::ui::Page::Studio {wait}else{wait.saturating_sub(start.elapsed())});
     }
@@ -793,16 +881,16 @@ fn run_window(rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> Resu
     Ok(())
 }
 
-fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> bool {
+fn handle_ui_action(act: UiAction, surface: &mut native::Surface, ui: &mut UiState, rt: &Arc<Runtime>, updater: &Arc<crate::updater::Service>) -> bool {
+    let hwnd = surface.hwnd;
     match act {
         UiAction::None => {}
-        UiAction::DragWindow => unsafe {
-            let _ = ReleaseCapture();
-            let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-        },
-        UiAction::Minimize => unsafe {
-            let _ = ShowWindow(hwnd, 6);
-        },
+        UiAction::DragWindow => {
+            surface.begin_drag();
+        }
+        UiAction::Minimize => {
+            surface.minimize();
+        }
         UiAction::Hide => {
             if let Err(e)=ui.settings.save(){
                 ui.set_err(format!("Save failed: {e}"));return false;
@@ -938,7 +1026,7 @@ fn handle_ui_action(act: UiAction, hwnd: H, ui: &mut UiState, rt: &Arc<Runtime>,
         UiAction::DropFile(path) => {
             let follow = ui.handle_dropped_file(path);
             if !matches!(follow, UiAction::None) {
-                return handle_ui_action(follow, hwnd, ui, rt, updater);
+                return handle_ui_action(follow, surface, ui, rt, updater);
             }
         }
         #[cfg(feature="study")] UiAction::PickHwt=>ui.hwt_path="Aurora-study.hwt".into(),

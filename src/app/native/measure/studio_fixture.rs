@@ -1,11 +1,14 @@
 //! Synthetic input only. Read back the application's own render texture, never the desktop.
+use crate::app::frame::Frames;
 use super::*;
+use crate::config::Settings;
 use crate::{
     studio::{self, FrameKind},
     ui::StudioTab,
     win::CropSpec,
 };
 use std::path::Path;
+use std::time::Instant;
 fn save(p: &Path, b: &[u8]) -> Result<(), String> {
     std::fs::write(p, b).map_err(|e| e.to_string())
 }
@@ -70,8 +73,7 @@ fn media_stage() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let out = root.join(&id);
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let _ = unsafe { SetProcessDpiAwarenessContext(-4) };
-    let mut win = Surface::new(1220, 700, &WorkArea::default(), true)?;
+    let mut win = Surface::new(true)?;
     assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
     config::AUDIT.store(true, Ordering::Relaxed);
     let snap = AppSnapshot {
@@ -127,10 +129,7 @@ fn media_stage() -> Result<(), String> {
             ui.render_and_update(cv, &snap, inp),
             UiAction::None
         ));
-        let scene = win.scene.as_mut().ok_or("GPU unavailable")?;
-        let source = scene
-            .frame(&cv.content, cv, &cv.glass, true)
-            .map_err(|e| e.to_string())?;
+        let source = win.probe(cv, true)?;
         let idx =
             |x: f32, y: f32| (x * s).round() as usize + (y * s).round() as usize * width as usize;
         let sample = source[idx(425., 354.)];
@@ -288,12 +287,7 @@ fn inspect_views(
             ui.render_and_update(cv, snap, input),
             UiAction::None
         ));
-        let frame = win
-            .scene
-            .as_mut()
-            .ok_or("GPU unavailable")?
-            .frame(&cv.content, cv, &cv.glass, true)
-            .map_err(|e| e.to_string())?;
+        let frame = win.probe(cv, true)?;
         let mut raw = Vec::with_capacity(frame.len() * 4);
         for px in frame {
             let [b, g, r, a] = px.to_le_bytes();
@@ -548,8 +542,7 @@ fn preview_timing() -> Result<(), String> {
         },
     );
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let _ = unsafe { SetProcessDpiAwarenessContext(-4) };
-    let mut win = Surface::new(1220, 700, &WorkArea::default(), true)?;
+    let mut win = Surface::new(true)?;
     assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
     config::AUDIT.store(true, Ordering::Relaxed);
     let snap = AppSnapshot {
@@ -600,7 +593,7 @@ fn preview_timing() -> Result<(), String> {
     ] {
         let w = (1220. * scale).round() as usize;
         let h = (700. * scale).round() as usize;
-        let mut schedule = frame::Frames::default();
+        let mut schedule = crate::app::frame::Frames::default();
         let launch = Instant::now();
         ui.set_studio_video(root.join(name).to_string_lossy().into_owned());
         ui.studio.speed_pct = speed;
@@ -617,7 +610,7 @@ fn preview_timing() -> Result<(), String> {
                 break;
             }
             if !schedule.should_paint(&ui, &snap, inp, (w, h), false) {
-                std::thread::sleep(frame::Frames::wait_for(&ui).min(Duration::from_millis(6)));
+                std::thread::sleep(crate::app::frame::Frames::wait_for(&ui).min(Duration::from_millis(6)));
                 continue;
             }
             cv.begin(w as u32, h as u32, scale, ui.settings.theme.palette()[0]);
@@ -628,12 +621,7 @@ fn preview_timing() -> Result<(), String> {
             ));
             assert!(!ui.studio_player.failed);
             let raster = t.elapsed().as_micros();
-            let source = win
-                .scene
-                .as_mut()
-                .ok_or("GPU unavailable")?
-                .frame(&cv.content, &cv, &cv.glass, true)
-                .map_err(|e| e.to_string())?;
+            let source = win.probe(&cv, true)?;
             let submitted = Instant::now();
             let pts = ui.studio_player.pts;
             if ui.studio_player.ready() && last_pts != Some(pts) {
@@ -666,7 +654,7 @@ fn preview_timing() -> Result<(), String> {
                 )
                 .map_err(|e| e.to_string())?;
             }
-            std::thread::sleep(frame::Frames::wait_for(&ui).min(Duration::from_millis(6)));
+            std::thread::sleep(Frames::wait_for(&ui).min(Duration::from_millis(6)));
         }
         assert!(costs.len() >= 8, "not enough samples");
         println!(
@@ -680,7 +668,7 @@ fn preview_timing() -> Result<(), String> {
         save(&out.join("presentation.csv"), log.as_bytes())?;
     }
     let mut drag = vec![];
-    let mut sched = frame::Frames::default();
+    let mut sched = crate::app::frame::Frames::default();
     let w = 1830;
     let h = 1050;
     ui.studio.crop.zoom = 2.;
@@ -700,12 +688,7 @@ fn preview_timing() -> Result<(), String> {
             ui.render_and_update(&mut cv, &snap, inp),
             UiAction::None
         ));
-        let _ = win
-            .scene
-            .as_mut()
-            .ok_or("GPU unavailable")?
-            .frame(&cv.content, &cv, &cv.glass, true)
-            .map_err(|e| e.to_string())?;
+        let _ = win.probe(&cv, true)?;
         drag.push(start.elapsed().as_micros());
     }
     println!(

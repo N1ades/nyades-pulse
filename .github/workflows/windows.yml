@@ -51,7 +51,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --profile study --bin nyades-pulse
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked --profile study --bin nyades-pulse --no-default-features --features rust-glass-study -- ui:: study::tests:: app::frame:: app::native::negative_monitor footer_fits rust_layer:: updater:: --skip music_apps_detects_routes_and_arms_before_applying
+          cargo test --locked --profile study --bin nyades-pulse --no-default-features --features study -- ui:: study::tests:: app::frame:: app::native::negative_monitor footer_fits updater:: --skip music_apps_detects_routes_and_arms_before_applying
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Build and verify Windows x64 distribution

@@ -144,23 +144,12 @@ impl UiState {
         if inp.clicked && !BODY.contains(inp.mx, inp.my) {
             return self.dismiss_call(snap);
         }
-        cv.rounded(Rect::new(218., 148., 574., 412.), 23., 0, 33);
-        #[cfg(feature = "rust-glass-ui")]
-        {
-            cv.in_popup = true;
-            cv.cut_ink(BODY);
-        }
-        cv.rounded(BODY, 21., p.panel, 255);
-        cv.ring(
-            BODY,
-            21.,
-            1.,
-            if cv.accessibility.high_contrast {
-                p.fg
-            } else {
-                p.edge
-            },
-        );
+        let border = if cv.accessibility.high_contrast {
+            p.fg
+        } else {
+            p.edge
+        };
+        cv.with_modal_glass(BODY, 21., p.panel, border, p.solid, p.lg.dark, |cv| {
 
         cv.text(Font::Semibold, 20., 244., 168., p.fg, "Call pulse test");
         if draw_btn(cv, p, CLOSE, "Close", false, false, inp) {
@@ -350,6 +339,7 @@ impl UiState {
             liquid::muted_button(cv, p, START, "Start test");
         }
         UiAction::None
+        })
     }
 }
 

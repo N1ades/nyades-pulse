@@ -10,8 +10,7 @@ pub(crate) use appearance::{AppearanceSave, save_audio_prefs, save_language, sav
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn appearance_key(key: &str) -> bool {
-    matches!(key, "theme" | "custom" | "background_opacity" | "background_blur"
-        | "hue_shift" | "reduce_motion" | "reduce_transparency")
+    liquid_glass_win::theme::persist::is_appearance_key(key)
 }
 
 
@@ -641,7 +640,7 @@ impl Default for Settings {
             onboarding_done: true,
             call: crate::call::Pattern::default(),
             contact: crate::contact::ContactSettings::default(),
-            theme: Theme::default(),
+            theme: crate::theme::pulse_default(),
             osc: OscSettings::default(),
             watch: WatchSettings::default(),
             tracker: TrackerSettings::default(),
@@ -733,18 +732,19 @@ impl Settings {
     pub fn serialize(&self) -> String {
         let o = &self.osc;
         let w = &self.watch;
-        let mut s = format!(
-            "theme={}\ncustom={:06X},{:06X},{:06X},{:06X}\n\
-             osc_host={}\nosc_port={}\nmode={}\nosc_flags={}\n\
+        let mut s = liquid_glass_win::theme::persist::encode_ini_lines(
+            &self.theme,
+            crate::theme::IniKeyStyle::PulseCompat,
+        )
+        .join("\n");
+        s.push('\n');
+        let _ = write!(
+            s,
+            "osc_host={}\nosc_port={}\nmode={}\nosc_flags={}\n\
              bpm_min={}\nbpm_max={}\nnorm_max={}\nsmooth={}\n\
              cal_scale={:.6}\ncal_offset={:.4}\nchatbox_tpl={}\nchatbox_ms={}\n\
              watch_flags={}\nwin_notifs={}\nwatch_locale={}\nweather_city={}\nweather_temp={}\nweather_icon={}\n\
              high_hr={}\nlow_hr={}\nstep_goal={}\n",
-            self.theme.index,
-            self.theme.custom[0],
-            self.theme.custom[1],
-            self.theme.custom[2],
-            self.theme.custom[3],
             o.host,
             o.port,
             o.mode.as_str(),
@@ -792,10 +792,6 @@ impl Settings {
                 u8::from(r.enabled)
             );
         }
-        let _=writeln!(s,"background_opacity={}",self.theme.background_opacity);
-        let _=writeln!(s,"background_blur={}",self.theme.background_blur);
-        let _=writeln!(s,"hue_shift={}\nreduce_motion={}\nreduce_transparency={}",self.theme.hue_shift,
-            u8::from(self.theme.reduce_motion),u8::from(self.theme.reduce_transparency));
         for row in &self.archived_rules {let _ = writeln!(s,"{row}");}
         let c = &self.contact;
         let _ = writeln!(s, "contact_active={}\ncontact_port={}\ncontact_cooldown_ms={}\ncontact_threshold_pct={}",
@@ -859,7 +855,7 @@ impl Settings {
                 let kt = k.trim();
                 let vt = v.trim();
                 if !existing_appearance && appearance_key(kt) {
-                    cfg.theme = crate::theme::Theme::legacy();
+                    cfg.theme = crate::theme::pulse_legacy();
                     existing_appearance = true;
                 }
                 if matches!(kt,"rules_live"|"rule_port"|"rule") {
@@ -930,19 +926,7 @@ impl Settings {
                     }
                 }
             }
-            "theme" => if let Ok(i) = v.parse::<u8>() { self.theme.index = i.min(6); },
-            "background_blur"=>if let Ok(n)=v.parse::<u16>(){self.theme.background_blur=n.min(100) as u8;},
-            "background_opacity"=>if let Ok(n)=v.parse::<u8>(){self.theme.background_opacity=n.clamp(if cfg!(feature="rust-glass-ui"){0}else{20},100);},
-            "hue_shift" => if let Ok(n)=v.parse::<i16>(){self.theme.hue_shift=n.clamp(-180,180);},
-            "reduce_motion" => self.theme.reduce_motion=v=="1",
-            "reduce_transparency" => self.theme.reduce_transparency=v=="1",
-            "custom" => {
-                for (slot, hex) in self.theme.custom.iter_mut().zip(v.split(',')) {
-                    if let Ok(c) = u32::from_str_radix(hex.trim().trim_start_matches('#'), 16) {
-                        *slot = c & 0x00FF_FFFF;
-                    }
-                }
-            }
+            k if liquid_glass_win::theme::persist::parse_ini_key(&mut self.theme, k, v) => {}
             "watch_flags" => if let Ok(f) = v.parse::<u16>() { self.watch.flags = WatchFlags(f); },
             "watch_audio_speaker" => if matches!(v, "0" | "1") { self.watch.audio_speaker = Some(v == "1"); },
             "watch_audio_mic" => if matches!(v, "0" | "1") { self.watch.audio_mic = Some(v == "1"); },

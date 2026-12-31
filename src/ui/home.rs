@@ -1579,19 +1579,7 @@ impl UiState {
             self.overlay = Overlay::None;
             return UiAction::None;
         }
-        cv.rounded(
-            Rect::new(menu.x - 2., menu.y + 3., menu.w + 4., menu.h + 2.),
-            23.,
-            0,
-            33,
-        );
-        #[cfg(feature = "rust-glass-ui")]
-        {
-            cv.in_popup = true;
-            cv.cut_ink(menu);
-        }
-        cv.rounded(menu, 21., p.panel, 255);
-        cv.ring(menu, 21., 0.9, p.line);
+        cv.with_modal_glass(menu, 21., p.panel, p.line, p.solid, p.lg.dark, |cv| {
         let x = menu.x + 14.;
         let width = menu.w - 28.;
 
@@ -1791,6 +1779,7 @@ impl UiState {
             return UiAction::Quit;
         }
         UiAction::None
+        })
     }
 
     pub(super) fn updates_sheet(
@@ -1807,19 +1796,7 @@ impl UiState {
             self.overlay = Overlay::None;
             return UiAction::None;
         }
-        cv.rounded(
-            Rect::new(menu.x - 2., menu.y + 3., menu.w + 4., menu.h + 2.),
-            23.,
-            0,
-            33,
-        );
-        #[cfg(feature = "rust-glass-ui")]
-        {
-            cv.in_popup = true;
-            cv.cut_ink(menu);
-        }
-        cv.rounded(menu, 21., p.panel, 255);
-        cv.ring(menu, 21., 0.9, p.line);
+        cv.with_modal_glass(menu, 21., p.panel, p.line, p.solid, p.lg.dark, |cv| {
 
         let x = menu.x + 22.;
         let w = menu.w - 44.;
@@ -1997,5 +1974,6 @@ impl UiState {
             return UiAction::OpenReleases;
         }
         UiAction::None
+        })
     }
 }

@@ -1,10 +1,12 @@
 //! This is the production painter, with an in-memory watch snapshot.
 //! No application runtime, I/O to the watch, desktop capture or OSC socket.
 use super::*;
+use crate::config::Settings;
 use crate::{
     studio,
     watch::{ConnectedWatch, LinkState, TransferState},
 };
+use std::time::Instant;
 #[test]
 #[ignore = "Requires D3D11. Captures only the test-owned render target."]
 fn touch_native_proof() -> Result<(), String> {
@@ -13,8 +15,7 @@ fn touch_native_proof() -> Result<(), String> {
     let out = std::path::Path::new("target/contact-fixtures").join(&dir);
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     config::AUDIT.store(true, Ordering::Relaxed);
-    let _ = unsafe { SetProcessDpiAwarenessContext(-4) };
-    let mut win = Surface::new(1220, 700, &WorkArea::default(), true)?;
+    let mut win = Surface::new(true)?;
     assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
     let mut cv = Canvas::new()?;
     let mut ui = UiState::new(Settings::default(), false);
@@ -127,12 +128,7 @@ fn touch_native_proof() -> Result<(), String> {
             ));
         }
         let enabled = ui.has_d3_target();
-        let frame = win
-            .scene
-            .as_mut()
-            .ok_or("GPU unavailable")?
-            .frame(&cv.content, &cv, &cv.glass, true)
-            .map_err(|e| e.to_string())?;
+        let frame = win.probe(&cv, true)?;
         let mut pixels = Vec::with_capacity(frame.len() * 4);
         for px in frame {
             let [b, g, r, a] = px.to_le_bytes();
@@ -179,8 +175,7 @@ fn live_hr_release_native_proof() -> Result<(), String> {
     let out = std::path::Path::new("target/hr-fixtures/proof");
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     config::AUDIT.store(true, Ordering::Relaxed);
-    let _ = unsafe { SetProcessDpiAwarenessContext(-4) };
-    let mut win = Surface::new(1220, 700, &WorkArea::default(), true)?;
+    let mut win = Surface::new(true)?;
     assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
     let mut cv = Canvas::new()?;
     let mut ui = UiState::new(Settings::default(), false);
@@ -267,12 +262,7 @@ fn live_hr_release_native_proof() -> Result<(), String> {
             };
             assert!(matches!(ui.render_and_update(&mut cv, &snap, input), UiAction::None));
         }
-        let frame = win
-            .scene
-            .as_mut()
-            .ok_or("GPU unavailable")?
-            .frame(&cv.content, &cv, &cv.glass, true)
-            .map_err(|e| e.to_string())?;
+        let frame = win.probe(&cv, true)?;
         let mut pixels = Vec::with_capacity(frame.len() * 4);
         for px in frame {
             let [b, g, r, a] = px.to_le_bytes();
@@ -300,8 +290,7 @@ fn pulse_call_native_proof() -> Result<(), String> {
     let out = std::path::Path::new("target/call-fixtures/proof");
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     config::AUDIT.store(true, Ordering::Relaxed);
-    let _ = unsafe { SetProcessDpiAwarenessContext(-4) };
-    let mut win = Surface::new(1220, 700, &WorkArea::default(), true)?;
+    let mut win = Surface::new(true)?;
     assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
     let mut cv = Canvas::new()?;
     let mut ui = UiState::new(Settings::default(), false);
@@ -377,12 +366,7 @@ fn pulse_call_native_proof() -> Result<(), String> {
             };
             assert!(matches!(ui.render_and_update(&mut cv, &snap, input), UiAction::None));
         }
-        let frame = win
-            .scene
-            .as_mut()
-            .ok_or("GPU unavailable")?
-            .frame(&cv.content, &cv, &cv.glass, true)
-            .map_err(|e| e.to_string())?;
+        let frame = win.probe(&cv, true)?;
         let mut pixels = Vec::with_capacity(frame.len() * 4);
         for px in frame {
             let [b, g, r, a] = px.to_le_bytes();
@@ -411,8 +395,7 @@ fn motion_native_proof() -> Result<(), String> {
     let out = std::path::Path::new("target/acc-fixtures/proof");
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     config::AUDIT.store(true, Ordering::Relaxed);
-    let _ = unsafe { SetProcessDpiAwarenessContext(-4) };
-    let mut win = Surface::new(1220, 700, &WorkArea::default(), true)?;
+    let mut win = Surface::new(true)?;
     assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
     let mut cv = Canvas::new()?;
     let mut ui = UiState::new(Settings::default(), false);
@@ -472,12 +455,7 @@ fn motion_native_proof() -> Result<(), String> {
             };
             assert!(matches!(ui.render_and_update(&mut cv, &snap, input), UiAction::None));
         }
-        let frame = win
-            .scene
-            .as_mut()
-            .ok_or("GPU unavailable")?
-            .frame(&cv.content, &cv, &cv.glass, true)
-            .map_err(|e| e.to_string())?;
+        let frame = win.probe(&cv, true)?;
         let mut pixels = Vec::with_capacity(frame.len() * 4);
         for px in frame {
             let [b, g, r, a] = px.to_le_bytes();

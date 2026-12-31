@@ -20,14 +20,7 @@ impl UiState {
         let card = Rect::new(40., 112., 660., 476.);
         // Soft dim scrim behind the glass card across the full window (sidebar + workspace)
         cv.fill(Rect::new(-RAIL, 0., OUTER_W, LOGICAL_H), 0x0000_0000, 128);
-        #[cfg(feature = "rust-glass-ui")]
-        {
-            cv.in_popup = true;
-            cv.cut_ink(card);
-        }
-        cv.rounded(Rect::new(card.x - 2., card.y + 4., card.w + 4., card.h + 4.), 26., 0, 44);
-        cv.rounded(card, 24., p.panel, 255);
-        cv.ring(card, 24., 1.2, p.edge);
+        cv.with_modal_glass(card, 24., p.panel, p.edge, p.solid, p.lg.dark, |cv| {
 
         let x = card.x + 30.;
         let w = card.w - 60.;
@@ -284,6 +277,7 @@ impl UiState {
         }
 
         action
+        })
     }
 }
 
